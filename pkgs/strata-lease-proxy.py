@@ -398,22 +398,38 @@ class BackgroundSources:
 # -- the proxy ---------------------------------------------------------------
 
 
+def is_web_ui_request(method: str, path: str) -> bool:
+    """Bundled web app pages, assets, and /settings; API endpoints stay untouched."""
+    clean = path.rstrip("/")
+    upper = method.upper()
+    if upper in ("GET", "HEAD"):
+        return clean in ("", "/api-monitor", "/settings") or clean.startswith(("/web/", "/fonts/"))
+    if upper == "POST":
+        return clean == "/settings"
+    return False
+
+
 class LeaseProxy:
-    def __init__(self, upstream, lease_seconds, hold_cap, background_hosts=()):
+    def __init__(self, upstream, lease_seconds, hold_cap, background_hosts=(), block_web_ui=False):
         self.upstream = upstream
         self.lease_seconds = lease_seconds
         self.hold_cap = hold_cap
         self.sources = BackgroundSources(background_hosts)
+        self.block_web_ui = block_web_ui
+        self.interactive_in_flight = 0
         self.lease_until = 0.0
         self.shutdown = asyncio.Event()
 
     # -- lease ---------------------------------------------------------------
 
     def lease_active(self):
-        return time.monotonic() < self.lease_until
+        return self.interactive_in_flight > 0 or time.monotonic() < self.lease_until
 
     def lease_remaining(self):
-        return max(0.0, self.lease_until - time.monotonic())
+        rem = max(0.0, self.lease_until - time.monotonic())
+        if self.interactive_in_flight > 0:
+            return max(self.lease_seconds, rem)
+        return rem
 
     def take_lease(self):
         self.lease_until = time.monotonic() + self.lease_seconds
@@ -512,6 +528,11 @@ class LeaseProxy:
             await self.preflight(writer, origin)
             return "204"
 
+        if self.block_web_ui and is_web_ui_request(request.method, request.path):
+            await self.fail(writer, 404, "Not Found", "not found")
+            await self.discard_body(reader, headers)
+            return "404"
+
         # The back door is machine traffic by construction and keeps holding
         # everything it is given.  A background *source* on the front door is
         # held for the requests that could evict the conversation; its reads
@@ -535,11 +556,14 @@ class LeaseProxy:
             and request.path in LEASE_PATHS
         )
         if renew:
+            self.interactive_in_flight += 1
             self.take_lease()
-
-        status = await self.forward(reader, writer, request, headers)
-        if renew:
-            self.take_lease()
+        try:
+            status = await self.forward(reader, writer, request, headers)
+        finally:
+            if renew:
+                self.interactive_in_flight -= 1
+                self.take_lease()
         return status
 
     async def forward(self, reader, writer, request, headers):
@@ -757,8 +781,8 @@ def seconds(parser, value, env_name, default):
         parser.error(f"{env_name} must be a number of seconds, got {raw!r}")
 
 
-async def run(front, back, upstream, lease_seconds, hold_cap, background_hosts):
-    proxy = LeaseProxy(upstream, lease_seconds, hold_cap, background_hosts)
+async def run(front, back, upstream, lease_seconds, hold_cap, background_hosts, block_web_ui=False):
+    proxy = LeaseProxy(upstream, lease_seconds, hold_cap, background_hosts, block_web_ui=block_web_ui)
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     proxy.shutdown = stop
@@ -770,8 +794,12 @@ async def run(front, back, upstream, lease_seconds, hold_cap, background_hosts):
     # retrying in the background while the doors serve what they already have.
     resolver = loop.create_task(proxy.sources.resolve()) if proxy.sources.hosts else None
 
+    listeners = [(front, DOOR_FRONT)]
+    if back is not None:
+        listeners.append((back, DOOR_BACK))
+
     servers = []
-    for address, door in ((front, DOOR_FRONT), (back, DOOR_BACK)):
+    for address, door in listeners:
 
         async def handler(reader, writer, _door=door):
             await proxy.handle(reader, writer, _door)
@@ -781,10 +809,11 @@ async def run(front, back, upstream, lease_seconds, hold_cap, background_hosts):
                 handler, address[0], address[1], limit=READ_LIMIT, backlog=128, reuse_address=True
             )
         )
+    back_desc = f"{back[0]}:{back[1]}" if back is not None else "disabled"
     print(
-        f"[lease] interactive={front[0]}:{front[1]} background={back[0]}:{back[1]} "
+        f"[lease] interactive={front[0]}:{front[1]} background={back_desc} "
         f"upstream={upstream[0]}:{upstream[1]} lease={lease_seconds:g}s hold_cap={hold_cap:g}s "
-        f"background_hosts={' '.join(proxy.sources.hosts) or '-'}",
+        f"background_hosts={' '.join(proxy.sources.hosts) or '-'} block_web_ui={block_web_ui}",
         file=sys.stderr,
         flush=True,
     )
@@ -825,9 +854,9 @@ def main(argv=None):
     parser.add_argument(
         "--back",
         type=parse_address,
-        required=True,
+        default=None,
         metavar="HOST:PORT",
-        help="the background door (jobs, refresh loops)",
+        help="optional background door (jobs, refresh loops); omit when --background-host classifies callers",
     )
     parser.add_argument(
         "--upstream",
@@ -835,6 +864,11 @@ def main(argv=None):
         required=True,
         metavar="HOST:PORT",
         help="the Strata server this proxy fronts",
+    )
+    parser.add_argument(
+        "--block-web-ui",
+        action="store_true",
+        help="return 404 for Strata's bundled web UI pages, assets, and /settings",
     )
     parser.add_argument(
         "--background-host",
@@ -885,6 +919,7 @@ def main(argv=None):
                 lease_seconds,
                 hold_cap,
                 background_hosts,
+                block_web_ui=args.block_web_ui,
             )
         )
     except KeyboardInterrupt:

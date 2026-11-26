@@ -7,12 +7,13 @@
 let
   strataUnit = tiberius.config.systemd.units."tiberius-strata.service".text or "";
   prepareUnit = tiberius.config.systemd.units."strata-optane-prepare.service".text or "";
+  leaseUnit = tiberius.config.systemd.units."tiberius-strata-lease.service".text or "";
+  telemetryUnit = tiberius.config.systemd.units."tiberius-strata-telemetry.service".text or "";
+  telemetryTimerUnit = tiberius.config.systemd.units."tiberius-strata-telemetry.timer".text or "";
+  strataExecStart = tiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
 
   # The rendered unit file separates sections with a blank line, so the body of a
   # section runs from its header line up to the first blank or "[Header]" line.
-  # Helpers are local: the pinned lib has no takeWhile, and its splitString
-  # treats the separator as a regex, so index the lines instead of splitting on
-  # header text.
   idxOf =
     list: pred:
     let
@@ -56,14 +57,43 @@ let
 
   unitSection = sectionOf "Unit" strataUnit;
   serviceSection = sectionOf "Service" strataUnit;
+  leaseServiceSection = sectionOf "Service" leaseUnit;
+  telemetryServiceSection = sectionOf "Service" telemetryUnit;
   unitLines = linesOf unitSection;
   afterLine = lib.findFirst (l: lib.hasPrefix "After=" l) "" unitLines;
 
   kernelPatchNames = map (p: p.name) tiberius.config.boot.kernelPatches;
-  strataNoWeb = tiberius.config.systemd.services.tiberius-strata.environment.STRATA_NO_WEB or null;
+  optanePoolFs = tiberius.config.fileSystems."/optane-pool" or null;
 
   failures =
     lib.optional (
+      (tiberius.config.zramSwap.memoryPercent or null) != 15
+    ) "hosts/tiberius.nix must override zramSwap.memoryPercent to 15 on 156 GiB RAM"
+    ++ lib.optional (
+      !(builtins.elem "zfs.zfs_arc_max=8589934592" tiberius.config.boot.kernelParams)
+    ) "boot.kernelParams must set zfs.zfs_arc_max=8589934592 (8 GiB)"
+    ++ lib.optional (
+      (tiberius.config.boot.kernel.sysctl."vm.swappiness" or null) != 10
+    ) "boot.kernel.sysctl.\"vm.swappiness\" must be 10 on 156 GiB RAM"
+    ++ lib.optional (
+      !(tiberius.config.services.lvm.enable or false)
+    ) "services.lvm.enable must be true for /optane-pool"
+    ++ lib.optional (
+      optanePoolFs == null
+      || optanePoolFs.fsType != "xfs"
+      || !(builtins.elem "dax=always" optanePoolFs.options)
+      || !(builtins.elem "nofail" optanePoolFs.options)
+    ) "fileSystems.\"/optane-pool\" must mount XFS with dax=always and nofail"
+    ++ lib.optional (
+      (tiberius.config.services.tiberius-strata.conversationCacheMib or null) != 16384
+    ) "tiberius-strata must configure conversationCacheMib = 16384"
+    ++
+      lib.optional ((tiberius.config.services.tiberius-strata.mmapExperts or true) != false)
+        "tiberius-strata must disable mmapExperts on 156 GiB RAM so ExpertArena + --kv-grow both stay active"
+    ++ lib.optional (
+      (tiberius.config.services.tiberius-strata.parallel or null) != 1
+    ) "tiberius-strata must default parallel to 1"
+    ++ lib.optional (
       !(lib.hasInfix "StartLimitIntervalSec=600" unitSection)
     ) "tiberius-strata.service [Unit] must set StartLimitIntervalSec=600"
     ++ lib.optional (
@@ -84,6 +114,17 @@ let
       !(lib.hasInfix "tiberius-ninfer.service" afterLine)
     ) "tiberius-strata.service [Unit] After= must order after tiberius-ninfer.service"
     ++ lib.optional (
+      !(lib.hasInfix "--host 127.0.0.1" strataExecStart)
+    ) "tiberius-strata.service must bind loopback (--host 127.0.0.1)"
+    ++ lib.optional (
+      !(lib.hasInfix "--block-web-ui" leaseServiceSection)
+    ) "tiberius-strata-lease.service must pass --block-web-ui"
+    ++ lib.optional (lib.hasInfix ":8090" leaseServiceSection) "tiberius-strata-lease.service must not bind unused :8090 door"
+    ++ lib.optional (
+      !(lib.hasInfix "Type=simple" telemetryServiceSection)
+    ) "tiberius-strata-telemetry.service must be a Type=simple daemon"
+    ++ lib.optional (telemetryTimerUnit != "") "tiberius-strata-telemetry.timer must not be present"
+    ++ lib.optional (
       !(lib.hasInfix "DefaultDependencies=false" prepareUnit)
     ) "strata-optane-prepare.service must set DefaultDependencies=false"
     ++ lib.optional (
@@ -97,13 +138,230 @@ let
     ) "boot.kernelPatches must include the fsdax-longterm-pin patch"
     ++ lib.optional (
       !(builtins.elem "fsdax_longterm_pin=1" tiberius.config.boot.kernelParams)
-    ) "boot.kernelParams must include fsdax_longterm_pin=1"
-    ++ lib.optional (strataNoWeb != "1") "tiberius-strata.service must run with STRATA_NO_WEB=1";
+    ) "boot.kernelParams must include fsdax_longterm_pin=1";
+
+  leaseTestScript = pkgs.writeText "test_strata_lease_proxy.py" ''
+    import asyncio
+    import http.client
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    import time
+    import unittest
+
+    PROXY_PATH = sys.argv[1]
+    spec = importlib.util.spec_from_file_location("strata_lease_proxy", PROXY_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+
+    class LeaseProxyTests(unittest.TestCase):
+        def test_inflight_lease_and_web_ui_block(self):
+            asyncio.run(self._run_async_checks())
+
+        async def _run_async_checks(self):
+            events = []
+            upstream_calls = []
+
+            async def handle_upstream(reader, writer):
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    req_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+                    method, target, _ = req_line.split()
+                    headers = mod.header_index(head[:-4].split(b"\r\n")[1:])
+                    cl = int(headers.get(b"content-length", [b"0"])[-1])
+                    body = await reader.readexactly(cl) if cl else b""
+                    upstream_calls.append((method, target))
+                    if target == "/v1/chat/completions":
+                        tag = json.loads(body.decode())["tag"]
+                        events.append(("start", tag, time.monotonic()))
+                        if tag == "interactive":
+                            await asyncio.sleep(0.55)
+                        events.append(("end", tag, time.monotonic()))
+                        resp = json.dumps({"tag": tag}).encode()
+                    else:
+                        resp = json.dumps({"ok": True, "path": target}).encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(resp)).encode()
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + resp
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            up_srv = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+
+            proxy = mod.LeaseProxy(("127.0.0.1", up_port), lease_seconds=0.2, hold_cap=5.0, block_web_ui=True)
+            front_srv = await asyncio.start_server(
+                lambda r, w: proxy.handle(r, w, mod.DOOR_FRONT), "127.0.0.1", 0
+            )
+            back_srv = await asyncio.start_server(
+                lambda r, w: proxy.handle(r, w, mod.DOOR_BACK), "127.0.0.1", 0
+            )
+            front_port = front_srv.sockets[0].getsockname()[1]
+            back_port = back_srv.sockets[0].getsockname()[1]
+
+            def do_req(port, method, path, payload=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                headers = {}
+                body = None
+                if payload is not None:
+                    body = json.dumps(payload).encode()
+                    headers["Content-Type"] = "application/json"
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                conn.close()
+                return resp.status, data
+
+            try:
+                # 1. --block-web-ui returns 404 without forwarding, while API paths pass through.
+                for m, p in [
+                    ("GET", "/"),
+                    ("GET", "/api-monitor"),
+                    ("GET", "/settings"),
+                    ("POST", "/settings"),
+                    ("GET", "/web/app.js"),
+                    ("GET", "/fonts/inter.woff2"),
+                ]:
+                    status, _ = await asyncio.to_thread(do_req, front_port, m, p, {} if m == "POST" else None)
+                    self.assertEqual(status, 404, f"{m} {p} should be 404")
+                self.assertEqual(upstream_calls, [])
+
+                for p in ("/health", "/v1/models"):
+                    status, _ = await asyncio.to_thread(do_req, front_port, "GET", p)
+                    self.assertEqual(status, 200)
+                self.assertEqual(len(upstream_calls), 2)
+
+                # 2. An interactive request taking longer than lease_seconds (0.55s > 0.2s)
+                #    must still hold a concurrent background request until it finishes.
+                t_inter = asyncio.create_task(
+                    asyncio.to_thread(do_req, front_port, "POST", "/v1/chat/completions", {"tag": "interactive"})
+                )
+                await asyncio.sleep(0.30)  # past lease_seconds=0.2, while interactive is still running
+                t_back = asyncio.create_task(
+                    asyncio.to_thread(do_req, back_port, "POST", "/v1/chat/completions", {"tag": "background"})
+                )
+                (s1, _), (s2, _) = await asyncio.gather(t_inter, t_back)
+                self.assertEqual((s1, s2), (200, 200))
+                by_tag = {(k, tag): ts for k, tag, ts in events}
+                self.assertGreaterEqual(
+                    by_tag[("start", "background")],
+                    by_tag[("end", "interactive")],
+                    f"background ran while interactive was still in flight: {events}",
+                )
+            finally:
+                front_srv.close()
+                back_srv.close()
+                up_srv.close()
+                await asyncio.gather(
+                    front_srv.wait_closed(), back_srv.wait_closed(), up_srv.wait_closed(), return_exceptions=True
+                )
+
+        def test_front_only_cli_without_back(self):
+            # Verify --back is optional via CLI arg parsing and run() startup.
+            asyncio.run(self._run_front_only())
+
+        async def _run_front_only(self):
+            import socket
+            s1 = socket.socket()
+            s1.bind(("127.0.0.1", 0))
+            front_port = s1.getsockname()[1]
+            s1.close()
+
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    PROXY_PATH,
+                    "--front",
+                    f"127.0.0.1:{front_port}",
+                    "--upstream",
+                    "127.0.0.1:1",
+                    "--block-web-ui",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                for _ in range(30):
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", front_port, timeout=1)
+                        conn.request("GET", "/settings")
+                        resp = conn.getresponse()
+                        resp.read()
+                        conn.close()
+                        self.assertEqual(resp.status, 404)
+                        return
+                    except OSError:
+                        await asyncio.sleep(0.05)
+                self.fail("front-only proxy did not start listening")
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+    if __name__ == "__main__":
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(LeaseProxyTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        raise SystemExit(0 if res.wasSuccessful() else 1)
+  '';
 in
 {
   tiberius-strata-module-eval =
     if failures == [ ] then
-      pkgs.runCommand "tiberius-strata-module-eval" { } "touch $out"
+      pkgs.runCommand "tiberius-strata-module-eval"
+        {
+          nativeBuildInputs = [ pkgs.python312 ];
+        }
+        ''
+          cfg=$(printf '%s\n' ${lib.escapeShellArg strataExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
+          if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
+            echo "missing strata-general.json in tiberius-strata ExecStart" >&2
+            exit 1
+          fi
+          python3 - "$cfg" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          args = data.get("args", [])
+          env = data.get("env", {})
+
+          assert not any(str(a).startswith("--conversation-park-") for a in args), (
+              "strata-general.json must not contain --conversation-park-*"
+          )
+          assert "--kv-grow" in args, "strata-general.json must enable --kv-grow"
+          assert "--mmap-experts" not in args, (
+              "strata-general.json must omit --mmap-experts when ExpertArena runs in 156 GiB RAM"
+          )
+          assert "--resident-budget-gib" not in args, (
+              "strata-general.json must omit --resident-budget-gib (which disables --kv-grow)"
+          )
+          idx = args.index("--conversation-cache-mib")
+          assert args[idx + 1] == "16384", f"expected 16384 MiB conversation cache, got {args[idx + 1]}"
+          assert "STRATA_REGISTER_DAX" not in env, "STRATA_REGISTER_DAX must be gated off when experts live in RAM"
+          assert "STRATA_REGISTER_DAX_MIB" not in env, "STRATA_REGISTER_DAX_MIB must be gated off when experts live in RAM"
+          assert "parallel" not in data, "strata-general.json must omit parallel when set to 1"
+          PY
+          touch $out
+        ''
     else
       throw (lib.concatStringsSep "; " failures);
+
+  tiberius-strata-lease-tests =
+    pkgs.runCommand "tiberius-strata-lease-tests"
+      {
+        nativeBuildInputs = [ pkgs.python312 ];
+      }
+      ''
+        python3 ${leaseTestScript} ${../pkgs/strata-lease-proxy.py}
+        touch $out
+      '';
 }

@@ -1,0 +1,106 @@
+diff --git a/engine/include/strata/core/conversation_cache.hpp b/engine/include/strata/core/conversation_cache.hpp
+index c9e1eb7..edb9e0c 100644
+--- a/engine/include/strata/core/conversation_cache.hpp
++++ b/engine/include/strata/core/conversation_cache.hpp
+@@ -346,6 +346,16 @@ public:
+         if (reuse_.unchanged_tokens <= 0) reuse_ = {};
+     }
+     ConversationKvReuse take_reuse() { return std::exchange(reuse_, {}); }
++    // tiberius (transactional park): put a donor taken by take_reuse_for() back when the park it was taken for is
++    // refused before the capture.  The object is the same the take returned - captured extent and ids intact, so
++    // conversation_snapshot_capture_bytes() validates it as before; only unchanged_tokens was limited by the take,
++    // which is what limit_reuse() does on the normal path.  It fit the budget before the take and nothing here
++    // allocates, so the only way this declines is a make_room() that already spent the room on the incoming image
++    // (the donor is then dropped as before).
++    void give_reuse(ConversationKvReuse&& r) {
++        if (!enabled() || r.kv.empty() || bytes_ > budget_ || r.bytes() > budget_ - bytes_) return;
++        reuse_ = std::move(r);
++    }
+     // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
+     // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
+     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 4a2a683..ad8e7fb 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -14506,6 +14506,35 @@ int main(int argc, char** argv) {
+                 err.clear();
+             }
+             estimate += stage_estimate;
++            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
++            const size_t retained = reuse.bytes() + stage_retained;
++            const size_t additional = estimate > retained ? estimate - retained : 0;
++            // tiberius: the physical-RAM gate is pre-checked BEFORE make_room() evicts anything, because a park it
++            // cannot admit must not destroy parked copies.  The gate below evicts least-recently-active parked
++            // conversations one at a time before the admission is known, so its own refusal ran with the cache
++            // empty ("... evicted 2, 0 still parked": two good conversations destroyed by a park that never
++            // happened - 126 times in one 8 h run, 893 in the log).  What an eviction could still buy is the parked
++            // images' own bytes: each is a list of 16 MiB segments, its own allocations, back with the kernel as
++            // soon as the entry goes.  So check once against available + every evictable parked conversation; if
++            // even evicting all of them does not fit, skip here, the cache untouched and the retained-K/V donor put
++            // back for the next park.  A refusal on the POST-capture floor below is a different sample (the
++            // capture's own allocation moved the RAM) and is left as it is: keeping that image is unsafe, and
++            // evicting for it after the capture is what this pre-check is here to avoid.
++            {
++                const auto mem_pre = strata::core::sample_host_memory();
++                const size_t reclaimable = conversations.evictable_bytes();
++                if (!strata::core::conversation_memory_admit(
++                        mem_pre ? std::optional<uint64_t>(mem_pre->available + reclaimable) : std::nullopt,
++                        additional, floor)) {
++                    reuse.stages = std::move(stage_reuse);
++                    conversations.give_reuse(std::move(reuse));
++                    if (park_to_pmem(src)) return true;
++                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission: need %zu MiB plus %lld MiB floor, %s + %zu MiB reclaimable; nothing evicted, %zu still parked)\n",
++                                 additional >> 20, (long long) o.conversation_cache_min_free_mib,
++                                 ram_note(mem_pre).c_str(), reclaimable >> 20, conversations.size());
++                    return true;
++                }
++            }
+             // A park carrying its own retained K/V replaces memory the cache
+             // already held, so capacity is make_room's call - it runs next either
+             // way, and put()'s accounting still bounds the budget. The with-reuse
+@@ -14515,24 +14544,26 @@ int main(int argc, char** argv) {
+             if (!conversations.make_room(estimate, held)) {
+                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
+                              estimate >> 20);
++                reuse.stages = std::move(stage_reuse);
++                conversations.give_reuse(std::move(reuse));
+                 return true;
+             }
+             const auto t0 = Clock::now();
+             try {
+-                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+-                const size_t retained = reuse.bytes() + stage_retained;
+-                const size_t additional = estimate > retained ? estimate - retained : 0;
+                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
+                 // above only balanced the cache's own budget, so a full cache leaves this one short even
+                 // though every parked conversation could give its RAM back - and refusing here throws
+                 // away the whole prompt read that produced this snapshot (measured: 270k tokens, 96 s).
+-                // Evict the least recently active parked conversations until it fits, or until none are
+-                // left.  #5697: freed memory can stay in the C library's heap, which MemAvailable does not
+-                // count (make_room's evictions above, dropped checkpoints): a failed check hands it back first
+-                // (release_free_heap), and evict_oldest() hands back each entry it drops, so the next check
+-                // reads it from /proc/meminfo.  slots() bounds the loop, and the two lines
+-                // below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
++                // The pre-check above says evicting every parked conversation can still fit this one: evict the
++                // least recently active ones until it does, or until none are left.  #5697: freed memory can stay
++                // in the C library's heap, which MemAvailable does not count (make_room's evictions above,
++                // dropped checkpoints): a failed check hands it back first (release_free_heap), the pool's idle
++                // bytes go before that (STRATA_PARK_SEGPOOL_MIB), and evict_oldest() hands back each entry it
++                // drops - so the next check reads it from /proc/meminfo.  slots() bounds the loop, and the two
++                // lines below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
+                 // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
++                // This refusal is now reachable only when RAM changed between the pre-check and the loop (its
++                // assumed reclaimable bytes did not survive another process's allocation).
+                 size_t evicted = 0;
+                 std::optional<strata::core::HostMemoryReading> mem;
+                 auto admit = [&] {
+@@ -14584,6 +14615,8 @@ int main(int argc, char** argv) {
+                                  evicted, conversations.size(),
+                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
+                                  cannot_help_note.c_str());
++                    reuse.stages = std::move(stage_reuse);
++                    conversations.give_reuse(std::move(reuse));
+                     return true;
+                 }
+                 if (evicted)

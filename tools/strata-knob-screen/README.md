@@ -11,14 +11,14 @@ It is deliberately stdlib-only Python: no venv, no pip, runs on tiberius as-is.
 
 ## Safety
 
-* Its own port (default 8099), its own cwd, `--slot-save-path`, sessions, and its own park and
-  spill dirs under `--workdir` (default `/data/knob-screen-<stamp>`). The deployed config's
-  `--conversation-park-dir` is retargeted at the workdir in every run: a second engine on the
-  production `parks/` folder could clobber the parked conversations the service would restore.
-  Budget disk for the tiers (`--conversation-park-mib 6144` + `--conversation-spill-mib 8192`
-  caps; a 26k park is ~0.5 GiB, the fill conversations in persist mode add up). The config's
-  `log` (the production engine log) is likewise retargeted, so each run has its own
-  `logs/<arm>-<rep>.engine.log` and nothing is appended to `/persist/strata/strata-general.log`.
+* Its own port (default 8099), its own cwd, `--slot-save-path`, sessions, and its own spill (and
+  optional park) dir under `--workdir` (default `/data/knob-screen-<stamp>`). When
+  `--conversation-park-dir` is present in the config, it is retargeted at the workdir;
+  `--conversation-spill-dir` is always isolated under the workdir so a second engine cannot touch
+  production's persistent spill tier. Budget disk for `--conversation-spill-mib 8192` (a 26k spill
+  is ~0.5 GiB). The config's `log` (the production engine log) is likewise retargeted, so each run
+  has its own `logs/<arm>-<rep>.engine.log` and nothing is appended to
+  `/persist/strata/strata-general.log`.
 * Refuses to start if port 8099 is taken, or if the production engine answers on 8081 --
   pass `--allow-production` to acknowledge and `--stop-unit tiberius-strata` to free the GPU.
   The unit is **started again on exit** (atexit + signal handlers); a SIGKILL of the harness

@@ -1,6 +1,11 @@
-{ lib, ... }:
+{ lib, pkgs, ... }:
 
 {
+  # Ensure privilege-separation dir exists even if systemd-tmpfiles-setup is skipped.
+  systemd.services.sshd.serviceConfig.ExecStartPre = [
+    "+${pkgs.coreutils}/bin/mkdir -p /var/empty"
+  ];
+
   services.openssh = {
     enable = true;
     openFirewall = true;

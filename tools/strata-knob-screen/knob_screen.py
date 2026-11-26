@@ -313,6 +313,13 @@ ARMS = {
         "invert": False,
         "why": "answer-changing: the partner of the lossy tail-skip default; quality gate, not throughput",
     },
+    "adapt_overlap": {
+        "env": {"STRATA_ADAPT_OVERLAP": "1"},
+        "args": [],
+        "answer_changing": False,
+        "invert": False,
+        "why": "overlap adaptive refill H2D copies with the next verify window (re-test on --mmap-experts + --adapt-every 1)",
+    },
 }
 
 # Cell name -> prompt size in tokens (chars are derived with --chars-per-token).  Distinct
@@ -452,15 +459,12 @@ class Engine:
         out["user_args"] += [flag, str(value)]
 
     def _isolate_state(self, out: dict) -> None:
-        """Keep the pmem park tier and the SSD spill tier out of the deployed data folder.
-
-        The deployed config points --conversation-park-dir at <dataDir>/parks; a second engine on
-        the same folder can clobber the parked conversations the service would restore.  Both
-        tiers get a directory under --workdir, removed or kept with the evidence.
-        """
-        self._set_arg(out, "--conversation-park-dir", self.workdir / "parks")
+        """Keep the SSD spill tier (and optional park dir, if configured) out of the deployed data folder."""
+        all_args = list(out.get("args") or []) + list(out.get("user_args") or [])
+        if "--conversation-park-dir" in all_args:
+            self._set_arg(out, "--conversation-park-dir", self.workdir / "parks")
+            (self.workdir / "parks").mkdir(parents=True, exist_ok=True)
         self._set_arg(out, "--conversation-spill-dir", self.workdir / "spill")
-        (self.workdir / "parks").mkdir(parents=True, exist_ok=True)
         (self.workdir / "spill").mkdir(parents=True, exist_ok=True)
 
     def _retarget_package_paths(self, out: dict, old_root: str) -> None:
