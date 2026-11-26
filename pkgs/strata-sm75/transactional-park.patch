@@ -23,7 +23,7 @@ diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
 index 4a2a683..ad8e7fb 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
-@@ -14506,6 +14506,35 @@ int main(int argc, char** argv) {
+@@ -14506,6 +14506,34 @@ int main(int argc, char** argv) {
                  err.clear();
              }
              estimate += stage_estimate;
@@ -49,7 +49,6 @@ index 4a2a683..ad8e7fb 100644
 +                        additional, floor)) {
 +                    reuse.stages = std::move(stage_reuse);
 +                    conversations.give_reuse(std::move(reuse));
-+                    if (park_to_pmem(src)) return true;
 +                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission: need %zu MiB plus %lld MiB floor, %s + %zu MiB reclaimable; nothing evicted, %zu still parked)\n",
 +                                 additional >> 20, (long long) o.conversation_cache_min_free_mib,
 +                                 ram_note(mem_pre).c_str(), reclaimable >> 20, conversations.size());
@@ -59,7 +58,7 @@ index 4a2a683..ad8e7fb 100644
              // A park carrying its own retained K/V replaces memory the cache
              // already held, so capacity is make_room's call - it runs next either
              // way, and put()'s accounting still bounds the budget. The with-reuse
-@@ -14515,24 +14544,26 @@ int main(int argc, char** argv) {
+@@ -14515,24 +14543,26 @@ int main(int argc, char** argv) {
              if (!conversations.make_room(estimate, held)) {
                  std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                               estimate >> 20);
@@ -95,7 +94,7 @@ index 4a2a683..ad8e7fb 100644
                  size_t evicted = 0;
                  std::optional<strata::core::HostMemoryReading> mem;
                  auto admit = [&] {
-@@ -14584,6 +14615,8 @@ int main(int argc, char** argv) {
+@@ -14584,6 +14614,8 @@ int main(int argc, char** argv) {
                                   evicted, conversations.size(),
                                   no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
                                   cannot_help_note.c_str());
