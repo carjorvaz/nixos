@@ -173,22 +173,6 @@ let
         "${cfg.package}/share/strata/data/${lane.profile}"
         "--expert-cache"
         "auto"
-        # pmem park tier (validated 2026-11-05): when the RAM park pre-check
-        # refuses, the conversation is written as a v1 session file on the
-        # Optane and the next turn restores it with the streamed reader.
-        # Measured: 4.5 s / 3.6 GB capture per 250k park, 5.15 s restore
-        # (225,280-token stable checkpoint), answer shas identical; the RAM
-        # path is unchanged.  Costs: a blocking capture on the request thread
-        # and Optane write volume/thermal headroom - the telemetry module
-        # watches this lane; disable by dropping these four flags.
-        "--conversation-park-dir"
-        "${cfg.dataDir}/parks"
-        "--conversation-park-mib"
-        "6144"
-        "--conversation-park-slots"
-        "4"
-        "--conversation-park-min-free-mib"
-        "4096"
         "--prefill"
         # Upstream's prompt path streams, per chunk, the union of the experts that
         # chunk's tokens route to, and above ~2K tokens that union is nearly the
@@ -413,9 +397,9 @@ let
       # (0.7-4.7 s) and the repeat of the evicted conversation restores 26,121
       # tokens (checkpoint) in 152 ms - 0.85 s wall against 20.14 s for the full
       # re-read with the tier off.  A 180k park is ~4 GiB, so 8 GiB holds one
-      # long conversation plus short ones; /optane has 50 GiB free beside the
-      # 4 GiB of parks.  The pmem park tier below is unchanged: it catches the
-      # refusals (3 in the same two days), this tier catches the evictions.
+      # long conversation plus short ones. If RAM refuses to park a conversation
+      # outright, reread the prompt: the local PMEM tier could restore another
+      # conversation after an eviction shifted its selected index.
       # Rollback is the one flag: --conversation-spill-mib 0.
       # --conversation-spill-persist (measured 2026-11-23, round 18): the tier's
       # folder becomes <dataDir>/conversation-spill/fp-<model fingerprint> and its
@@ -424,9 +408,8 @@ let
       # reused after the restart with the flag, 0 without it, on identical
       # prompts.  Without the flag the folder is per-process, so a restart loses
       # the chain.  The default root is under the pack's data dir (Optane) and
-      # the 8 GiB cap above bounds it; at start the engine drops another
-      # fingerprint's entries.  This is the boot re-admission the pmem park tier
-      # below does not have (the ExecStartPre sweep still deletes only *.park).
+      # 8 GiB cap above bounds it; at start the engine drops another
+      # fingerprint's entries.
       user_args = [
         "--kv-resident"
         "0"
@@ -1202,15 +1185,6 @@ in
             # below) - and, unlike a park, it survives a background request and a
             # restart.
             "${pkgs.coreutils}/bin/mkdir -p ${cfg.dataDir}/sessions"
-            # pmem park tier (round 7/8, validated 2026-11-05): a refused RAM
-            # park is written as a v1 session file under this directory and
-            # restored streamed on a later turn.  Boot re-admission of *.park
-            # files is not implemented, so pre-clean anything an unclean
-            # shutdown left behind; the engine recreates the tier's metadata
-            # at start.  6 GiB / 4 slots keeps one long (~3.6 GB) park resident
-            # plus short ones; the 4096 MiB reserve keeps session/SAVE space.
-            "${pkgs.coreutils}/bin/mkdir -p ${cfg.dataDir}/parks"
-            "${pkgs.findutils}/bin/find ${cfg.dataDir}/parks -maxdepth 1 -name '*.park' -delete"
           ];
           ExecStart = lib.escapeShellArgs [
             "${python}/bin/python3"

@@ -2025,6 +2025,22 @@ engine log says `SSD tier in /optane/strata-data/conversation-spill/fp-557621f87
 conversations adopted from the last run, 0 MiB` (the first persistent run, nothing spilled yet).
 Rollback: drop the flag (the tier stays, per-process) or `nixos-rebuild switch --rollback`.
 
+### Generation 126 (2026-11-26): disable custom Optane conversation parking
+
+`tiberius` keeps the 2 GiB RAM cache, upstream 8 GiB persistent spill, and manual session
+save/restore. The local automatic PMEM tier is off: parking the outgoing conversation could
+shift the deque index of the selected snapshot and restore another session's state.
+
+The paired A/B with upstream spill enabled measured 0.71 s to resume a 49k-token conversation
+in both arms. At 151k, a RAM admission refusal meant 97.9 s to resume without local parking
+versus 17.3 s with it. This is a deliberate latency tradeoff for session isolation. Raw timing
+evidence: `/data/strata-custom-park-ab-20261126` on `tiberius`; one pair per workload.
+
+Verified on generation 126: the native process has no `--conversation-park-*` flags, RAM and
+persistent spill flags are present, `/v1/models` returns 200 on both doors, and the interactive
+door generates a completion. Do not roll back to generation 125 without also disabling the
+local PMEM tier; that generation re-enables the unsafe path.
+
 ## Deploy and rebuild commands
 
 Deploy/rebuild commands are intentionally not part of default validation. Run them only when you intend to mutate a host:
