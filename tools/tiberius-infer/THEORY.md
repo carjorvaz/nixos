@@ -20,7 +20,7 @@
   - Lossless optimizations (ISA, `MAP_SHARED` `fsdax`, graph capture, coalescing, radix prefix cache) must pass greedy/KL equivalence (`rel_err < 1e-4` per layer). Any lossy trade (e.g., quantized KV or INT8 prefill) is explicitly labelled and gated separately.
 
 ### 0.2 Machine Inventory (`tiberius`)
-- **GPU:** NVIDIA RTX 2080 Ti `22,528 MiB` (`sm_75`, TU102, 68 SMs, `64 KB/SM` SMEM, volatile `turing-unlock` active, `280 W` cap, max `2100 SM / 7000 mem MHz`) `[M]`.
+- **GPU:** NVIDIA RTX 2080 Ti `22,528 MiB` (`22,184 MiB` / `21.66 GiB` CUDA-reported VRAM, `sm_75`, TU102, 68 SMs, `5.50 MiB` L2, `64 KB/SM` SMEM, volatile `turing-unlock` active, `280 W` cap, max `2100 SM / 7000 mem MHz`) `[M]`.
 - **CPU:** Intel Xeon Gold 6246 (1 socket, 12C/24T Cascade Lake-SP, base `3.30 GHz` / turbo `4.20 GHz`, `24.75 MiB` L3, `avx512f avx512dq avx512cd avx512bw avx512vl avx512_vnni`, **no `avx512vbmi`**, no VEX `avxvnni`, no BF16) `[M]`.
 - **RAM:** `156.86 GiB` 5-channel DDR4 (`MC0: A0,B0`, `MC1: D0,E0,F0`, 5 × 32 GiB RDIMMs), `DirectMap1G` supported, THP `[madvise]` `[M]`.
 - **Optane FSDAX:** `/optane-pool` (`/dev/vg-optane/pool`, 4-way 2 MiB `dm-stripe` across `pmem1..4`, XFS `dax=always`, `496 GiB` total / `490 GiB` avail) `[M]`; `/optane` (`pmem0`, `124 GiB`) untouched.
@@ -40,9 +40,10 @@
 | **`/optane-pool` random 64B `MAP_SHARED`** | **`427.5 ns` (`2.34M` IOPS, 1T)** · **`23.27M` IOPS (8T)** | `[M]` | 16 GiB uniform random pages |
 | **`/optane-pool` random 100B Engram gather (`ti-roofline`)** | **`9.13M row/s` (1T)** · **`51.06M row/s` (8T)** | `[M]` | `1024 MiB` file, 65,536 pages, 7-rep median (`7.18 ms` / `1.28 ms`) |
 | **`/optane-pool` random 4K (`MAP_SHARED` vs `O_DIRECT`)** | `16.40–16.48 GB/s` (`4.00M` IOPS, 8T) vs `11.05–11.09 GB/s` (`2.71M` IOPS, 8T) | `[M]` | `ti-roofline --io` (`16.28 ms` vs `24.30 ms`) + 16 GiB C++ bench |
-| **PCIe Gen3 x16 pinned H2D / D2H** | `12.2–12.3 GB/s` / `~12.0–12.3 GB/s` | `[prior M]` / `[E]` | Live 5-ch re-check `[PENDING]` |
-| **RTX 2080 Ti VRAM D2D copy BW** | `616 GB/s` (`~500–540 GB/s` practical) | `[spec]` / `[E]` | `sm75_moe_bench.cu` compiled on `tiberius`; live run `[PENDING]` |
-| **RTX 2080 Ti `sm_75` `hmma.m16n8k8` FP16→FP32** | `~53.8–62 TFLOPS` peak (`~15–25 TFLOPS` practical quant prefill) | `[spec]` / `[prior M]` | Live cuBLAS / `sm75_moe_bench.cu` run `[PENDING]` |
+| **PCIe Gen3 x16 pinned (5-ch DDR4 ↔ GPU, 1 GiB)** | **`12.26 GB/s`** H2D · **`13.20 GB/s`** D2H · **`22.67 GB/s`** bidir | `[M]` | Measured live on `tiberius` (`[min=12.25, max=12.26]` H2D) |
+| **RTX 2080 Ti VRAM BW (`cudaMemcpy` / `float4` copy / `float4` ro)** | **`543.39`** / **`499.98`** / **`585.75 GB/s`** | `[M]` | `95.1%` of `616 GB/s` GDDR6 theoretical (`sm75_moe_bench` 512 MiB D2D: `526.0 GB/s`) |
+| **RTX 2080 Ti `sm_75` Tensor Core (`turing-unlock`, 280 W)** | **`105.71`/`106.09 TFLOPS`** (`cuBLAS` FP16→FP32 `4096³`/`8192³`) · **`128.6 TFLOPS`** raw `m16n8k8` | `[M]` | Prefill `M=512,N=K=4096`: **`95.19 TFLOPS`**; `M=2048,N=4096,K=2560`: **`92.21 TFLOPS`**; FP16→FP16 `112.62/113.81`, FP32 SIMT `15.33` |
+| **RTX 2080 Ti MoE `__dp4a` INT4 (`M=1..16`, `16×[1536,1536]`)** | `Q8_1` parity oracle updated in `sm75_moe_bench.cu` | `[PENDING]` | Live sweep pending re-run (initial run hit `3.89e-2` vs unquantized FP64 denominator near zero) |
 
 > **CPU Compute-to-Bandwidth Ratio (`[M]`):** Because a single Cascade Lake core running `ti-cpu`'s zero-VBMI `vpdpbusd` kernel reaches **`22.43–26.51 GB/s`** (exceeding 1-core DDR4 streaming BW of `13.60 GB/s`), **`4–6` physical cores** saturate the full **`70.70 GB/s`** 5-channel DDR4 memory bus. Assigning 12 physical cores (avoiding SMT `12..23` contention) ensures CPU-hybrid MoE execution is strictly DDR4-bandwidth bound rather than compute-bound.
 
@@ -74,22 +75,22 @@ $$\text{Prefill}_{\max}(L) = \min\!\left(\frac{0.5 \cdot \text{PeakFLOPs}_{\text
 
 | Regime | Active Expert Union `U(c)` / Layer | Miss Fraction `h` (VRAM cache) | CPU DDR4 Bytes / Step | DDR4 BW Ceiling (`70.70 GB/s`) | Per-Stream Ceiling | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| **`SQ-96`, `c=1`** | `16.0` | `0.25..0.40` | `1.50–1.88 GB` | **`37.7–47.1 tok/s`** | `37.7–47.1 tok/s` | vs PCIe H2D `6.5–8.1 tok/s` |
+| **`SQ-96`, `c=1`** | `16.0` | `0.25..0.40` | `1.50–1.88 GB` | **`37.7–47.1 tok/s`** | `37.7–47.1 tok/s` | vs PCIe H2D `6.5–8.2 tok/s` (`12.26 GB/s` `[M]`) |
 | **`SQ-96`, `c=4`** | `60.2` (`3.76×` vs `c=1`) | `0.25..0.40` | `5.64–7.05 GB` | **`39.8–49.9 tok/s` agg** | `10.0–12.5 tok/s` | Coalescing saves `~6%` reads vs unbatched; `100%` VRAM hit overlaps GPU trunk |
 | **`SQ-96`, `c=16`** | `204.2` (`12.8×` vs `c=1`) | `0.25..0.40` | `19.14–23.93 GB` | **`47.3–59.1 tok/s` agg** | `3.0–3.7 tok/s` | **+25% aggregate ceiling** purely from cross-slot expert coalescing |
-| **`SQ-128`, `c=1`** | `16.0` | `0.25..0.40` | `1.95–2.44 GB` | **`29.0–36.3 tok/s`** | `29.0–36.3 tok/s` | vs PCIe H2D `5.0–6.3 tok/s` |
+| **`SQ-128`, `c=1`** | `16.0` | `0.25..0.40` | `1.95–2.44 GB` | **`29.0–36.3 tok/s`** | `29.0–36.3 tok/s` | vs PCIe H2D `5.0–6.3 tok/s` (`12.26 GB/s` `[M]`) |
 | **`SQ-128`, `c=16`** | `204.2` | `0.25..0.40` | `24.89–31.11 GB` | **`36.4–45.5 tok/s` agg** | `2.3–2.8 tok/s` | Scales cleanly once AVX-512 BW+VNNI (`M=1..16` tiles) is active |
 
 - **Speculative decoding (`DFly2`, `k=1` or tree verify):**
   - If `DFly2` adds `~1.05×` draft overhead and achieves accepted length `a = 1.85` at `c=1`, `SQ-96` practical ceiling rises toward `~60–75 tok/s` (modulo GPU trunk + verify latency); however, per `levers.md` and `methodology.md`, each verify depth `k` must be swept at `c=1` and `c=4..16` separately because higher `M` pushes verify toward compute/DRAM saturation.
-- **Prefill Ceiling (`C ≥ 8192`):** `~700–1,050 tok/s` (`SQ-96`) / `~700–990 tok/s` (`SQ-128`) (`2080 Ti` compute-bound at `16K+`, assuming `0.5 × PeakFLOPs` — to be tightened with exact `[M]` `hmma.m16n8k8` TFLOPS once `sm75_moe_bench.cu` runs).
+- **Prefill Ceiling (`C ≥ 8192`):** **`~900–1,300 tok/s`** (`SQ-96`, PCIe `1,304` @8K) / **`~800–1,100 tok/s`** (`SQ-128`, PCIe `994` @8K), anchored by measured `cuBLAS` FP16→FP32 prefill **`92.21–95.19 TFLOPS`** (`106.09 TFLOPS` `8192³`, `turing-unlock` active) `[M]`.
 - **KV Capacity (`Hy4-Flash`):** `30` SWA layers are bounded to `512` tokens/stream (`64` heads × `2` × `256` × `1–2 B` ≈ fixed `~30–60 MiB/stream` regardless of context); only `12` DSA sparse layers scale with context (`kv_lora=512 + qk_rope=64 = 576` compressed dims/layer/token × `~1–2 B` ≈ `7–14 KiB/token`, i.e., `~0.9–1.8 GiB` per `128K` stream — allowing `4–8` simultaneous long-context streams inside VRAM + overflow to DDR4 radix tier for `16` subagents).
 
 ### 2.2 Stage A Bring-Up Target: `Qwen3.8-Flash-Next IQ3_S`
 - **Residency:** `experts.bin = 46.84 GiB`, `dense.bin ≈ 1.54 GB`. `100%` fits in `156.86 GiB` DDR4; `~15–16 GiB` free VRAM caches `~7,800–8,000` hot experts (`~32%`), hitting `h = 0.80..0.98` with `STRATA_ROUTE_PRIOR=1.2`.
-- **`c=1` ceiling:** At `h=0.80` (`0.196 GB/tok` miss), `62.1 tok/s` PCIe / `~110–140` w/ DFlash2; at `h=0.98` (`0.020 GB/tok` miss), `621 tok/s` PCIe ceiling (strictly GPU-bound at `~90–110 tok/s` live `[prior M]`).
-- **`c=4` ceiling:** `63.9 tok/s` agg (`h=0.80`, PCIe) up to `~240–320 tok/s` agg (`h=0.96`).
-- **Prefill (`16K–32K`, RAM-resident):** `~1,800–3,000 tok/s`.
+- **`c=1` ceiling:** At `h=0.80` (`0.196 GB/tok` miss), `62.4 tok/s` PCIe (`12.26 GB/s` `[M]`) / `~110–140` w/ DFlash2; at `h=0.98` (`0.020 GB/tok` miss), `624 tok/s` PCIe ceiling (strictly GPU-bound at `~90–110 tok/s` live `[prior M]`).
+- **`c=4` ceiling:** `64.2 tok/s` agg (`h=0.80`, PCIe) up to `~240–320 tok/s` agg (`h=0.96`).
+- **Prefill (`16K–32K`, RAM-resident):** **`~2,200–3,500 tok/s`** (`12.26 GB/s` PCIe + `92–106 TFLOPS` `[M]`).
 
 ---
 

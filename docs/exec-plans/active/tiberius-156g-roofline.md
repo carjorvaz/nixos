@@ -1,14 +1,13 @@
 # Tiberius 156 GiB DDR4 + 5× Optane Phase 0 Hardware Roofline
 
-Status: **Optane pool live (`496 GiB` / `490 GiB` avail); CPU DDR4 & `/optane-pool` silicon rooflines measured; GPU `sm_75` microbench pending interactive window.**
+Status: **Optane pool live (`496 GiB` / `490 GiB` avail); CPU DDR4, Cascade Lake VNNI, `/optane-pool` `fsdax`, and `sm_75` GPU/PCIe silicon rooflines measured `[M]`.**
 
 Labels:
 - **`[M]`** — Measured directly on `tiberius` in this session (2026-11-26).
 - **`[prior M]`** — Measured on `tiberius` in prior repo campaigns (source doc cited).
 - **`[spec]`** — Hardware/model specification.
 - **`[D]`** — Derived arithmetic following `sybil-solutions/inference-optimisation-skill` (`references/ceilings.md`).
-- **`[E]`** — Estimate where a silicon microbenchmark is pending.
-- **`[PENDING]`** — Live GPU microbenchmark blocked by 60 s command-approval timeout during service-stop window.
+- **`[E]`** — Estimate.
 
 ---
 
@@ -97,16 +96,27 @@ All 5 modules remained at `spares_percentage=100`, `health_state=ok`, zero therm
 
 > **Thermal Caveat:** All Optane temperatures above (`51–67 °C` media / `54–72 °C` controller) were measured at **nighttime ambient with the chassis side panel removed**. Closed-case daytime temperatures under sustained load will run hotter and must be re-checked with `ndctl list -DH` once the side panel is reinstalled.
 
-### 2.5 GPU (`sm_75` RTX 2080 Ti 22 GiB) & PCIe Gen3 x16 Ceilings
+### 2.5 GPU (`sm_75` RTX 2080 Ti 22 GiB) & PCIe Gen3 x16 Ceilings `[M]`
 
-| Metric | Value | Provenance / Status |
+Measured directly on `tiberius` (`NVIDIA GeForce RTX 2080 Ti`, `sm_75`, `68 SMs`, `22,184 MiB` / `21.66 GiB` CUDA-reported VRAM, `5.50 MiB` L2, `280.00 W` cap, volatile `turing-unlock` active, `tiberius-strata` stopped cleanly for an idle GPU):
+
+| Metric | Measured Value `[M]` | Notes / Spread |
 |---|---|---|
-| PCIe Gen3 x16 pinned H2D | `12.2–12.3 GB/s` | `[prior M, maya-optane-recon.md §2b]`; live 5-ch re-check `[PENDING]` |
-| PCIe Gen3 x16 pinned D2H | `~12.0–12.3 GB/s` | `[E]` (symmetric PCIe Gen3 x16); live check `[PENDING]` |
-| VRAM device-to-device copy BW | `616 GB/s` theoretical (`~500–540 GB/s` practical) | `[spec]` / `[E]` (352-bit GDDR6 @ 14 Gbps); live check `[PENDING]` |
-| `sm_75` FP16→FP32 `hmma.m16n8k8` GEMM | `~53.8–62 TFLOPS` peak (`~15–25 TFLOPS` quantized prefill) | `[spec]` / `[prior M, turing-unlock-assessment.md]` (`-37..-39%` FP16 MMA phases under `turing-unlock`, 280 W cap); live cuBLAS check `[PENDING]` |
+| VRAM `cudaMemcpy` D2D (1 GiB → 1 GiB, 2 GiB traffic) | **`543.39 GB/s`** (`506.07 GiB/s`) | `[min=541.63, max=544.47]`; `sm75_moe_bench` 512 MiB D2D: `526.0 GB/s` (`2.041 ms`) |
+| VRAM `float4` copy kernel (2 GiB traffic) | **`499.98 GB/s`** (`465.64 GiB/s`) | `[min=498.33, max=503.16]` |
+| VRAM `float4` read-only kernel (2 GiB) | **`585.75 GB/s`** (`545.52 GiB/s`) | `95.1%` of `616 GB/s` GDDR6 theoretical `[min=584.95, max=586.16]` |
+| PCIe Gen3 x16 pinned H2D (5-ch DDR4 → GPU, 1 GiB) | **`12.26 GB/s`** (`11.42 GiB/s`) | `[min=12.25, max=12.26]` (matches `[prior M]` `12.2–12.3 GB/s`) |
+| PCIe Gen3 x16 pinned D2H (GPU → 5-ch DDR4, 1 GiB) | **`13.20 GB/s`** (`12.30 GiB/s`) | `[min=13.20, max=13.20]` |
+| PCIe Gen3 x16 pinned Bidirectional (2 streams) | **`22.67 GB/s`** (`21.12 GiB/s`) | `[min=22.67, max=22.68]` |
+| `cuBLAS` FP16→FP32 (`hmma` TensorOp, `4096³`) | **`105.71 TFLOPS`** | `[min=103.82, max=107.03]` (confirms `turing-unlock` full-rate FMLA32; ~2× stock `53.8 TFLOPS`) |
+| `cuBLAS` FP16→FP32 (`hmma` TensorOp, `8192³`) | **`106.09 TFLOPS`** | `[min=105.89, max=106.47]` |
+| `cuBLAS` FP16→FP32 prefill (`M=512, N=4096, K=4096`) | **`95.19 TFLOPS`** | `[min=94.11, max=95.90]` |
+| `cuBLAS` FP16→FP32 prefill (`M=2048, N=4096, K=2560`) | **`92.21 TFLOPS`** | `[min=89.09, max=92.44]` |
+| `cuBLAS` FP16→FP16 (`hmma` TensorOp, `4096³` / `8192³`) | **`112.62 / 113.81 TFLOPS`** | `8192³` `[min=113.39, max=115.33]` |
+| `cuBLAS` FP32→FP32 SIMT (`4096³`) | **`15.33 TFLOPS`** | `[min=15.07, max=15.34]` |
+| Raw `mma.sync.aligned.m16n8k8` FP16→FP32 (register-bound) | **`128.6 TFLOPS`** | `sm75_moe_bench` (`9.081 ms`, median of 7) |
 
-> **Pending Note:** Both `/tmp/gpu_bench` and `/tmp/sm75_moe_bench` are compiled and staged on `tiberius`, but the `<20 s` `systemctl stop tiberius-strata` SSH execution step timed out after 60 s waiting for command-approval confirmation. Production `tiberius-strata` was never stopped and remains healthy. Re-run when the user approves/retries the GPU maintenance window.
+- **MoE `__dp4a` INT4 (`sm75_moe_bench`) Note `[M]`:** `sm75_moe_bench` exited at the `M=1` host oracle check (`max_rel_err=3.890e-02` vs `2e-2` threshold) because `verify_moe_oracle` compares `Q8_1`-quantized `X` inside the kernel against unquantized `double` `X` on near-zero `1536`-element dot products; the `[3] MoE __dp4a INT4` bandwidth sweep (`M=1..16`) therefore did not execute until the oracle compares against `Q8_1`-quantized activations.
 
 ---
 
@@ -122,13 +132,13 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
 
 | Scenario | Miss bytes / step | Bottleneck link | Derived Ceiling `[D]` | Notes |
 |---|---:|---|---|---|
-| `c=1`, 0% VRAM hit (PCIe H2D) | `0.982 GB` | PCIe H2D `12.2 GB/s` | `12.4 tok/s` | Worst-case H2D bound |
-| `c=1`, 0% VRAM hit (CPU DDR4 lane) | `0.982 GB` | 5-ch DDR4 `70.7 GB/s` | `72.0 tok/s` | BW bound before CPU dequant |
-| `c=1`, base `h=0.80` (no route prior) | `0.196 GB` | PCIe `12.2` / VRAM `~500 GB/s` | **`62.1 tok/s`** (PCIe); ~`110–140` w/ DFlash2 | Overcomes old `6.8 GB/s` Optane ceiling (`34.6 tok/s`) |
-| `c=1`, `STRATA_ROUTE_PRIOR=1.2` (`h=0.98`) | `0.020 GB` | VRAM BW + DFlash2 (`~27–29 ms`/win) | **`~90–110 tok/s`** live / **`~190–205`** copy | PCIe ceiling `621 tok/s`; strictly GPU-wait bound `[prior M]` |
-| `c=4`, base `h=0.80` (`U(4)=38.85`/layer) | `0.764 GB`/step | PCIe H2D `12.2 GB/s` | **`63.9 tok/s` agg** (`16.0`/stream) | Or `370 tok/s` agg BW if CPU executes misses (`70.7 GB/s`) |
-| `c=4`, `STRATA_ROUTE_PRIOR=1.2` (`h=0.96`) | `0.153 GB`/step | PCIe `319` / VRAM `~625–710 tok/s` | **`~240–320 tok/s` agg** (`60–80`/stream) | Requires `--batch 4` (disables `--kv-grow`) |
-| Prefill (`16K–32K`, `experts.bin` in RAM) | `~32 GB` / pass | PCIe `12.2 GB/s` (`6,250 tok/s` @16K) vs GPU compute | **`~1,800–3,000 tok/s`** | Eliminates `~5.9 s` DAX rotation intercept on short prompts |
+| `c=1`, 0% VRAM hit (PCIe H2D) | `0.982 GB` | PCIe H2D `12.26 GB/s` `[M]` | `12.5 tok/s` | Worst-case H2D bound |
+| `c=1`, 0% VRAM hit (CPU DDR4 lane) | `0.982 GB` | 5-ch DDR4 `70.70 GB/s` `[M]` | `72.0 tok/s` | BW bound before CPU dequant |
+| `c=1`, base `h=0.80` (no route prior) | `0.196 GB` | PCIe `12.26` `[M]` / VRAM `543–586 GB/s` `[M]` | **`62.4 tok/s`** (PCIe); ~`110–140` w/ DFlash2 | Overcomes old `6.8 GB/s` Optane ceiling (`34.6 tok/s`) |
+| `c=1`, `STRATA_ROUTE_PRIOR=1.2` (`h=0.98`) | `0.020 GB` | VRAM BW (`585.8 GB/s` read `[M]`) + DFlash2 | **`~90–110 tok/s`** live / **`~190–205`** copy | PCIe ceiling `624 tok/s`; strictly GPU-wait bound `[prior M]` |
+| `c=4`, base `h=0.80` (`U(4)=38.85`/layer) | `0.764 GB`/step | PCIe H2D `12.26 GB/s` `[M]` | **`64.2 tok/s` agg** (`16.0`/stream) | Or `370 tok/s` agg BW if CPU executes misses (`70.70 GB/s`) |
+| `c=4`, `STRATA_ROUTE_PRIOR=1.2` (`h=0.96`) | `0.153 GB`/step | PCIe `321` / VRAM `~680–780 tok/s` | **`~240–320 tok/s` agg** (`60–80`/stream) | Requires `--batch 4` (disables `--kv-grow`) |
+| Prefill (`16K–32K`, `experts.bin` in RAM) | `~32 GB` / pass | PCIe `12.26 GB/s` (`6,280 tok/s` @16K) vs GPU (`92–106 TFLOPS` `[M]`) | **`~2,200–3,500 tok/s`** | Eliminates `~5.9 s` DAX rotation intercept on short prompts |
 
 ### 3.2 `Hy4-Flash` (`SQ-96` and `SQ-128`, `c=1`)
 
@@ -139,10 +149,10 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
   - `SQ-128`: `113.65 GB` (`~13 GiB` VRAM + `~93 GiB` RAM, `~63 GiB` RAM headroom). Routed active ≈ `3.25 GB/tok`.
   - **CPU ISA note:** Xeon Gold 6246 lacks `AVX512-VBMI`, so `strata-hy4` uses its runtime **AVX2+FMA+F16C** CPU kernel `[M/source]`.
 
-| Model Pack (`c=1`) | Miss bytes (`h=0.25..0.40`) | CPU DDR4 BW Ceiling (`70.7 GB/s`) | PCIe H2D Ceiling (`12.2 GB/s`) | Realistic w/ AVX2 + `DFly2` `[D/E]` | Prefill Ceiling (`C≥8192`) |
+| Model Pack (`c=1`) | Miss bytes (`h=0.25..0.40`) | CPU DDR4 BW Ceiling (`70.70 GB/s`) | PCIe H2D Ceiling (`12.26 GB/s`) | Realistic w/ AVX2 + `DFly2` `[D/E]` | Prefill Ceiling (`C≥8192`) |
 |---|---:|---:|---:|---:|---:|
-| `Hy4-Flash SQ-96` | `1.50–1.88 GB/tok` | `37.7–47.1 tok/s` | `6.5–8.1 tok/s` | **`~30–50 tok/s`** (CPU-hybrid) | **`~700–1,050 tok/s`** (2080 Ti compute bound; PCIe `1,300` @8K) |
-| `Hy4-Flash SQ-128` | `1.95–2.44 GB/tok` | `29.0–36.3 tok/s` | `5.0–6.3 tok/s` | **`~24–42 tok/s`** (CPU-hybrid) | **`~700–990 tok/s`** (PCIe `990` @8K / compute bound at `16K+`) |
+| `Hy4-Flash SQ-96` | `1.50–1.88 GB/tok` | `37.7–47.1 tok/s` | `6.5–8.2 tok/s` | **`~30–50 tok/s`** (CPU-hybrid) | **`~900–1,300 tok/s`** (PCIe `1,304` @8K; GPU `95–106 TFLOPS` `[M]`) |
+| `Hy4-Flash SQ-128` | `1.95–2.44 GB/tok` | `29.0–36.3 tok/s` | `5.0–6.3 tok/s` | **`~24–42 tok/s`** (CPU-hybrid) | **`~800–1,100 tok/s`** (PCIe `994` @8K / GPU-compute at `16K+`) |
 
 ### 3.3 `DeepSeek-V4.1` (`IQ1_M` and `IQ2_XXS`, `c=1`)
 
@@ -150,10 +160,10 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
   - `IQ1_M`: `114.56 GB` experts (`7.46 MB`/expert) -> **`1.790 GB/token` active**. **100% fits in 156 GiB DDR4 RAM** (`~41 GiB` left). VRAM (`~14.3 GiB` free) holds `~1,920–2,265` experts (`h = 0.41–0.48` static/prompt-seeded `[prior M]`, up to `0.65` with locality).
   - `IQ2_XXS` (`~140–150 GB` experts, `~9.1–9.8 MB`/expert) -> **`~2.19–2.34 GB/token` active**. **90–100% fits in DDR4 RAM** (any cold 10–30 GB tail spills to `/optane-pool` `fsdax` at **`17.53 GB/s`** `[M]`, exceeding PCIe Gen3 x16!). VRAM holds `~1,550` experts (`h ≈ 0.38–0.44`).
 
-| Variant (`c=1`) | Miss bytes (`h` range) | CPU DDR4 BW Ceiling (`70.7 GB/s`) | PCIe H2D Ceiling (`12.2 GB/s`) | Optane Spill Ceiling (`17.5 GB/s`) | Prefill Ceiling |
+| Variant (`c=1`) | Miss bytes (`h` range) | CPU DDR4 BW Ceiling (`70.70 GB/s`) | PCIe H2D Ceiling (`12.26 GB/s`) | Optane Spill Ceiling (`17.53 GB/s`) | Prefill Ceiling |
 |---|---:|---:|---:|---:|---|
-| `IQ1_M` (`h=0.48..0.65`) | `0.627–0.931 GB/tok` | **`76.0–112.8 tok/s`** | **`13.1–19.5 tok/s`** | n/a (100% RAM) | **`350–650 tok/s`** GPU compute (`~1,000 tok/s` PCIe @8K; up from `38–53 tok/s` `pread`) |
-| `IQ2_XXS` (`h=0.40..0.55`) | `1.01–1.35 GB/tok` | **`52.4–70.0 tok/s`** | **`9.0–12.1 tok/s`** | `13.0–17.4 tok/s` (cold tail) | **`350–650 tok/s`** GPU compute (`~750–850 tok/s` PCIe @8K) |
+| `IQ1_M` (`h=0.48..0.65`) | `0.627–0.931 GB/tok` | **`76.0–112.8 tok/s`** | **`13.2–19.6 tok/s`** | n/a (100% RAM) | **`350–650 tok/s`** GPU compute (`~1,000 tok/s` PCIe @8K; up from `38–53 tok/s` `pread`) |
+| `IQ2_XXS` (`h=0.40..0.55`) | `1.01–1.35 GB/tok` | **`52.4–70.0 tok/s`** | **`9.1–12.1 tok/s`** | `13.0–17.4 tok/s` (cold tail) | **`350–650 tok/s`** GPU compute (`~750–850 tok/s` PCIe @8K) |
 
 ---
 
@@ -162,4 +172,4 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
 1. **156 GiB 5-channel DDR4 removes the Optane decode & prefill wall for all three models:** Qwen3.8 `IQ3_S` (`46.84 GiB`), Hy4-Flash `SQ-96`/`SQ-128` (`89.6`/`113.7 GB`), and DeepSeek-V4.1 `IQ1_M` (`114.6 GB`) all fit **100% in RAM+VRAM** without touching Optane during backbone execution.
 2. **`/optane-pool` (`17.53 GB/s` seq, `427.5 ns` / `23.3M IOPS` 64 B random) eliminates the Engram & spill bottleneck:** 64 Engram lookups per Hy4-Flash token cost `<40 µs` on `dax=always` `MAP_SHARED`, and any `IQ2_XXS` spill streams 2.6× faster than single-DIMM `/optane`.
 3. **2M THP is verified active-beneficial (`+1.5–2.9%` DDR4 BW):** `70.70 GB/s` vs `69.68 GB/s` at 24T (`67.79` vs `66.24 GB/s` at 12C).
-4. **Next verification step:** Run `/tmp/gpu_bench.cu` during a scheduled idle window to replace the `[spec]/[E]` RTX 2080 Ti VRAM copy and cuBLAS FP16→FP32 GEMM entries with `[M]` values.
+4. **`turing-unlock` + Cascade Lake VNNI confirm substantial headroom:** `105.71–106.09 TFLOPS` `cuBLAS` FP16→FP32 (`128.6 TFLOPS` raw `m16n8k8`) and `585.75 GB/s` VRAM read eliminate GPU Tensor Core bottlenecks during prefill, while `ti-roofline`'s zero-VBMI `vpdpbusd` kernel (`22.43–26.51 GB/s` on 1 core) proves 4–6 Cascade Lake cores can saturate the `70.70 GB/s` DDR4 bus once integrated into `tiberius-infer`.

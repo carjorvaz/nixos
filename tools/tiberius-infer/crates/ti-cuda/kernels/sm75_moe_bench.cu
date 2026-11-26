@@ -256,31 +256,61 @@ static void verify_moe_oracle(
     int N,
     int K,
     int M) {
-    double max_rel = 0.0;
+    double max_rel_q8 = 0.0;
+    double max_rel_fp64 = 0.0;
     for (int m = 0; m < M; ++m) {
+        // Mirror quant8_sub64 per 64-element group on the host so kernel parity is checked tightly.
+        std::vector<int8_t> qx((size_t)K);
+        std::vector<float> dx((size_t)(K / 64));
+        for (int g = 0; g < K / 64; ++g) {
+            float am = 0.f;
+            for (int i = 0; i < 64; ++i) {
+                am = std::max(am, std::fabs(__half2float(h_x[(size_t)m * K + g * 64 + i])));
+            }
+            float d = am * (1.0f / 127.0f);
+            float inv = d > 0.f ? (1.0f / d) : 0.f;
+            dx[g] = d;
+            for (int i = 0; i < 64; ++i) {
+                int qi = (int)std::lrintf(__half2float(h_x[(size_t)m * K + g * 64 + i]) * inv);
+                qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+                qx[(size_t)g * 64 + i] = (int8_t)qi;
+            }
+        }
         for (int r = 0; r < N; ++r) {
-            double ref = 0.0;
+            double ref_q8 = 0.0;
+            double ref_fp64 = 0.0;
             for (int g = 0; g < K / 64; ++g) {
                 double ws = __half2float(h_s[(size_t)r * (K / 64) + g]);
-                double gsum = 0.0;
+                double d = (double)dx[g];
+                int g_ip = 0;
+                int g_sq = 0;
+                double gsum_fp64 = 0.0;
                 for (int i = 0; i < 64; i += 2) {
                     uint8_t b = h_w[(size_t)r * (K / 2) + g * 32 + (i >> 1)];
-                    int q0 = (int)(b & 0x0F) - 8;
-                    int q1 = (int)(b >> 4) - 8;
+                    int q0 = (int)(b & 0x0F);
+                    int q1 = (int)(b >> 4);
+                    int xq0 = (int)qx[(size_t)g * 64 + i];
+                    int xq1 = (int)qx[(size_t)g * 64 + i + 1];
+                    g_ip += q0 * xq0 + q1 * xq1;
+                    g_sq += xq0 + xq1;
                     double x0 = __half2float(h_x[(size_t)m * K + g * 64 + i]);
                     double x1 = __half2float(h_x[(size_t)m * K + g * 64 + i + 1]);
-                    gsum += (double)q0 * x0 + (double)q1 * x1;
+                    gsum_fp64 += (double)(q0 - 8) * x0 + (double)(q1 - 8) * x1;
                 }
-                ref += ws * gsum;
+                ref_q8 += ws * (d * (double)g_ip - 8.0 * d * (double)g_sq);
+                ref_fp64 += ws * gsum_fp64;
             }
             double got = (double)h_y[(size_t)m * N + r];
-            double rel = std::fabs(got - ref) / (std::fabs(ref) + 1e-6);
-            max_rel = std::max(max_rel, rel);
+            double rel_q8 = std::fabs(got - ref_q8) / (std::fabs(ref_q8) + 1e-4);
+            double rel_fp64 = std::fabs(got - ref_fp64) / (std::fabs(ref_fp64) + 1e-3);
+            max_rel_q8 = std::max(max_rel_q8, rel_q8);
+            max_rel_fp64 = std::max(max_rel_fp64, rel_fp64);
         }
     }
-    std::printf("  Oracle parity check (M=%d, N=%d, K=%d): max_rel_err=%.3e\n", M, N, K, max_rel);
-    if (max_rel > 2e-2) {
-        std::fprintf(stderr, "ERROR: MoE __dp4a oracle mismatch! max_rel=%.3e\n", max_rel);
+    std::printf("  Oracle parity check (M=%d, N=%d, K=%d): q8_max_rel=%.3e, fp64_max_rel=%.3e\n",
+                M, N, K, max_rel_q8, max_rel_fp64);
+    if (max_rel_q8 > 1e-3) {
+        std::fprintf(stderr, "ERROR: MoE __dp4a Q8_1 oracle mismatch! q8_max_rel=%.3e\n", max_rel_q8);
         std::exit(2);
     }
 }

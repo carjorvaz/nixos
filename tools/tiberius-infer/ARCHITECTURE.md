@@ -8,14 +8,14 @@
 
 | Subsystem | Live Hardware Specification | Key Architectural Implication |
 |---|---|---|
-| **GPU** | RTX 2080 Ti 22,528 MiB (`sm_75`, TU102, `turing-unlock`, 280 W cap) | Full-rate FP16→FP32 `hmma.m16n8k8` + INT8 `__dp4a`; **64 KB/SM** shared memory (no `sm_80` `m16n8k16`, no BF16, no `cp.async`). ~465 GB/s VRAM, 12.2 GB/s PCIe Gen3 x16. |
+| **GPU** | RTX 2080 Ti `22,528 MiB` (`22,184 MiB` CUDA-reported, `sm_75`, TU102, 68 SMs, volatile `turing-unlock`, 280 W cap) | Full-rate FP16→FP32 **`105.71–106.09 TFLOPS`** `cuBLAS` / **`128.6 TFLOPS`** raw `m16n8k8` `[M]`, **`543.39 GB/s`** D2D / **`585.75 GB/s`** read-only VRAM `[M]`, **`12.26 GB/s`** H2D / **`13.20 GB/s`** D2H / **`22.67 GB/s`** bidir PCIe Gen3 x16 `[M]`; **64 KB/SM** shared memory (no `sm_80` `m16n8k16`, no BF16, no `cp.async`). |
 | **CPU** | Intel Xeon Gold 6246 (Cascade Lake-SP, 12C/24T, 1 socket) | `avx512f`, `avx512dq`, `avx512bw`, `avx512vl`, `avx512_vnni` (`vpdpbusd`). **NO `avx512vbmi`** (`vpermb`, `vpermi2b`, `vpmultishiftqb`) and **NO VEX `avxvnni`**. |
 | **Host RAM** | 156 GiB usable 5-channel DDR4 (`MC0: A0,B0`, `MC1: D0,E0,F0`), `DirectMap1G` | Hot/warm MoE experts + large radix KV tier fit in DDR4 with 5-channel aggregate bandwidth (vs legacy 1-channel DDR4). |
 | **Persistent Memory** | `/optane-pool`: 496 GiB (490 GiB usable) 4-way 2 MiB `dm-stripe` LVM2 LV (`pmem1..4`, `fsdax --align=2m --map=dev`), `XFS` `-m reflink=0 -d su=2m,sw=4`, `dax=always` (`UUID=10a6705a-9711-4983-a4d3-e31117705d00`) | Direct zero-syscall `MAP_SHARED` `fsdax` `mmap` loads for the 67.6 GB Engram shard and cold KV/expert spill. (`/optane` on `pmem0` 124 GiB remains untouched.) |
 
 ### Measured Hardware Roofline (Phase 0 Baseline)
 
-> Grounded in `@optane-ops`'s live measurements in [`docs/exec-plans/active/tiberius-156g-roofline.md`](../../docs/exec-plans/active/tiberius-156g-roofline.md) and [`THEORY.md`](./THEORY.md) (`[M]` = measured live 2026-11-26, `[prior M]` = prior campaign on `tiberius`, `[D]` = derived ceiling, `[PENDING]` = compiled and staged on `tiberius`, awaiting idle GPU service-stop window).
+> Grounded in `@optane-ops`'s live measurements in [`docs/exec-plans/active/tiberius-156g-roofline.md`](../../docs/exec-plans/active/tiberius-156g-roofline.md) and [`THEORY.md`](./THEORY.md) (`[M]` = measured live 2026-11-26, `[D]` = derived ceiling, `[PENDING]` = MoE `__dp4a` `M=1..16` sweep awaiting re-run after oracle update in `sm75_moe_bench.cu`).
 
 | Metric | Measured / Derived Value | Tag | Source / Implication |
 |---|---:|---|---|
@@ -29,12 +29,14 @@
 | `/optane-pool` `ti-roofline --io` 100B `MAP_SHARED` (1T / 8T) | **`9.13M`** / **`51.06M` row/s** | `[M]` | `7.18 ms` (1T) / `1.28 ms` (8T) for 65,536 random Engram rows |
 | `/optane-pool` `ti-roofline --io` 4K `MAP_SHARED` vs `O_DIRECT` (8T) | **`16.48 GB/s`** vs `11.05 GB/s` | `[M]` | `16.28 ms` vs `24.30 ms` (`+49%` 8T throughput, matches `4.00M` vs `2.71M` IOPS) |
 | Optane thermals post-sustained-read (`nmem0,1,3,4,5`) | `53–67 °C` media / `55–72 °C` ctrl | `[M]` | All `ok`, zero alarms (**nighttime ambient, side panel off**; re-check closed-case daytime) |
-| PCIe Gen3 x16 pinned H2D | `12.2–12.3 GB/s` | `[prior M]` | 5-ch re-check `[PENDING]` |
-| VRAM D2D BW / `sm_75` `hmma.m16n8k8` TFLOPS | `616 GB/s` (`~500–540` est) / `~53.8–62 TFLOPS` | `[spec]` / `[PENDING]` | `sm75_moe_bench.cu` compiled cleanly on `tiberius`; live run awaits service-stop window |
+| PCIe Gen3 x16 pinned (5-ch DDR4 ↔ GPU, 1 GiB) | **`12.26`** H2D / **`13.20`** D2H / **`22.67 GB/s`** bidir | `[M]` | Measured live with 5-ch DDR4 |
+| VRAM `cudaMemcpy` D2D / `float4` copy / `float4` read-only | **`543.39`** / **`499.98`** / **`585.75 GB/s`** | `[M]` | `95.1%` of `616 GB/s` theoretical (`sm75_moe_bench` 512 MiB D2D: `526.0 GB/s`) |
+| `sm_75` FP16→FP32 (`cuBLAS` `4096³`/`8192³` · prefill · raw `m16n8k8`) | **`105.71`/`106.09`** · **`92.21–95.19`** · **`128.6 TFLOPS`** | `[M]` | Confirms `turing-unlock` full-rate FMLA32 (~2× stock `53.8 TFLOPS`); FP16→FP16 `112.62/113.81`, FP32 `15.33` |
+| `sm_75` MoE `__dp4a` INT4 `M=1..16` sweep | `Q8_1` oracle updated | `[PENDING]` | Initial run stopped at `M=1` due to unquantized-FP64 oracle threshold; re-run staged |
 
 **Derived `Hy4-Flash` `c=1` Decode Ceilings (`[D]`, 41 MoE layers × 512 experts, `top_k=16`, `hidden=3072`, `moe_intermediate=1536`):**
-- **`Hy4-Flash SQ-96` (`89.58 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~70 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~86 GiB` RAM headroom). Routed active `2.50 GB/tok`; at VRAM hit rate `h=0.25..0.40`, miss bytes = `1.50–1.88 GB/tok` → **5-ch DDR4 ceiling `37.7–47.1 tok/s`** (vs PCIe H2D ceiling `6.5–8.1 tok/s`; prefill `~700–1,050 tok/s`).
-- **`Hy4-Flash SQ-128` (`113.65 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~93 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~63 GiB` RAM headroom). Routed active `3.25 GB/tok`; at `h=0.25..0.40`, miss bytes = `1.95–2.44 GB/tok` → **5-ch DDR4 ceiling `29.0–36.3 tok/s`** (vs PCIe H2D ceiling `5.0–6.3 tok/s`; prefill `~700–990 tok/s`).
+- **`Hy4-Flash SQ-96` (`89.58 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~70 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~86 GiB` RAM headroom). Routed active `2.50 GB/tok`; at VRAM hit rate `h=0.25..0.40`, miss bytes = `1.50–1.88 GB/tok` → **5-ch DDR4 ceiling `37.7–47.1 tok/s`** (vs PCIe H2D ceiling `6.5–8.2 tok/s`; prefill `~900–1,300 tok/s`).
+- **`Hy4-Flash SQ-128` (`113.65 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~93 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~63 GiB` RAM headroom). Routed active `3.25 GB/tok`; at `h=0.25..0.40`, miss bytes = `1.95–2.44 GB/tok` → **5-ch DDR4 ceiling `29.0–36.3 tok/s`** (vs PCIe H2D ceiling `5.0–6.3 tok/s`; prefill `~800–1,100 tok/s`).
 - **Implication for `tiberius-infer`:** Because `100%` of `SQ-96` / `SQ-128` fits in `RAM + VRAM` and `c=1` CPU-hybrid decode is strictly bounded by `70.70 GB/s` 5-ch DDR4 reads + Cascade Lake CPU kernel throughput, unlocking **AVX-512 BW+VNNI (`vpdpbusd`)** + **2M THP** (`+1.5–2.9%` DDR4 BW) + **cross-slot MoE coalescing** (`U(c) = 512 * (1 - (1 - 16/512)^c)` amortizing the `70.70 GB/s` read across `c=1..16` subagents) is the dominant architectural lever. Meanwhile `ti-engram` `MAP_SHARED` drops Engram cost to `~15–40 µs/tok` (`< 0.2%` of step time).
 
 ---
