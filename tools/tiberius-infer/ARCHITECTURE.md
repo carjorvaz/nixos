@@ -1,0 +1,128 @@
+# `tiberius-infer` Architecture Specification
+
+> From-scratch Rust + CUDA (`sm_75`) + Cascade Lake (`AVX-512 BW + VNNI`) hybrid inference engine tuned strictly to `tiberius`, structured around [`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill).
+
+---
+
+## 1. Target Hardware Profile (`tiberius`, live-measured)
+
+| Subsystem | Live Hardware Specification | Key Architectural Implication |
+|---|---|---|
+| **GPU** | RTX 2080 Ti 22,528 MiB (`sm_75`, TU102, `turing-unlock`, 280 W cap) | Full-rate FP16→FP32 `hmma.m16n8k8` + INT8 `__dp4a`; **64 KB/SM** shared memory (no `sm_80` `m16n8k16`, no BF16, no `cp.async`). ~465 GB/s VRAM, 12.2 GB/s PCIe Gen3 x16. |
+| **CPU** | Intel Xeon Gold 6246 (Cascade Lake-SP, 12C/24T, 1 socket) | `avx512f`, `avx512dq`, `avx512bw`, `avx512vl`, `avx512_vnni` (`vpdpbusd`). **NO `avx512vbmi`** (`vpermb`, `vpermi2b`, `vpmultishiftqb`) and **NO VEX `avxvnni`**. |
+| **Host RAM** | 156 GiB usable 5-channel DDR4 (`MC0: A0,B0`, `MC1: D0,E0,F0`), `DirectMap1G` | Hot/warm MoE experts + large radix KV tier fit in DDR4 with 5-channel aggregate bandwidth (vs legacy 1-channel DDR4). |
+| **Persistent Memory** | `/optane-pool`: 496 GiB (490 GiB usable) 4-way 2 MiB `dm-stripe` LVM2 LV (`pmem1..4`, `fsdax --align=2m --map=dev`), `XFS` `-m reflink=0 -d su=2m,sw=4`, `dax=always` (`UUID=10a6705a-9711-4983-a4d3-e31117705d00`) | Direct zero-syscall `MAP_SHARED` `fsdax` `mmap` loads for the 67.6 GB Engram shard and cold KV/expert spill. (`/optane` on `pmem0` 124 GiB remains untouched.) |
+
+### Measured Hardware Roofline (Phase 0 Baseline)
+
+> Grounded in `@optane-ops`'s live measurements in [`docs/exec-plans/active/tiberius-156g-roofline.md`](../../docs/exec-plans/active/tiberius-156g-roofline.md) and [`THEORY.md`](./THEORY.md) (`[M]` = measured live 2026-11-26, `[prior M]` = prior campaign on `tiberius`, `[D]` = derived ceiling, `[PENDING]` = compiled and staged on `tiberius`, awaiting idle GPU service-stop window).
+
+| Metric | Measured / Derived Value | Tag | Source / Implication |
+|---|---:|---|---|
+| 5-ch DDR4 read (`4K` pages, 12C / 24T) | `66.24` / `69.68 GB/s` | `[M]` | 2 GiB AVX-512 stream, 5-rep median (`13.52 GB/s` 1T) |
+| 5-ch DDR4 read (`2M` THP, 12C / 24T) | `67.79` / **`70.70 GB/s`** | `[M]` | `+1.5–2.9%` over 4K; **3.80×** over 1-ch DDR4 (`18.6 GB/s`) |
+| Cascade Lake `AVX-512 BW+VNNI` `Q8_1 × INT4` (`1T`, `1536×1536`) | **`22.43 GB/s` (`44.9 GOPS`)** | `[M]` | `ti-roofline --cpu` (7-rep median; **`5.97×`** vs scalar `3.76 GB/s`) |
+| Cascade Lake `AVX-512 BW+VNNI` `Q8_1 × INT8` (`1T`, `1536×1536`) | **`26.51 GB/s` (`26.5 GOPS`)** | `[M]` | `ti-roofline --cpu` (7-rep median; **`3.43×`** vs scalar `7.73 GB/s`); 4–6 cores saturate `70.70 GB/s` DDR4 |
+| `/optane-pool` seq read (`MAP_SHARED` warm, 12C / max 24T) | **`17.53`** / `18.18 GB/s` | `[M]` | **2.58×** over single-DIMM `/optane` (`6.88 GB/s`); `13.06 GB/s` cold-fault |
+| `/optane-pool` seq read (`O_DIRECT` 2M, 8T / 12C / 24T) | `14.61` / `14.08` / `10.76 GB/s` | `[M]` | Degrades at 24T due to block-layer contention |
+| `/optane-pool` random 64B `MAP_SHARED` (1T serialized / 8T indep) | **`427.5 ns` (`2.34M` IOPS)** / **`23.27M` IOPS** | `[M]` | Eliminates syscall overhead; `< 40 µs/tok` for 64 Engram lookups |
+| `/optane-pool` `ti-roofline --io` 100B `MAP_SHARED` (1T / 8T) | **`9.13M`** / **`51.06M` row/s** | `[M]` | `7.18 ms` (1T) / `1.28 ms` (8T) for 65,536 random Engram rows |
+| `/optane-pool` `ti-roofline --io` 4K `MAP_SHARED` vs `O_DIRECT` (8T) | **`16.48 GB/s`** vs `11.05 GB/s` | `[M]` | `16.28 ms` vs `24.30 ms` (`+49%` 8T throughput, matches `4.00M` vs `2.71M` IOPS) |
+| Optane thermals post-sustained-read (`nmem0,1,3,4,5`) | `53–67 °C` media / `55–72 °C` ctrl | `[M]` | All `ok`, zero alarms (**nighttime ambient, side panel off**; re-check closed-case daytime) |
+| PCIe Gen3 x16 pinned H2D | `12.2–12.3 GB/s` | `[prior M]` | 5-ch re-check `[PENDING]` |
+| VRAM D2D BW / `sm_75` `hmma.m16n8k8` TFLOPS | `616 GB/s` (`~500–540` est) / `~53.8–62 TFLOPS` | `[spec]` / `[PENDING]` | `sm75_moe_bench.cu` compiled cleanly on `tiberius`; live run awaits service-stop window |
+
+**Derived `Hy4-Flash` `c=1` Decode Ceilings (`[D]`, 41 MoE layers × 512 experts, `top_k=16`, `hidden=3072`, `moe_intermediate=1536`):**
+- **`Hy4-Flash SQ-96` (`89.58 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~70 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~86 GiB` RAM headroom). Routed active `2.50 GB/tok`; at VRAM hit rate `h=0.25..0.40`, miss bytes = `1.50–1.88 GB/tok` → **5-ch DDR4 ceiling `37.7–47.1 tok/s`** (vs PCIe H2D ceiling `6.5–8.1 tok/s`; prefill `~700–1,050 tok/s`).
+- **`Hy4-Flash SQ-128` (`113.65 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~93 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~63 GiB` RAM headroom). Routed active `3.25 GB/tok`; at `h=0.25..0.40`, miss bytes = `1.95–2.44 GB/tok` → **5-ch DDR4 ceiling `29.0–36.3 tok/s`** (vs PCIe H2D ceiling `5.0–6.3 tok/s`; prefill `~700–990 tok/s`).
+- **Implication for `tiberius-infer`:** Because `100%` of `SQ-96` / `SQ-128` fits in `RAM + VRAM` and `c=1` CPU-hybrid decode is strictly bounded by `70.70 GB/s` 5-ch DDR4 reads + Cascade Lake CPU kernel throughput, unlocking **AVX-512 BW+VNNI (`vpdpbusd`)** + **2M THP** (`+1.5–2.9%` DDR4 BW) + **cross-slot MoE coalescing** (`U(c) = 512 * (1 - (1 - 16/512)^c)` amortizing the `70.70 GB/s` read across `c=1..16` subagents) is the dominant architectural lever. Meanwhile `ti-engram` `MAP_SHARED` drops Engram cost to `~15–40 µs/tok` (`< 0.2%` of step time).
+
+---
+
+## 2. Target #1 Recommendation & Staged Bring-Up
+
+### Why `Hy4-Flash` `.strata` v1.0 Is Target #1
+
+After a rapid dense bring-up smoke test on `Qwen3.8-27B` (GGUF) or synthetic layer forward passes to validate `ti-cuda`, `ti-kv`, and `ti-server` end-to-end, **`Hy4-Flash` (`.strata` v1.0)** is the #1 optimization target over the existing `strata-hy4` C++ engine for three structural reasons observed directly in `Niko1221/Strata/engine/src/hy4flash/run/`:
+
+1. **No Continuous Batching or Cross-Slot MoE Coalescing (`strata-hy4`)**:
+   - `strata-hy4` processes one logical request/tree-verify batch at a time without continuous iteration-level scheduling across `1..16` parallel subagent streams, and without priority preemption for interactive `c1` requests over background subagent prefills.
+   - In a 512-expert `top_k = 16` MoE (`n_layers = 42`, `hidden = 3072`, `[1536, 1536]` LatentMoE projections), `N` concurrent decode slots hit overlapping routed experts. Coalescing expert matmuls across slots turns `N` separate weight-bandwidth reads into 1 read with `M = N` activation rows (`vpdpbusd` / `__dp4a` / `hmma`), multiplying effective throughput.
+2. **Cascade Lake AVX-512 + VNNI Locked Out by VBMI Requirement (`hy4_cpu_k512.cpp`)**:
+   - `hy4_cpu_k512.cpp` compiles with `avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi` and uses `_mm512_permutexvar_epi8`, `_mm512_permutex2var_epi8`, and `_mm512_multishift_epi64_epi8`.
+   - `hy4_cpu_experts.cpp:probe_kernel_caps()` gates `k512` on CPUID `07h:ECX[1]` (`avx512vbmi`). Because Xeon Gold 6246 lacks `avx512vbmi` and VEX `avxvnni`, `strata-hy4` drops all the way down to **`k2` (plain AVX2 + FMA + F16C)** — losing 512-bit ZMM registers and hardware `vpdpbusd`.
+   - `ti-cpu` implements `S2_K..S8_K` and `INT4/INT8` unpacking strictly via **AVX-512 BW + F** (`_mm512_cvtepu8_epi16` / `vpmovzxbw`, `_mm512_slli_epi16` / `vpsllw`, `_mm512_shuffle_epi8` / `vpshufb`, `_mm512_ternarylogic_epi32` / `vpternlogd`) + **AVX-512 VNNI** (`_mm512_dpbusd_epi32`), unlocking full 512-bit VNNI on Cascade Lake with **zero VBMI instructions**.
+3. **`O_DIRECT` `pread` Syscalls Instead of Direct `fsdax` `mmap` (`hy4_engram.cpp`)**:
+   - `hy4_engram.cpp` (`PageFile::open_impl` / `read_pages`) forces `O_DIRECT` when `HY4_ENGRAM_ODIRECT=1` or RAM is tight, issuing blocking `pread()` syscalls for 4 KiB pages into `posix_memalign` bounce buffers across a mutex/condition-variable worker pool (`helper_pool()`), even when the shard sits on an `XFS dax=always` filesystem!
+   - On `/optane-pool` (`XFS dax=always`), each Engram lookup only needs `100` bytes (`4 B f32 scale + 96 i8`, 2 cachelines out of a 4096 B page holding 40 rows). `ti-engram` maps the shard `MAP_SHARED` once at startup and loads the exact 100-byte row directly from virtual memory with `_mm_prefetch`, eliminating `pread` syscalls, kernel `iomap` traversal, bounce copies, and 4 KiB read amplification.
+
+### Staged Bring-Up Sequence
+
+1. **Stage A (Dense Bring-Up, `Qwen3.8-27B` GGUF / Synthetic Layers)**: Validate `ti-format` (GGUF mmap), `ti-cuda` (`libcuda` FFI, `sm_75` `hmma.m16n8k8` prefill, `__dp4a` decode, CUDA Graph capture), `ti-kv` (paged KV + radix tree), and `ti-server` (OpenAI/Anthropic SSE + greedy parity).
+2. **Stage B (`Hy4-Flash` `.strata` v1.0 Single-Stream Parity)**: Load `Hy4-Flash` trunk on RTX 2080 Ti (22 GiB VRAM), routed experts in 156 GiB 5-ch DDR4 (`ti-cpu` AVX-512 BW+VNNI) + hot experts pinned in remaining VRAM (`ti-cuda`), and Engram shard on `/optane-pool` (`ti-engram` `fsdax` `mmap`). Verify greedy output parity + 50%/100% needle retrieval against `strata-hy4`.
+3. **Stage C (Multi-Subagent Scale-Out, 1..16 Slots)**: Enable `ti-sched` continuous batching, cross-slot MoE expert coalescing, chunked prefill, and interactive-over-subagent priority scheduling.
+
+---
+
+## 3. Concrete Crate Breakdown
+
+Workspace root: `tools/tiberius-infer/`
+
+| Crate | Responsibility | Key `tiberius`-Specific Design Choices |
+|---|---|---|
+| **`ti-format`** | Zero-copy `mmap` `.strata` v1.0 container + GGUF v3 reader | Parses `.strata` v1.0 header (`StrataHeader`, 6× 64-byte `StrataSectionEntry`, 32-byte `StrataExpertEntry`), Section 0 JSON manifest (`Cfg`, `EngramCfg`, `trunk_tensors`), Section 2 `ENGR` 64 MiB hot-row seed (`sha256`-verified against shard Section 4), and Section 4 expert/engram payload. Supports GGUF for Stage A dense bring-up. |
+| **`ti-cuda`** | Thin `libcuda` (`cuLaunchKernel`, CUDA Graph capture/replay) + `sm_75` kernels | Zero PyTorch/libtorch bloat. Native `hmma.m16n8k8` (2× `k=8` for `m16n8k16` prefill & FlashAttention) and `__dp4a` two-term `Q8_1` × `S2_K..S8_K` / INT4-INT8 decode GEMV/GEMM. Caps per-CTA SMEM at `<= 17.5 KiB` so `>= 3` CTAs/SM fit in `sm_75`'s `64 KB/SM`. Keeps sampling on GPU (`curand`/top-p) and captures full decode-step CUDA Graphs. |
+| **`ti-cpu`** | Cascade Lake `AVX-512 BW + VL + VNNI` MoE kernels + physical-core worker pool | Strictly **zero VBMI** (`no avx512vbmi`). Unpacks packed nibbles / `S_K` planes with `vpmovzxbw` + `vpsllw` + `vpshufb` + `vpternlogd`, executes `vpdpbusd` (`_mm512_dpbusd_epi32`). Pins 12 worker threads 1:1 to physical cores on the single Xeon Gold 6246 socket (`pthread_setaffinity_np`) with spin-wait barriers for sub-ms MoE waves. |
+| **`ti-engram`** | Direct `MAP_SHARED` `fsdax` Optane 4 KiB page / 100 B row gather + prefetch | Implements bigram/trigram multiplicative-XOR hashing (`engram_hash`, `engram_hash_tree`) over 4 modules × 16 cols (`ENGRAM_ROW_BYTES=100`, `40 rows/page`). Checks Section-2 seed table → sharded lock-free hot cache → direct `fsdax` `mmap` pointer read (`_mm_prefetch(_MM_HINT_T0)`), zero `O_DIRECT` `pread` syscalls. |
+| **`ti-kv`** | Paged KV pool + radix prefix tree + DDR4/Optane tiering | Models `Hy4-Flash` hybrid geometry (SWA `window=512`, `heads_swa=64` vs DSA sparse `kv_lora=512`, `qk_rope=64`, `kpool=4`, `index_topk=2048`, `heads_sparse=32`) and dense GQA (`Qwen3.8-27B`). Hot KV blocks live in VRAM; shared/evicted prefix blocks tier cleanly to 156 GiB 5-ch DDR4 (and optionally `/optane-pool` cold swap) for 1..16 parallel subagents with explicit `cached_tokens` metrics. |
+| **`ti-sched`** | Continuous batching + cross-slot MoE coalescing + priority scheduler | Iteration-level scheduler separating **Interactive (`c1` user)** and **Batch/Subagent (`cN`)** queues. Interactive decode preempts/caps subagent prefill chunk sizes (`chunk_size = 2048..4096`). Coalesces routed `(layer, expert_id)` activations across all active slots into `MoeJobDesc` batches so each expert weight matrix is fetched once per step. |
+| **`ti-server`** | `tokio` + `axum` HTTP/SSE server + `/metrics` | Exposes OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) SSE streaming with tokenizer-exact `usage` reporting (never SSE chunk count). Exports Prometheus `/metrics` (c1/cN tok/s, TTFT, expert coalescing ratio, Engram hit/miss, KV residency). Implements graceful drain-then-stop on `SIGTERM`. |
+| **`ti-roofline`** *(Phase 0, implemented)* | Standalone hardware roofline & oracle parity crate | Houses `avx512_vnni.rs` (zero-VBMI `Q8_1 × INT4/INT8` + scalar oracle), `io_bench.rs` (`fsdax mmap` vs `O_DIRECT pread`), and `ti-roofline` CLI. |
+
+---
+
+## 4. Exact Phase 0–3 Hill-Climbing Plan (`inference-optimisation-skill`)
+
+Every optimization experiment follows `inference-optimisation-skill`:
+- Workspace tracking directory (created per target model): `THEORY.md` (ceiling math), `PLAN.md` (timestamped experiment log including negative results), `ledger.jsonl` (harness output), `configs/<id>.json`, and `best-config.json`.
+- **Non-negotiable measurement discipline**:
+  - Single GPU lock (`flock`) — stop `tiberius-strata` before any benchmark; never `pkill -f`.
+  - Fixed environment: AC power, locked GPU clocks / `turing-unlock` active, idle host, Optane & MC1 DIMM thermal monitoring.
+  - **Noise control**: median of `>= 6` repetitions; interleaved `control -> candidate -> control` triplets; accept only if candidate beats both flanking controls on target metric and regresses nothing by `> 3%`; bootstrap 95% CI `> 1.0` for cross-engine claims.
+  - **Counting**: always count tokens via server `usage` / tokenizer (never SSE chunk count); unique random-prefix prompts for cold prefill (`prompt_tokens / TTFT`); separate warm cache-hit runs.
+
+### Phase 0: Hardware Ceilings & Microbenchmarks (`THEORY.md`)
+1. Run `ti-roofline --all --file /optane-pool/ti-roofline.bin --size-mib 2048 --pages 65536 --reps 7` and `sm75_moe_bench` (`nvcc -O3 -arch=sm_75`) on idle `tiberius`, cross-checked against `@optane-ops`'s `tiberius-156g-roofline.md`.
+2. Compute theoretical ceilings in `THEORY.md`:
+   - **Decode ceiling**:
+     `B_step = B_dense_vram + B_kv_read(ctx) + B_lm_head + B_moe_active + B_engram_miss`
+     Split by physical link: GPU-resident bytes `÷ BW_vram_measured` overlapped/pipelined with CPU-resident MoE bytes `÷ BW_ddr4_5ch_measured` + Engram `mmap` bytes `÷ BW_optane_4way_measured`.
+   - **Prefill ceiling**:
+     `FLOPs_tok ≈ 2 * active_params + 4 * n_attn_layers * n_heads * head_dim * (L / 2)`
+     `prefill_ceiling(L) ≈ 0.5 * TFLOPS_sm75_hmma_measured / FLOPs_tok`.
+   - **KV concurrency ceiling**:
+     `max_streams = (VRAM_cap - 1.5 GiB_headroom - W_vram - scratch) / (kv_bytes_per_tok * ctx)` (plus DDR4 tier capacity for paused/radix-cached subagent contexts).
+
+### Phase 1: Baseline Bring-Up & Correctness Gates (No Tuning Yet)
+1. Implement `ti-format`, `ti-cuda`, `ti-cpu`, `ti-engram` (Stage A `Qwen3.8-27B` smoke test → Stage B `Hy4-Flash` `.strata` v1.0).
+2. Pass the 4-level lossless verification ladder (`levers.md`):
+   - Weight load bit-identity (`sha256` + tensor checksums).
+   - Layer-by-layer parity vs CPU `f64` reference (`rel_err < 1e-4` for `Q8_1 × S_K` / `__dp4a`, bit-exact integer inner products).
+   - Eager vs CUDA Graph output parity.
+   - Greedy token parity + `50%` and `100%` context needle retrieval (3 random codes at distinct depths, exact match).
+3. Record Phase 1 un-optimized baseline in `ledger.jsonl` and `PLAN.md`.
+
+### Phase 2: Ordered Lever Hill-Climb (`levers.md` Priority Order)
+Execute **one lever per config**, keeping only winners across `control -> candidate -> control`:
+1. **Eager weight load + persistent PTX/cubin & CUDA Graph caches**: eliminate cold-start `mmap` stall where eager preload into pinned/VRAM buffers is faster.
+2. **Decode CUDA Graphs + GPU-resident sampling**: capture full target forward + GPU argmax/top-p to remove host launch jitter (historically ~2× `c1` win).
+3. **Cascade Lake AVX-512 BW+VNNI physical-core MoE dispatch + hot-expert VRAM pinning**: move hottest routed experts into remaining 22 GiB VRAM headroom; run remaining cold/warm experts across 12 physical cores (`vpdpbusd`, zero VBMI, zero SMT contention).
+4. **Direct `fsdax` `mmap` Engram + Section-2 seed + sharded L1 row cache**: replace `O_DIRECT pread`; overlap Engram hash/gather on CPU with GPU attention layers.
+5. **Continuous batching + cross-slot MoE coalescing + radix KV cache (`1..16` subagents)**: verify `cached_tokens > 0`, sweep `max_running` and prefill chunk size (`1024 / 2048 / 4096`) trading prefill throughput vs `c1` interactive decode p99 stall.
+6. **Speculative decoding (`Hy4-Flash` Tree-N / draft head)**: measure per-step latency and accepted length `a` separately; sweep draft length per concurrency (`c1` vs `c4..c16`) and prune draft LM head vocabulary if bottlenecked.
+7. **`sm_75` kernel tile / occupancy tuning**: profile non-graph step breakdown; tune `__dp4a` `KC`/`RW` and `hmma.m16n8k8` K-tile sizes for TU102's 68 SMs and 64 KB/SM.
+
+### Phase 3: Qualification & Publication (`publishing.md`)
+1. Pin exact git commit, `nvcc` / Rust toolchain, and model revision; build from a clean checkout.
+2. Run all 6 acceptance gates on the clean build: Load (`/v1/models`), Chat, Reasoning, Tools round-trip, `85%+` / `100%` Needle, and 30 s sustained Speed + `N`-stream full-context soak under memory watchdog (`VRAM <= 21.0 GiB`, `RAM <= 145 GiB`).
+3. Run back-to-back interleaved A/B between the clean build and Phase 2 `best-config.json` to prove statistical equivalence within noise, then publish `THEORY.md`, `PLAN.md`, and `ledger.jsonl`.

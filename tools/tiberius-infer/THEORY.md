@@ -1,0 +1,105 @@
+# `tiberius-infer` Theoretical Ceilings & Optimization Contract (`THEORY.md`)
+
+> Follows [`sybil-solutions/inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) (`SKILL.md` §0–§1 and `references/ceilings.md`).
+> Provenance tags: **`[M]`** measured live on `tiberius` (2026-11-26), **`[prior M]`** measured on `tiberius` in prior repo campaigns, **`[spec]`** vendor hardware/checkpoint spec, **`[D]`** derived arithmetic, **`[E]`** pre-measurement estimate, **`[PENDING]`** staged on `tiberius` awaiting an idle GPU service-stop window.
+
+---
+
+## 0. Targets, Constraints & Machine Inventory
+
+### 0.1 Serving Targets & Constraints
+- **Primary metrics:**
+  - `c=1` interactive decode (`tok/s`, median of ≥6 reps, post-TTFT),
+  - `c=4..16` concurrent subagent aggregate decode (`tok/s` = total completion tokens ÷ wall time from first start to last finish),
+  - cold unique-prefix prefill (`tok/s` at `4K`, `32K`, `128K`), warm cache-hit TTFT (`s`), and cold startup time (`s`).
+- **Memory caps (hard watchdog limits):**
+  - GPU VRAM: **`≤ 21.0 GiB`** out of `22,528 MiB` (`≥ 1.5 GiB` headroom per `levers.md` to avoid driver/allocator livelock).
+  - Host DDR4 RAM: **`≤ 145.0 GiB`** out of `156.86 GiB` (`MemTotal`), leaving headroom for ZFS ARC (`8 GiB`), kernel/page tables, and runtime scratchpads.
+- **Context & quality rules:**
+  - Full-context stability verified at `50%` and `100%` of advertised window via exact 3-needle retrieval + `N`-stream concurrent soak.
+  - Lossless optimizations (ISA, `MAP_SHARED` `fsdax`, graph capture, coalescing, radix prefix cache) must pass greedy/KL equivalence (`rel_err < 1e-4` per layer). Any lossy trade (e.g., quantized KV or INT8 prefill) is explicitly labelled and gated separately.
+
+### 0.2 Machine Inventory (`tiberius`)
+- **GPU:** NVIDIA RTX 2080 Ti `22,528 MiB` (`sm_75`, TU102, 68 SMs, `64 KB/SM` SMEM, volatile `turing-unlock` active, `280 W` cap, max `2100 SM / 7000 mem MHz`) `[M]`.
+- **CPU:** Intel Xeon Gold 6246 (1 socket, 12C/24T Cascade Lake-SP, base `3.30 GHz` / turbo `4.20 GHz`, `24.75 MiB` L3, `avx512f avx512dq avx512cd avx512bw avx512vl avx512_vnni`, **no `avx512vbmi`**, no VEX `avxvnni`, no BF16) `[M]`.
+- **RAM:** `156.86 GiB` 5-channel DDR4 (`MC0: A0,B0`, `MC1: D0,E0,F0`, 5 × 32 GiB RDIMMs), `DirectMap1G` supported, THP `[madvise]` `[M]`.
+- **Optane FSDAX:** `/optane-pool` (`/dev/vg-optane/pool`, 4-way 2 MiB `dm-stripe` across `pmem1..4`, XFS `dax=always`, `496 GiB` total / `490 GiB` avail) `[M]`; `/optane` (`pmem0`, `124 GiB`) untouched.
+- **Thermal caveat:** Phase 0 Optane readings (`51–67 °C` media / `54–72 °C` ctrl) were captured at **nighttime ambient with the chassis side panel removed** `[M]`. Closed-case daytime temperatures will run higher and must be re-checked with `ndctl list -DH` and `ipmitool sdr` during sustained Phase 2 runs.
+
+---
+
+## 1. Measured Hardware Ceilings (`tiberius`)
+
+| Link / Compute Unit | Measured Ceiling | Tag | Measurement Method |
+|---|---|---|---|
+| **5-ch DDR4 streaming read (`4K` / `2M` THP)** | `66.24` / `67.79 GB/s` (12C) · `69.68` / **`70.70 GB/s`** (24T) | `[M]` | 2 GiB AVX-512 stream, 5-rep median (`3.80×` vs 1-ch `18.6 GB/s`) |
+| **Cascade Lake `AVX-512 BW+VNNI` `Q8_1 × INT4` (`1T`)** | **`22.43 GB/s` (`44.9 GOPS`)** | `[M]` | `ti-roofline --cpu --reps 7` (`1536×1536`, zero VBMI; `5.97×` vs scalar `3.76 GB/s`) |
+| **Cascade Lake `AVX-512 BW+VNNI` `Q8_1 × INT8` (`1T`)** | **`26.51 GB/s` (`26.5 GOPS`)** | `[M]` | `ti-roofline --cpu --reps 7` (`1536×1536`, zero VBMI; `3.43×` vs scalar `7.73 GB/s`) |
+| **`/optane-pool` seq read (`MAP_SHARED` warm)** | **`17.53 GB/s`** (12C) · `18.18 GB/s` (max 24T) | `[M]` | 16 GiB file (`2.58×` vs single-DIMM `6.88 GB/s`; `13.06 GB/s` cold-fault) |
+| **`/optane-pool` seq read (`O_DIRECT` 2M `pread`)** | **`14.61 GB/s`** (8T) · `14.08` (12C) · `10.76` (24T) | `[M]` | 16 GiB file (degrades under 24T block-layer contention) |
+| **`/optane-pool` random 64B `MAP_SHARED`** | **`427.5 ns` (`2.34M` IOPS, 1T)** · **`23.27M` IOPS (8T)** | `[M]` | 16 GiB uniform random pages |
+| **`/optane-pool` random 100B Engram gather (`ti-roofline`)** | **`9.13M row/s` (1T)** · **`51.06M row/s` (8T)** | `[M]` | `1024 MiB` file, 65,536 pages, 7-rep median (`7.18 ms` / `1.28 ms`) |
+| **`/optane-pool` random 4K (`MAP_SHARED` vs `O_DIRECT`)** | `16.40–16.48 GB/s` (`4.00M` IOPS, 8T) vs `11.05–11.09 GB/s` (`2.71M` IOPS, 8T) | `[M]` | `ti-roofline --io` (`16.28 ms` vs `24.30 ms`) + 16 GiB C++ bench |
+| **PCIe Gen3 x16 pinned H2D / D2H** | `12.2–12.3 GB/s` / `~12.0–12.3 GB/s` | `[prior M]` / `[E]` | Live 5-ch re-check `[PENDING]` |
+| **RTX 2080 Ti VRAM D2D copy BW** | `616 GB/s` (`~500–540 GB/s` practical) | `[spec]` / `[E]` | `sm75_moe_bench.cu` compiled on `tiberius`; live run `[PENDING]` |
+| **RTX 2080 Ti `sm_75` `hmma.m16n8k8` FP16→FP32** | `~53.8–62 TFLOPS` peak (`~15–25 TFLOPS` practical quant prefill) | `[spec]` / `[prior M]` | Live cuBLAS / `sm75_moe_bench.cu` run `[PENDING]` |
+
+> **CPU Compute-to-Bandwidth Ratio (`[M]`):** Because a single Cascade Lake core running `ti-cpu`'s zero-VBMI `vpdpbusd` kernel reaches **`22.43–26.51 GB/s`** (exceeding 1-core DDR4 streaming BW of `13.60 GB/s`), **`4–6` physical cores** saturate the full **`70.70 GB/s`** 5-channel DDR4 memory bus. Assigning 12 physical cores (avoiding SMT `12..23` contention) ensures CPU-hybrid MoE execution is strictly DDR4-bandwidth bound rather than compute-bound.
+
+---
+
+## 2. Target Model Ceiling Arithmetic (`[D]`)
+
+Following `references/ceilings.md`:
+
+$$\text{Decode}_{\max}(c) = \min_{l \in \{\text{VRAM}, \text{DDR4}, \text{PCIe}, \text{Optane}\}} \frac{\text{BW}_l}{\text{Bytes}_l(c)}$$
+
+$$\text{Verify}_{\text{MoE}}(c) \approx E_{\text{bytes}} \cdot \left(1 - \left(1 - \frac{k}{E}\right)^c\right), \qquad \text{Decode}_{\text{spec}} = \frac{a}{\text{step\_time}(B_{\text{verify}} + B_{\text{draft}})}$$
+
+$$\text{Prefill}_{\max}(L) = \min\!\left(\frac{0.5 \cdot \text{PeakFLOPs}_{\text{measured}}}{2 \cdot \text{ActiveParams} + 4 \cdot L_{\text{full}} \cdot H_{\text{attn}} \cdot d \cdot (L/2)},\; \text{StreamBW}_{\text{ceiling}}\right)$$
+
+### 2.1 Primary Target: `Hy4-Flash` `.strata` v1.0 (`SQ-96` & `SQ-128` + `Engram-Q8`)
+
+- **Checkpoint & geometry (`hy4_manifest.h`, `tiberius-156g-roofline.md`):**
+  - `220B` total (`64B` Engram + `156B` backbone), **`12B` active/token**, `42` layers (`1` dense + `41` MoE × `512` experts, `top_k = 16`, `moe_intermediate = 1536`, `hidden = 3072`).
+  - Hybrid attention: `12` DSA sparse layers (`kv_lora = 512`, `qk_nope = 192`, `qk_rope = 64`, `heads_sparse = 32`, `kpool = 4`, `index_topk = 2048`) + `30` SWA layers (`window = 512`, `heads_swa = 64`).
+  - `4` Engram modules (`layers 1, 11, 21, 31`), `16` hash cols/token/module = `64` row lookups/token (`100 B/row`, `40 rows/4 KiB page`).
+  - Pack footprints: `Hy4-Flash-Engram-Q8.strata` = `67.58 GB` on `/optane-pool`; `SQ-96` = `89.58 GB` (`~13 GiB` VRAM + `~70 GiB` RAM, `~86 GiB` RAM left); `SQ-128` = `113.65 GB` (`~13 GiB` VRAM + `~93 GiB` RAM, `~63 GiB` RAM left).
+
+- **Engram I/O floor (`[D]` from `[M]`):**
+  - `strata-hy4` (`O_DIRECT` 4 KiB `pread`, `1.95 µs` serialized / `513.7k` IOPS 1T): `64` pages × `1.95 µs` ≈ `125 µs` serialized (or `~25–40 µs` across 8 threads + mutex pool overhead).
+  - `ti-engram` (`MAP_SHARED` `fsdax` `mmap`, `100 B` row loads at `427.5 ns` 1T / `51.06M row/s` 8T): `64` lookups cost **`1.25–27 µs/tok`** (`< 0.2%` of a `20–30 ms` step), zero syscalls, zero bounce buffers.
+
+- **Decode & Concurrency Ceilings (`SQ-96`: `2.50 GB/tok` routed; `SQ-128`: `3.25 GB/tok` routed):**
+
+| Regime | Active Expert Union `U(c)` / Layer | Miss Fraction `h` (VRAM cache) | CPU DDR4 Bytes / Step | DDR4 BW Ceiling (`70.70 GB/s`) | Per-Stream Ceiling | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`SQ-96`, `c=1`** | `16.0` | `0.25..0.40` | `1.50–1.88 GB` | **`37.7–47.1 tok/s`** | `37.7–47.1 tok/s` | vs PCIe H2D `6.5–8.1 tok/s` |
+| **`SQ-96`, `c=4`** | `60.2` (`3.76×` vs `c=1`) | `0.25..0.40` | `5.64–7.05 GB` | **`39.8–49.9 tok/s` agg** | `10.0–12.5 tok/s` | Coalescing saves `~6%` reads vs unbatched; `100%` VRAM hit overlaps GPU trunk |
+| **`SQ-96`, `c=16`** | `204.2` (`12.8×` vs `c=1`) | `0.25..0.40` | `19.14–23.93 GB` | **`47.3–59.1 tok/s` agg** | `3.0–3.7 tok/s` | **+25% aggregate ceiling** purely from cross-slot expert coalescing |
+| **`SQ-128`, `c=1`** | `16.0` | `0.25..0.40` | `1.95–2.44 GB` | **`29.0–36.3 tok/s`** | `29.0–36.3 tok/s` | vs PCIe H2D `5.0–6.3 tok/s` |
+| **`SQ-128`, `c=16`** | `204.2` | `0.25..0.40` | `24.89–31.11 GB` | **`36.4–45.5 tok/s` agg** | `2.3–2.8 tok/s` | Scales cleanly once AVX-512 BW+VNNI (`M=1..16` tiles) is active |
+
+- **Speculative decoding (`DFly2`, `k=1` or tree verify):**
+  - If `DFly2` adds `~1.05×` draft overhead and achieves accepted length `a = 1.85` at `c=1`, `SQ-96` practical ceiling rises toward `~60–75 tok/s` (modulo GPU trunk + verify latency); however, per `levers.md` and `methodology.md`, each verify depth `k` must be swept at `c=1` and `c=4..16` separately because higher `M` pushes verify toward compute/DRAM saturation.
+- **Prefill Ceiling (`C ≥ 8192`):** `~700–1,050 tok/s` (`SQ-96`) / `~700–990 tok/s` (`SQ-128`) (`2080 Ti` compute-bound at `16K+`, assuming `0.5 × PeakFLOPs` — to be tightened with exact `[M]` `hmma.m16n8k8` TFLOPS once `sm75_moe_bench.cu` runs).
+- **KV Capacity (`Hy4-Flash`):** `30` SWA layers are bounded to `512` tokens/stream (`64` heads × `2` × `256` × `1–2 B` ≈ fixed `~30–60 MiB/stream` regardless of context); only `12` DSA sparse layers scale with context (`kv_lora=512 + qk_rope=64 = 576` compressed dims/layer/token × `~1–2 B` ≈ `7–14 KiB/token`, i.e., `~0.9–1.8 GiB` per `128K` stream — allowing `4–8` simultaneous long-context streams inside VRAM + overflow to DDR4 radix tier for `16` subagents).
+
+### 2.2 Stage A Bring-Up Target: `Qwen3.8-Flash-Next IQ3_S`
+- **Residency:** `experts.bin = 46.84 GiB`, `dense.bin ≈ 1.54 GB`. `100%` fits in `156.86 GiB` DDR4; `~15–16 GiB` free VRAM caches `~7,800–8,000` hot experts (`~32%`), hitting `h = 0.80..0.98` with `STRATA_ROUTE_PRIOR=1.2`.
+- **`c=1` ceiling:** At `h=0.80` (`0.196 GB/tok` miss), `62.1 tok/s` PCIe / `~110–140` w/ DFlash2; at `h=0.98` (`0.020 GB/tok` miss), `621 tok/s` PCIe ceiling (strictly GPU-bound at `~90–110 tok/s` live `[prior M]`).
+- **`c=4` ceiling:** `63.9 tok/s` agg (`h=0.80`, PCIe) up to `~240–320 tok/s` agg (`h=0.96`).
+- **Prefill (`16K–32K`, RAM-resident):** `~1,800–3,000 tok/s`.
+
+---
+
+## 3. Experiment Ledger & Qualification Protocol
+
+All Phase 1–3 experiments live under a dedicated run directory alongside `THEORY.md`:
+- `PLAN.md`: timestamped hypothesis → config → measured delta → accept/reject verdict (including negative results).
+- `ledger.jsonl`: structured run records (`commit`, `config_id`, `c1_tok_s`, `cN_tok_s`, `prefill_4k`, `prefill_32k`, `ttft_ms`, `vram_mib`, `ram_mib`, `thermal_max_c`, `needle_50`, `needle_100`).
+- `configs/<id>.json` and `best-config.json`.
+- **Gate rules (`SKILL.md` §2 & `publishing.md`):**
+  1. Single GPU lock (`flock`), `turing-unlock` active, idle host, `≥ 6` reps median, `control -> candidate -> control` interleaving.
+  2. Accept only if candidate beats both flanking controls on its target metric with `≤ 3%` regression elsewhere.
+  3. Before promoting `best-config.json`: greedy parity check, `50%` & `100%` context 3-needle exact match, `N`-stream concurrent soak under memory watchdog (`VRAM ≤ 21.0 GiB`, `RAM ≤ 145.0 GiB`), and clean-checkout rebuild A/B parity.

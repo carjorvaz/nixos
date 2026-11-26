@@ -1,0 +1,8 @@
+[package]
+name = "ti-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "sm_75 (RTX 2080 Ti 22 GiB, turing-unlock) CUDA kernel descriptors and microbenchmark kernels for tiberius-infer"
+
+[dependencies]

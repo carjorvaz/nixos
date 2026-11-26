@@ -1,0 +1,12 @@
+[package]
+name = "ti-roofline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 0 hardware roofline microbenchmarks for tiberius-infer (fsdax mmap vs O_DIRECT pread, Cascade Lake AVX-512 BW+VNNI zero-VBMI Q8_1 x INT4/INT8)"
+
+[[bin]]
+name = "ti-roofline"
+path = "src/main.rs"
+
+[dependencies]
