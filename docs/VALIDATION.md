@@ -1817,6 +1817,25 @@ has its own provider/model/base_url knobs).
 unauthenticated in-app, and the host firewall accepts 80/443 on every
 interface, so the nginx gate is what keeps non-tailnet clients out.
 
+### Lease backpressure and durable retry (2026-11-26)
+
+Deployed from the local checkout: pius generation 845 and tiberius generation 127.
+Only the lease proxy restarted on tiberius; the engine and its cache settings did not change.
+
+The proxy still gives interactive traffic priority. A background lease hold that expires,
+or an unavailable engine before response headers, returns a `lease_proxy` 503 with
+`Retry-After`. Hindsight parks that job in PostgreSQL until the indicated time without
+spending a retry, even for a short delay. A later append waits behind an older deferred
+append to the same document; unrelated documents can still run. Unmarked provider errors,
+including response timeouts, retain their normal retry policy. A continuous interactive lease
+can postpone background work until there is an idle window.
+
+Pius skips the startup generation probe so DB-backed recall does not depend on the LLM.
+Verified with a disposable PostgreSQL and a loopback inference fixture: boot with inference
+down, persist a defer across a restart, complete ordered appends once each on recovery,
+and serve recall while the lease blocks a background retain. The production queue was
+not used for fault injection.
+
 Packaging and unit traps this deployment paid for, worth not repeating:
 
 - `mk-python-derivation` derives `doInstallCheck` from `doCheck` and

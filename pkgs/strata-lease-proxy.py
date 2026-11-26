@@ -15,11 +15,10 @@ So the public surface is split in two doors:
     the turn itself plus LEASE_SECONDS of time for the next one.
   * the background door is machine traffic.  While the lease is active a
     request here is held - never forwarded - until the lease expires or
-    HOLD_CAP_SECONDS pass.  A hold that outlives the cap ends in 503 with
-    Retry-After, which every sane HTTP client retries.  The 502s that answer
-    an unreachable or closed engine carry Retry-After too: hindsight turns
-    any 5xx with Retry-After into a durable operation defer, and a bare 502
-    would burn its retry budget while strata cold-boots from the Optane pack.
+    HOLD_CAP_SECONDS pass. A hold that outlives the cap, or an engine that
+    is temporarily unreachable, returns a proxy-generated 503 with
+    Retry-After. Hindsight defers that work to the indicated time.
+    Errors returned by the engine itself are passed through unchanged.
 
 Classification is by source as well as by door.  Moving a background job to
 port 8090 would mean editing the tailnet policy, which lives in the Tailscale
@@ -523,13 +522,7 @@ class LeaseProxy:
 
         if subject and not await self.wait_out_lease():
             retry = max(1, math.ceil(self.lease_remaining()))
-            await self.fail(
-                writer,
-                503,
-                "Service Unavailable",
-                "the interactive conversation holds the engine lease; retry later",
-                retry_after=retry,
-            )
+            await self.unavailable(writer, "the interactive conversation holds the engine lease; retry later", retry)
             # Read the body off the wire before closing, so a client in the
             # middle of an upload reads the 503 instead of a reset.
             await self.discard_body(reader, headers)
@@ -563,19 +556,9 @@ class LeaseProxy:
                 asyncio.open_connection(host, port, limit=READ_LIMIT), CONNECT_TIMEOUT
             )
         except (OSError, asyncio.TimeoutError):
-            # Retry-After turns this into a durable operation defer on the
-            # hindsight side; without it a strata cold boot (Optane pack
-            # load) exhausts the operation's retry budget while the engine
-            # is merely not listening yet.
-            await self.fail(
-                writer,
-                502,
-                "Bad Gateway",
-                f"the strata engine is not reachable at {host}:{port}",
-                retry_after=30,
-            )
+            await self.unavailable(writer, f"the strata engine is not reachable at {host}:{port}")
             await self.discard_body(reader, headers)
-            return "502"
+            return "503"
         tune(upstream_writer)
 
         try:
@@ -588,15 +571,12 @@ class LeaseProxy:
                 )
             )
             if not await flush(upstream_writer):
-                upstream_writer.close()
-                await self.fail(writer, 502, "Bad Gateway", "the strata engine closed the connection", retry_after=30)
-                await self.discard_body(reader, headers)
-                return "502"
-        except (ConnectionError, OSError):
+                raise ConnectionResetError("the engine closed before accepting the request")
+        except OSError:
             upstream_writer.close()
-            await self.fail(writer, 502, "Bad Gateway", "the strata engine closed the connection", retry_after=30)
+            await self.unavailable(writer, "the strata engine closed the connection")
             await self.discard_body(reader, headers)
-            return "502"
+            return "503"
 
         # A client that asked for 100-continue held its body back until it was
         # admitted; the header left the forwarded head above, so the engine can
@@ -628,15 +608,13 @@ class LeaseProxy:
             upstream_writer.close()
             await self.fail(writer, 504, "Gateway Timeout", "the strata engine did not answer in time")
             return "504"
-        except (
-            asyncio.IncompleteReadError,
-            asyncio.LimitOverrunError,
-            ConnectionError,
-            OSError,
-            ProtocolError,
-        ):
+        except (asyncio.IncompleteReadError, OSError):
             upstream_writer.close()
-            await self.fail(writer, 502, "Bad Gateway", "the strata engine closed the connection")
+            await self.unavailable(writer, "the strata engine closed the connection")
+            return "503"
+        except (asyncio.LimitOverrunError, ProtocolError):
+            upstream_writer.close()
+            await self.fail(writer, 502, "Bad Gateway", "invalid response headers from the strata engine")
             return "502"
 
         body_kind, body_length = response_body_kind(
@@ -679,6 +657,9 @@ class LeaseProxy:
                 raise ConnectionResetError("the client closed")
 
     # -- replies -------------------------------------------------------------
+
+    async def unavailable(self, writer, message, retry_after=30):
+        await self.fail(writer, 503, "Service Unavailable", message, retry_after=retry_after)
 
     async def fail(self, writer, code, reason, message, retry_after=None):
         body = json.dumps({"error": {"message": message, "type": "lease_proxy", "code": code}}).encode()

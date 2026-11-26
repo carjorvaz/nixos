@@ -64,6 +64,9 @@ in
       environment = {
         HINDSIGHT_API_WORKER_ID = "pius-hindsight";
         HINDSIGHT_API_LLM_TRACE_ENABLED = "false";
+        # DB-backed recall does not require inference. Do not hold API startup
+        # on a generation probe that the interactive lease can postpone.
+        HINDSIGHT_API_SKIP_LLM_VERIFICATION = "true";
         # True: the Hermes memory plugin retains with update_mode='append' on
         # session-scoped document ids (server >= 0.5.0); with document text storage
         # off every append after a document's first dies asynchronously as a
