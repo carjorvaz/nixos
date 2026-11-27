@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use ti_format::StrataFile;
 
 use crate::q8_act::{
-    quantize_q8_1_g64, residual_blocks_q8_1, store_block_scalar, ActRow, BlockQ8_1G64, HY4_D,
-    HY4_NB,
+    quantize_dyn_act_row_scalar, quantize_q8_1_g64, residual_blocks_q8_1, store_block_scalar,
+    ActRow, BlockQ8_1G64, DynActRow, HY4_D, HY4_NB,
 };
 use crate::sk_formats::{dot_sk_q8_1_row_scalar, fp16_to_fp32, SkCode};
 
@@ -150,6 +150,96 @@ pub fn rows_gemm_dispatch(
     }
 }
 
+pub fn quantize_dyn_act_row(x: &[f32], hi: bool, out: &mut DynActRow) {
+    quantize_dyn_act_row_scalar(x, hi, out);
+}
+
+fn unpack_dyn_act_blocks(
+    a: &DynActRow,
+    hi: bool,
+    q1: &mut Vec<BlockQ8_1G64>,
+    q2: &mut Vec<BlockQ8_1G64>,
+) {
+    let nb = a.n_sb * 4;
+    q1.resize(nb, BlockQ8_1G64::default());
+    if hi {
+        q2.resize(nb, BlockQ8_1G64::default());
+    }
+    for b in 0..nb {
+        let sb = b >> 2;
+        let l = b & 3;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        for k in 0..16 {
+            for j in 0..4 {
+                let v1 = a.xj[sb].0[j][l * 16 + k];
+                q1[b].qs[4 * k + j] = v1;
+                s1 += v1 as i32;
+                if hi {
+                    let v2 = a.xjb[sb].0[j][l * 16 + k];
+                    q2[b].qs[4 * k + j] = v2;
+                    s2 += v2 as i32;
+                }
+            }
+        }
+        q1[b].d = a.xd[sb].0[l * 4];
+        q1[b].s = q1[b].d * (s1 as f32);
+        if hi {
+            q2[b].d = a.xdb[sb].0[l * 4];
+            q2[b].s = q2[b].d * (s2 as f32);
+        }
+    }
+}
+
+/// Arbitrary-`K` (`n_sb * 256`) `S_K` GEMM over `nrows` rows starting at `out[r0..]`, `out_stride = total_n`.
+pub fn rows_gemm_dyn_dispatch(
+    code: SkCode,
+    n_sb: usize,
+    w_rows: &[u8],
+    nrows: usize,
+    out_stride: usize,
+    xs: &[DynActRow],
+    out_from_r0: &mut [f32],
+    hi: bool,
+    pf_rows: usize,
+) {
+    if xs.is_empty() || nrows == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_cascadelake_vnni() {
+            let ptrs: Vec<crate::q8_act::ActPtrs> = xs.iter().map(|a| a.as_ptrs()).collect();
+            unsafe {
+                crate::avx512_sk::rows_gemm_ptrs_avx512(
+                    code,
+                    n_sb,
+                    w_rows,
+                    nrows,
+                    out_stride,
+                    &ptrs,
+                    out_from_r0,
+                    hi,
+                    pf_rows,
+                );
+            }
+            return;
+        }
+    }
+    let _ = pf_rows;
+    let rbytes = n_sb * code.superblock_bytes();
+    let mut q1 = Vec::new();
+    let mut q2 = Vec::new();
+    for (ti, act) in xs.iter().enumerate() {
+        unpack_dyn_act_blocks(act, hi, &mut q1, &mut q2);
+        for r in 0..nrows {
+            let row = &w_rows[r * rbytes..(r + 1) * rbytes];
+            out_from_r0[ti * out_stride + r] =
+                dot_sk_q8_1_row_scalar(row, code, &q1, if hi { Some(&q2) } else { None });
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------- Arena allocation (`MADV_HUGEPAGE` on Linux)
 
 const PROT_READ_WRITE: i32 = 0x1 | 0x2;
@@ -193,7 +283,8 @@ pub struct ExpertMeta {
     pub resident: bool,
 }
 
-/// `MADV_HUGEPAGE` DDR4 resident arena holding `Hy4-Flash` MoE experts (`layers x 512`).
+/// `MADV_HUGEPAGE` DDR4 resident arena holding `Hy4-Flash` MoE experts (`layers x 512`),
+/// or zero-copy `MAP_SHARED` `mmap` backing (`--mmap-experts`).
 pub struct Hy4ExpertArena {
     base_ptr: *mut c_void,
     map_size: usize,
@@ -201,6 +292,7 @@ pub struct Hy4ExpertArena {
     arena_bytes: usize,
     n_layers: usize,
     experts: Vec<ExpertMeta>,
+    _mmap_file: Option<ti_format::MmapFile>,
 }
 
 unsafe impl Send for Hy4ExpertArena {}
@@ -323,6 +415,85 @@ impl Hy4ExpertArena {
             arena_bytes: total,
             n_layers,
             experts,
+            _mmap_file: None,
+        })
+    }
+
+    /// Map experts zero-copy (`MAP_SHARED`) directly from a `.strata` file without allocating DDR4 arena RAM.
+    pub fn mmap_strata(path: &Path, max_layers: Option<usize>) -> Result<Self, String> {
+        let sf = StrataFile::open(path)?;
+        let dir = sf.experts();
+        let s4_off = sf.header().sections[4].file_offset;
+        let file_len = sf.file_len();
+        if dir.is_empty() || dir.len() % HY4_E != 0 {
+            return Err(format!(
+                "expert directory len {} is not a non-zero multiple of {HY4_E}",
+                dir.len()
+            ));
+        }
+        let total_layers = dir.len() / HY4_E;
+        let n_layers = max_layers.map_or(total_layers, |m| m.min(total_layers));
+        let ndir = n_layers * HY4_E;
+
+        let mut experts = vec![
+            ExpertMeta {
+                arena_off: 0,
+                body_bytes: 0,
+                dn_off: 0,
+                gu_code: SkCode::S4K,
+                dn_code: SkCode::S4K,
+                resident: false,
+            };
+            ndir
+        ];
+
+        let mut total_body_bytes = 0usize;
+        for (i, e) in dir.iter().take(ndir).enumerate() {
+            let layer = i / HY4_E;
+            let eid = e.expert_id as usize;
+            if eid >= HY4_E {
+                return Err(format!("invalid expert_id {eid}"));
+            }
+            let gu = SkCode::from_u8(e.gu_code_id)?;
+            let dn = SkCode::from_u8(e.dn_code_id)?;
+            let gsb = gu.superblock_bytes();
+            let dsb = dn.superblock_bytes();
+            if e.dn_offset as usize != 3072 + 18432 * gsb
+                || (e.dn_offset as usize) + 9216 * dsb > (e.body_bytes as usize)
+            {
+                return Err(format!(
+                    "inconsistent expert body layout at layer={layer} expert={eid}"
+                ));
+            }
+            let fo = (s4_off + e.body_offset) as usize;
+            if fo.saturating_add(e.body_bytes as usize) > file_len {
+                return Err(format!(
+                    "expert body out of bounds at layer={layer} expert={eid}"
+                ));
+            }
+            total_body_bytes += e.body_bytes as usize;
+            experts[layer * HY4_E + eid] = ExpertMeta {
+                arena_off: fo,
+                body_bytes: e.body_bytes as usize,
+                dn_off: e.dn_offset as usize,
+                gu_code: gu,
+                dn_code: dn,
+                resident: true,
+            };
+        }
+        drop(sf);
+        let mmap_file = ti_format::MmapFile::open(path)
+            .map_err(|e| format!("failed mmaping {}: {e}", path.display()))?;
+        let arena_ptr = mmap_file.as_ptr() as *mut u8;
+
+        Ok(Self {
+            base_ptr: core::ptr::null_mut(),
+            map_size: 0,
+            arena_ptr,
+            arena_bytes: total_body_bytes,
+            n_layers,
+            experts,
+            _mmap_file: Some(mmap_file),
         })
     }
 
@@ -457,6 +628,7 @@ impl Hy4ExpertArena {
             arena_bytes: cursor,
             n_layers,
             experts,
+            _mmap_file: None,
         })
     }
 
@@ -483,6 +655,34 @@ impl Hy4ExpertArena {
             core::slice::from_raw_parts(self.arena_ptr.add(m.arena_off), m.body_bytes)
         };
         Some((m, bytes))
+    }
+
+    /// Release process PTEs (`MADV_DONTNEED` on Linux) for touched mmap-backed experts to keep `VmRSS` bounded.
+    pub fn release_layer_mmap_pages(&self, layer: usize, expert_ids: &[i32]) {
+        #[cfg(target_os = "linux")]
+        if self._mmap_file.is_some() && layer < self.n_layers {
+            const MADV_DONTNEED: i32 = 4;
+            for &eid_i in expert_ids {
+                if eid_i < 0 || (eid_i as usize) >= HY4_E {
+                    continue;
+                }
+                let m = &self.experts[layer * HY4_E + (eid_i as usize)];
+                if !m.resident || m.body_bytes < 4096 {
+                    continue;
+                }
+                let start = unsafe { self.arena_ptr.add(m.arena_off) } as usize;
+                let end = start + m.body_bytes;
+                let p_start = (start + 4095) & !4095;
+                let p_end = end & !4095;
+                if p_end > p_start {
+                    unsafe {
+                        let _ = madvise(p_start as *mut c_void, p_end - p_start, MADV_DONTNEED);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (layer, expert_ids);
     }
 }
 

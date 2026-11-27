@@ -1,0 +1,14 @@
+[package]
+name = "ti-hy4"
+version = "0.1.0"
+edition = "2021"
+description = "42-layer Hy4-Flash CPU+CascadeLake parity engine and oracle verification"
+
+[dependencies]
+ti-format = { path = "../ti-format" }
+ti-engram = { path = "../ti-engram" }
+ti-cpu = { path = "../ti-cpu" }
+
+[[bin]]
+name = "ti-hy4-parity"
+path = "src/bin/ti_hy4_parity.rs"

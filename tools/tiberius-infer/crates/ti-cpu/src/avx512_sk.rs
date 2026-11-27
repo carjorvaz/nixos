@@ -10,7 +10,7 @@
 
 use core::arch::x86_64::*;
 
-use crate::q8_act::{ActRow, BlockQ8_1G64, HY4_NSB};
+use crate::q8_act::{ActPtrs, ActRow, BlockQ8_1G64, HY4_NSB};
 use crate::sk_formats::{fp16_to_fp32, SkCode, S125_CODEBOOK, TRIT5_TABLE};
 
 const TR_LANE_MASK: [u8; 64] = [
@@ -307,8 +307,9 @@ unsafe fn unpack_planes_no_vbmi(code: SkCode, pl: *const u8) -> [__m512i; 4] {
 #[inline]
 unsafe fn row_dot_m<const M: usize, const HI: bool>(
     code: SkCode,
+    n_sb: usize,
     row: *const u8,
-    xs: &[*const ActRow; M],
+    xs: &[ActPtrs; M],
     out: &mut [f32; M],
 ) {
     let sb = code.superblock_bytes();
@@ -319,7 +320,7 @@ unsafe fn row_dot_m<const M: usize, const HI: bool>(
     let ones = _mm512_set1_epi8(1);
     let effidx = _mm512_loadu_si512(EFF_IDX.as_ptr() as *const __m512i);
 
-    for s in 0..HY4_NSB {
+    for s in 0..n_sb {
         let blk = row.add(s * sb);
         let dh = core::ptr::read_unaligned(blk as *const u16);
         let u32v = core::ptr::read_unaligned(blk.add(2) as *const u32);
@@ -343,11 +344,12 @@ unsafe fn row_dot_m<const M: usize, const HI: bool>(
         let p = unpack_planes_no_vbmi(code, blk.add(6));
 
         for t in 0..M {
-            let a = &*xs[t];
-            let x0 = _mm512_load_si512(a.xj[s][0].as_ptr() as *const __m512i);
-            let x1 = _mm512_load_si512(a.xj[s][1].as_ptr() as *const __m512i);
-            let x2 = _mm512_load_si512(a.xj[s][2].as_ptr() as *const __m512i);
-            let x3 = _mm512_load_si512(a.xj[s][3].as_ptr() as *const __m512i);
+            let a = &xs[t];
+            let xj_s = &*a.xj.add(s);
+            let x0 = _mm512_load_si512(xj_s[0].as_ptr() as *const __m512i);
+            let x1 = _mm512_load_si512(xj_s[1].as_ptr() as *const __m512i);
+            let x2 = _mm512_load_si512(xj_s[2].as_ptr() as *const __m512i);
+            let x3 = _mm512_load_si512(xj_s[3].as_ptr() as *const __m512i);
             let mut acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
             acc = _mm512_dpbusd_epi32(acc, p[1], x1);
             acc = _mm512_dpbusd_epi32(acc, p[2], x2);
@@ -360,13 +362,14 @@ unsafe fn row_dot_m<const M: usize, const HI: bool>(
                 sumx = _mm512_dpbusd_epi32(sumx, ones, x3);
                 acc = _mm512_sub_epi32(acc, _mm512_slli_epi32::<7>(sumx));
             }
-            let sc = _mm512_mul_ps(effv, _mm512_load_ps(a.xd[s].as_ptr()));
+            let sc = _mm512_mul_ps(effv, _mm512_load_ps((*a.xd.add(s)).as_ptr()));
             facc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), sc, facc[t]);
             if HI {
-                let xb0 = _mm512_load_si512(a.xjb[s][0].as_ptr() as *const __m512i);
-                let xb1 = _mm512_load_si512(a.xjb[s][1].as_ptr() as *const __m512i);
-                let xb2 = _mm512_load_si512(a.xjb[s][2].as_ptr() as *const __m512i);
-                let xb3 = _mm512_load_si512(a.xjb[s][3].as_ptr() as *const __m512i);
+                let xjb_s = &*a.xjb.add(s);
+                let xb0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
+                let xb1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
+                let xb2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
+                let xb3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
                 let mut accb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], xb0);
                 accb = _mm512_dpbusd_epi32(accb, p[1], xb1);
                 accb = _mm512_dpbusd_epi32(accb, p[2], xb2);
@@ -378,11 +381,11 @@ unsafe fn row_dot_m<const M: usize, const HI: bool>(
                     sumxb = _mm512_dpbusd_epi32(sumxb, ones, xb3);
                     accb = _mm512_sub_epi32(accb, _mm512_slli_epi32::<7>(sumxb));
                 }
-                let scb = _mm512_mul_ps(effv, _mm512_load_ps(a.xdb[s].as_ptr()));
+                let scb = _mm512_mul_ps(effv, _mm512_load_ps((*a.xdb.add(s)).as_ptr()));
                 facc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(accb), scb, facc[t]);
             }
             if !signed_u8_bias {
-                facc[t] = _mm512_fnmadd_ps(effh, _mm512_load_ps(a.xs4[s].as_ptr()), facc[t]);
+                facc[t] = _mm512_fnmadd_ps(effh, _mm512_load_ps((*a.xs4.add(s)).as_ptr()), facc[t]);
             }
         }
     }
@@ -395,13 +398,15 @@ unsafe fn row_dot_m<const M: usize, const HI: bool>(
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
 unsafe fn rows_m<const M: usize, const HI: bool>(
     code: SkCode,
+    n_sb: usize,
     w: *const u8,
     nrows: usize,
-    xs: &[*const ActRow; M],
+    out_stride: usize,
+    xs: &[ActPtrs; M],
     out: *mut f32,
     pf_rows: usize,
 ) {
-    let rbytes = HY4_NSB * code.superblock_bytes();
+    let rbytes = n_sb * code.superblock_bytes();
     for r in 0..nrows {
         if pf_rows > 0 && r + pf_rows < nrows {
             let pp = w.add((r + pf_rows) * rbytes);
@@ -412,36 +417,37 @@ unsafe fn rows_m<const M: usize, const HI: bool>(
             }
         }
         let mut o = [0.0f32; M];
-        row_dot_m::<M, HI>(code, w.add(r * rbytes), xs, &mut o);
+        row_dot_m::<M, HI>(code, n_sb, w.add(r * rbytes), xs, &mut o);
         for i in 0..M {
-            *out.add(i * nrows + r) = o[i];
+            *out.add(i * out_stride + r) = o[i];
         }
     }
 }
 
-/// Batched `S_K` GEMM across `xs.len()` activation rows (`K = 1536`, `nrows` output rows)
+/// Batched `S_K` GEMM across `xs.len()` activation rows (`K = n_sb * 256`, `nrows` output rows)
 /// using Cascade Lake AVX-512 BW + VL + VNNI with zero VBMI instructions.
 ///
 /// # Safety
-/// Caller must verify `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni` support,
-/// `w.len() >= nrows * 6 * code.superblock_bytes()`, and `out.len() >= xs.len() * nrows`.
+/// Caller must ensure `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni` support,
+/// `w.len() >= nrows * n_sb * code.superblock_bytes()`, and valid `out` stride.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
-pub unsafe fn rows_gemm_avx512(
+pub unsafe fn rows_gemm_ptrs_avx512(
     code: SkCode,
+    n_sb: usize,
     w: &[u8],
     nrows: usize,
-    xs: &[*const ActRow],
+    out_stride: usize,
+    xs: &[ActPtrs],
     out: &mut [f32],
     hi: bool,
     pf_rows: usize,
 ) {
     let m = xs.len();
-    debug_assert!(w.len() >= nrows * HY4_NSB * code.superblock_bytes());
-    debug_assert!(out.len() >= m * nrows);
+    debug_assert!(w.len() >= nrows * n_sb * code.superblock_bytes());
     let mut g0 = 0;
     while g0 < m {
         let mg = (m - g0).min(8);
-        let op = out.as_mut_ptr().add(g0 * nrows);
+        let op = out.as_mut_ptr().add(g0 * out_stride);
         macro_rules! disp {
             ($n:expr, $hi:expr) => {{
                 let mut arr = [xs[g0]; $n];
@@ -450,7 +456,7 @@ pub unsafe fn rows_gemm_avx512(
                     arr[i] = xs[g0 + i];
                     i += 1;
                 }
-                rows_m::<$n, $hi>(code, w.as_ptr(), nrows, &arr, op, pf_rows);
+                rows_m::<$n, $hi>(code, n_sb, w.as_ptr(), nrows, out_stride, &arr, op, pf_rows);
             }};
         }
         if hi {
@@ -478,4 +484,25 @@ pub unsafe fn rows_gemm_avx512(
         }
         g0 += mg;
     }
+}
+
+/// Convenience wrapper for `ActRow` (`K = 1536`, `n_sb = 6`, `out_stride = nrows`).
+///
+/// # Safety
+/// Caller must verify Cascade Lake VNNI support and buffer bounds.
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn rows_gemm_avx512(
+    code: SkCode,
+    w: &[u8],
+    nrows: usize,
+    xs: &[*const ActRow],
+    out: &mut [f32],
+    hi: bool,
+    pf_rows: usize,
+) {
+    let mut ptrs = Vec::with_capacity(xs.len());
+    for &xp in xs {
+        ptrs.push((*xp).as_ptrs());
+    }
+    rows_gemm_ptrs_avx512(code, HY4_NSB, w, nrows, nrows, &ptrs, out, hi, pf_rows);
 }

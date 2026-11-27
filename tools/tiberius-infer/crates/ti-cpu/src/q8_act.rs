@@ -120,10 +120,82 @@ pub fn fwht64_f32(input: &[f32], output: &mut [f32]) {
     }
 }
 
-/// Portable scalar store of one `BlockQ8_1G64` (and optional residual `blk2`) into `ActRow`.
+/// 64-byte aligned wrapper for elements stored in `DynActRow` vectors.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct Align64<T>(pub T);
+
+/// Raw 64-byte aligned pointers to transposed superblock activation buffers (`n_sb` entries each).
+#[derive(Clone, Copy)]
+pub struct ActPtrs {
+    pub xj: *const [[i8; 64]; 4],
+    pub xd: *const [f32; 16],
+    pub xs4: *const [f32; 16],
+    pub xjb: *const [[i8; 64]; 4],
+    pub xdb: *const [f32; 16],
+}
+
+unsafe impl Send for ActPtrs {}
+unsafe impl Sync for ActPtrs {}
+
+/// Arbitrary-width (`K % 256 == 0`) transposed 4-plane activation row (`64`-byte aligned per element).
+#[derive(Clone)]
+pub struct DynActRow {
+    pub n_sb: usize,
+    pub xj: Vec<Align64<[[i8; 64]; 4]>>,
+    pub xd: Vec<Align64<[f32; 16]>>,
+    pub xs4: Vec<Align64<[f32; 16]>>,
+    pub xjb: Vec<Align64<[[i8; 64]; 4]>>,
+    pub xdb: Vec<Align64<[f32; 16]>>,
+}
+
+impl DynActRow {
+    pub fn new(ncols: usize) -> Self {
+        assert_eq!(ncols % 256, 0, "DynActRow width {ncols} must be multiple of 256");
+        let n_sb = ncols / 256;
+        Self {
+            n_sb,
+            xj: vec![Align64([[0; 64]; 4]); n_sb],
+            xd: vec![Align64([0.0; 16]); n_sb],
+            xs4: vec![Align64([0.0; 16]); n_sb],
+            xjb: vec![Align64([[0; 64]; 4]); n_sb],
+            xdb: vec![Align64([0.0; 16]); n_sb],
+        }
+    }
+
+    #[inline]
+    pub fn as_ptrs(&self) -> ActPtrs {
+        ActPtrs {
+            xj: self.xj.as_ptr() as *const [[i8; 64]; 4],
+            xd: self.xd.as_ptr() as *const [f32; 16],
+            xs4: self.xs4.as_ptr() as *const [f32; 16],
+            xjb: self.xjb.as_ptr() as *const [[i8; 64]; 4],
+            xdb: self.xdb.as_ptr() as *const [f32; 16],
+        }
+    }
+}
+
+impl ActRow {
+    #[inline]
+    pub fn as_ptrs(&self) -> ActPtrs {
+        ActPtrs {
+            xj: self.xj.as_ptr(),
+            xd: self.xd.as_ptr(),
+            xs4: self.xs4.as_ptr(),
+            xjb: self.xjb.as_ptr(),
+            xdb: self.xdb.as_ptr(),
+        }
+    }
+}
+
+/// Portable scalar store of one `BlockQ8_1G64` into raw `ActPtrs` (`b < n_sb * 4`).
 #[inline]
-pub fn store_block_scalar(
-    a: &mut ActRow,
+pub fn store_block_ptrs_scalar(
+    xj: &mut [[[i8; 64]; 4]],
+    xd: &mut [[f32; 16]],
+    xs4: &mut [[f32; 16]],
+    xjb: &mut [[[i8; 64]; 4]],
+    xdb: &mut [[f32; 16]],
     b: usize,
     blk: &BlockQ8_1G64,
     blk2: Option<&BlockQ8_1G64>,
@@ -132,25 +204,61 @@ pub fn store_block_scalar(
     let l = b & 3;
     for k in 0..16 {
         for j in 0..4 {
-            a.xj[sb][j][l * 16 + k] = blk.qs[4 * k + j];
+            xj[sb][j][l * 16 + k] = blk.qs[4 * k + j];
         }
     }
     for o in 0..4 {
-        a.xd[sb][l * 4 + o] = blk.d;
+        xd[sb][l * 4 + o] = blk.d;
     }
     if let Some(b2) = blk2 {
         for k in 0..16 {
             for j in 0..4 {
-                a.xjb[sb][j][l * 16 + k] = b2.qs[4 * k + j];
+                xjb[sb][j][l * 16 + k] = b2.qs[4 * k + j];
             }
         }
         for o in 0..4 {
-            a.xdb[sb][l * 4 + o] = b2.d;
-            a.xs4[sb][l * 4 + o] = 0.25 * (blk.s + b2.s);
+            xdb[sb][l * 4 + o] = b2.d;
+            xs4[sb][l * 4 + o] = 0.25 * (blk.s + b2.s);
         }
     } else {
         for o in 0..4 {
-            a.xs4[sb][l * 4 + o] = 0.25 * blk.s;
+            xs4[sb][l * 4 + o] = 0.25 * blk.s;
         }
+    }
+}
+
+/// Portable scalar store of one `BlockQ8_1G64` (and optional residual `blk2`) into `ActRow`.
+#[inline]
+pub fn store_block_scalar(
+    a: &mut ActRow,
+    b: usize,
+    blk: &BlockQ8_1G64,
+    blk2: Option<&BlockQ8_1G64>,
+) {
+    store_block_ptrs_scalar(
+        &mut a.xj, &mut a.xd, &mut a.xs4, &mut a.xjb, &mut a.xdb, b, blk, blk2,
+    );
+}
+
+/// Store quantized `x` (`x.len() == out.n_sb * 256`) into `DynActRow` (portable path).
+pub fn quantize_dyn_act_row_scalar(x: &[f32], hi: bool, out: &mut DynActRow) {
+    assert_eq!(x.len(), out.n_sb * 256);
+    let nb = out.n_sb * 4;
+    let mut q1 = vec![BlockQ8_1G64::default(); nb];
+    quantize_q8_1_g64(x, &mut q1);
+    let q2 = if hi {
+        let mut r = vec![BlockQ8_1G64::default(); nb];
+        residual_blocks_q8_1(x, &q1, &mut r);
+        Some(r)
+    } else {
+        None
+    };
+    let xj = unsafe { core::slice::from_raw_parts_mut(out.xj.as_mut_ptr() as *mut [[i8; 64]; 4], out.n_sb) };
+    let xd = unsafe { core::slice::from_raw_parts_mut(out.xd.as_mut_ptr() as *mut [f32; 16], out.n_sb) };
+    let xs4 = unsafe { core::slice::from_raw_parts_mut(out.xs4.as_mut_ptr() as *mut [f32; 16], out.n_sb) };
+    let xjb = unsafe { core::slice::from_raw_parts_mut(out.xjb.as_mut_ptr() as *mut [[i8; 64]; 4], out.n_sb) };
+    let xdb = unsafe { core::slice::from_raw_parts_mut(out.xdb.as_mut_ptr() as *mut [f32; 16], out.n_sb) };
+    for b in 0..nb {
+        store_block_ptrs_scalar(xj, xd, xs4, xjb, xdb, b, &q1[b], q2.as_ref().map(|v| &v[b]));
     }
 }

@@ -165,6 +165,20 @@ Built and verified on `tiberius` (`cargo test --workspace` **15/15 passed**, 0 w
 
 - **Takeaway:** Zero-VBMI Cascade Lake VNNI (`5.97×` `Q8_1×INT4` / `3.43×` `Q8_1×INT8` single-core speedup over scalar in §2.1b) drives real 41-layer `Hy4-Flash-SQ-128` CPU-only MoE at **`41.09–42.20 GB/s`** (`78.09 ms/tok` at `M=1` with `0%` VRAM hit, already `1.37×` `strata-hy4`'s `9.34 tok/s` baseline even before GPU dense/VRAM-expert overlap), and two-term `hi(2xQ8_1)` adds only `~1.3%` overhead (`+1.00 ms` at `M=1`).
 
+### 2.8 Phase 2 42-Layer `Hy4-Flash` Parity & `sm_75` GPU Trunk Benchmarks (`tools/tiberius-infer`, `crates/ti-hy4` + `ti-cuda`)
+
+Built and verified on `tiberius` (`cargo test --workspace` **21/21 passed**, `0` warnings; `cargo build --release --workspace` clean in `7.11 s`; `objdump -d target/release/ti-hy4-parity` confirmed **`0` VBMI-only opcodes** and **`864` `vpdpbusd` opcodes** with `ISA=Avx512BwVnniNoVbmi`; `nvcc -O3 -arch=sm_75 --use_fast_math -ptx` confirmed **`0`** `m16n8k16`/`cp.async`/`.bf16` opcodes across `sm75_sk_gemv.cu` and `sm75_mhc_attn.cu`):
+
+| Check / Benchmark | Parameters | Measured Result `[M]` | Notes / Parity |
+|---|---|---:|---|
+| `ti-hy4-parity` prefill (`88` hooks) | `Hy4-Flash-SQ-128` + `Engram-Q8`, `--mmap-experts --kv-q8 --fp16-act --threads 12` | **`11.39 s`**, `VmRSS = 8,887.3 MiB` (`max_rel_l2 = 1.328e-1`) | `L0` `9.284e-4`/`8.097e-4` (`cos=1.000000`), `L1` `7.273e-4`/`7.739e-4`/`3.213e-3`, `L11` `3.130e-2`/`3.059e-2`/`3.141e-2`, `L21` `2.438e-2`/`2.392e-2`/`3.048e-2`, `L31` `7.821e-2`/`7.660e-2`/`8.048e-2`, `L41` `1.103e-1`/`1.328e-1` |
+| `ti-hy4-parity` logits & greedy gen | `logits.npy` + `8` generated tokens (`--gen 8`) | **`14.74 s`**, `VmRSS = 9,775.7 MiB` (**`8/8` exact match**) | `logits.npy` `all rel_l2=1.299e-1` (`cos=0.991533`), `pos-last=1.372e-1`, top-1 `120029` (`21.1469` vs `21.1307`); seq `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]` |
+| `ti-cuda-trunk-bench` parity (`sm_75`) | `S4_K`/`S6_K`/`S8_K` (`128x3072`), `Q8_ROW` (`128x128`), `mHC` (`T=2`), `MLA` (`NH=32,NK=64`) | `rel_l2 <= 1.171e-5` (GEMV), `<= 1.613e-7` (`mHC`/`MLA`) | `S4_K` `1.107e-5`, `S6_K` `1.161e-5`, `S8_K` `9.838e-6`, `Q8_ROW` `1.171e-5`, `mHC pre+RMSNorm` `1.081e-7`, `MLA online-sink` `1.613e-7` vs `f64` |
+| `ti-cuda-trunk-bench` GEMV/GEMM (`M=1/4/8`) | `RTX 2080 Ti` (`68` SMs, `driver=13020`), `reps=20`, `S8_K` / `S4_K` | `3072x3072 S8_K`: **`0.036 / 0.057 / 0.086 ms`** (`271.9 / 170.8 / 112.3 GB/s`) | `3072x3072 S4_K`: `0.025/0.056/0.098 ms` (`200.0/88.4/50.4 GB/s`); `1536x3072 S8_K`: `0.022/0.033/0.049 ms`; `3072x16384 S8_K`: `0.155/0.268/0.422 ms`; `120832x3072 S8_K`: `0.991/1.748/2.533 ms` (`383.3/217.4/150.0 GB/s`) |
+| Projected 42L GPU trunk (CUDA Graph) | `S8_K` upper bound (`M = 1 / 4 / 8`) | **`13.88 / 22.83 / 34.85 ms`** → **`72.0 / 175.2 / 229.6 agg tok/s`** | GPU dense trunk ceiling before CPU/GPU MoE overlap (`MADV_DONTNEED` keeps host RSS `<= 9.8 GiB`) |
+
+- **Takeaway:** Full 42-layer `ti-hy4` (`--mmap-experts --kv-q8 --fp16-act`) achieves **`8/8`** greedy token parity with **`VmRSS <= 9.8 GiB`** (`MADV_DONTNEED` per-layer release), while verified `sm_75` PTX dense trunk kernels project **`13.88 ms`** (`72.0 tok/s` trunk ceiling at `M=1`) on RTX 2080 Ti with zero `sm_80+` opcodes.
+
 ---
 
 ## 3. Derived Model Ceilings `[D]` (per `ceilings.md`)

@@ -6,6 +6,7 @@ members = [
     "crates/ti-format",
     "crates/ti-engram",
     "crates/ti-cpu",
+    "crates/ti-hy4",
 ]
 
 [workspace.package]

@@ -1,0 +1,220 @@
+//! `ti-hy4-parity`: Run 42-layer `Hy4-Flash` CPU parity against `/optane-pool/hy4-oracle/`
+//! (`--mmap-experts` supported so RSS stays <= 12 GiB while live `IQ3_S + DFlash2` runs).
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use ti_hy4::attn::AttnPrecision;
+use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, Hy4Runtime};
+
+fn parse_ids_file(path: &std::path::Path) -> Result<Vec<i32>, String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for tok in txt.split(|c: char| c.is_whitespace() || c == ',' || c == '[' || c == ']') {
+        if tok.is_empty() {
+            continue;
+        }
+        let id = tok
+            .parse::<i32>()
+            .map_err(|e| format!("bad token id '{tok}' in {}: {e}", path.display()))?;
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn read_rss_mib() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<f64>() {
+                            return kb / 1024.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut strata: Option<PathBuf> = None;
+    let mut engram: Option<PathBuf> = None;
+    let mut oracle: Option<PathBuf> = None;
+    let mut mmap_experts = false;
+    let mut kv_q8 = false;
+    let mut fp16_act = false;
+    let mut gen_steps = 8usize;
+    let mut threads = 12usize;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strata" => {
+                i += 1;
+                strata = Some(PathBuf::from(&args[i]));
+            }
+            "--engram" => {
+                i += 1;
+                engram = Some(PathBuf::from(&args[i]));
+            }
+            "--oracle" => {
+                i += 1;
+                oracle = Some(PathBuf::from(&args[i]));
+            }
+            "--mmap-experts" => mmap_experts = true,
+            "--kv-q8" => kv_q8 = true,
+            "--fp16-act" => fp16_act = true,
+            "--gen" => {
+                i += 1;
+                gen_steps = args[i].parse().expect("valid --gen");
+            }
+            "--threads" => {
+                i += 1;
+                threads = args[i].parse().expect("valid --threads");
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("unknown arg: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let strata_path = strata.expect("--strata is required");
+    let oracle_dir = oracle.expect("--oracle is required");
+    let prompt_ids = parse_ids_file(&oracle_dir.join("prompt_ids.txt"))
+        .expect("parse prompt_ids.txt");
+    let ref_gen_ids = parse_ids_file(&oracle_dir.join("gen_ids.txt"))
+        .unwrap_or_default();
+
+    let t_load = Instant::now();
+    let mut rt = Hy4Runtime::load(
+        &strata_path,
+        engram.as_deref(),
+        mmap_experts,
+        threads,
+    )
+    .expect("load Hy4Runtime");
+    rt.set_precision(AttnPrecision { kv_q8, fp16_act });
+    println!(
+        "Loaded Hy4Runtime in {:.2} s (mmap_experts={}, kv_q8={}, fp16_act={}, threads={}, ISA={:?}, VmRSS={:.1} MiB, prompt_len={})",
+        t_load.elapsed().as_secs_f64(),
+        mmap_experts,
+        kv_q8,
+        fp16_act,
+        threads,
+        ti_cpu::active_cpu_moe_isa(),
+        read_rss_mib(),
+        prompt_ids.len()
+    );
+
+    let tensors_dir = oracle_dir.join("tensors");
+    let check_dir = if tensors_dir.is_dir() {
+        tensors_dir
+    } else {
+        oracle_dir.clone()
+    };
+
+    let t_pf = Instant::now();
+    let mut checked_layers = 0usize;
+    let mut max_rel_l2 = 0.0f64;
+    let x_final = rt
+        .forward_chunk(&prompt_ids, |name, val| {
+            let npy_path = check_dir.join(format!("{name}.npy"));
+            if npy_path.is_file() {
+                let ref_npy = read_npy_f32(&npy_path).expect("read ref npy");
+                let st = compare_f32(val, &ref_npy.data);
+                if st.rel_l2 > max_rel_l2 {
+                    max_rel_l2 = st.rel_l2;
+                }
+                checked_layers += 1;
+                let print_it = name.starts_with("x_L0_")
+                    || name.starts_with("x_L1_")
+                    || name.starts_with("x_L11_")
+                    || name.starts_with("x_L21_")
+                    || name.starts_with("x_L31_")
+                    || name.starts_with("x_L41_")
+                    || st.rel_l2 > 5e-3;
+                if print_it {
+                    println!(
+                        "  [hook {name}] rel_l2={:.3e} max_abs={:.3e} cos={:.6} rms={:.3}",
+                        st.rel_l2, st.max_abs, st.cosine, st.rms_ref
+                    );
+                }
+            }
+        })
+        .expect("forward_chunk prompt");
+
+    let t_prefill_s = t_pf.elapsed().as_secs_f64();
+    let logits = rt
+        .head_logits(&x_final, prompt_ids.len(), 0)
+        .expect("head_logits");
+    let vocab = rt.weights.cfg().vocab;
+
+    let ref_logits_path = if check_dir.join("logits.npy").is_file() {
+        check_dir.join("logits.npy")
+    } else {
+        oracle_dir.join("logits.npy")
+    };
+    if ref_logits_path.is_file() {
+        let ref_logits = read_npy_f32(&ref_logits_path).expect("read logits.npy");
+        let st = compare_f32(&logits, &ref_logits.data);
+        let pos15_off = (prompt_ids.len() - 1) * vocab;
+        let st_p15 = compare_f32(
+            &logits[pos15_off..pos15_off + vocab],
+            &ref_logits.data[pos15_off..pos15_off + vocab],
+        );
+        let (got_top1, got_v1) = argmax_f32(&logits[pos15_off..pos15_off + vocab]);
+        let (ref_top1, ref_v1) = argmax_f32(&ref_logits.data[pos15_off..pos15_off + vocab]);
+        println!(
+            "  [logits.npy] all rel_l2={:.3e} cos={:.6} | pos-last rel_l2={:.3e} cos={:.6} top1: got={got_top1} ({got_v1:.4}) vs ref={ref_top1} ({ref_v1:.4})",
+            st.rel_l2, st.cosine, st_p15.rel_l2, st_p15.cosine
+        );
+    }
+
+    println!(
+        "Prefill parity summary: {checked_layers} hooks checked, max_rel_l2={max_rel_l2:.3e}, time={t_prefill_s:.2} s, VmRSS={:.1} MiB",
+        read_rss_mib()
+    );
+
+    // Greedy decode
+    let mut next_tok = {
+        let (id, _) = Hy4Runtime::argmax_last(&logits, vocab);
+        id
+    };
+    let mut gen_ids = Vec::with_capacity(gen_steps);
+    let t_dec = Instant::now();
+    for step in 0..gen_steps {
+        gen_ids.push(next_tok);
+        if step + 1 < gen_steps {
+            let x_step = rt.forward_chunk(&[next_tok], |_, _| {}).expect("decode step");
+            let step_logits = rt.head_logits(&x_step, 1, 0).expect("step head_logits");
+            next_tok = Hy4Runtime::argmax_last(&step_logits, vocab).0;
+        }
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64();
+    let matches: usize = gen_ids
+        .iter()
+        .zip(ref_gen_ids.iter())
+        .filter(|(a, b)| a == b)
+        .count();
+    println!(
+        "Greedy gen ({gen_steps} tok in {dec_s:.2} s, VmRSS={:.1} MiB): got={gen_ids:?} | ref={ref_gen_ids:?} | match={matches}/{}",
+        read_rss_mib(),
+        ref_gen_ids.len().min(gen_ids.len())
+    );
+    if !ref_gen_ids.is_empty() && matches != ref_gen_ids.len().min(gen_ids.len()) {
+        std::process::exit(1);
+    }
+}

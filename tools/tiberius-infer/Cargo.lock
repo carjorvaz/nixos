@@ -12,6 +12,9 @@ dependencies = [
 [[package]]
 name = "ti-cuda"
 version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+]
 
 [[package]]
 name = "ti-engram"
@@ -23,6 +26,15 @@ dependencies = [
 [[package]]
 name = "ti-format"
 version = "0.1.0"
+
+[[package]]
+name = "ti-hy4"
+version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+ "ti-engram",
+ "ti-format",
+]
 
 [[package]]
 name = "ti-roofline"

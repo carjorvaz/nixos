@@ -106,6 +106,59 @@ pub fn fp16_to_fp32(h: u16) -> f32 {
     f32::from_bits(f)
 }
 
+/// Exact IEEE 754 binary32 -> binary16 (round-to-nearest-even) returning raw `u16` bits.
+#[inline]
+pub fn fp32_to_fp16_bits(v: f32) -> u16 {
+    let x = v.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let abs = x & 0x7FFF_FFFF;
+    if abs >= 0x4780_0000 {
+        // Overflow to inf, or NaN
+        if abs > 0x7F80_0000 {
+            return sign | 0x7E00 | (((abs >> 13) as u16) & 0x01FF).max(1);
+        }
+        return sign | 0x7C00;
+    }
+    if abs < 0x3880_0000 {
+        // Subnormal or underflow to 0 (2^-25 = 0x3300_0000 is exact tie to even 0)
+        if abs <= 0x3300_0000 {
+            return sign;
+        }
+        let exp = (abs >> 23) as i32;
+        let shift = (126 - exp) as u32; // 14..=24
+        let mant = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let round_bit = 1u32 << (shift - 1);
+        let sticky = mant & (round_bit - 1);
+        let mut frac = mant >> shift;
+        if (mant & round_bit) != 0 && (sticky != 0 || (frac & 1) != 0) {
+            frac += 1;
+        }
+        return sign | (frac as u16);
+    }
+    let exp = ((abs >> 23) as i32) - (127 - 15);
+    let mant = abs & 0x007F_FFFF;
+    let round_bit = 0x1000u32;
+    let sticky = mant & 0x0FFFu32;
+    let mut frac = mant >> 13;
+    if (mant & round_bit) != 0 && (sticky != 0 || (frac & 1) != 0) {
+        frac += 1;
+    }
+    if frac >= 0x0400 {
+        let new_exp = exp + 1;
+        if new_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((new_exp as u16) << 10);
+    }
+    sign | ((exp as u16) << 10) | (frac as u16)
+}
+
+/// Round an `f32` through IEEE 754 `binary16` (`round-to-nearest-even`).
+#[inline]
+pub fn round_f16(v: f32) -> f32 {
+    fp16_to_fp32(fp32_to_fp16_bits(v))
+}
+
 /// Exact match to `kS125Codebook` (`sk_codecs.cpp:81-90`).
 pub const S125_CODEBOOK: [[i8; 4]; 32] = [
     [-1, -1, -1, -1], [-1, -1, -1,  1], [-1, -1,  1, -1], [-1, -1,  1,  1],

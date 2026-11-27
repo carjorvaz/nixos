@@ -9,4 +9,9 @@ description = "Thin libcuda.so.1 PTX driver wrapper and sm_75 (RTX 2080 Ti) kern
 name = "ti-cuda-smoke"
 path = "src/bin/ti_cuda_smoke.rs"
 
+[[bin]]
+name = "ti-cuda-trunk-bench"
+path = "src/bin/ti_cuda_trunk_bench.rs"
+
 [dependencies]
+ti-cpu = { path = "../ti-cpu" }
