@@ -475,8 +475,8 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_f32(
     }
 }
 
-// 8b. Fused S_K / F32 MLA prep_q directly on compressed kv_b_proj (skips 58.7 MB scratch write/read).
-// Grid (NH, M), Block (256), SMEM = 768 B.
+// 8b. Fused S_K / F32 MLA prep_q directly on compressed kv_b_proj, batch-tiled across M <= 8.
+// Grid (NH, 1), Block (256), SMEM = 6144 B (qs[8][192]).
 extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_sk(
     const float* __restrict__ q_b,
     const uint8_t* __restrict__ kv_b_raw,
@@ -488,25 +488,34 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_sk(
     int fp16_round,
     int code_id
 ) {
-    __shared__ float qs[192];
+    __shared__ float qs[8][192];
     int h = (int)blockIdx.x;
-    int m = (int)blockIdx.y;
     int tid = (int)threadIdx.x;
-    if (h >= NH || m >= M) return;
+    if (h >= NH || M <= 0 || M > 8) return;
 
-    const float* qb_h = q_b + ((size_t)m * NH + h) * 256;
     if (tid < 192) {
-        qs[tid] = qb_h[tid];
+        for (int m = 0; m < M; ++m) {
+            qs[m][tid] = q_b[((size_t)m * NH + h) * 256 + tid];
+        }
     }
     __syncthreads();
 
-    float acc0 = 0.0f, acc1 = 0.0f;
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
     if (code_id == 0) {
         const float* wk = reinterpret_cast<const float*>(kv_b_raw) + (size_t)h * 448 * 512;
         for (int i = 0; i < 192; ++i) {
-            float qv = qs[i];
-            acc0 += qv * wk[(size_t)i * 512 + tid];
-            acc1 += qv * wk[(size_t)i * 512 + 256 + tid];
+            float w0 = wk[(size_t)i * 512 + tid];
+            float w1 = wk[(size_t)i * 512 + 256 + tid];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    float qv = qs[m][i];
+                    acc0[m] += qv * w0;
+                    acc1[m] += qv * w1;
+                }
+            }
         }
     } else {
         int sb_bytes = sk_sb_bytes(code_id);
@@ -515,36 +524,47 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_sk(
         size_t row_bytes = (size_t)2 * sb_bytes;
         const uint8_t* wk = kv_b_raw + (size_t)h * 448 * row_bytes;
         for (int i = 0; i < 192; ++i) {
-            float qv = qs[i];
             const uint8_t* b0 = wk + (size_t)i * row_bytes;
             const uint8_t* b1 = b0 + sb_bytes;
             uint16_t dh0 = (uint16_t)b0[0] | ((uint16_t)b0[1] << 8);
             uint16_t dh1 = (uint16_t)b1[0] | ((uint16_t)b1[1] << 8);
             float e0 = fp16_bits_to_f32(dh0) * ((float)b0[2 + g] / 255.0f);
             float e1 = fp16_bits_to_f32(dh1) * ((float)b1[2 + g] / 255.0f);
-            acc0 += qv * sk_decode_elem(b0, code_id, half_bias, tid, e0);
-            acc1 += qv * sk_decode_elem(b1, code_id, half_bias, tid, e1);
+            float w0 = sk_decode_elem(b0, code_id, half_bias, tid, e0);
+            float w1 = sk_decode_elem(b1, code_id, half_bias, tid, e1);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    float qv = qs[m][i];
+                    acc0[m] += qv * w0;
+                    acc1[m] += qv * w1;
+                }
+            }
         }
     }
-    float* qa_h = qa + ((size_t)m * NH + h) * 576;
-    qa_h[tid] = fp16_round ? round_f16_f32(acc0) : acc0;
-    qa_h[256 + tid] = fp16_round ? round_f16_f32(acc1) : acc1;
 
-    if (tid < 32) {
-        float freq = 1.0f / powf(theta, (float)(2 * tid) / 64.0f);
-        float ang = (float)pos_arr[m] * freq;
-        float sn, cs;
-        sincosf(ang, &sn, &cs);
-        float q0 = qb_h[192 + 2 * tid];
-        float q1 = qb_h[192 + 2 * tid + 1];
-        float r0 = q0 * cs - q1 * sn;
-        float r1 = q0 * sn + q1 * cs;
-        qa_h[512 + 2 * tid] = fp16_round ? round_f16_f32(r0) : r0;
-        qa_h[512 + 2 * tid + 1] = fp16_round ? round_f16_f32(r1) : r1;
+    for (int m = 0; m < M; ++m) {
+        float* qa_h = qa + ((size_t)m * NH + h) * 576;
+        qa_h[tid] = fp16_round ? round_f16_f32(acc0[m]) : acc0[m];
+        qa_h[256 + tid] = fp16_round ? round_f16_f32(acc1[m]) : acc1[m];
+        if (tid < 32) {
+            const float* qb_h = q_b + ((size_t)m * NH + h) * 256;
+            float freq = 1.0f / powf(theta, (float)(2 * tid) / 64.0f);
+            float ang = (float)pos_arr[m] * freq;
+            float sn, cs;
+            sincosf(ang, &sn, &cs);
+            float q0 = qb_h[192 + 2 * tid];
+            float q1 = qb_h[192 + 2 * tid + 1];
+            float r0 = q0 * cs - q1 * sn;
+            float r1 = q0 * sn + q1 * cs;
+            qa_h[512 + 2 * tid] = fp16_round ? round_f16_f32(r0) : r0;
+            qa_h[512 + 2 * tid + 1] = fp16_round ? round_f16_f32(r1) : r1;
+        }
     }
 }
 
-// 9. Paged / SWA MLA online-sink attention (FP16 or Q8 cache). Grid (NH, M), Block (256), SMEM = 2336 B.
+// 9. Key-parallel 8-warp FlashDecoding paged / SWA MLA online-sink attention (FP16 or Q8 cache).
+// Grid (NH, M), Block (256), SMEM = 10560 B (<= 17.5 KiB). Zero barriers inside key loop.
 extern "C" __global__ __launch_bounds__(256) void k_mla_paged_attn_f32(
     const float* __restrict__ qa,
     const uint8_t* __restrict__ cache,
@@ -562,7 +582,9 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_paged_attn_f32(
     int M
 ) {
     __shared__ float sq[576];
-    __shared__ float sh[8];
+    __shared__ float wm[8];
+    __shared__ float wl[8];
+    __shared__ float wacc[8][256];
     int h = (int)blockIdx.x;
     int m = (int)blockIdx.y;
     int tid = (int)threadIdx.x;
@@ -572,68 +594,117 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_paged_attn_f32(
     for (int i = tid; i < 576; i += 256) sq[i] = qrow[i];
     __syncthreads();
 
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int slen = seq_lens[m];
     int pos = slen - 1;
     int lo = is_swa ? max(0, pos + 1 - window) : 0;
 
-    float max_s = sinks[h];
-    float l = 1.0f;
-    float acc0 = 0.0f, acc1 = 0.0f;
+    float max_s = (warp == 0) ? sinks[h] : -3.0e38f;
+    float l = (warp == 0) ? 1.0f : 0.0f;
+    float acc[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+
     const float scale = 0.0625f;
+    int swa_ring = (is_swa && block_tables) ? block_tables[(size_t)m * max_blocks] : 0;
+    const int32_t* bt_row = (!is_swa && block_tables) ? (block_tables + (size_t)m * max_blocks) : nullptr;
 
-    for (int kp = lo; kp <= pos; ++kp) {
-        int slot;
-        if (is_swa) {
-            int swa_ring = block_tables ? block_tables[(size_t)m * max_blocks] : 0;
-            slot = swa_ring * window + (kp % window);
-        } else {
-            int blk = block_tables[(size_t)m * max_blocks + (kp / block_size)];
-            slot = blk * block_size + (kp % block_size);
-        }
+    for (int kp = lo + warp; kp <= pos; kp += 8) {
+        int slot = is_swa
+            ? (swa_ring * window + (kp % window))
+            : (bt_row[kp / block_size] * block_size + (kp % block_size));
 
-        float k0 = 0.0f, k1 = 0.0f, p0 = 0.0f, p1 = 0.0f;
+        float kv[16];
+        float p0, p1;
         if (kv_q8) {
             const uint8_t* row = cache + (size_t)slot * 656;
             const int8_t* qs = reinterpret_cast<const int8_t*>(row);
             const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(row + 512);
-            float sc = fp16_bits_to_f32(sc16[tid >> 5]);
-            k0 = (float)qs[2 * tid] * sc;
-            k1 = (float)qs[2 * tid + 1] * sc;
-            if (tid < 32) {
-                const uint16_t* kpe = reinterpret_cast<const uint16_t*>(row + 528);
-                p0 = fp16_bits_to_f32(kpe[2 * tid]);
-                p1 = fp16_bits_to_f32(kpe[2 * tid + 1]);
+            const uint16_t* kpe = reinterpret_cast<const uint16_t*>(row + 528);
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                float sc = fp16_bits_to_f32(sc16[g]);
+                kv[2 * g] = (float)qs[lane + 64 * g] * sc;
+                kv[2 * g + 1] = (float)qs[lane + 64 * g + 32] * sc;
             }
+            p0 = fp16_bits_to_f32(kpe[lane]);
+            p1 = fp16_bits_to_f32(kpe[32 + lane]);
         } else {
             const uint16_t* row = reinterpret_cast<const uint16_t*>(cache + (size_t)slot * 1152);
-            k0 = fp16_bits_to_f32(row[2 * tid]);
-            k1 = fp16_bits_to_f32(row[2 * tid + 1]);
-            if (tid < 32) {
-                p0 = fp16_bits_to_f32(row[512 + 2 * tid]);
-                p1 = fp16_bits_to_f32(row[512 + 2 * tid + 1]);
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                kv[r] = fp16_bits_to_f32(row[lane + 32 * r]);
             }
+            p0 = fp16_bits_to_f32(row[512 + lane]);
+            p1 = fp16_bits_to_f32(row[544 + lane]);
         }
 
-        float pd = sq[2 * tid] * k0 + sq[2 * tid + 1] * k1;
-        if (tid < 32) {
-            pd += sq[512 + 2 * tid] * p0 + sq[512 + 2 * tid + 1] * p1;
+        float pd = sq[512 + lane] * p0 + sq[544 + lane] * p1;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            pd += sq[lane + 32 * r] * kv[r];
         }
-        float s = block_sum_256(pd, sh) * scale;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            pd += __shfl_xor_sync(0xFFFFFFFFu, pd, o);
+        }
+
+        float s = pd * scale;
         float nm = fmaxf(max_s, s);
-        float corr = expf(max_s - nm);
+        float corr = (l > 0.0f) ? expf(max_s - nm) : 0.0f;
         float w = expf(s - nm);
         l = l * corr + w;
         max_s = nm;
-        acc0 = acc0 * corr + w * k0;
-        acc1 = acc1 * corr + w * k1;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            acc[r] = acc[r] * corr + w * kv[r];
+        }
     }
 
-    float inv_l = 1.0f / l;
+    if (lane == 0) {
+        wm[warp] = max_s;
+        wl[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        wacc[warp][lane + 32 * r] = acc[r];
+    }
+    __syncthreads();
+
+    float gm = wm[0];
+    for (int w = 1; w < 8; ++w) {
+        if (wl[w] > 0.0f) gm = fmaxf(gm, wm[w]);
+    }
+    float gl = 0.0f;
+    float sum0 = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (wl[w] > 0.0f) {
+            float e = expf(wm[w] - gm);
+            gl += wl[w] * e;
+            sum0 += wacc[w][tid] * e;
+        }
+    }
+    float inv_gl = 1.0f / gl;
     float* dst = ctx + ((size_t)m * NH + h) * 512;
-    float c0 = acc0 * inv_l;
-    float c1 = acc1 * inv_l;
-    dst[2 * tid] = fp16_round ? round_f16_f32(c0) : c0;
-    dst[2 * tid + 1] = fp16_round ? round_f16_f32(c1) : c1;
+    float c0 = sum0 * inv_gl;
+    dst[tid] = fp16_round ? round_f16_f32(c0) : c0;
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        wacc[warp][lane + 32 * r] = acc[8 + r];
+    }
+    __syncthreads();
+
+    float sum1 = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (wl[w] > 0.0f) {
+            sum1 += wacc[w][tid] * expf(wm[w] - gm);
+        }
+    }
+    float c1 = sum1 * inv_gl;
+    dst[256 + tid] = fp16_round ? round_f16_f32(c1) : c1;
 }
 
 // 10. MLA v_up + sigmoid(gate): o[m, h, j] = dot(wv_b[h, j, :], ctx[m, h, :]) * sigmoid(gate[m, h, j]).
@@ -668,9 +739,9 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_f32(
     o_out[gi] = fp16_round ? round_f16_f32(val) : val;
 }
 
-// 10b. Fused S_K / F32 MLA v_up + sigmoid(gate) directly on compressed kv_b_proj.
-// Grid (NH, M), Block (256), SMEM = 2048 B.
-extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_sk(
+// 10b. Warp-coalesced S_K / F32 MLA v_up + sigmoid(gate), batch-tiled for M <= 8.
+// Grid (64, NH), Block (128) = 4 warps/CTA (1 warp per output row j), SMEM = 16384 B (sctx[8][512]).
+extern "C" __global__ __launch_bounds__(128) void k_mla_vup_gate_sk(
     const float* __restrict__ ctx,
     const uint8_t* __restrict__ kv_b_raw,
     const float* __restrict__ gate,
@@ -680,22 +751,33 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_sk(
     int fp16_round,
     int code_id
 ) {
-    __shared__ float sctx[512];
-    int h = (int)blockIdx.x;
-    int m = (int)blockIdx.y;
-    int j = (int)threadIdx.x;
-    if (h >= NH || m >= M) return;
+    __shared__ float sctx[8][512];
+    int h = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int j = (int)blockIdx.x * 4 + warp_id;
+    if (h >= NH || M <= 0 || M > 8) return;
 
-    const float* ch = ctx + ((size_t)m * NH + h) * 512;
-    sctx[j] = ch[j];
-    sctx[256 + j] = ch[256 + j];
+    for (int m = 0; m < M; ++m) {
+        const float* ch = ctx + ((size_t)m * NH + h) * 512;
+        for (int d = tid; d < 512; d += 128) {
+            sctx[m][d] = ch[d];
+        }
+    }
     __syncthreads();
+    if (j >= 256) return;
 
-    float acc = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (code_id == 0) {
         const float* wv = reinterpret_cast<const float*>(kv_b_raw) + ((size_t)h * 448 + 192 + j) * 512;
-        for (int d = 0; d < 512; ++d) {
-            acc += wv[d] * sctx[d];
+        for (int k = 0; k < 16; ++k) {
+            int d = lane + 32 * k;
+            float w = wv[d];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) acc[m] += w * sctx[m][d];
+            }
         }
     } else {
         int sb_bytes = sk_sb_bytes(code_id);
@@ -712,14 +794,28 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_sk(
             eff[2] = base_d * (float)blk[4];
             eff[3] = base_d * (float)blk[5];
             int s_off = s * 256;
-            for (int d = 0; d < 256; ++d) {
-                acc += sk_decode_elem(blk, code_id, half_bias, d, eff[d >> 6]) * sctx[s_off + d];
+            for (int k = 0; k < 8; ++k) {
+                int d = lane + 32 * k;
+                float w = sk_decode_elem(blk, code_id, half_bias, d, eff[d >> 6]);
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    if (m < M) acc[m] += w * sctx[m][s_off + d];
+                }
             }
         }
     }
-    size_t gi = ((size_t)m * NH + h) * 256 + j;
-    float val = acc * sigmoidf_(gate[gi]);
-    o_out[gi] = fp16_round ? round_f16_f32(val) : val;
+
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc[m] += __shfl_xor_sync(0xFFFFFFFFu, acc[m], o);
+        }
+        if (lane == 0) {
+            size_t gi = ((size_t)m * NH + h) * 256 + j;
+            float val = acc[m] * sigmoidf_(gate[gi]);
+            o_out[gi] = fp16_round ? round_f16_f32(val) : val;
+        }
+    }
 }
 
 // 11a. Unclamped SwiGLU: out[i] = silu(g[i]) * u[i].
@@ -903,5 +999,539 @@ extern "C" __global__ __launch_bounds__(256) void k_argmax_f32(
             }
         }
         out_ids[m] = i2;
+    }
+}
+
+// 15. Gather rows by index: dst[r, 0..D] = src[tok_idx[r], 0..D]. Grid (M_out, (D+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_gather_rows_f32(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ tok_idx,
+    float* __restrict__ dst,
+    int M_out,
+    int D
+) {
+    int r = (int)blockIdx.x;
+    int d = (int)blockIdx.y * 256 + (int)threadIdx.x;
+    if (r >= M_out || d >= D) return;
+    int tok = tok_idx[r];
+    dst[(size_t)r * D + d] = src[(size_t)tok * D + d];
+}
+
+// 16. Write RoPE(q_b[m, h, 192..256]) -> qa_f32[m, h, 512..576] and optionally pack head-major
+// Q_f16 [(h * M + m) * 576 + d] when q_f16_hm != nullptr. Grid (NH, M), Block (256), SMEM = 0 B.
+extern "C" __global__ __launch_bounds__(256) void k_mla_pack_q_rope_f16(
+    float* __restrict__ qa_f32,
+    const float* __restrict__ q_b,
+    const int32_t* __restrict__ pos_arr,
+    uint16_t* __restrict__ q_f16_hm,
+    int M,
+    int NH,
+    float theta,
+    int fp16_round
+) {
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= NH || m >= M) return;
+
+    float* qa_h = qa_f32 + ((size_t)m * NH + h) * 576;
+    uint16_t* dst = q_f16_hm ? (q_f16_hm + ((size_t)h * M + m) * 576) : nullptr;
+    if (dst) {
+        float q0 = qa_h[tid];
+        float q1 = qa_h[256 + tid];
+        dst[tid] = __half_as_ushort(__float2half(fp16_round ? round_f16_f32(q0) : q0));
+        dst[256 + tid] = __half_as_ushort(__float2half(fp16_round ? round_f16_f32(q1) : q1));
+    }
+
+    if (tid < 32) {
+        const float* qb_h = q_b + ((size_t)m * NH + h) * 256;
+        float freq = 1.0f / powf(theta, (float)(2 * tid) / 64.0f);
+        float ang = (float)pos_arr[m] * freq;
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        float v0 = qb_h[192 + 2 * tid];
+        float v1 = qb_h[192 + 2 * tid + 1];
+        float r0 = v0 * cs - v1 * sn;
+        float r1 = v0 * sn + v1 * cs;
+        qa_h[512 + 2 * tid] = fp16_round ? round_f16_f32(r0) : r0;
+        qa_h[512 + 2 * tid + 1] = fp16_round ? round_f16_f32(r1) : r1;
+        if (dst) {
+            dst[512 + 2 * tid] = __half_as_ushort(__float2half(r0));
+            dst[512 + 2 * tid + 1] = __half_as_ushort(__float2half(r1));
+        }
+    }
+}
+
+// 17. Initialize FlashAttention running softmax state and zero ctx. Grid (NH, M), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_mla_init_state_f32(
+    const float* __restrict__ sinks,
+    float* __restrict__ m_state,
+    float* __restrict__ l_state,
+    float* __restrict__ ctx,
+    int NH,
+    int M
+) {
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= NH || m >= M) return;
+    if (tid == 0) {
+        m_state[(size_t)h * M + m] = sinks[h];
+        l_state[(size_t)h * M + m] = 1.0f;
+    }
+    float* dst = ctx + ((size_t)m * NH + h) * 512;
+    dst[tid] = 0.0f;
+    dst[256 + tid] = 0.0f;
+}
+
+// 18. Gather & dequantize k_len contiguous KV slots [tile_start..tile_start+k_len] -> K_tile_f16 [k_len, 576].
+// Grid (k_len), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_kv_gather_f16(
+    const uint8_t* __restrict__ cache,
+    uint16_t* __restrict__ k_tile_f16,
+    const int32_t* __restrict__ block_table,
+    int swa_ring,
+    int max_blocks,
+    int block_size,
+    int is_swa,
+    int window,
+    int kv_q8,
+    int tile_start,
+    int k_len
+) {
+    int j = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (j >= k_len) return;
+    int kp = tile_start + j;
+    int slot = is_swa
+        ? (swa_ring * window + (kp % window))
+        : (block_table[kp / block_size] * block_size + (kp % block_size));
+
+    uint16_t* dst = k_tile_f16 + (size_t)j * 576;
+    if (kv_q8) {
+        const uint8_t* row = cache + (size_t)slot * 656;
+        const int8_t* qs = reinterpret_cast<const int8_t*>(row);
+        const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(row + 512);
+        float sc = fp16_bits_to_f32(sc16[tid >> 5]);
+        dst[2 * tid] = __half_as_ushort(__float2half((float)qs[2 * tid] * sc));
+        dst[2 * tid + 1] = __half_as_ushort(__float2half((float)qs[2 * tid + 1] * sc));
+        if (tid < 32) {
+            const uint16_t* kpe = reinterpret_cast<const uint16_t*>(row + 528);
+            dst[512 + 2 * tid] = kpe[2 * tid];
+            dst[512 + 2 * tid + 1] = kpe[2 * tid + 1];
+        }
+    } else {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(cache + (size_t)slot * 1152);
+        dst[2 * tid] = row[2 * tid];
+        dst[2 * tid + 1] = row[2 * tid + 1];
+        if (tid < 32) {
+            dst[512 + 2 * tid] = row[512 + 2 * tid];
+            dst[512 + 2 * tid + 1] = row[512 + 2 * tid + 1];
+        }
+    }
+}
+
+// 19. Tile causal+SWA mask + online softmax over S_tile[hc, M, k_len] -> P_tile[hc, M, k_len] (F16).
+// Grid (hc, M), Block (256), SMEM = 32 B.
+extern "C" __global__ __launch_bounds__(256) void k_mla_tile_softmax_f32_f16(
+    const float* __restrict__ s_tile,
+    uint16_t* __restrict__ p_tile,
+    float* __restrict__ m_state,
+    float* __restrict__ l_state,
+    float* __restrict__ tile_corr,
+    int h0,
+    int hc,
+    int M,
+    int k_len,
+    int tile_start,
+    int p0,
+    int is_swa,
+    int window
+) {
+    __shared__ float sh[8];
+    __shared__ float s_nm;
+    int h_rel = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h_rel >= hc || m >= M) return;
+
+    int h = h0 + h_rel;
+    int q_pos = p0 + m;
+    size_t row_off = ((size_t)h_rel * M + m) * k_len;
+    const float* s_row = s_tile + row_off;
+    uint16_t* p_row = p_tile + row_off;
+
+    float tmax = -3.0e38f;
+    for (int j = tid; j < k_len; j += 256) {
+        int kp = tile_start + j;
+        if (kp <= q_pos && (!is_swa || kp + window > q_pos)) {
+            tmax = fmaxf(tmax, s_row[j]);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, o));
+    }
+    if ((tid & 31) == 0) sh[tid >> 5] = tmax;
+    __syncthreads();
+    if (tid == 0) {
+        float bm = sh[0];
+        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, sh[w]);
+        s_nm = bm;
+    }
+    __syncthreads();
+
+    float row_tmax = s_nm;
+    if (row_tmax <= -1.0e37f) {
+        if (tid == 0) tile_corr[(size_t)h_rel * M + m] = 1.0f;
+        uint16_t hz = __half_as_ushort(__float2half(0.0f));
+        for (int j = tid; j < k_len; j += 256) p_row[j] = hz;
+        return;
+    }
+
+    float old_m = m_state[(size_t)h * M + m];
+    float nm = fmaxf(old_m, row_tmax);
+    float lsum = 0.0f;
+    uint16_t hz = __half_as_ushort(__float2half(0.0f));
+    for (int j = tid; j < k_len; j += 256) {
+        int kp = tile_start + j;
+        if (kp <= q_pos && (!is_swa || kp + window > q_pos)) {
+            float p = expf(s_row[j] - nm);
+            lsum += p;
+            p_row[j] = __half_as_ushort(__float2half(p));
+        } else {
+            p_row[j] = hz;
+        }
+    }
+    float tile_l = block_sum_256(lsum, sh);
+    if (tid == 0) {
+        float corr = expf(old_m - nm);
+        m_state[(size_t)h * M + m] = nm;
+        l_state[(size_t)h * M + m] = l_state[(size_t)h * M + m] * corr + tile_l;
+        tile_corr[(size_t)h_rel * M + m] = corr;
+    }
+}
+
+// 20. Accumulate ctx[m, h0+h_rel, :] = ctx * tile_corr + ctx_tile[h_rel, m, :]. Grid (hc, M), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_mla_accum_ctx_tile_f32(
+    float* __restrict__ ctx,
+    const float* __restrict__ ctx_tile,
+    const float* __restrict__ tile_corr,
+    int h0,
+    int hc,
+    int NH,
+    int M
+) {
+    int h_rel = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h_rel >= hc || m >= M) return;
+
+    float corr = tile_corr[(size_t)h_rel * M + m];
+    float* dst = ctx + ((size_t)m * NH + (h0 + h_rel)) * 512;
+    const float* src = ctx_tile + ((size_t)h_rel * M + m) * 512;
+    dst[tid] = dst[tid] * corr + src[tid];
+    dst[256 + tid] = dst[256 + tid] * corr + src[256 + tid];
+}
+
+// 21. Finalize ctx[m, h, d] /= l_state[h, m] and write FP16 [m, h, d]. Grid (NH, M), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_mla_finalize_ctx_f16(
+    const float* __restrict__ ctx,
+    const float* __restrict__ l_state,
+    uint16_t* __restrict__ ctx_f16,
+    int NH,
+    int M,
+    int fp16_round
+) {
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= NH || m >= M) return;
+
+    float inv_l = 1.0f / l_state[(size_t)h * M + m];
+    size_t off = ((size_t)m * NH + h) * 512;
+    float c0 = ctx[off + tid] * inv_l;
+    float c1 = ctx[off + 256 + tid] * inv_l;
+    if (fp16_round) {
+        c0 = round_f16_f32(c0);
+        c1 = round_f16_f32(c1);
+    }
+    ctx_f16[off + tid] = __half_as_ushort(__float2half(c0));
+    ctx_f16[off + 256 + tid] = __half_as_ushort(__float2half(c1));
+}
+
+// 22. Multiply out[i] *= sigmoid(gate[i]) (optional fp16_round). Grid ((n+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_mul_sigmoid_gate_f32(
+    float* __restrict__ o_out,
+    const float* __restrict__ gate,
+    int n,
+    int fp16_round
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float val = o_out[i] * sigmoidf_(gate[i]);
+    o_out[i] = fp16_round ? round_f16_f32(val) : val;
+}
+
+// 23. Single-stream S8_K embedding lookup out[M, HID] (for DFly2). Grid (M), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_embed_s8k_f32(
+    const uint8_t* __restrict__ W,
+    const int32_t* __restrict__ ids,
+    float* __restrict__ out,
+    int M,
+    int HID
+) {
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    int tok = ids[m];
+    int n_sb = HID >> 8;
+    const uint8_t* row = W + (size_t)tok * n_sb * 262;
+    float* dst = out + (size_t)m * HID;
+    for (int d = (int)threadIdx.x; d < HID; d += 256) {
+        int sb = d >> 8;
+        int i = d & 255;
+        int g = i >> 6;
+        const uint8_t* blk = row + sb * 262;
+        uint16_t hb = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        float eff = fp16_bits_to_f32(hb) * ((float)blk[2 + g] / 255.0f);
+        dst[d] = (float)(int8_t)blk[6 + i] * eff;
+    }
+}
+
+// 24. DFly2 slot-0 MTP fusion residual: dst[i] += gate[i] * delta[i]. Grid ((D+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_dfly_mtp_add_f32(
+    float* __restrict__ dst_row,
+    const float* __restrict__ gate,
+    const float* __restrict__ delta,
+    int D
+) {
+    int d = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (d >= D) return;
+    dst_row[d] += gate[d] * delta[d];
+}
+
+// 25. DFly2 residual RMSNorm: x[m, d] += rmsnorm(o[m], w)[d]. Grid (M), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_dfly_rms_resid_f32(
+    float* __restrict__ x,
+    const float* __restrict__ o,
+    const float* __restrict__ norm_w,
+    int D,
+    int M,
+    float eps,
+    int fp16_round
+) {
+    __shared__ float sh[8];
+    int m = (int)blockIdx.x;
+    if (m >= M) return;
+    const float* orow = o + (size_t)m * D;
+    float* xrow = x + (size_t)m * D;
+    float ss = 0.0f;
+    for (int d = (int)threadIdx.x; d < D; d += 256) {
+        float v = orow[d];
+        ss += v * v;
+    }
+    ss = block_sum_256(ss, sh);
+    float inv = rsqrtf(ss / (float)D + eps);
+    for (int d = (int)threadIdx.x; d < D; d += 256) {
+        float v = orow[d] * inv * norm_w[d];
+        xrow[d] += fp16_round ? round_f16_f32(v) : v;
+    }
+}
+
+// 26. Elementwise residual add: dst[i] += src[i]. Grid ((n+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_add_vec_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int n
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    dst[i] += src[i];
+}
+
+// 27. DFly2 confidence score: out[0] = sigmoid(dot(proj_w, h_corr) + proj_b[0]). Grid (1), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_dfly_conf_score_f32(
+    const float* __restrict__ h_corr,
+    const float* __restrict__ proj_w,
+    const float* __restrict__ proj_b,
+    float* __restrict__ out_conf,
+    int D
+) {
+    __shared__ float sh[8];
+    float dot = 0.0f;
+    for (int d = (int)threadIdx.x; d < D; d += 256) {
+        dot += h_corr[d] * proj_w[d];
+    }
+    dot = block_sum_256(dot, sh);
+    if (threadIdx.x == 0) {
+        out_conf[0] = sigmoidf_(dot + proj_b[0]);
+    }
+}
+
+// 28. DFly2 8-warp FlashDecoding over target DSA KV [0..anchor_pos-1] + draft KV [0..=m].
+// Grid (NH, B), Block (256), SMEM = 10560 B (<= 17.5 KiB).
+extern "C" __global__ __launch_bounds__(256) void k_dfly_paged_attn_f32(
+    const float* __restrict__ qa,
+    const uint8_t* __restrict__ target_cache,
+    const uint8_t* __restrict__ draft_cache,
+    const float* __restrict__ sinks,
+    float* __restrict__ ctx,
+    const int32_t* __restrict__ block_table,
+    int block_size,
+    int anchor_pos,
+    int kv_q8,
+    int fp16_round,
+    int NH,
+    int B
+) {
+    __shared__ float sq[576];
+    __shared__ float wm[8];
+    __shared__ float wl[8];
+    __shared__ float wacc[8][256];
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= NH || m >= B) return;
+
+    const float* qrow = qa + ((size_t)m * NH + h) * 576;
+    for (int i = tid; i < 576; i += 256) sq[i] = qrow[i];
+    __syncthreads();
+
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int pos = anchor_pos + m;
+
+    float max_s = (warp == 0) ? sinks[h] : -3.0e38f;
+    float l = (warp == 0) ? 1.0f : 0.0f;
+    float acc[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+
+    const float scale = 0.0625f;
+    for (int kp = warp; kp <= pos; kp += 8) {
+        const uint8_t* src_cache = (kp < anchor_pos) ? target_cache : draft_cache;
+        int slot = (kp < anchor_pos)
+            ? (block_table[kp / block_size] * block_size + (kp % block_size))
+            : (kp - anchor_pos);
+
+        float kv[16];
+        float p0, p1;
+        if (kv_q8) {
+            const uint8_t* row = src_cache + (size_t)slot * 656;
+            const int8_t* qs = reinterpret_cast<const int8_t*>(row);
+            const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(row + 512);
+            const uint16_t* kpe = reinterpret_cast<const uint16_t*>(row + 528);
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                float sc = fp16_bits_to_f32(sc16[g]);
+                kv[2 * g] = (float)qs[lane + 64 * g] * sc;
+                kv[2 * g + 1] = (float)qs[lane + 64 * g + 32] * sc;
+            }
+            p0 = fp16_bits_to_f32(kpe[lane]);
+            p1 = fp16_bits_to_f32(kpe[32 + lane]);
+        } else {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(src_cache + (size_t)slot * 1152);
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                kv[r] = fp16_bits_to_f32(row[lane + 32 * r]);
+            }
+            p0 = fp16_bits_to_f32(row[512 + lane]);
+            p1 = fp16_bits_to_f32(row[544 + lane]);
+        }
+
+        float pd = sq[512 + lane] * p0 + sq[544 + lane] * p1;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) pd += sq[lane + 32 * r] * kv[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) pd += __shfl_xor_sync(0xFFFFFFFFu, pd, o);
+
+        float s = pd * scale;
+        float nm = fmaxf(max_s, s);
+        float corr = (l > 0.0f) ? expf(max_s - nm) : 0.0f;
+        float w = expf(s - nm);
+        l = l * corr + w;
+        max_s = nm;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) acc[r] = acc[r] * corr + w * kv[r];
+    }
+
+    if (lane == 0) {
+        wm[warp] = max_s;
+        wl[warp] = l;
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) wacc[warp][lane + 32 * r] = acc[r];
+    __syncthreads();
+
+    float gm = wm[0];
+    for (int w = 1; w < 8; ++w) {
+        if (wl[w] > 0.0f) gm = fmaxf(gm, wm[w]);
+    }
+    float gl = 0.0f, sum0 = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (wl[w] > 0.0f) {
+            float e = expf(wm[w] - gm);
+            gl += wl[w] * e;
+            sum0 += wacc[w][tid] * e;
+        }
+    }
+    float inv_gl = 1.0f / gl;
+    float* dst = ctx + ((size_t)m * NH + h) * 512;
+    float c0 = sum0 * inv_gl;
+    dst[tid] = fp16_round ? round_f16_f32(c0) : c0;
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) wacc[warp][lane + 32 * r] = acc[8 + r];
+    __syncthreads();
+
+    float sum1 = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (wl[w] > 0.0f) sum1 += wacc[w][tid] * expf(wm[w] - gm);
+    }
+    float c1 = sum1 * inv_gl;
+    dst[256 + tid] = fp16_round ? round_f16_f32(c1) : c1;
+}
+
+// 29a. Snapshot SWA slots [0..n_slots] across n_swa_layers -> backup. Grid (n_layers, n_slots), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_swa_snapshot_slots(
+    const uint8_t* __restrict__ swa_kv,
+    uint8_t* __restrict__ backup,
+    const int32_t* __restrict__ swa_slots,
+    int n_layers,
+    int n_slots,
+    size_t layer_stride,
+    int slot_bytes
+) {
+    int l = (int)blockIdx.x;
+    int s = (int)blockIdx.y;
+    if (l >= n_layers || s >= n_slots) return;
+    int slot = swa_slots[s];
+    const uint8_t* src = swa_kv + (size_t)l * layer_stride + (size_t)slot * slot_bytes;
+    uint8_t* dst = backup + ((size_t)l * n_slots + s) * slot_bytes;
+    for (int i = (int)threadIdx.x; i < slot_bytes; i += 256) {
+        dst[i] = src[i];
+    }
+}
+
+// 29b. Restore SWA slots [start_slot..n_slots] from backup -> swa_kv. Grid (n_layers, n_slots - start_slot), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_swa_restore_slots(
+    uint8_t* __restrict__ swa_kv,
+    const uint8_t* __restrict__ backup,
+    const int32_t* __restrict__ swa_slots,
+    int n_layers,
+    int start_slot,
+    int n_slots,
+    size_t layer_stride,
+    int slot_bytes
+) {
+    int l = (int)blockIdx.x;
+    int s = start_slot + (int)blockIdx.y;
+    if (l >= n_layers || s >= n_slots) return;
+    int slot = swa_slots[s];
+    const uint8_t* src = backup + ((size_t)l * n_slots + s) * slot_bytes;
+    uint8_t* dst = swa_kv + (size_t)l * layer_stride + (size_t)slot * slot_bytes;
+    for (int i = (int)threadIdx.x; i < slot_bytes; i += 256) {
+        dst[i] = src[i];
     }
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ti_format::StrataFile;
+use ti_hy4::dfly2::DraftMode;
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
@@ -61,6 +62,8 @@ fn print_help() {
            --threads <N>               Cascade Lake MoE worker threads (default: 12)\n\
            --prefill-chunk <N>         Max batched prefill chunk size (default: 256)\n\
            --no-cuda-graphs            Disable decode CUDA Graph capture\n\
+           --draft <off|dfly2>         Speculative decoder mode (default: off; bypassed if slots>1)\n\
+           --dfly-conf <F32>           DFly2 early-stop confidence threshold (default: 0.30)\n\
            --expert-profile <PATH>     Load TIEXPROF histogram to rank VRAM experts\n\
            --record-expert-profile <P> Save TIEXPROF routing histogram during serving\n\
            --verify-tokenizer <TEXT>   Print Section-0 BPE encode/decode self-check and exit\n\
@@ -84,6 +87,8 @@ fn main() {
     let mut threads: usize = 12;
     let mut prefill_chunk: usize = DEFAULT_PREFILL_CHUNK;
     let mut use_cuda_graphs: bool = true;
+    let mut draft_mode = DraftMode::Off;
+    let mut dfly_conf: f32 = 0.30;
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
     let mut mock = false;
@@ -164,6 +169,24 @@ fn main() {
             }
             "--no-cuda-graphs" => use_cuda_graphs = false,
             "--cuda-graphs" => use_cuda_graphs = true,
+            "--draft" => {
+                i += 1;
+                draft_mode = DraftMode::parse(
+                    args.get(i).expect("--draft requires off|dfly2"),
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
+            }
+            "--dfly-conf" => {
+                i += 1;
+                dfly_conf = args
+                    .get(i)
+                    .expect("--dfly-conf requires float")
+                    .parse()
+                    .expect("invalid --dfly-conf");
+            }
             "--expert-profile" => {
                 i += 1;
                 expert_profile = Some(PathBuf::from(
@@ -291,6 +314,8 @@ fn main() {
             max_swa_slots: max_slots,
             use_cuda_graphs,
             prefill_chunk,
+            draft_mode,
+            dfly_conf_threshold: dfly_conf,
             expert_profile_path: expert_profile,
             record_profile_path: record_expert_profile,
         },
@@ -303,10 +328,11 @@ fn main() {
     let total_vram_bytes = rt.total_vram_bytes;
     let vram_experts_loaded = rt.vram_experts_loaded;
     eprintln!(
-        "[ti-server] loaded {} | vram={:.2} GiB | vram_experts={} | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | http://{}",
+        "[ti-server] loaded {} | vram={:.2} GiB | vram_experts={} | draft={} | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | http://{}",
         sp.display(),
         total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         vram_experts_loaded,
+        draft_mode.as_str(),
         rt.has_cublas,
         rt.use_cuda_graphs,
         rt.prefill_chunk,

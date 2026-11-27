@@ -209,6 +209,21 @@ Verified on `tiberius` (`0` external Cargo dependencies; `cargo test --workspace
 
 - **Takeaway:** Combining `cuBLAS` `FP16` batched prefill (`L1`), persistent `_mm_prefetch` CPU `MoePool` + fused `S_K` MLA + Decode CUDA Graphs (`L2`), and trace-guided VRAM expert pinning (`L3`, **`11.16% → 60.92%`** hit ratio) lifts `Hy4-Flash-SQ-128` live `c=1` decode to **`11.54 tok/s`** (**+44.6%** vs `strata-hy4` plain `7.98`, **+23.6%** vs `DFly2` `9.34` with zero drafter), **`17.82 tok/s`** at `c=8` (**1.91×** `DFly2`), and **`56.4 tok/s`** `4K` prefill (**2.95×** Phase 6).
 
+### 2.11 Phase 3c: FlashDecoding + `cuBLAS` Batched Prefill Attention (L4) & `DFly2` Speculative Decoding (L5)
+
+Verified on `tiberius` (`0` external Cargo dependencies; `cargo test --workspace` and `cargo test --release --workspace` **35/35 passed**, `0` warnings; `cargo build --release --workspace` clean in `10.32 s`; `objdump -d` confirmed **`0` VBMI-only opcodes** and **`864` `vpdpbusd` opcodes**; `nvcc -O3 -arch=sm_75 --use_fast_math -ptx` confirmed **`0`** `sm_80+` opcodes; `-cubin --ptxas-options=-v` on `sm75_hy4_ops.cu` confirmed max `16,384 B` SMEM in `k_mla_vup_gate_sk` and `10,560 B` in `k_mla_paged_attn_f32` / `k_dfly_paged_attn_f32`, cleanly `<= 17.5 KiB`):
+
+| Stage / Benchmark | Parameters | Measured Result `[M]` | Delta / Notes |
+|---|---|---|---|
+| B1 `ti-hy4-parity --gpu` (`--draft off`, eager & CUDA Graphs) | `--vram-experts-mib 10240` (`2,124` experts), `--prefill-chunk 256` | **`VRAM = 17,953.8 MiB`**, `prefill = 2.44 s`, `2.53 tok/s`, **`8/8` match** | `rel_l2=2.102e-1`, `cos=0.977765`, top-1 `120029`; `attn_router=388.50 ms` (`-18.7%` vs Phase 7) |
+| B1 `ti-hy4-parity --gpu` (`--draft dfly2 --dfly-conf 0.30`) | `87` `model.dfly_layers.*` (`422.41 MiB`), `--vram-experts-mib 10240` | **`VRAM = 18,377.8 MiB`**, `spec = 3/16` (4 steps), **`8/8` match** | Lossless `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]`; `0 MiB` leaked on exit |
+| B2 `ti-server` (`L4`, `--draft off`, `--expert-profile`) | `2,196` hot experts (`18.62 GiB` VRAM / `19,222–19,274 MiB`), `slots=8` | `c=1`: **`11.27 tok/s`**; `c=4`: **`15.07`**; `c=8`: **`18.37 agg`** (`1.97×` DFly2) | **`prefill_4096 = 187.0 tok/s`** (**3.32×** Phase 7, **9.79×** Phase 6); **`prefill_32768 = 168.9 tok/s`** (`22,547` tok in `133.50 s`) |
+| B2 `/metrics` phase attribution (pre-32K vs Phase 7 B3) | Same `4K` + bench suite (`5,890,880` selections, `59.92%` / `69.99%` w/ 32K) | `attn_router`: **`57.71 s`** (`-57.6%` / `2.36×`); `gpu_moe`: **`12.66 s`** (`-49.5%` / `1.98×`) | `cpu_moe = 146.65 s` now accounts for `66%` of active step time; Optane `54–68 °C` (`ok`) |
+| B3 `ti-server` (`L4+L5`, `--draft dfly2 --dfly-conf 0.30`) | `--vram-experts-mib 10752` (`2,094` hot experts, `18.54 GiB` VRAM / `19,134–19,202 MiB`) | `c=1`: **`11.13 tok/s`**; `c=4`: **`14.84`**; `c=8` (bypass): **`18.18 agg`**; `4K` prefill: **`181.7 tok/s`** | `greedy_equivalence = 1.0` (`554/554`); `4K` needle `3/3`; Anthropic SSE; warm radix `272/294`; Optane `64–73 °C` (`ok`), `0 MiB` leaked |
+| B3 `/metrics` (`DFly2` spec & `cpu_moe` trade-off) | `33` reqs (`7,828` prompt / `976` cached, `2,023` gen) | **`ti_spec_accept_rate = 34.81%`** (`559 / 1,606` across `298` steps) | `attn_router = 49.73 s`, `gpu_moe = 10.43 s`, `cpu_moe = 164.17 s` (verify-batch miss union at `55.84%` hit ratio vs `146.65 s` `--draft off`) |
+
+- **Takeaway:** Lever **L4** (`cuBLAS` strided-batched prefill attention + warp-coalesced `S_K` MLA + 8-warp FlashDecoding + `k_gather_rows_f32`) cuts `attn_router` by **`2.36×`** and `gpu_moe` by **`1.98×`**, accelerating `4K` prefill **`3.32×`** to **`187.0 tok/s`** (**`168.9 tok/s`** at `32K`) and `c=8` decode to **`18.37 agg tok/s`** (`1.97×` `strata-hy4` `DFly2`). Lever **L5** (`DFly2`) verifies lossless (`1.0` greedy equivalence, `34.81%` acceptance, clean `c=8` auto-bypass), while showing `--draft off` stays optimal for `c=1` (`11.27` vs `11.13 tok/s`) until VRAM expert hit ratio rises above `~60%` so multi-token verify stops enlarging the CPU miss union.
+
 ---
 
 ## 3. Derived Model Ceilings `[D]` (per `ceilings.md`)

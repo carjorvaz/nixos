@@ -211,6 +211,9 @@ pub struct EngineMetrics {
     pub phase_gpu_moe_us_total: AtomicU64,
     pub phase_up_post_us_total: AtomicU64,
     pub phase_head_us_total: AtomicU64,
+    pub spec_draft_tokens_total: AtomicU64,
+    pub spec_accepted_tokens_total: AtomicU64,
+    pub spec_verify_steps_total: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -241,6 +244,14 @@ impl EngineMetrics {
         } else {
             0.0
         };
+        let spec_draft = self.spec_draft_tokens_total.load(Ordering::Relaxed);
+        let spec_acc = self.spec_accepted_tokens_total.load(Ordering::Relaxed);
+        let spec_steps = self.spec_verify_steps_total.load(Ordering::Relaxed);
+        let spec_rate = if spec_draft > 0 {
+            spec_acc as f64 / spec_draft as f64
+        } else {
+            0.0
+        };
         format!(
             concat!(
                 "# TYPE ti_requests_total counter\nti_requests_total {}\n",
@@ -262,6 +273,10 @@ impl EngineMetrics {
                 "# TYPE ti_phase_gpu_moe_us_total counter\nti_phase_gpu_moe_us_total {}\n",
                 "# TYPE ti_phase_up_post_us_total counter\nti_phase_up_post_us_total {}\n",
                 "# TYPE ti_phase_head_us_total counter\nti_phase_head_us_total {}\n",
+                "# TYPE ti_spec_draft_tokens_total counter\nti_spec_draft_tokens_total {}\n",
+                "# TYPE ti_spec_accepted_tokens_total counter\nti_spec_accepted_tokens_total {}\n",
+                "# TYPE ti_spec_verify_steps_total counter\nti_spec_verify_steps_total {}\n",
+                "# TYPE ti_spec_accept_rate gauge\nti_spec_accept_rate {:.6}\n",
             ),
             self.requests_total.load(Ordering::Relaxed),
             self.requests_active.load(Ordering::Relaxed),
@@ -282,6 +297,10 @@ impl EngineMetrics {
             self.phase_gpu_moe_us_total.load(Ordering::Relaxed),
             self.phase_up_post_us_total.load(Ordering::Relaxed),
             self.phase_head_us_total.load(Ordering::Relaxed),
+            spec_draft,
+            spec_acc,
+            spec_steps,
+            spec_rate,
         )
     }
 }
@@ -307,6 +326,28 @@ pub trait ModelRunner {
     ) -> Result<Vec<(usize, usize)>, String>;
     fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]);
     fn free_seq(&mut self, seq: SeqKvState);
+    fn draft_tokens(
+        &mut self,
+        _anchor_tok: i32,
+        _anchor_pos: usize,
+        _seq: &SeqKvState,
+        _max_draft: usize,
+    ) -> Result<Vec<i32>, String> {
+        Ok(Vec::new())
+    }
+    fn snapshot_swa_for_spec(&mut self, _swa_slots: &[usize]) -> Result<(), String> {
+        Ok(())
+    }
+    fn finish_spec_verify(
+        &mut self,
+        _seq: &mut SeqKvState,
+        _new_len: usize,
+        _accepted_row: usize,
+        _all_swa_slots: &[usize],
+        _rollback_from: usize,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn step_batch(
         &mut self,
         tokens: &[i32],
@@ -450,6 +491,169 @@ impl<R: ModelRunner> Scheduler<R> {
             self.metrics
                 .interactive_steps_total
                 .fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Lossless speculative decoding fast-path when exactly 1 slot is active in greedy decode.
+        // Multi-slot continuous batching (`running.len() > 1`) bypasses drafting automatically.
+        if self.running.len() == 1 {
+            let can_spec = {
+                let r = &self.running[0];
+                r.prefill_cursor == r.prompt_tokens.len()
+                    && r.next_decode_tok.is_some()
+                    && (r.sampling.temperature <= 0.0 || r.sampling.top_k == 1)
+            };
+            if can_spec {
+                let a = self.running[0].all_tokens.len();
+                let anchor_tok = self.running[0].next_decode_tok.unwrap();
+                let rem_emit = self.running[0]
+                    .sampling
+                    .max_tokens
+                    .saturating_sub(self.running[0].completion_tokens);
+                let win = self.runner.kv_window().max(1);
+                let room_in_win = win - (a % win);
+                let max_draft = 7
+                    .min(rem_emit.saturating_sub(1))
+                    .min(room_in_win.saturating_sub(1))
+                    .min(self.cfg.max_batch_tokens.saturating_sub(1));
+                if max_draft > 0 {
+                    let drafted = self.runner.draft_tokens(
+                        anchor_tok,
+                        a,
+                        &self.running[0].kv_state,
+                        max_draft,
+                    )?;
+                    if !drafted.is_empty() {
+                        let m = drafted.len();
+                        let slots = self
+                            .runner
+                            .reserve_positions(&mut self.running[0].kv_state, 1 + m)?;
+                        let swa_slots: Vec<usize> = slots[1..].iter().map(|s| s.1).collect();
+                        self.runner.snapshot_swa_for_spec(&swa_slots)?;
+
+                        let mut tokens = Vec::with_capacity(1 + m);
+                        let mut positions = Vec::with_capacity(1 + m);
+                        let mut histories: Vec<Vec<i32>> = Vec::with_capacity(1 + m);
+                        let base_hist = &self.running[0].all_tokens;
+                        let mut cur_hist = base_hist.clone();
+                        cur_hist.push(anchor_tok);
+                        tokens.push(anchor_tok);
+                        positions.push(a as i32);
+                        histories.push(cur_hist.clone());
+                        for (i, &ytok) in drafted.iter().enumerate() {
+                            cur_hist.push(ytok);
+                            tokens.push(ytok);
+                            positions.push((a + 1 + i) as i32);
+                            histories.push(cur_hist.clone());
+                        }
+                        let hist_refs: Vec<&[i32]> = histories.iter().map(|v| v.as_slice()).collect();
+                        let seq_refs = vec![&self.running[0].kv_state; 1 + m];
+                        let logit_rows: Vec<usize> = (0..=m).collect();
+                        let logits = self.runner.step_batch(
+                            &tokens,
+                            &positions,
+                            &hist_refs,
+                            &seq_refs,
+                            &slots,
+                            &logit_rows,
+                        )?;
+                        let step_met = self.runner.take_step_metrics();
+                        self.metrics.record_step_metrics(&step_met);
+                        let vocab = self.runner.vocab_size();
+
+                        let mut accepted_draft = 0usize;
+                        let mut emitted = Vec::with_capacity(1 + m);
+                        let mut bonus = 0i32;
+                        for i in 0..=m {
+                            let row = &logits[i * vocab..(i + 1) * vocab];
+                            let mut rng = self.running[0].rng_state;
+                            let t_i = sample_token(row, &self.running[0].sampling, &mut rng);
+                            self.running[0].rng_state = rng;
+                            if i < m && t_i == drafted[i] {
+                                emitted.push(drafted[i]);
+                                accepted_draft += 1;
+                            } else {
+                                bonus = t_i;
+                                emitted.push(t_i);
+                                break;
+                            }
+                        }
+
+                        let new_kv_len = a + 1 + accepted_draft;
+                        self.runner.finish_spec_verify(
+                            &mut self.running[0].kv_state,
+                            new_kv_len,
+                            accepted_draft,
+                            &swa_slots,
+                            accepted_draft,
+                        )?;
+                        let req = &mut self.running[0];
+                        req.all_tokens.push(anchor_tok);
+                        req.all_tokens.extend_from_slice(&drafted[..accepted_draft]);
+                        let n_full = req.all_tokens.len() / ti_kv::KV_BLOCK_SIZE;
+                        if n_full > req.committed_blocks {
+                            self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
+                            req.committed_blocks = n_full;
+                        }
+
+                        self.metrics
+                            .decode_steps_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .batch_tokens_total
+                            .fetch_add((1 + m) as u64, Ordering::Relaxed);
+                        self.metrics
+                            .spec_draft_tokens_total
+                            .fetch_add(m as u64, Ordering::Relaxed);
+                        self.metrics
+                            .spec_accepted_tokens_total
+                            .fetch_add(accepted_draft as u64, Ordering::Relaxed);
+                        self.metrics
+                            .spec_verify_steps_total
+                            .fetch_add(1, Ordering::Relaxed);
+
+                        req.next_decode_tok = None;
+                        let mut is_done = false;
+                        for tok in emitted {
+                            req.completion_tokens += 1;
+                            self.metrics
+                                .generation_tokens_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            let is_stop = req.sampling.stop_tokens.contains(&tok);
+                            let is_len = req.completion_tokens >= req.sampling.max_tokens;
+                            let finish_reason = if is_stop {
+                                Some(FinishReason::Stop)
+                            } else if is_len {
+                                Some(FinishReason::Length)
+                            } else {
+                                None
+                            };
+                            let finished = finish_reason.is_some();
+                            let send_res = req.tx.send(StepDelta {
+                                req_id: req.req_id,
+                                token_id: Some(tok),
+                                finished,
+                                finish_reason,
+                                prompt_tokens: req.prompt_tokens.len(),
+                                cached_tokens: req.kv_state.cached_tokens,
+                                completion_tokens: req.completion_tokens,
+                            });
+                            if finished || send_res.is_err() {
+                                is_done = true;
+                                break;
+                            }
+                        }
+                        if is_done {
+                            let req = self.running.remove(0);
+                            self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
+                            self.runner.free_seq(req.kv_state);
+                            self.metrics.requests_active.store(0, Ordering::Relaxed);
+                        } else {
+                            self.running[0].next_decode_tok = Some(bonus);
+                        }
+                        return Ok(1 + m);
+                    }
+                }
+            }
         }
 
         let mut budget = self.cfg.max_batch_tokens.max(1);
@@ -885,5 +1089,99 @@ mod tests {
             );
         }
         assert!(sched.runner.commits.len() >= 32);
+    }
+
+    #[test]
+    fn speculative_verify_and_rollback_matches_oracle() {
+        struct MockSpecRunner {
+            inner: MockModelRunner,
+            rollbacks: Vec<(usize, usize)>,
+        }
+        impl ModelRunner for MockSpecRunner {
+            fn kv_window(&self) -> usize {
+                self.inner.kv_window()
+            }
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+                self.inner.allocate_seq(prompt_tokens)
+            }
+            fn reserve_positions(
+                &mut self,
+                seq: &mut SeqKvState,
+                add_tokens: usize,
+            ) -> Result<Vec<(usize, usize)>, String> {
+                self.inner.reserve_positions(seq, add_tokens)
+            }
+            fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+                self.inner.commit_prefix(seq, full_tokens);
+            }
+            fn free_seq(&mut self, seq: SeqKvState) {
+                self.inner.free_seq(seq);
+            }
+            fn draft_tokens(
+                &mut self,
+                _anchor_tok: i32,
+                _anchor_pos: usize,
+                _seq: &SeqKvState,
+                max_draft: usize,
+            ) -> Result<Vec<i32>, String> {
+                // Draft [12, 13, 77, 88] where 12,13 match reply [11, 12, 13, 14, 15, 16] and 77 rejects
+                let cand = [12, 13, 77, 88];
+                Ok(cand[..cand.len().min(max_draft)].to_vec())
+            }
+            fn finish_spec_verify(
+                &mut self,
+                seq: &mut SeqKvState,
+                new_len: usize,
+                _accepted_row: usize,
+                all_swa_slots: &[usize],
+                rollback_from: usize,
+            ) -> Result<(), String> {
+                self.rollbacks.push((new_len, all_swa_slots.len() - rollback_from));
+                self.inner.kv_pool.rollback_seq(seq, new_len);
+                Ok(())
+            }
+            fn step_batch(
+                &mut self,
+                tokens: &[i32],
+                positions: &[i32],
+                tok_histories: &[&[i32]],
+                seq_states: &[&SeqKvState],
+                phys_slots: &[(usize, usize)],
+                logit_rows: &[usize],
+            ) -> Result<Vec<f32>, String> {
+                self.inner
+                    .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, logit_rows)
+            }
+        }
+
+        let runner = MockSpecRunner {
+            inner: MockModelRunner::new(256, vec![11, 12, 13, 14, 15, 16], 99),
+            rollbacks: Vec::new(),
+        };
+        let metrics = Arc::new(EngineMetrics::default());
+        let mut sched = Scheduler::new(runner, SchedulerConfig::default(), metrics.clone());
+        let (tx, rx) = mpsc::channel();
+        sched.submit(RequestSubmission {
+            req_id: 7,
+            priority: Priority::Interactive,
+            prompt_tokens: vec![1, 2, 3],
+            sampling: SamplingParams {
+                max_tokens: 6,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx,
+        });
+        while sched.has_work() {
+            sched.step().unwrap();
+        }
+        let toks: Vec<i32> = rx.try_iter().filter_map(|d| d.token_id).collect();
+        assert_eq!(toks, vec![11, 12, 13, 14, 15, 16]);
+        assert!(metrics.spec_accepted_tokens_total.load(Ordering::Relaxed) >= 2);
+        assert!(!sched.runner.rollbacks.is_empty());
+        assert_eq!(sched.runner.inner.kv_pool.free_dsa_blocks(), 256);
     }
 }

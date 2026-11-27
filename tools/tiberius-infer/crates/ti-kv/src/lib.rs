@@ -398,6 +398,27 @@ impl PagedKvPool {
         }
     }
 
+    /// Truncate `seq` back to `new_seq_len` (used on speculative decode rejection rollback),
+    /// immediately reclaiming uncached tail DSA blocks above `ceil(new_seq_len / 16)`.
+    pub fn rollback_seq(&mut self, seq: &mut SeqKvState, new_seq_len: usize) {
+        if new_seq_len >= seq.seq_len {
+            return;
+        }
+        seq.seq_len = new_seq_len;
+        let keep_blocks = (new_seq_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+        while seq.block_table.len() > keep_blocks {
+            if let Some(bid) = seq.block_table.pop() {
+                let idx = bid as usize;
+                if idx < self.block_refs.len() && self.block_refs[idx] > 0 {
+                    self.block_refs[idx] -= 1;
+                    if self.block_refs[idx] == 0 && !self.radix.block_to_node.contains_key(&bid) {
+                        self.free_dsa_blocks.push_back(bid);
+                    }
+                }
+            }
+        }
+    }
+
     /// Release sequence references; blocks still referenced in `radix` stay alive with `ref_count == 0`
     /// until evicted via LRU, while uncached tail blocks return to `free_dsa_blocks` immediately.
     pub fn free_seq(&mut self, seq: SeqKvState) {
@@ -498,5 +519,32 @@ mod tests {
         assert_eq!(seq_c.cached_tokens, 48);
         assert_eq!(swa_c.len(), 3);
         pool.free_seq(seq_c);
+    }
+
+    #[test]
+    fn rollback_seq_reclaims_rejected_draft_tail_blocks() {
+        let is_swa = test_is_swa();
+        let mut pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, 8, 2);
+        let prompt: Vec<i32> = (0..15).collect();
+        let (mut seq, _) = pool.allocate_seq(&prompt).unwrap();
+        pool.reserve_positions(&mut seq, 15).unwrap();
+        assert_eq!(seq.block_table.len(), 1);
+        assert_eq!(pool.free_dsa_blocks(), 7);
+
+        // Speculatively reserve 1 + 7 = 8 positions (crosses block boundary 15 -> 23 -> 2 blocks)
+        let slots = pool.reserve_positions(&mut seq, 8).unwrap();
+        assert_eq!(slots.len(), 8);
+        assert_eq!(seq.seq_len, 23);
+        assert_eq!(seq.block_table.len(), 2);
+        assert_eq!(pool.free_dsa_blocks(), 6);
+
+        // Accept 0 draft tokens (+1 target token -> seq_len = 16 -> 1 block -> tail block freed!)
+        pool.rollback_seq(&mut seq, 16);
+        assert_eq!(seq.seq_len, 16);
+        assert_eq!(seq.block_table.len(), 1);
+        assert_eq!(pool.free_dsa_blocks(), 7);
+
+        pool.free_seq(seq);
+        assert_eq!(pool.free_dsa_blocks(), 8);
     }
 }

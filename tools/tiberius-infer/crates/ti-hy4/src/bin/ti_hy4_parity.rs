@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_hy4::attn::AttnPrecision;
+use ti_hy4::dfly2::DraftMode;
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
-use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, Hy4GpuRuntime, Hy4Runtime};
+use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, BatchTokenStep, Hy4GpuRuntime, Hy4Runtime};
 use ti_kv::KvDtype;
 
 fn parse_ids_file(path: &std::path::Path) -> Result<Vec<i32>, String> {
@@ -53,6 +54,8 @@ fn main() {
     let mut use_gpu = false;
     let mut use_cuda_graphs = true;
     let mut prefill_chunk = DEFAULT_PREFILL_CHUNK;
+    let mut draft_mode = DraftMode::Off;
+    let mut dfly_conf = 0.30f32;
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
     let mut vram_experts_mib = 0usize;
@@ -85,6 +88,14 @@ fn main() {
                 i += 1;
                 prefill_chunk = args[i].parse().expect("valid --prefill-chunk");
             }
+            "--draft" => {
+                i += 1;
+                draft_mode = DraftMode::parse(&args[i]).expect("valid --draft off|dfly2");
+            }
+            "--dfly-conf" => {
+                i += 1;
+                dfly_conf = args[i].parse().expect("valid --dfly-conf");
+            }
             "--expert-profile" => {
                 i += 1;
                 expert_profile = Some(PathBuf::from(&args[i]));
@@ -111,7 +122,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--draft off|dfly2] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
                 return;
             }
@@ -145,6 +156,8 @@ fn main() {
                 max_swa_slots: 2,
                 use_cuda_graphs,
                 prefill_chunk,
+                draft_mode,
+                dfly_conf_threshold: dfly_conf,
                 expert_profile_path: expert_profile,
                 record_profile_path: record_expert_profile,
             },
@@ -197,13 +210,103 @@ fn main() {
         let mut next_tok = argmax_f32(last_row).0 as i32;
         let mut gen_ids = Vec::with_capacity(gen_steps);
         let t_dec = Instant::now();
-        for step in 0..gen_steps {
-            gen_ids.push(next_tok);
-            if step + 1 < gen_steps {
-                let sl = gpu
-                    .forward_sequence_parity(&[next_tok], &mut seq_state, &mut hist)
-                    .expect("gpu decode step");
-                next_tok = argmax_f32(&sl).0 as i32;
+        let mut spec_drafted = 0usize;
+        let mut spec_accepted = 0usize;
+        let mut spec_steps = 0usize;
+        if draft_mode == DraftMode::Dfly2 && gpu.dfly.is_some() {
+            while gen_ids.len() < gen_steps {
+                gen_ids.push(next_tok);
+                if gen_ids.len() >= gen_steps {
+                    break;
+                }
+                let a = hist.len();
+                let rem = gen_steps - gen_ids.len();
+                let win = gpu.kv_pool.window.max(1);
+                let room = win - (a % win);
+                let max_d = 7.min(rem.saturating_sub(1)).min(room.saturating_sub(1));
+                let drafted = if max_d > 0 {
+                    gpu.dfly_draft_tokens(next_tok, a, &seq_state, max_d)
+                        .expect("dfly draft")
+                } else {
+                    Vec::new()
+                };
+                if drafted.is_empty() {
+                    let sl = gpu
+                        .forward_sequence_parity(&[next_tok], &mut seq_state, &mut hist)
+                        .expect("gpu decode step");
+                    next_tok = argmax_f32(&sl).0 as i32;
+                    continue;
+                }
+                let m = drafted.len();
+                let slots = gpu
+                    .kv_pool
+                    .reserve_positions(&mut seq_state, 1 + m)
+                    .expect("reserve verify slots");
+                let swa_slots: Vec<usize> = slots[1..].iter().map(|s| s.1).collect();
+                gpu.snapshot_swa_for_spec(&swa_slots).expect("snapshot swa");
+
+                let mut v_toks = Vec::with_capacity(1 + m);
+                let mut v_pos = Vec::with_capacity(1 + m);
+                let mut v_hists = Vec::with_capacity(1 + m);
+                hist.push(next_tok);
+                v_toks.push(next_tok);
+                v_pos.push(a as i32);
+                v_hists.push(hist.clone());
+                for (k, &yt) in drafted.iter().enumerate() {
+                    hist.push(yt);
+                    v_toks.push(yt);
+                    v_pos.push((a + 1 + k) as i32);
+                    v_hists.push(hist.clone());
+                }
+                let hrefs: Vec<&[i32]> = v_hists.iter().map(|v| v.as_slice()).collect();
+                let srefs = vec![&seq_state; 1 + m];
+                let lrows: Vec<usize> = (0..=m).collect();
+                let logits = gpu
+                    .step_batch(&BatchTokenStep {
+                        tokens: &v_toks,
+                        positions: &v_pos,
+                        tok_histories: &hrefs,
+                        seq_states: &srefs,
+                        phys_slots: &slots,
+                        logit_rows: &lrows,
+                    })
+                    .expect("spec verify batch");
+
+                let mut acc = 0usize;
+                let mut bonus = 0i32;
+                for k in 0..=m {
+                    let row = &logits[k * vocab..(k + 1) * vocab];
+                    let t_k = argmax_f32(row).0 as i32;
+                    if k < m && t_k == drafted[k] {
+                        acc += 1;
+                    } else {
+                        bonus = t_k;
+                        break;
+                    }
+                }
+                spec_drafted += m;
+                spec_accepted += acc;
+                spec_steps += 1;
+                let new_len = a + 1 + acc;
+                hist.truncate(new_len);
+                gpu.finish_spec_verify(&mut seq_state, new_len, acc, &swa_slots, acc)
+                    .expect("spec rollback");
+                for &yt in &drafted[..acc] {
+                    if gen_ids.len() < gen_steps {
+                        gen_ids.push(yt);
+                    }
+                }
+                next_tok = bonus;
+            }
+        } else {
+            for step in 0..gen_steps {
+                gen_ids.push(next_tok);
+                if step + 1 < gen_steps {
+                    let sl = gpu
+                        .forward_sequence_parity(&[next_tok], &mut seq_state, &mut hist)
+                        .expect("gpu decode step");
+                    next_tok = argmax_f32(&sl).0 as i32;
+                }
             }
         }
         let dec_s = t_dec.elapsed().as_secs_f64();
@@ -213,8 +316,9 @@ fn main() {
             .filter(|(a, b)| a == b)
             .count();
         println!(
-            "GPU Greedy gen ({gen_steps} tok in {dec_s:.2} s, {:.2} tok/s, VmRSS={:.1} MiB): got={gen_ids:?} | ref={ref_gen_ids:?} | match={matches}/{}",
+            "GPU Greedy gen ({gen_steps} tok in {dec_s:.2} s, {:.2} tok/s, draft={}, spec={spec_accepted}/{spec_drafted} over {spec_steps} steps, VmRSS={:.1} MiB): got={gen_ids:?} | ref={ref_gen_ids:?} | match={matches}/{}",
             (gen_steps.saturating_sub(1) as f64) / dec_s.max(1e-6),
+            draft_mode.as_str(),
             read_rss_mib(),
             ref_gen_ids.len().min(gen_ids.len())
         );

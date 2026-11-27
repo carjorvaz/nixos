@@ -6,7 +6,7 @@
 pub mod cublas;
 pub mod ffi;
 
-pub use cublas::CublasHandle;
+pub use cublas::{CublasHandle, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_16F, CUDA_R_32F};
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::Arc;

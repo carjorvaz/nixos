@@ -1,6 +1,7 @@
 //! `ti-hy4`: 42-layer `Hy4-Flash` CPU+CascadeLake parity engine and oracle verification.
 
 pub mod attn;
+pub mod dfly2;
 pub mod engram_layer;
 pub mod gpu_runtime;
 pub mod mhc;

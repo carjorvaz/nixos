@@ -4,7 +4,7 @@
 //! Gracefully returns `Err` when `libcublas.so.12` is unavailable (e.g. macOS or missing library),
 //! allowing seamless fallback to `__dp4a` GEMV kernels.
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_longlong, c_void, CStr, CString};
 use std::sync::Arc;
 
 use crate::ffi::{CUdeviceptr, CUstream};
@@ -54,6 +54,31 @@ pub struct LibCublas {
         *mut c_void,   // C
         c_int,         // Ctype
         c_int,         // ldc
+        c_int,         // computeType
+        c_int,         // algo
+    ) -> CublasStatus,
+    pub cublas_gemm_strided_batched_ex: unsafe extern "C" fn(
+        CublasHandleRaw,
+        c_int,         // transa
+        c_int,         // transb
+        c_int,         // m
+        c_int,         // n
+        c_int,         // k
+        *const c_void, // alpha
+        *const c_void, // A
+        c_int,         // Atype
+        c_int,         // lda
+        c_longlong,    // strideA
+        *const c_void, // B
+        c_int,         // Btype
+        c_int,         // ldb
+        c_longlong,    // strideB
+        *const c_void, // beta
+        *mut c_void,   // C
+        c_int,         // Ctype
+        c_int,         // ldc
+        c_longlong,    // strideC
+        c_int,         // batchCount
         c_int,         // computeType
         c_int,         // algo
     ) -> CublasStatus,
@@ -117,6 +142,10 @@ impl LibCublas {
                     cublas_set_stream: load_sym(handle, c"cublasSetStream_v2")?,
                     cublas_set_math_mode: load_sym(handle, c"cublasSetMathMode")?,
                     cublas_gemm_ex: load_sym(handle, c"cublasGemmEx")?,
+                    cublas_gemm_strided_batched_ex: load_sym(
+                        handle,
+                        c"cublasGemmStridedBatchedEx",
+                    )?,
                 })
             })();
             if res.is_err() {
@@ -195,6 +224,69 @@ impl CublasHandle {
         };
         if rc != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasGemmEx failed: status={rc}"));
+        }
+        Ok(())
+    }
+
+    /// Execute strided batched `cublasGemmStridedBatchedEx` with F32 accumulation (`CUBLAS_COMPUTE_32F`).
+    ///
+    /// Arguments follow column-major cuBLAS conventions (`stride_a == 0` broadcasts `A` across batches).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_strided_batched_f16_in(
+        &self,
+        transa: c_int,
+        transb: c_int,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: CUdeviceptr,
+        lda: usize,
+        stride_a: i64,
+        b: CUdeviceptr,
+        ldb: usize,
+        stride_b: i64,
+        beta: f32,
+        c: CUdeviceptr,
+        c_type: c_int,
+        ldc: usize,
+        stride_c: i64,
+        batch_count: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let s_rc = unsafe { (self.lib.cublas_set_stream)(self.handle, stream.raw()) };
+        if s_rc != CUBLAS_STATUS_SUCCESS {
+            return Err(format!("cublasSetStream_v2 failed: status={s_rc}"));
+        }
+        let rc = unsafe {
+            (self.lib.cublas_gemm_strided_batched_ex)(
+                self.handle,
+                transa,
+                transb,
+                m as c_int,
+                n as c_int,
+                k as c_int,
+                &alpha as *const f32 as *const c_void,
+                a as usize as *const c_void,
+                CUDA_R_16F,
+                lda as c_int,
+                stride_a as c_longlong,
+                b as usize as *const c_void,
+                CUDA_R_16F,
+                ldb as c_int,
+                stride_b as c_longlong,
+                &beta as *const f32 as *const c_void,
+                c as usize as *mut c_void,
+                c_type,
+                ldc as c_int,
+                stride_c as c_longlong,
+                batch_count as c_int,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        };
+        if rc != CUBLAS_STATUS_SUCCESS {
+            return Err(format!("cublasGemmStridedBatchedEx failed: status={rc}"));
         }
         Ok(())
     }
