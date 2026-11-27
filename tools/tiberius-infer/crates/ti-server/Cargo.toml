@@ -1,0 +1,15 @@
+[package]
+name = "ti-server"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency HTTP/1.1 + SSE OpenAI/Anthropic server and Hy4 Section-0 BPE tokenizer"
+
+[dependencies]
+ti-format = { path = "../ti-format" }
+ti-kv = { path = "../ti-kv" }
+ti-sched = { path = "../ti-sched" }
+ti-hy4 = { path = "../ti-hy4" }
+
+[[bin]]
+name = "ti-server"
+path = "src/main.rs"

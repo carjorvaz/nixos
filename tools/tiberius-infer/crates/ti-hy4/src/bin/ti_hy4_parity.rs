@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_hy4::attn::AttnPrecision;
-use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, Hy4Runtime};
+use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, Hy4GpuRuntime, Hy4Runtime};
+use ti_kv::KvDtype;
 
 fn parse_ids_file(path: &std::path::Path) -> Result<Vec<i32>, String> {
     let txt = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -48,6 +49,9 @@ fn main() {
     let mut mmap_experts = false;
     let mut kv_q8 = false;
     let mut fp16_act = false;
+    let mut use_gpu = false;
+    let mut vram_experts_mib = 0usize;
+    let mut max_kv_tokens = 8192usize;
     let mut gen_steps = 8usize;
     let mut threads = 12usize;
 
@@ -69,6 +73,15 @@ fn main() {
             "--mmap-experts" => mmap_experts = true,
             "--kv-q8" => kv_q8 = true,
             "--fp16-act" => fp16_act = true,
+            "--gpu" => use_gpu = true,
+            "--vram-experts-mib" => {
+                i += 1;
+                vram_experts_mib = args[i].parse().expect("valid --vram-experts-mib");
+            }
+            "--max-kv-tokens" => {
+                i += 1;
+                max_kv_tokens = args[i].parse().expect("valid --max-kv-tokens");
+            }
             "--gen" => {
                 i += 1;
                 gen_steps = args[i].parse().expect("valid --gen");
@@ -79,7 +92,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
                 return;
             }
@@ -99,6 +112,91 @@ fn main() {
         .unwrap_or_default();
 
     let t_load = Instant::now();
+    if use_gpu {
+        let kv_dtype = if kv_q8 { KvDtype::Q8 } else { KvDtype::Fp16 };
+        let mut gpu = Hy4GpuRuntime::load(
+            &strata_path,
+            engram.as_deref(),
+            mmap_experts,
+            threads,
+            vram_experts_mib,
+            max_kv_tokens,
+            kv_dtype,
+            2,
+        )
+        .expect("load Hy4GpuRuntime");
+        gpu.set_precision(AttnPrecision { kv_q8, fp16_act });
+        let (free_b, total_b) = gpu.ctx.mem_info().unwrap_or((0, 0));
+        let used_mib = (total_b.saturating_sub(free_b)) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Loaded Hy4GpuRuntime in {:.2} s (VRAM={:.1} MiB used, budget_est={:.2} GiB, vram_experts={}, mmap_experts={}, kv_q8={}, fp16_act={}, VmRSS={:.1} MiB)",
+            t_load.elapsed().as_secs_f64(),
+            used_mib,
+            gpu.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            gpu.vram_experts_loaded,
+            mmap_experts,
+            kv_q8,
+            fp16_act,
+            read_rss_mib(),
+        );
+        let (mut seq_state, _) = gpu.kv_pool.allocate_seq(&[]).expect("alloc seq");
+        let mut hist = Vec::new();
+        let t_pf = Instant::now();
+        let logits_last = gpu
+            .forward_sequence_parity(&prompt_ids, &mut seq_state, &mut hist)
+            .expect("gpu prefill");
+        let t_pf_s = t_pf.elapsed().as_secs_f64();
+        let vocab = gpu.cfg().vocab;
+        let last_row = &logits_last[logits_last.len() - vocab..];
+
+        let ref_logits_path = if oracle_dir.join("tensors/logits.npy").is_file() {
+            oracle_dir.join("tensors/logits.npy")
+        } else {
+            oracle_dir.join("logits.npy")
+        };
+        if ref_logits_path.is_file() {
+            let ref_logits = read_npy_f32(&ref_logits_path).expect("read logits.npy");
+            let pos15_off = (prompt_ids.len() - 1) * vocab;
+            let st_p15 = compare_f32(last_row, &ref_logits.data[pos15_off..pos15_off + vocab]);
+            let (got_top1, got_v1) = argmax_f32(last_row);
+            let (ref_top1, ref_v1) = argmax_f32(&ref_logits.data[pos15_off..pos15_off + vocab]);
+            println!(
+                "  [GPU logits pos-last] rel_l2={:.3e} cos={:.6} top1: got={got_top1} ({got_v1:.4}) vs ref={ref_top1} ({ref_v1:.4}) | prefill={t_pf_s:.2} s",
+                st_p15.rel_l2, st_p15.cosine
+            );
+        }
+
+        let mut next_tok = argmax_f32(last_row).0 as i32;
+        let mut gen_ids = Vec::with_capacity(gen_steps);
+        let t_dec = Instant::now();
+        for step in 0..gen_steps {
+            gen_ids.push(next_tok);
+            if step + 1 < gen_steps {
+                let sl = gpu
+                    .forward_sequence_parity(&[next_tok], &mut seq_state, &mut hist)
+                    .expect("gpu decode step");
+                next_tok = argmax_f32(&sl).0 as i32;
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let matches: usize = gen_ids
+            .iter()
+            .zip(ref_gen_ids.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        println!(
+            "GPU Greedy gen ({gen_steps} tok in {dec_s:.2} s, {:.2} tok/s, VmRSS={:.1} MiB): got={gen_ids:?} | ref={ref_gen_ids:?} | match={matches}/{}",
+            (gen_steps.saturating_sub(1) as f64) / dec_s.max(1e-6),
+            read_rss_mib(),
+            ref_gen_ids.len().min(gen_ids.len())
+        );
+        gpu.kv_pool.free_seq(seq_state);
+        if !ref_gen_ids.is_empty() && matches != ref_gen_ids.len().min(gen_ids.len()) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut rt = Hy4Runtime::load(
         &strata_path,
         engram.as_deref(),

@@ -158,6 +158,32 @@ impl CudaContext {
         })
     }
 
+    pub fn mem_info(&self) -> Result<(usize, usize), String> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        if let Some(f) = self.lib.cu_mem_get_info {
+            self.lib
+                .check(unsafe { f(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
+            Ok((free, total))
+        } else {
+            Err("cuMemGetInfo_v2 not available".to_string())
+        }
+    }
+
+    pub fn alloc_pinned_bytes(&self, bytes: usize) -> Result<CudaPinnedBuffer, String> {
+        let mut ptr: *mut c_void = core::ptr::null_mut();
+        let alloc_bytes = bytes.max(4);
+        self.lib.check(
+            unsafe { (self.lib.cu_mem_host_alloc)(&mut ptr, alloc_bytes, 0) },
+            "cuMemHostAlloc",
+        )?;
+        Ok(CudaPinnedBuffer {
+            lib: Arc::clone(&self.lib),
+            ptr: ptr as *mut u8,
+            bytes: alloc_bytes,
+        })
+    }
+
     pub fn new_stream(&self) -> Result<CudaStream, String> {
         let mut stream: CUstream = core::ptr::null_mut();
         self.lib.check(
@@ -168,6 +194,13 @@ impl CudaContext {
             lib: Arc::clone(&self.lib),
             stream,
         })
+    }
+
+    pub fn set_current(&self) -> Result<(), String> {
+        self.lib.check(
+            unsafe { (self.lib.cu_ctx_set_current)(self.ctx) },
+            "cuCtxSetCurrent",
+        )
     }
 
     pub fn new_event(&self) -> Result<CudaEvent, String> {
@@ -182,6 +215,11 @@ impl CudaContext {
         })
     }
 }
+
+unsafe impl Send for CudaContext {}
+unsafe impl Send for CudaModule {}
+unsafe impl Send for CudaFunction {}
+unsafe impl Send for CudaStream {}
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
@@ -227,19 +265,143 @@ impl CudaBuffer {
     }
 
     pub fn download_async<T>(&self, dst: &mut [T], stream: &CudaStream) -> Result<(), String> {
+        self.download_at_async(0, dst, stream)
+    }
+
+    pub fn upload_at_async<T>(
+        &self,
+        byte_offset: usize,
+        src: &[T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let nbytes = core::mem::size_of_val(src);
+        assert!(byte_offset + nbytes <= self.bytes);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        self.lib.check(
+            unsafe {
+                (self.lib.cu_memcpy_htod_async)(
+                    self.dptr + byte_offset as u64,
+                    src.as_ptr() as *const c_void,
+                    nbytes,
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyHtoDAsync_v2",
+        )
+    }
+
+    pub fn download_at_async<T>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [T],
+        stream: &CudaStream,
+    ) -> Result<(), String> {
         let nbytes = core::mem::size_of_val(dst);
-        assert!(nbytes <= self.bytes);
+        assert!(byte_offset + nbytes <= self.bytes);
+        if nbytes == 0 {
+            return Ok(());
+        }
         self.lib.check(
             unsafe {
                 (self.lib.cu_memcpy_dtoh_async)(
                     dst.as_mut_ptr() as *mut c_void,
-                    self.dptr,
+                    self.dptr + byte_offset as u64,
                     nbytes,
                     stream.raw(),
                 )
             },
             "cuMemcpyDtoHAsync_v2",
         )
+    }
+
+    pub fn copy_from_dev_async(
+        &self,
+        dst_byte_offset: usize,
+        src_dptr: CUdeviceptr,
+        nbytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        assert!(dst_byte_offset + nbytes <= self.bytes);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        self.lib.check(
+            unsafe {
+                (self.lib.cu_memcpy_dtod_async)(
+                    self.dptr + dst_byte_offset as u64,
+                    src_dptr,
+                    nbytes,
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyDtoDAsync_v2",
+        )
+    }
+
+    pub fn memset_zero_async(
+        &self,
+        byte_offset: usize,
+        nbytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        assert!(byte_offset + nbytes <= self.bytes);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        self.lib.check(
+            unsafe {
+                (self.lib.cu_memset_d8_async)(self.dptr + byte_offset as u64, 0, nbytes, stream.raw())
+            },
+            "cuMemsetD8Async",
+        )
+    }
+}
+
+pub struct CudaPinnedBuffer {
+    lib: Arc<LibCuda>,
+    ptr: *mut u8,
+    bytes: usize,
+}
+
+unsafe impl Send for CudaPinnedBuffer {}
+unsafe impl Sync for CudaPinnedBuffer {}
+
+impl CudaPinnedBuffer {
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.ptr, self.bytes) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+}
+
+impl Drop for CudaPinnedBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                (self.lib.cu_mem_free_host)(self.ptr as *mut c_void);
+            }
+        }
     }
 }
 

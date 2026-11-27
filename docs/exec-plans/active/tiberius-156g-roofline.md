@@ -179,6 +179,21 @@ Built and verified on `tiberius` (`cargo test --workspace` **21/21 passed**, `0`
 
 - **Takeaway:** Full 42-layer `ti-hy4` (`--mmap-experts --kv-q8 --fp16-act`) achieves **`8/8`** greedy token parity with **`VmRSS <= 9.8 GiB`** (`MADV_DONTNEED` per-layer release), while verified `sm_75` PTX dense trunk kernels project **`13.88 ms`** (`72.0 tok/s` trunk ceiling at `M=1`) on RTX 2080 Ti with zero `sm_80+` opcodes.
 
+### 2.9 Phase 3 Hybrid GPU+CPU Runtime & `ti-server` (`crates/ti-cuda` + `ti-kv` + `ti-hy4` + `ti-sched` + `ti-server`)
+
+Built and verified on `tiberius` (`0` external Cargo dependencies; `cargo test --workspace` and `cargo test --release --workspace` **27/27 passed**, `0` warnings; `cargo build --release --workspace` clean in `7.90 s`; `objdump -d` on `ti-hy4-parity` & `ti-server` confirmed **`0` VBMI-only opcodes** and **`864` `vpdpbusd` opcodes**; `nvcc -O3 -arch=sm_75 --use_fast_math -ptx` confirmed **`0`** `m16n8k16`/`cp.async`/`.bf16` opcodes across all 5 `.cu` kernels `sm75_hy4_ops.cu`, `sm75_mhc_attn.cu`, `sm75_moe_bench.cu`, `sm75_rmsnorm_rope.cu`, `sm75_sk_gemv.cu`):
+
+| Check / Benchmark | Parameters | Measured Result `[M]` | Notes / Parity |
+|---|---|---:|---|
+| Section-0 BPE tokenizer (`ti-server --verify-tokenizer`) | `vocab_size = 120832` (`119,744` merges, `832` added tokens) | **`8/8` exact match** (`oracle_gen8`) | `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]` (`<think:opensource>好的，用户发来了一个指令`) |
+| `ti-server --mock` HTTP/SSE smoke | `127.0.0.1:18080`, `GET /health` `/v1/models` `/metrics`, `POST /v1/chat/completions` `/v1/messages` | All endpoints `200`, `SIGTERM` **`EXIT=0`** | Anthropic SSE `thinking_delta` + `text_delta`; `ti_cached_tokens_total = 48` |
+| `ti-hy4-parity --gpu` (`--vram-experts-mib 0`) | `--mmap-experts --kv-q8 --fp16-act --gen 8 --threads 12` | **`VRAM = 7,365.8 MiB`**, `VmRSS = 7,297.3→10,189.2 MiB`, **`8/8` match** | `logits` pos-last `rel_l2=1.552e-1` (`cos=0.988648`), top-1 `120029` (`20.4099` vs `21.1307`); `prefill=2.89 s`, `8 tok in 3.12 s` (`2.25 tok/s`) |
+| `ti-hy4-parity --gpu` (`--vram-experts-mib 10240`) | `2,124` VRAM experts, `--mmap-experts --kv-q8 --fp16-act --gen 8` | **`VRAM = 17,605.8 MiB`**, `VmRSS = 21,403.6→22,263.3 MiB`, **`8/8` match** | `logits` pos-last `rel_l2=1.437e-1` (`cos=0.990239`), top-1 `120029` (`20.6360` vs `21.1307`); `prefill=2.63 s`, `8 tok in 2.82 s` (`2.49 tok/s`) |
+| Live `ti-server` resource & metrics (`:8081`) | `--vram-experts-mib 11264` (`2,336` experts), `--preload-experts`, `max_kv=32768`, `slots=8`, `threads=12` | **`18.31 GiB` VRAM** (`18,870 / 22,528 MiB`), **`114.28 GiB` host RAM** (`42.58 GiB` avail) | Load GPU `36 °C` → `52–57 °C` (`155.54 W`), Optane `53–71 °C` (`ok`); `/metrics`: `33` reqs, `880 / 7,828` cached prompt tok, `0 MiB` leaked on `SIGTERM` |
+| Live `ti-server` vs `strata-hy4 0.1.67` (`strata-bench`) | Controlled `c=1` (`temp=0.6`, 6-rep), `c=4`, `c=8`, `4K` prefill, quality gates | `c=1` **`8.49 tok/s`**, `c=4` **`11.54 agg`**, `c=8` **`14.10 agg tok/s`** | `+6.4%` vs `strata-hy4` plain (`7.98 tok/s`), `1.51×` single-slot `DFly2` (`9.34`); `4K` prefill `19.1 tok/s`; all quality/needle/Anthropic/radix gates passed |
+
+- **Takeaway:** Zero-dependency `ti-server` (`Hy4GpuRuntime` + `ti-kv` + `ti-sched`) reaches **`8/8`** GPU+CPU greedy parity, serves full OpenAI + Anthropic SSE with working radix SWA+DSA prefix caching (`880 / 7,828` prompt tokens cached) within **`18.43 GiB`** VRAM (`<= 21.0 GiB`) and **`114.28 GiB`** RAM (`<= 145.0 GiB`), and achieves **`8.49 tok/s` (`c=1`)** to **`14.10 agg tok/s` (`c=8`)** live on `Hy4-Flash-SQ-128`.
+
 ---
 
 ## 3. Derived Model Ceilings `[D]` (per `ceilings.md`)

@@ -137,8 +137,16 @@ __device__ __forceinline__ void sk_gemv_row_warp(
     const int n_sb = K >> 8;
     const int nb = K >> 6;
     const int k4_stride = K >> 2;
-    const int sb_bytes = (CODE == 4) ? 134 : (CODE == 6 ? 198 : 262);
-    const float half_bias = (CODE == 4) ? 7.5f : (CODE == 6 ? 31.5f : 0.0f);
+    const int sb_bytes = (CODE == 3) ? 102
+                       : (CODE == 4) ? 134
+                       : (CODE == 5) ? 166
+                       : (CODE == 6) ? 198
+                       : 262;
+    const float half_bias = (CODE == 3) ? 3.5f
+                          : (CODE == 4) ? 7.5f
+                          : (CODE == 5) ? 15.5f
+                          : (CODE == 6) ? 31.5f
+                          : 0.0f;
 
     const uint8_t* row_ptr = W + (size_t)row * n_sb * sb_bytes;
     const int g = lane >> 3;      // 0..3 sub-group of 64 weights
@@ -158,11 +166,43 @@ __device__ __forceinline__ void sk_gemv_row_warp(
         if (CODE == 8) {
             w_lo = (int)read_u32_unaligned(pl + g * 64 + l * 8);
             w_hi = (int)read_u32_unaligned(pl + g * 64 + l * 8 + 4);
+        } else if (CODE == 3) {
+            uint8_t b0 = pl[g * 16 + l * 2];
+            uint8_t b1 = pl[g * 16 + l * 2 + 1];
+            uint8_t hm = pl[64 + g * 8 + l];
+            w_lo = (int)(((uint32_t)(b0 & 3u))
+                       | (((uint32_t)((b0 >> 2) & 3u)) << 8)
+                       | (((uint32_t)((b0 >> 4) & 3u)) << 16)
+                       | (((uint32_t)((b0 >> 6) & 3u)) << 24)
+                       | (((uint32_t)(hm & 1u)) << 2)
+                       | (((uint32_t)((hm >> 1) & 1u)) << 10)
+                       | (((uint32_t)((hm >> 2) & 1u)) << 18)
+                       | (((uint32_t)((hm >> 3) & 1u)) << 26));
+            w_hi = (int)(((uint32_t)(b1 & 3u))
+                       | (((uint32_t)((b1 >> 2) & 3u)) << 8)
+                       | (((uint32_t)((b1 >> 4) & 3u)) << 16)
+                       | (((uint32_t)((b1 >> 6) & 3u)) << 24)
+                       | (((uint32_t)((hm >> 4) & 1u)) << 2)
+                       | (((uint32_t)((hm >> 5) & 1u)) << 10)
+                       | (((uint32_t)((hm >> 6) & 1u)) << 18)
+                       | (((uint32_t)((hm >> 7) & 1u)) << 26));
         } else {
             uint32_t nib4 = read_u32_unaligned(pl + g * 32 + l * 4);
             w_lo = unpack_2nibbles_to_i8x4(nib4 & 0xFFFFu);
             w_hi = unpack_2nibbles_to_i8x4(nib4 >> 16);
-            if (CODE == 6) {
+            if (CODE == 5) {
+                uint8_t hm = pl[128 + g * 8 + l];
+                int hi_lo = (int)((((uint32_t)(hm & 1u)) << 4)
+                                | (((uint32_t)((hm >> 1) & 1u)) << 12)
+                                | (((uint32_t)((hm >> 2) & 1u)) << 20)
+                                | (((uint32_t)((hm >> 3) & 1u)) << 28));
+                int hi_hi = (int)((((uint32_t)((hm >> 4) & 1u)) << 4)
+                                | (((uint32_t)((hm >> 5) & 1u)) << 12)
+                                | (((uint32_t)((hm >> 6) & 1u)) << 20)
+                                | (((uint32_t)((hm >> 7) & 1u)) << 28));
+                w_lo |= hi_lo;
+                w_hi |= hi_hi;
+            } else if (CODE == 6) {
                 uint16_t hi2 = (uint16_t)pl[128 + g * 16 + l * 2]
                              | ((uint16_t)pl[128 + g * 16 + l * 2 + 1] << 8);
                 int hi_lo = (int)(((hi2 & 0x0003u) << 4)
@@ -221,12 +261,28 @@ __device__ __forceinline__ void sk_gemv_row_warp(
     }
 }
 
+extern "C" __global__ __launch_bounds__(128) void k_gemv_s3k_dp4a(
+    const uint8_t* W, const int32_t* qs1, const float* d1, const float* s1,
+    const int32_t* qs2, const float* d2, const float* s2,
+    float* Y, int N, int K, int M, int hi
+) {
+    sk_gemv_row_warp<3>(W, qs1, d1, s1, qs2, d2, s2, Y, N, K, M, hi);
+}
+
 extern "C" __global__ __launch_bounds__(128) void k_gemv_s4k_dp4a(
     const uint8_t* W, const int32_t* qs1, const float* d1, const float* s1,
     const int32_t* qs2, const float* d2, const float* s2,
     float* Y, int N, int K, int M, int hi
 ) {
     sk_gemv_row_warp<4>(W, qs1, d1, s1, qs2, d2, s2, Y, N, K, M, hi);
+}
+
+extern "C" __global__ __launch_bounds__(128) void k_gemv_s5k_dp4a(
+    const uint8_t* W, const int32_t* qs1, const float* d1, const float* s1,
+    const int32_t* qs2, const float* d2, const float* s2,
+    float* Y, int N, int K, int M, int hi
+) {
+    sk_gemv_row_warp<5>(W, qs1, d1, s1, qs2, d2, s2, Y, N, K, M, hi);
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_gemv_s6k_dp4a(
@@ -297,6 +353,43 @@ extern "C" __global__ __launch_bounds__(128) void k_gemv_q8row_dp4a(
         }
         if (lane == 0) {
             Y[(size_t)m * N + row] = v * sc_w;
+        }
+    }
+}
+
+// F32 GEMV for small dense matrices (router gate.weight [512, 3072], head_weight_projection [16, 3072]).
+extern "C" __global__ __launch_bounds__(128) void k_gemv_f32_row(
+    const float* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N,
+    int K,
+    int M
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const float* wr = W + (size_t)row * K;
+    float acc[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    for (int k = lane; k < K; k += 32) {
+        float w = wr[k];
+        for (int m = 0; m < M; ++m) {
+            acc[m] += w * X[(size_t)m * K + k];
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        float v = acc[m];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) {
+            Y[(size_t)m * N + row] = v;
         }
     }
 }

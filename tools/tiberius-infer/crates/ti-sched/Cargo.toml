@@ -1,0 +1,8 @@
+[package]
+name = "ti-sched"
+version = "0.1.0"
+edition = "2021"
+description = "Continuous batcher, priority scheduler, and sampling for Hy4-Flash"
+
+[dependencies]
+ti-kv = { path = "../ti-kv" }

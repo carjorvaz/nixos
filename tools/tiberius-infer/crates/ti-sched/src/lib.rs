@@ -1,0 +1,820 @@
+//! `ti-sched`: Continuous batcher, priority scheduler (`Interactive` > `Batch`),
+//! chunked prefill, `ti-kv` radix reuse, and sampling (`greedy` / `top-p` / `top-k` / `temp`).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+use ti_kv::SeqKvState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    Batch = 0,
+    Interactive = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Cancelled,
+}
+
+impl FinishReason {
+    pub fn as_openai_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Cancelled => "stop",
+        }
+    }
+
+    pub fn as_anthropic_str(self) -> &'static str {
+        match self {
+            Self::Stop => "end_turn",
+            Self::Length => "max_tokens",
+            Self::Cancelled => "stop_sequence",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub max_tokens: usize,
+    pub seed: u64,
+    pub stop_tokens: Vec<i32>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_tokens: 256,
+            seed: 0x9E37_79B9_7F4A_7C15,
+            stop_tokens: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x517C_C1B7_2722_0A95;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Sample one token from `logits` (`temp <= 0 || top_k == 1` -> deterministic greedy argmax).
+pub fn sample_token(logits: &[f32], params: &SamplingParams, rng_state: &mut u64) -> i32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if params.temperature <= 0.0 || params.top_k == 1 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as i32;
+    }
+
+    let inv_t = 1.0f32 / params.temperature.max(1e-5);
+    let mut candidates: Vec<(usize, f32)> = if params.top_k > 0 && params.top_k < logits.len() {
+        let mut all: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        all.select_nth_unstable_by(params.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        all.truncate(params.top_k);
+        all
+    } else {
+        // Pre-filter extreme tail to avoid sorting full 120K vocab when top_p is active
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let cutoff = max_l - 25.0 / inv_t;
+        let mut filtered: Vec<(usize, f32)> = logits
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, v)| v >= cutoff)
+            .collect();
+        if filtered.is_empty() {
+            filtered.push((0, logits[0]));
+        }
+        filtered
+    };
+
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max_l = candidates[0].1;
+    let mut probs = Vec::with_capacity(candidates.len());
+    let mut psum = 0.0f64;
+    for &(id, lg) in &candidates {
+        let p = (((lg - max_l) * inv_t) as f64).exp();
+        probs.push((id, p));
+        psum += p;
+    }
+    if psum <= 0.0 {
+        return candidates[0].0 as i32;
+    }
+    let top_p = params.top_p.clamp(1e-6, 1.0) as f64;
+    let mut cum = 0.0f64;
+    let mut keep = probs.len();
+    for (idx, &(_, p)) in probs.iter().enumerate() {
+        cum += p / psum;
+        if cum >= top_p {
+            keep = idx + 1;
+            break;
+        }
+    }
+    let sub_sum: f64 = probs[..keep].iter().map(|x| x.1).sum();
+    let u = ((next_u64(rng_state) >> 11) as f64) / ((1u64 << 53) as f64) * sub_sum;
+    let mut acc = 0.0f64;
+    for &(id, p) in &probs[..keep] {
+        acc += p;
+        if acc >= u {
+            return id as i32;
+        }
+    }
+    probs[keep - 1].0 as i32
+}
+
+#[derive(Clone, Debug)]
+pub struct StepDelta {
+    pub req_id: u64,
+    pub token_id: Option<i32>,
+    pub finished: bool,
+    pub finish_reason: Option<FinishReason>,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SchedulerConfig {
+    pub max_slots: usize,
+    pub max_batch_tokens: usize,
+    pub prefill_chunk_size: usize,
+    pub interactive_batch_prefill_cap: usize,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_slots: 8,
+            max_batch_tokens: 16,
+            prefill_chunk_size: 16,
+            interactive_batch_prefill_cap: 4,
+        }
+    }
+}
+
+/// Prometheus-friendly atomic engine counters exported on `GET /metrics`.
+#[derive(Default)]
+pub struct EngineMetrics {
+    pub requests_total: AtomicU64,
+    pub requests_active: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
+    pub cached_tokens_total: AtomicU64,
+    pub generation_tokens_total: AtomicU64,
+    pub decode_steps_total: AtomicU64,
+    pub batch_tokens_total: AtomicU64,
+    pub interactive_steps_total: AtomicU64,
+    pub vram_bytes_used: AtomicU64,
+    pub vram_experts_loaded: AtomicU64,
+}
+
+impl EngineMetrics {
+    pub fn render_prometheus(&self) -> String {
+        format!(
+            concat!(
+                "# TYPE ti_requests_total counter\nti_requests_total {}\n",
+                "# TYPE ti_requests_active gauge\nti_requests_active {}\n",
+                "# TYPE ti_prompt_tokens_total counter\nti_prompt_tokens_total {}\n",
+                "# TYPE ti_cached_tokens_total counter\nti_cached_tokens_total {}\n",
+                "# TYPE ti_generation_tokens_total counter\nti_generation_tokens_total {}\n",
+                "# TYPE ti_decode_steps_total counter\nti_decode_steps_total {}\n",
+                "# TYPE ti_batch_tokens_total counter\nti_batch_tokens_total {}\n",
+                "# TYPE ti_interactive_steps_total counter\nti_interactive_steps_total {}\n",
+                "# TYPE ti_vram_bytes_used gauge\nti_vram_bytes_used {}\n",
+                "# TYPE ti_vram_experts_loaded gauge\nti_vram_experts_loaded {}\n",
+            ),
+            self.requests_total.load(Ordering::Relaxed),
+            self.requests_active.load(Ordering::Relaxed),
+            self.prompt_tokens_total.load(Ordering::Relaxed),
+            self.cached_tokens_total.load(Ordering::Relaxed),
+            self.generation_tokens_total.load(Ordering::Relaxed),
+            self.decode_steps_total.load(Ordering::Relaxed),
+            self.batch_tokens_total.load(Ordering::Relaxed),
+            self.interactive_steps_total.load(Ordering::Relaxed),
+            self.vram_bytes_used.load(Ordering::Relaxed),
+            self.vram_experts_loaded.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Abstract backend trait implemented by `Hy4GpuRuntime` and unit-test `MockModelRunner`.
+pub trait ModelRunner {
+    fn on_worker_start(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn kv_window(&self) -> usize {
+        512
+    }
+    fn vocab_size(&self) -> usize;
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String>;
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String>;
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]);
+    fn free_seq(&mut self, seq: SeqKvState);
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, String>;
+}
+
+pub struct RequestSubmission {
+    pub req_id: u64,
+    pub priority: Priority,
+    pub prompt_tokens: Vec<i32>,
+    pub sampling: SamplingParams,
+    pub tx: Sender<StepDelta>,
+}
+
+struct ActiveRequest {
+    req_id: u64,
+    priority: Priority,
+    prompt_tokens: Vec<i32>,
+    all_tokens: Vec<i32>,
+    prefill_cursor: usize,
+    committed_blocks: usize,
+    completion_tokens: usize,
+    next_decode_tok: Option<i32>,
+    kv_state: SeqKvState,
+    sampling: SamplingParams,
+    rng_state: u64,
+    tx: Sender<StepDelta>,
+}
+
+/// Continuous batching scheduler with `Interactive > Batch` priority, chunked prefill, and radix KV reuse.
+pub struct Scheduler<R: ModelRunner> {
+    pub runner: R,
+    pub cfg: SchedulerConfig,
+    pub metrics: Arc<EngineMetrics>,
+    pending: VecDeque<RequestSubmission>,
+    running: Vec<ActiveRequest>,
+}
+
+impl<R: ModelRunner> Scheduler<R> {
+    pub fn new(runner: R, cfg: SchedulerConfig, metrics: Arc<EngineMetrics>) -> Self {
+        Self {
+            runner,
+            cfg,
+            metrics,
+            pending: VecDeque::new(),
+            running: Vec::new(),
+        }
+    }
+
+    pub fn submit(&mut self, req: RequestSubmission) {
+        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        if req.priority == Priority::Interactive {
+            // Place interactive requests ahead of queued batch requests
+            let pos = self
+                .pending
+                .iter()
+                .position(|r| r.priority < Priority::Interactive)
+                .unwrap_or(self.pending.len());
+            self.pending.insert(pos, req);
+        } else {
+            self.pending.push_back(req);
+        }
+    }
+
+    pub fn has_work(&self) -> bool {
+        !self.pending.is_empty() || !self.running.is_empty()
+    }
+
+    fn admit_pending(&mut self) -> Result<(), String> {
+        while self.running.len() < self.cfg.max_slots && !self.pending.is_empty() {
+            let sub = self.pending.pop_front().unwrap();
+            if sub.prompt_tokens.is_empty() {
+                let _ = sub.tx.send(StepDelta {
+                    req_id: sub.req_id,
+                    token_id: None,
+                    finished: true,
+                    finish_reason: Some(FinishReason::Stop),
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                });
+                continue;
+            }
+            let kv_state = match self.runner.allocate_seq(&sub.prompt_tokens) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Put back at front if KV pool is temporarily full
+                    self.pending.push_front(sub);
+                    break;
+                }
+            };
+            let cached = kv_state.cached_tokens;
+            self.metrics
+                .prompt_tokens_total
+                .fetch_add(sub.prompt_tokens.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .cached_tokens_total
+                .fetch_add(cached as u64, Ordering::Relaxed);
+            let rng_state = sub.sampling.seed ^ sub.req_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let all_tokens = sub.prompt_tokens[..cached].to_vec();
+            self.running.push(ActiveRequest {
+                req_id: sub.req_id,
+                priority: sub.priority,
+                prompt_tokens: sub.prompt_tokens,
+                all_tokens,
+                prefill_cursor: cached,
+                committed_blocks: cached / ti_kv::KV_BLOCK_SIZE,
+                completion_tokens: 0,
+                next_decode_tok: None,
+                kv_state,
+                sampling: sub.sampling,
+                rng_state,
+                tx: sub.tx,
+            });
+        }
+        // Keep Interactive slots ordered first inside `running`
+        self.running.sort_by(|a, b| b.priority.cmp(&a.priority));
+        self.metrics
+            .requests_active
+            .store(self.running.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Execute one scheduler iteration across admitted slots. Returns number of tokens processed.
+    pub fn step(&mut self) -> Result<usize, String> {
+        self.admit_pending()?;
+        if self.running.is_empty() {
+            return Ok(0);
+        }
+
+        let has_interactive = self
+            .running
+            .iter()
+            .any(|r| r.priority == Priority::Interactive);
+        if has_interactive {
+            self.metrics
+                .interactive_steps_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut budget = self.cfg.max_batch_tokens.max(1);
+        let mut batch_tokens: Vec<i32> = Vec::with_capacity(budget);
+        let mut batch_pos: Vec<i32> = Vec::with_capacity(budget);
+        let mut batch_slots: Vec<(usize, usize)> = Vec::with_capacity(budget);
+        let mut batch_histories: Vec<Vec<i32>> = Vec::with_capacity(budget);
+        let mut batch_req_idx: Vec<usize> = Vec::with_capacity(budget);
+        let mut emit_for_req: Vec<(usize, usize)> = Vec::new(); // (req_idx, token_pos_in_batch)
+
+        // Phase A: schedule all active decode tokens first (1 token per decoding slot, Interactive first)
+        for idx in 0..self.running.len() {
+            if budget == 0 {
+                break;
+            }
+            if let Some(tok) = self.running[idx].next_decode_tok {
+                let req = &mut self.running[idx];
+                let p = req.all_tokens.len();
+                let slots = self.runner.reserve_positions(&mut req.kv_state, 1)?;
+                req.all_tokens.push(tok);
+                let batch_i = batch_tokens.len();
+                batch_tokens.push(tok);
+                batch_pos.push(p as i32);
+                batch_slots.push(slots[0]);
+                batch_histories.push(req.all_tokens.clone());
+                batch_req_idx.push(idx);
+                emit_for_req.push((idx, batch_i));
+                req.next_decode_tok = None;
+                budget -= 1;
+            }
+        }
+
+        // Phase B: fill remaining batch budget with prefill chunks (capped for Batch if Interactive present)
+        for idx in 0..self.running.len() {
+            if budget == 0 {
+                break;
+            }
+            let req = &mut self.running[idx];
+            if req.prefill_cursor < req.prompt_tokens.len() {
+                let rem = req.prompt_tokens.len() - req.prefill_cursor;
+                let cap = if has_interactive && req.priority == Priority::Batch {
+                    self.cfg.interactive_batch_prefill_cap.min(budget)
+                } else {
+                    self.cfg.prefill_chunk_size.min(budget)
+                };
+                let p0 = req.prefill_cursor;
+                // Never cross an SWA ring wrap boundary within a single step_batch
+                // (k_kv_write_paged runs before k_mla_paged_attn across all batch tokens).
+                let win = self.runner.kv_window().max(1);
+                let room_in_win = win - (p0 % win);
+                let take = rem.min(cap).min(room_in_win).max(1);
+                let slots = self.runner.reserve_positions(&mut req.kv_state, take)?;
+                for j in 0..take {
+                    let tok = req.prompt_tokens[p0 + j];
+                    req.all_tokens.push(tok);
+                    batch_tokens.push(tok);
+                    batch_pos.push((p0 + j) as i32);
+                    batch_slots.push(slots[j]);
+                    batch_histories.push(req.all_tokens.clone());
+                    batch_req_idx.push(idx);
+                }
+                req.prefill_cursor += take;
+                if req.prefill_cursor == req.prompt_tokens.len() {
+                    emit_for_req.push((idx, batch_tokens.len() - 1));
+                }
+                budget -= take;
+            }
+        }
+
+        if batch_tokens.is_empty() {
+            return Ok(0);
+        }
+
+        let hist_refs: Vec<&[i32]> = batch_histories.iter().map(|v| v.as_slice()).collect();
+        let seq_refs: Vec<&SeqKvState> = batch_req_idx
+            .iter()
+            .map(|&idx| &self.running[idx].kv_state)
+            .collect();
+        let need_logits = !emit_for_req.is_empty();
+        let logits = self.runner.step_batch(
+            &batch_tokens,
+            &batch_pos,
+            &hist_refs,
+            &seq_refs,
+            &batch_slots,
+            need_logits,
+        )?;
+        let vocab = self.runner.vocab_size();
+
+        self.metrics
+            .decode_steps_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .batch_tokens_total
+            .fetch_add(batch_tokens.len() as u64, Ordering::Relaxed);
+
+        // Snapshot any newly completed 16-token blocks right after step_batch
+        // while their SWA ring slots are guaranteed unwrapped.
+        for req in &mut self.running {
+            let n_full = req.all_tokens.len() / ti_kv::KV_BLOCK_SIZE;
+            if n_full > req.committed_blocks {
+                self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
+                req.committed_blocks = n_full;
+            }
+        }
+
+        let mut finished_indices = Vec::new();
+        for (req_idx, batch_i) in emit_for_req {
+            let row = &logits[batch_i * vocab..(batch_i + 1) * vocab];
+            let req = &mut self.running[req_idx];
+            let tok = sample_token(row, &req.sampling, &mut req.rng_state);
+            req.completion_tokens += 1;
+            self.metrics
+                .generation_tokens_total
+                .fetch_add(1, Ordering::Relaxed);
+
+            let is_stop = req.sampling.stop_tokens.contains(&tok);
+            let is_len = req.completion_tokens >= req.sampling.max_tokens;
+            let finish_reason = if is_stop {
+                Some(FinishReason::Stop)
+            } else if is_len {
+                Some(FinishReason::Length)
+            } else {
+                None
+            };
+            let finished = finish_reason.is_some();
+            if !finished {
+                req.next_decode_tok = Some(tok);
+            }
+            let send_res = req.tx.send(StepDelta {
+                req_id: req.req_id,
+                token_id: Some(tok),
+                finished,
+                finish_reason,
+                prompt_tokens: req.prompt_tokens.len(),
+                cached_tokens: req.kv_state.cached_tokens,
+                completion_tokens: req.completion_tokens,
+            });
+            if finished || send_res.is_err() {
+                finished_indices.push(req_idx);
+            }
+        }
+
+        // Remove finished requests in reverse index order and commit radix prefix blocks
+        finished_indices.sort_unstable();
+        finished_indices.dedup();
+        for &idx in finished_indices.iter().rev() {
+            let req = self.running.remove(idx);
+            self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
+            self.runner.free_seq(req.kv_state);
+        }
+        self.metrics
+            .requests_active
+            .store(self.running.len() as u64, Ordering::Relaxed);
+
+        Ok(batch_tokens.len())
+    }
+}
+
+/// Deterministic mock `ModelRunner` for unit testing and `ti-server --mock` without a GPU.
+pub struct MockModelRunner {
+    pub kv_pool: ti_kv::PagedKvPool,
+    pub vocab: usize,
+    pub reply_tokens: Vec<i32>,
+    pub eos_token: i32,
+}
+
+impl MockModelRunner {
+    pub fn new(vocab: usize, reply_tokens: Vec<i32>, eos_token: i32) -> Self {
+        let sparse = [0usize, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41];
+        let is_swa: Vec<bool> = (0..42).map(|l| !sparse.contains(&l)).collect();
+        let kv_pool = ti_kv::PagedKvPool::new(is_swa, 512, ti_kv::KvDtype::Q8, 256, 16);
+        Self {
+            kv_pool,
+            vocab,
+            reply_tokens,
+            eos_token,
+        }
+    }
+}
+
+impl ModelRunner for MockModelRunner {
+    fn kv_window(&self) -> usize {
+        self.kv_pool.window
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        Ok(self.kv_pool.allocate_seq(prompt_tokens)?.0)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.kv_pool.reserve_positions(seq, add_tokens)
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.kv_pool.commit_prefix(seq, full_tokens, &[]);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.kv_pool.free_seq(seq);
+    }
+
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        _positions: &[i32],
+        tok_histories: &[&[i32]],
+        _seq_states: &[&SeqKvState],
+        _phys_slots: &[(usize, usize)],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, String> {
+        if !compute_logits {
+            return Ok(Vec::new());
+        }
+        let m = tokens.len();
+        let mut logits = vec![-10.0f32; m * self.vocab];
+        for i in 0..m {
+            let hist = tok_histories[i];
+            let mut matched = 0usize;
+            for k in (1..=self.reply_tokens.len()).rev() {
+                if hist.ends_with(&self.reply_tokens[..k]) {
+                    matched = k;
+                    break;
+                }
+            }
+            let chosen = if matched < self.reply_tokens.len() {
+                self.reply_tokens[matched]
+            } else {
+                self.eos_token
+            };
+            let cid = (chosen as usize).min(self.vocab - 1);
+            logits[i * self.vocab + cid] = 20.0;
+        }
+        Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn continuous_batching_priority_and_radix_reuse() {
+        let runner = MockModelRunner::new(1024, vec![10, 11, 12], 99);
+        let metrics = Arc::new(EngineMetrics::default());
+        let mut sched = Scheduler::new(
+            runner,
+            SchedulerConfig {
+                max_slots: 4,
+                max_batch_tokens: 8,
+                prefill_chunk_size: 8,
+                interactive_batch_prefill_cap: 2,
+            },
+            Arc::clone(&metrics),
+        );
+
+        let (tx_b, rx_b) = mpsc::channel();
+        sched.submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Batch,
+            prompt_tokens: (1..41).collect(), // 40 tokens (first 32 will cache in radix)
+            sampling: SamplingParams {
+                max_tokens: 4,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_b,
+        });
+
+        // Submit Interactive request right after -> must overtake queued Batch prefill
+        let (tx_i, rx_i) = mpsc::channel();
+        sched.submit(RequestSubmission {
+            req_id: 2,
+            priority: Priority::Interactive,
+            prompt_tokens: vec![5, 6, 7],
+            sampling: SamplingParams {
+                max_tokens: 3,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_i,
+        });
+
+        while sched.has_work() {
+            sched.step().unwrap();
+        }
+        let i_events: Vec<StepDelta> = rx_i.try_iter().collect();
+        let b_events: Vec<StepDelta> = rx_b.try_iter().collect();
+        assert_eq!(i_events.len(), 3);
+        assert_eq!(b_events.len(), 4);
+        assert!(metrics.interactive_steps_total.load(Ordering::Relaxed) > 0);
+
+        // Now submit a follow-up request sharing the 32-token prefix of req 1 -> cached_tokens == 32!
+        let (tx_c, rx_c) = mpsc::channel();
+        let mut prompt_c: Vec<i32> = (1..33).collect();
+        prompt_c.extend([500, 501, 502]);
+        sched.submit(RequestSubmission {
+            req_id: 3,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt_c,
+            sampling: SamplingParams {
+                max_tokens: 2,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_c,
+        });
+        while sched.has_work() {
+            sched.step().unwrap();
+        }
+        let c_events: Vec<StepDelta> = rx_c.try_iter().collect();
+        assert_eq!(c_events[0].cached_tokens, 32);
+        assert!(metrics.cached_tokens_total.load(Ordering::Relaxed) >= 32);
+    }
+
+    #[test]
+    fn sampler_respects_greedy_and_topk_bounds() {
+        let mut logits = vec![0.0f32; 64];
+        logits[42] = 10.0;
+        logits[7] = 9.5;
+        let mut rng = 12345u64;
+        assert_eq!(
+            sample_token(&logits, &SamplingParams::default(), &mut rng),
+            42
+        );
+        for _ in 0..20 {
+            let tok = sample_token(
+                &logits,
+                &SamplingParams {
+                    temperature: 0.7,
+                    top_p: 0.9,
+                    top_k: 2,
+                    ..Default::default()
+                },
+                &mut rng,
+            );
+            assert!(tok == 42 || tok == 7, "unexpected top_k=2 token {tok}");
+        }
+    }
+
+    #[test]
+    fn chunked_prefill_never_wraps_swa_window_in_one_batch() {
+        struct SpyRunner {
+            inner: MockModelRunner,
+            seen_batches: Vec<Vec<i32>>,
+            commits: Vec<usize>,
+        }
+        impl ModelRunner for SpyRunner {
+            fn kv_window(&self) -> usize {
+                self.inner.kv_window()
+            }
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn allocate_seq(&mut self, p: &[i32]) -> Result<SeqKvState, String> {
+                self.inner.allocate_seq(p)
+            }
+            fn reserve_positions(&mut self, s: &mut SeqKvState, n: usize) -> Result<Vec<(usize, usize)>, String> {
+                self.inner.reserve_positions(s, n)
+            }
+            fn commit_prefix(&mut self, s: &SeqKvState, full: &[i32]) {
+                self.commits.push(full.len());
+                self.inner.commit_prefix(s, full);
+            }
+            fn free_seq(&mut self, s: SeqKvState) {
+                self.inner.free_seq(s);
+            }
+            fn step_batch(
+                &mut self,
+                tokens: &[i32],
+                positions: &[i32],
+                tok_histories: &[&[i32]],
+                seq_states: &[&SeqKvState],
+                phys_slots: &[(usize, usize)],
+                compute_logits: bool,
+            ) -> Result<Vec<f32>, String> {
+                self.seen_batches.push(positions.to_vec());
+                self.inner
+                    .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, compute_logits)
+            }
+        }
+
+        let spy = SpyRunner {
+            inner: MockModelRunner::new(256, vec![10], 99),
+            seen_batches: Vec::new(),
+            commits: Vec::new(),
+        };
+        let metrics = Arc::new(EngineMetrics::default());
+        let mut sched = Scheduler::new(
+            spy,
+            SchedulerConfig {
+                max_slots: 2,
+                max_batch_tokens: 16,
+                prefill_chunk_size: 16,
+                interactive_batch_prefill_cap: 16,
+            },
+            metrics,
+        );
+        // Unaligned 520-token prompt crosses pos=512; if offset 504..520 wasn't clamped, it would wrap in 1 batch!
+        let prompt: Vec<i32> = (0..520).collect();
+        let (tx, rx) = mpsc::channel();
+        sched.submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt,
+            sampling: SamplingParams {
+                max_tokens: 1,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx,
+        });
+        while sched.has_work() {
+            sched.step().unwrap();
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+        for batch in &sched.runner.seen_batches {
+            let has_below = batch.iter().any(|&p| p < 512);
+            let has_above = batch.iter().any(|&p| p >= 512);
+            assert!(
+                !(has_below && has_above),
+                "batch spanned SWA window=512 wrap boundary: {batch:?}"
+            );
+        }
+        assert!(sched.runner.commits.len() >= 32);
+    }
+}

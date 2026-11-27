@@ -2,12 +2,14 @@
 
 pub mod attn;
 pub mod engram_layer;
+pub mod gpu_runtime;
 pub mod mhc;
 pub mod model;
 pub mod moe_layer;
 pub mod npy;
 pub mod weights;
 
+pub use gpu_runtime::{BatchTokenStep, Hy4GpuRuntime};
 pub use model::Hy4Runtime;
 pub use npy::{argmax_f32, compare_f32, parse_npy_f32, read_npy_f32, ErrorStats, NpyTensor};
 pub use weights::{Hy4Weights, RowPool};

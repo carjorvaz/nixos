@@ -38,6 +38,7 @@ pub struct LibCuda {
     pub cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult,
     pub cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
     pub cu_ctx_create: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
+    pub cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
     pub cu_ctx_destroy: unsafe extern "C" fn(CUcontext) -> CUresult,
     pub cu_module_load_data: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     pub cu_module_unload: unsafe extern "C" fn(CUmodule) -> CUresult,
@@ -45,10 +46,16 @@ pub struct LibCuda {
         unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
     pub cu_mem_alloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
     pub cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+    pub cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
+    pub cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CUresult,
+    pub cu_memset_d8_async: unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
     pub cu_memcpy_htod_async:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     pub cu_memcpy_dtoh_async:
         unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
+    pub cu_memcpy_dtod_async:
+        unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
+    pub cu_mem_get_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult>,
     pub cu_stream_create: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
     pub cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
@@ -143,6 +150,12 @@ impl LibCuda {
                 } else {
                     Some(core::mem::transmute_copy(&err_p))
                 };
+                let mem_info_p = dlsym(handle, c"cuMemGetInfo_v2".as_ptr());
+                let cu_mem_get_info = if mem_info_p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute_copy(&mem_info_p))
+                };
                 Ok(Self {
                     handle,
                     cu_init: load_sym(handle, c"cuInit")?,
@@ -152,14 +165,20 @@ impl LibCuda {
                     cu_device_get_name: load_sym(handle, c"cuDeviceGetName")?,
                     cu_device_get_attribute: load_sym(handle, c"cuDeviceGetAttribute")?,
                     cu_ctx_create: load_sym(handle, c"cuCtxCreate_v2")?,
+                    cu_ctx_set_current: load_sym(handle, c"cuCtxSetCurrent")?,
                     cu_ctx_destroy: load_sym(handle, c"cuCtxDestroy_v2")?,
                     cu_module_load_data: load_sym(handle, c"cuModuleLoadData")?,
                     cu_module_unload: load_sym(handle, c"cuModuleUnload")?,
                     cu_module_get_function: load_sym(handle, c"cuModuleGetFunction")?,
                     cu_mem_alloc: load_sym(handle, c"cuMemAlloc_v2")?,
                     cu_mem_free: load_sym(handle, c"cuMemFree_v2")?,
+                    cu_mem_host_alloc: load_sym(handle, c"cuMemHostAlloc")?,
+                    cu_mem_free_host: load_sym(handle, c"cuMemFreeHost")?,
+                    cu_memset_d8_async: load_sym(handle, c"cuMemsetD8Async")?,
                     cu_memcpy_htod_async: load_sym(handle, c"cuMemcpyHtoDAsync_v2")?,
                     cu_memcpy_dtoh_async: load_sym(handle, c"cuMemcpyDtoHAsync_v2")?,
+                    cu_memcpy_dtod_async: load_sym(handle, c"cuMemcpyDtoDAsync_v2")?,
+                    cu_mem_get_info,
                     cu_stream_create: load_sym(handle, c"cuStreamCreate")?,
                     cu_stream_destroy: load_sym(handle, c"cuStreamDestroy_v2")?,
                     cu_stream_synchronize: load_sym(handle, c"cuStreamSynchronize")?,

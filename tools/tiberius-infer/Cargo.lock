@@ -32,10 +32,34 @@ name = "ti-hy4"
 version = "0.1.0"
 dependencies = [
  "ti-cpu",
+ "ti-cuda",
  "ti-engram",
  "ti-format",
+ "ti-kv",
+ "ti-sched",
 ]
+
+[[package]]
+name = "ti-kv"
+version = "0.1.0"
 
 [[package]]
 name = "ti-roofline"
 version = "0.1.0"
+
+[[package]]
+name = "ti-sched"
+version = "0.1.0"
+dependencies = [
+ "ti-kv",
+]
+
+[[package]]
+name = "ti-server"
+version = "0.1.0"
+dependencies = [
+ "ti-format",
+ "ti-hy4",
+ "ti-kv",
+ "ti-sched",
+]
