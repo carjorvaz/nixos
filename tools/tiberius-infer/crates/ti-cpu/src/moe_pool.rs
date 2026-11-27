@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -261,6 +261,12 @@ const MAP_PRIVATE_ANON: i32 = {
     }
 };
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+#[cfg(target_os = "linux")]
+const PROT_NONE: i32 = 0x0;
+#[cfg(target_os = "linux")]
+const MREMAP_MAYMOVE: i32 = 1;
+#[cfg(target_os = "linux")]
+const MREMAP_FIXED: i32 = 2;
 
 extern "C" {
     fn mmap(
@@ -274,6 +280,14 @@ extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     #[cfg(target_os = "linux")]
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn mremap(
+        old_address: *mut c_void,
+        old_size: usize,
+        new_size: usize,
+        flags: i32,
+        ...
+    ) -> *mut c_void;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -284,14 +298,289 @@ pub struct ExpertMeta {
     pub gu_code: SkCode,
     pub dn_code: SkCode,
     pub resident: bool,
+    pub slab_idx: u16,
+}
+
+struct ArenaSlab {
+    base_ptr: *mut c_void,
+    map_size: usize,
+    data_ptr: *mut u8,
+    len: usize,
+    owned_mmap: bool,
+}
+
+unsafe impl Send for ArenaSlab {}
+unsafe impl Sync for ArenaSlab {}
+
+impl Drop for ArenaSlab {
+    fn drop(&mut self) {
+        if self.owned_mmap && !self.base_ptr.is_null() && self.map_size > 0 {
+            unsafe {
+                munmap(self.base_ptr, self.map_size);
+            }
+        }
+    }
+}
+
+impl ArenaSlab {
+    fn alloc_huge(bytes: usize) -> Result<Self, String> {
+        let hp = 2usize << 20;
+        let len = bytes.max(4096);
+        let map_size = len + hp + 4096;
+        let p = unsafe { mmap(core::ptr::null_mut(), map_size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
+        if p == MAP_FAILED {
+            return Err(format!("mmap failed for expert slab ({} MiB)", len >> 20));
+        }
+        let aligned = ((p as usize + hp - 1) & !(hp - 1)) as *mut u8;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            const MADV_HUGEPAGE: i32 = 14;
+            let _ = madvise(aligned as *mut c_void, len, MADV_HUGEPAGE);
+        }
+        Ok(Self {
+            base_ptr: p,
+            map_size,
+            data_ptr: aligned,
+            len,
+            owned_mmap: true,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mem_available_bytes() -> Option<usize> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn bench_2m_pages_gbps(pages: &[usize], cpus: &[usize]) -> f64 {
+    if pages.is_empty() {
+        return 0.0;
+    }
+    let n_thr = cpus.len().clamp(1, 12);
+    let total_bytes = pages.len() * (2usize << 20);
+    let mut best_gbps = 0.0f64;
+    for pass in 0..2 {
+        let bar = Barrier::new(n_thr);
+        let mut ns_elapsed = 0u128;
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_thr);
+            for tid in 0..n_thr {
+                let cpu = cpus[tid % cpus.len()];
+                let bar_r = &bar;
+                handles.push(s.spawn(move || -> u128 {
+                    pin_current_thread_linux(cpu);
+                    bar_r.wait();
+                    let t0 = Instant::now();
+                    let mut acc = 0u64;
+                    let n_u64 = (2usize << 20) / 8;
+                    let per_thr = (n_u64 / n_thr) & !7usize;
+                    let start_idx = tid * per_thr;
+                    let end_idx = if tid + 1 == n_thr { n_u64 & !7usize } else { start_idx + per_thr };
+                    let count = end_idx.saturating_sub(start_idx);
+                    for &pg in pages {
+                        if count == 0 {
+                            continue;
+                        }
+                        let ptr = unsafe { (pg as *const u64).add(start_idx) };
+                        let mut k = 0usize;
+                        let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
+                        while k + 8 <= count {
+                            unsafe {
+                                s0 = s0.wrapping_add(*ptr.add(k));
+                                s1 = s1.wrapping_add(*ptr.add(k + 1));
+                                s2 = s2.wrapping_add(*ptr.add(k + 2));
+                                s3 = s3.wrapping_add(*ptr.add(k + 3));
+                                s0 = s0.wrapping_add(*ptr.add(k + 4));
+                                s1 = s1.wrapping_add(*ptr.add(k + 5));
+                                s2 = s2.wrapping_add(*ptr.add(k + 6));
+                                s3 = s3.wrapping_add(*ptr.add(k + 7));
+                            }
+                            k += 8;
+                        }
+                        acc = acc.wrapping_add(s0 ^ s1 ^ s2 ^ s3);
+                    }
+                    core::hint::black_box(acc);
+                    bar_r.wait();
+                    t0.elapsed().as_nanos()
+                }));
+            }
+            for h in handles {
+                let t = h.join().unwrap_or(0);
+                if t > ns_elapsed {
+                    ns_elapsed = t;
+                }
+            }
+        });
+        if pass > 0 && ns_elapsed > 0 {
+            let gbps = (total_bytes as f64) / (ns_elapsed as f64);
+            if gbps > best_gbps {
+                best_gbps = gbps;
+            }
+        }
+    }
+    best_gbps
+}
+
+#[cfg(target_os = "linux")]
+fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::FileExt;
+
+    const HP: usize = 2usize << 20;
+    let need_2m = ((need_bytes + HP - 1) & !(HP - 1)).max(HP);
+    if need_2m < (8usize << 30) {
+        return ArenaSlab::alloc_huge(need_bytes);
+    }
+
+    let avail_2m = linux_mem_available_bytes()
+        .map(|b| b.saturating_sub(12usize << 30) & !(HP - 1))
+        .unwrap_or(128usize << 30);
+    let cap_probe = avail_2m.min(128usize << 30).min(need_2m + (34usize << 30));
+    if cap_probe <= need_2m + (4usize << 30) {
+        return ArenaSlab::alloc_huge(need_bytes);
+    }
+
+    let Ok(pm) = File::open("/proc/self/pagemap") else {
+        return ArenaSlab::alloc_huge(need_bytes);
+    };
+
+    let probe_slab = ArenaSlab::alloc_huge(cap_probe)?;
+    let sp = probe_slab.data_ptr;
+    let mut off = 0usize;
+    while off < cap_probe {
+        unsafe {
+            core::ptr::write_volatile(sp.add(off), 1u8);
+        }
+        off += HP;
+    }
+
+    let n_pg = cap_probe / HP;
+    let mut band_of_pg = vec![usize::MAX; n_pg];
+    let mut band_samples: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut buf = [0u8; 8];
+    let mut nonzero_pfns = 0usize;
+    for i in 0..n_pg {
+        let va = unsafe { sp.add(i * HP) } as usize;
+        let pm_off = ((va / 4096) as u64) * 8;
+        if pm.read_exact_at(&mut buf, pm_off).is_ok() {
+            let entry = u64::from_le_bytes(buf);
+            let present = (entry & (1u64 << 63)) != 0;
+            let pfn = entry & ((1u64 << 55) - 1);
+            if present && pfn != 0 {
+                nonzero_pfns += 1;
+                let pa = pfn * 4096;
+                let band = (pa >> 34) as usize; // 16 GiB physical band
+                band_of_pg[i] = band;
+                let svec = band_samples.entry(band).or_default();
+                if svec.len() < 128 {
+                    svec.push(va);
+                }
+            }
+        }
+    }
+    drop(pm);
+
+    if nonzero_pfns * 2 < n_pg || band_samples.is_empty() {
+        drop(probe_slab);
+        return ArenaSlab::alloc_huge(need_bytes);
+    }
+
+    let cpus = detect_physical_cores();
+    let mut band_bw: BTreeMap<usize, f64> = BTreeMap::new();
+    for (b, sample_pages) in &band_samples {
+        let gbps = bench_2m_pages_gbps(sample_pages, &cpus);
+        band_bw.insert(*b, gbps);
+    }
+    let max_bw = band_bw.values().copied().fold(0.0f64, f64::max);
+    let thresh = max_bw * 0.70;
+    let is_fast: Vec<bool> = band_of_pg
+        .iter()
+        .map(|b| band_bw.get(b).copied().unwrap_or(0.0) >= thresh)
+        .collect();
+
+    let dst_base = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            need_2m + HP,
+            PROT_NONE,
+            MAP_PRIVATE_ANON,
+            -1,
+            0,
+        )
+    };
+    if dst_base == MAP_FAILED {
+        drop(probe_slab);
+        return Err(format!("PROT_NONE mmap failed ({} MiB)", need_2m >> 20));
+    }
+    let dp = ((dst_base as usize + HP - 1) & !(HP - 1)) as *mut u8;
+    let dst_slab = ArenaSlab {
+        base_ptr: dst_base,
+        map_size: need_2m + HP,
+        data_ptr: dp,
+        len: need_2m,
+        owned_mmap: true,
+    };
+
+    let t_mr = Instant::now();
+    let mut moved = 0usize;
+    let mut fast_moved = 0usize;
+    let mut n_runs = 0usize;
+    for want_fast in [true, false] {
+        let mut i = 0usize;
+        while i < n_pg && moved < need_2m {
+            if is_fast[i] != want_fast {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let max_pg = (need_2m - moved) / HP;
+            while j < n_pg && (j - i) < max_pg && is_fast[j] == want_fast {
+                j += 1;
+            }
+            let len = (j - i) * HP;
+            let old_va = unsafe { sp.add(i * HP) } as *mut c_void;
+            let new_va = unsafe { dp.add(moved) } as *mut c_void;
+            let r = unsafe { mremap(old_va, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, new_va) };
+            if r == MAP_FAILED {
+                drop(dst_slab);
+                drop(probe_slab);
+                return Err(format!("mremap failed at moved={moved} len={len}"));
+            }
+            moved += len;
+            n_runs += 1;
+            if want_fast {
+                fast_moved += len;
+            }
+            i = j;
+        }
+    }
+    let mr_ms = t_mr.elapsed().as_secs_f64() * 1000.0;
+    drop(probe_slab);
+
+    eprintln!(
+        "[ti-cpu] mremap fast-page arena: {:.2} GiB ({:.1}% fast >= {:.1} GB/s) in {} runs ({:.1} ms)",
+        moved as f64 / (1024.0 * 1024.0 * 1024.0),
+        100.0 * (fast_moved as f64) / (moved.max(1) as f64),
+        thresh,
+        n_runs,
+        mr_ms
+    );
+
+    Ok(dst_slab)
 }
 
 /// `MADV_HUGEPAGE` DDR4 resident arena holding `Hy4-Flash` MoE experts (`layers x 512`),
-/// or zero-copy `MAP_SHARED` `mmap` backing (`--mmap-experts`).
+/// compacted via `mremap` to fast `< 128 GiB` `2 MiB` hugepages on Linux, or zero-copy `MAP_SHARED` `mmap` backing.
 pub struct Hy4ExpertArena {
-    base_ptr: *mut c_void,
-    map_size: usize,
-    arena_ptr: *mut u8,
+    slabs: Vec<ArenaSlab>,
     arena_bytes: usize,
     n_layers: usize,
     experts: Vec<ExpertMeta>,
@@ -301,33 +590,7 @@ pub struct Hy4ExpertArena {
 unsafe impl Send for Hy4ExpertArena {}
 unsafe impl Sync for Hy4ExpertArena {}
 
-impl Drop for Hy4ExpertArena {
-    fn drop(&mut self) {
-        if !self.base_ptr.is_null() && self.map_size > 0 {
-            unsafe {
-                munmap(self.base_ptr, self.map_size);
-            }
-        }
-    }
-}
-
 impl Hy4ExpertArena {
-    /// Allocate an empty `2 MiB`-aligned anonymous arena (`MADV_HUGEPAGE` on Linux).
-    fn alloc_raw(bytes: usize) -> Result<(*mut c_void, usize, *mut u8), String> {
-        let hp = 2usize << 20;
-        let map_size = bytes.max(4096) + hp + 4096;
-        let p = unsafe { mmap(core::ptr::null_mut(), map_size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
-        if p == MAP_FAILED {
-            return Err(format!("mmap failed for expert arena ({} MiB)", bytes >> 20));
-        }
-        let aligned = ((p as usize + hp - 1) & !(hp - 1)) as *mut u8;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            const MADV_HUGEPAGE: i32 = 14;
-            let _ = madvise(aligned as *mut c_void, bytes.max(4096), MADV_HUGEPAGE);
-        }
-        Ok((p, map_size, aligned))
-    }
 
     /// Construct an arena from pre-populated synthetic expert buffers (for unit tests / benchmarks).
     pub fn from_synthetic(
@@ -354,7 +617,8 @@ impl Hy4ExpertArena {
         let stride = (body_bytes + 4095) & !4095;
         let pop = populate_experts.min(HY4_E);
         let total = n_layers * pop.max(1) * stride;
-        let (base_ptr, map_size, arena_ptr) = Self::alloc_raw(total)?;
+        let slab = ArenaSlab::alloc_huge(total)?;
+        let arena_ptr = slab.data_ptr;
 
         let mut experts = Vec::with_capacity(n_layers * HY4_E);
         let slice = unsafe { core::slice::from_raw_parts_mut(arena_ptr, total) };
@@ -397,6 +661,7 @@ impl Hy4ExpertArena {
                         gu_code,
                         dn_code,
                         resident: true,
+                        slab_idx: 0,
                     });
                 } else {
                     experts.push(ExpertMeta {
@@ -406,15 +671,14 @@ impl Hy4ExpertArena {
                         gu_code,
                         dn_code,
                         resident: false,
+                        slab_idx: 0,
                     });
                 }
             }
         }
 
         Ok(Self {
-            base_ptr,
-            map_size,
-            arena_ptr,
+            slabs: vec![slab],
             arena_bytes: total,
             n_layers,
             experts,
@@ -446,6 +710,7 @@ impl Hy4ExpertArena {
                 gu_code: SkCode::S4K,
                 dn_code: SkCode::S4K,
                 resident: false,
+                slab_idx: 0,
             };
             ndir
         ];
@@ -482,17 +747,23 @@ impl Hy4ExpertArena {
                 gu_code: gu,
                 dn_code: dn,
                 resident: true,
+                slab_idx: 0,
             };
         }
         drop(sf);
         let mmap_file = ti_format::MmapFile::open(path)
             .map_err(|e| format!("failed mmaping {}: {e}", path.display()))?;
         let arena_ptr = mmap_file.as_ptr() as *mut u8;
-
-        Ok(Self {
+        let slab = ArenaSlab {
             base_ptr: core::ptr::null_mut(),
             map_size: 0,
-            arena_ptr,
+            data_ptr: arena_ptr,
+            len: file_len,
+            owned_mmap: false,
+        };
+
+        Ok(Self {
+            slabs: vec![slab],
             arena_bytes: total_body_bytes,
             n_layers,
             experts,
@@ -523,12 +794,13 @@ impl Hy4ExpertArena {
                 gu_code: SkCode::S4K,
                 dn_code: SkCode::S4K,
                 resident: false,
+                slab_idx: 0,
             };
             ndir
         ];
 
         let mut cursor = 0usize;
-        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+        let mut runs: Vec<(u64, u16, usize, usize)> = Vec::new();
         for (i, e) in dir.iter().take(ndir).enumerate() {
             let layer = i / HY4_E;
             let eid = e.expert_id as usize;
@@ -555,24 +827,30 @@ impl Hy4ExpertArena {
                 gu_code: gu,
                 dn_code: dn,
                 resident: true,
+                slab_idx: 0,
             };
             if let Some(last) = runs.last_mut() {
-                if last.0 + (last.2 as u64) == fo
-                    && last.1 + last.2 == cursor
-                    && last.2 + alen <= (128 << 20)
+                if last.0 + (last.3 as u64) == fo
+                    && last.2 + last.3 == cursor
+                    && last.3 + alen <= (128 << 20)
                 {
-                    last.2 += alen;
+                    last.3 += alen;
                     cursor += alen;
                     continue;
                 }
             }
-            runs.push((fo, cursor, alen));
+            runs.push((fo, 0, cursor, alen));
             cursor += alen;
         }
         drop(sf);
 
-        let (base_ptr, map_size, arena_ptr) = Self::alloc_raw(cursor)?;
-        let arena_slice = unsafe { core::slice::from_raw_parts_mut(arena_ptr, cursor) };
+        #[cfg(target_os = "linux")]
+        let slab = alloc_fast_mremap_arena(cursor)?;
+        #[cfg(not(target_os = "linux"))]
+        let slab = ArenaSlab::alloc_huge(cursor)?;
+        let slabs = vec![slab];
+        let total_bytes = cursor;
+
         let file_len = std::fs::metadata(path)
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .len();
@@ -596,7 +874,7 @@ impl Hy4ExpertArena {
                         if k >= runs.len() {
                             break;
                         }
-                        let (fo, ao, len) = runs[k];
+                        let (fo, sidx, ao, len) = runs[k];
                         if f.seek(SeekFrom::Start(fo)).is_err() {
                             *io_err.lock().unwrap() = Some(format!("seek {fo} failed"));
                             return;
@@ -606,7 +884,7 @@ impl Hy4ExpertArena {
                         if to_read > 0 {
                             let dst = unsafe {
                                 core::slice::from_raw_parts_mut(
-                                    arena_slice.as_ptr().add(ao) as *mut u8,
+                                    slabs[sidx as usize].data_ptr.add(ao),
                                     to_read,
                                 )
                             };
@@ -620,15 +898,12 @@ impl Hy4ExpertArena {
             }
         });
         if let Some(err) = io_err.into_inner().unwrap() {
-            unsafe { munmap(base_ptr, map_size) };
             return Err(err);
         }
 
         Ok(Self {
-            base_ptr,
-            map_size,
-            arena_ptr,
-            arena_bytes: cursor,
+            slabs,
+            arena_bytes: total_bytes,
             n_layers,
             experts,
             _mmap_file: None,
@@ -647,11 +922,14 @@ impl Hy4ExpertArena {
 
     #[inline]
     pub fn raw_arena_ranges(&self) -> Vec<(*mut u8, usize)> {
-        if self.arena_ptr.is_null() || self.arena_bytes == 0 || self._mmap_file.is_some() {
+        if self.arena_bytes == 0 || self._mmap_file.is_some() {
             return Vec::new();
         }
-        let aligned_len = (self.arena_bytes + 4095) & !4095;
-        vec![(self.arena_ptr, aligned_len)]
+        self.slabs
+            .iter()
+            .filter(|s| !s.data_ptr.is_null() && s.len > 0)
+            .map(|s| (s.data_ptr, (s.len + 4095) & !4095))
+            .collect()
     }
 
     #[inline]
@@ -664,7 +942,10 @@ impl Hy4ExpertArena {
             return None;
         }
         let bytes = unsafe {
-            core::slice::from_raw_parts(self.arena_ptr.add(m.arena_off), m.body_bytes)
+            core::slice::from_raw_parts(
+                self.slabs[m.slab_idx as usize].data_ptr.add(m.arena_off),
+                m.body_bytes,
+            )
         };
         Some((m, bytes))
     }
@@ -682,7 +963,7 @@ impl Hy4ExpertArena {
                 if !m.resident || m.body_bytes < 4096 {
                     continue;
                 }
-                let start = unsafe { self.arena_ptr.add(m.arena_off) } as usize;
+                let start = unsafe { self.slabs[m.slab_idx as usize].data_ptr.add(m.arena_off) } as usize;
                 let end = start + m.body_bytes;
                 let p_start = (start + 4095) & !4095;
                 let p_end = end & !4095;
@@ -1041,6 +1322,14 @@ impl MoePool {
         assert_eq!(weights.len(), tokens * HY4_TOPK);
         assert_eq!(z_out.len(), tokens * HY4_D);
 
+        static PF_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+        let pf_rows = (*PF_OVERRIDE.get_or_init(|| {
+            std::env::var("TI_CPU_PF_ROWS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+        }))
+        .unwrap_or(pf_rows);
         let cur = self.shared.submitted_gen.load(Ordering::Acquire);
         while self.shared.done_gen.load(Ordering::Acquire) < cur {
             core::hint::spin_loop();
