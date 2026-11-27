@@ -17,17 +17,18 @@ let
   # returns the channel to automatic control, and a manual duty reads back as
   # 0x80|duty.  Channel map measured on this board 2026-10-09: PWM 1 and 3
   # drive SYS_FAN_3 (one zone, both carry its value), PWM 2 drives SYS_FAN_1,
-  # and PWM 0/4/5/6 sit on unpopulated headers.  Two duties, picked from the
-  # chassis sensors each tick: 30% when cold (idle and the GPU-bound lanes
-  # measure ~40C; 500/~900 RPM) and 50% whenever anything is warm (the strata
-  # engine soaks the DIMM to ~82C of its 85C critical, and 45-60% all measured
-  # the same envelope, so 50% is the quietest tested level that keeps the
-  # guard's headroom; ~800/~1300 RPM).  The guard below hands control back to
-  # the BMC when hot, and only re-arms the pin once the chassis has cooled
-  # well below the trip points, so the fans cannot oscillate at the edge.
+  # and PWM 0/4/5/6 sit on unpopulated headers.  With 10/12 DIMM slots
+  # populated (5 DDR4 + 5 Optane PMEM) and a 280 W RTX 2080 Ti, idle
+  # P0_MC0_DIM_CH_B sits around 60 C.  Three stepped duties with hysteresis keep
+  # idle quiet while capping Optane media (< 78 C) and DIMMs (< 85 C critical):
+  # 30% cold idle (500/~900 RPM), 50% warm (~800/~1300 RPM), and 70% sustained
+  # heavy load before handing back to the BMC automatic curve at trip limits.
   fanQuiet = pkgs.writeShellScript "tiberius-fan-quiet" ''
     set -u
     ipmi=${pkgs.ipmitool}/bin/ipmitool
+    ndctl=${pkgs.libndctl}/bin/ndctl
+    jq=${pkgs.jq}/bin/jq
+    nvidiaSmi=${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi
     logger=${pkgs.util-linux}/bin/logger
     state=/run/tiberius-fan-quiet.state
 
@@ -49,8 +50,8 @@ let
         | ${pkgs.gawk}/bin/awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }'
     }
 
-    # MC1 DIMMs run 6-8 C warmer than P0_MC0_DIM_CH_A; guard on the hottest
-    # populated P0_MC*_DIM_* channel and skip unpopulated/unreadable slots.
+    # MC0/MC1 DIMMs: guard on the hottest populated P0_MC*_DIM_* channel and
+    # skip unpopulated/unreadable slots.
     max_dimm_sensor() {
       printf '%s\n' "$sdr" \
         | ${pkgs.gawk}/bin/awk -F'|' '
@@ -66,6 +67,24 @@ let
             }
             END { if (seen) print max }
           '
+    }
+
+    max_optane_media() {
+      out=$("$ndctl" list -DH 2>/dev/null \
+        | "$jq" -r '[.. | objects | .temperature_celsius? | numbers | floor] | max // 0' 2>/dev/null || true)
+      case "$out" in
+        ""|*[!0-9]*) printf '0\n' ;;
+        *) printf '%s\n' "$out" ;;
+      esac
+    }
+
+    gpu_temp() {
+      out=$("$nvidiaSmi" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
+        | ${pkgs.gawk}/bin/awk 'NR == 1 && $1 ~ /^[0-9]+$/ { print $1; exit }' || true)
+      case "$out" in
+        ""|*[!0-9]*) printf '0\n' ;;
+        *) printf '%s\n' "$out" ;;
+      esac
     }
 
     restore_auto() {
@@ -100,10 +119,13 @@ let
       exit 0
     fi
 
-    # Below the BMC's upper-critical limits (DIMM 85, CPU 100, VRM 110), so the
-    # pin cannot hide a trend toward them.
-    if [ "$dimm" -ge 84 ] || [ "$cpu" -ge 95 ] || [ "$mos" -ge 92 ]; then
-      "$logger" -t tiberius-fan-quiet "hot (CPU=$cpu DIMM=$dimm MOS=$mos); restoring automatic fan control"
+    optane=$(max_optane_media)
+    gpu=$(gpu_temp)
+
+    # Below BMC/Optane critical limits (DIMM 85, Optane 80+, CPU 100, VRM 110),
+    # so the manual pin cannot hide a rising thermal trend.
+    if [ "$dimm" -ge 82 ] || [ "$optane" -ge 78 ] || [ "$cpu" -ge 90 ] || [ "$mos" -ge 90 ]; then
+      "$logger" -t tiberius-fan-quiet "hot (CPU=$cpu DIMM=$dimm MOS=$mos OPTANE=$optane GPU=$gpu); restoring automatic fan control"
       restore_auto
       ${pkgs.coreutils}/bin/echo auto > "$state"
       exit 0
@@ -116,24 +138,29 @@ let
       cur=$(${pkgs.coreutils}/bin/cat "$state" 2>/dev/null || true)
     fi
     if [ "$cur" = auto ]; then
-      if [ "$cpu" -le 70 ] && [ "$dimm" -le 75 ] && [ "$mos" -le 70 ]; then
-        if [ "$cpu" -le 58 ] && [ "$dimm" -le 58 ] && [ "$mos" -le 58 ]; then
+      if [ "$dimm" -le 74 ] && [ "$optane" -le 70 ] && [ "$cpu" -le 70 ] && [ "$mos" -le 70 ]; then
+        if [ "$dimm" -le 62 ] && [ "$optane" -le 60 ] && [ "$cpu" -le 58 ] && [ "$mos" -le 58 ] && [ "$gpu" -le 62 ]; then
           cur=30
+        elif [ "$dimm" -ge 75 ] || [ "$optane" -ge 72 ] || [ "$cpu" -ge 75 ] || [ "$mos" -ge 78 ] || [ "$gpu" -ge 80 ]; then
+          cur=70
         else
           cur=50
         fi
         ${pkgs.coreutils}/bin/echo "$cur" > "$state"
-        "$logger" -t tiberius-fan-quiet "cooled (CPU=$cpu DIMM=$dimm MOS=$mos); re-arming the quiet pin"
+        "$logger" -t tiberius-fan-quiet "cooled (CPU=$cpu DIMM=$dimm MOS=$mos OPTANE=$optane GPU=$gpu); re-arming at ''${cur}%"
       else
         exit 0
       fi
     fi
 
-    # Hysteresis deadband between 58 C and 65 C prevents 30%<->50% hunting when
-    # closed-case P0_MC1_DIM_CH_E idles around 60-61 C.
-    if [ "$cpu" -ge 65 ] || [ "$dimm" -ge 65 ] || [ "$mos" -ge 65 ]; then
+    # Three-tier hysteresis ladder: 30% cold idle, 50% warm, 70% sustained load.
+    if [ "$dimm" -ge 75 ] || [ "$optane" -ge 72 ] || [ "$cpu" -ge 75 ] || [ "$mos" -ge 78 ] || [ "$gpu" -ge 80 ]; then
+      duty=0x46 want=c6 pct=70
+    elif [ "$cur" = 70 ] && ! { [ "$dimm" -le 70 ] && [ "$optane" -le 67 ] && [ "$cpu" -le 70 ] && [ "$mos" -le 72 ] && [ "$gpu" -le 74 ]; }; then
+      duty=0x46 want=c6 pct=70
+    elif [ "$dimm" -ge 68 ] || [ "$optane" -ge 64 ] || [ "$cpu" -ge 65 ] || [ "$mos" -ge 65 ] || [ "$gpu" -ge 70 ]; then
       duty=0x32 want=b2 pct=50
-    elif [ "$cpu" -le 58 ] && [ "$dimm" -le 58 ] && [ "$mos" -le 58 ]; then
+    elif [ "$dimm" -le 62 ] && [ "$optane" -le 60 ] && [ "$cpu" -le 58 ] && [ "$mos" -le 58 ] && [ "$gpu" -le 62 ]; then
       duty=0x1e want=9e pct=30
     elif [ "$cur" = 50 ]; then
       duty=0x32 want=b2 pct=50
@@ -143,7 +170,7 @@ let
     ${pkgs.coreutils}/bin/echo "$pct" > "$state"
 
     # Re-assert the pin: a BMC config reset drops it and the duty write is
-    # idempotent.  A pinned channel reads back as 0x80|duty ("9e" or "b2").
+    # idempotent.  A pinned channel reads back as 0x80|duty ("9e", "b2", or "c6").
     d1=$("$ipmi" raw 0x2e 0x05 0xfd 0x19 0x00 1 0xfe 2>/dev/null | ${pkgs.gawk}/bin/awk '{ print $NF }' || true)
     d2=$("$ipmi" raw 0x2e 0x05 0xfd 0x19 0x00 2 0xfe 2>/dev/null | ${pkgs.gawk}/bin/awk '{ print $NF }' || true)
     d3=$("$ipmi" raw 0x2e 0x05 0xfd 0x19 0x00 3 0xfe 2>/dev/null | ${pkgs.gawk}/bin/awk '{ print $NF }' || true)
@@ -154,7 +181,7 @@ let
           exit 1
         }
       done
-      "$logger" -t tiberius-fan-quiet "chassis fans pinned at ''${pct}% (PWM 1/2/3)"
+      "$logger" -t tiberius-fan-quiet "chassis fans pinned at ''${pct}% (PWM 1/2/3; CPU=$cpu DIMM=$dimm OPTANE=$optane GPU=$gpu)"
     fi
   '';
 
