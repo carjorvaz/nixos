@@ -1,0 +1,13 @@
+[package]
+name = "ti-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cascade Lake AVX-512 BW+VNNI (zero VBMI) S_K MoE kernels, 12-core pinned worker pool, and two-term Q8_1 activations"
+
+[[bin]]
+name = "ti-cpu-bench"
+path = "src/bin/ti_cpu_bench.rs"
+
+[dependencies]
+ti-format = { path = "../ti-format" }

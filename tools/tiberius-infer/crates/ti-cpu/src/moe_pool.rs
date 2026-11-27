@@ -1,0 +1,1158 @@
+//! 12-physical-core pinned worker pool + `MADV_HUGEPAGE` DDR4 expert arena + batched SwiGLU MoE.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use ti_format::StrataFile;
+
+use crate::q8_act::{
+    quantize_q8_1_g64, residual_blocks_q8_1, store_block_scalar, ActRow, BlockQ8_1G64, HY4_D,
+    HY4_NB,
+};
+use crate::sk_formats::{dot_sk_q8_1_row_scalar, fp16_to_fp32, SkCode};
+
+pub const HY4_E: usize = 512;
+pub const HY4_TOPK: usize = 16;
+pub const HY4_RB: usize = 64; // output rows per work unit
+pub const HY4_NUNIT: usize = HY4_D / HY4_RB; // 24 units per expert
+pub const SWIGLU_LIMIT: f32 = 10.0;
+
+/// Active CPU MoE ISA tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuMoeIsa {
+    Avx512BwVnniNoVbmi,
+    ScalarPortable,
+}
+
+#[inline]
+pub fn has_cascadelake_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn active_cpu_moe_isa() -> CpuMoeIsa {
+    if has_cascadelake_vnni() {
+        CpuMoeIsa::Avx512BwVnniNoVbmi
+    } else {
+        CpuMoeIsa::ScalarPortable
+    }
+}
+
+#[inline]
+pub fn store_act_block(a: &mut ActRow, b: usize, blk: &BlockQ8_1G64, blk2: Option<&BlockQ8_1G64>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_cascadelake_vnni() {
+            unsafe {
+                if let Some(b2) = blk2 {
+                    crate::avx512_sk::store_block_hi_avx512(a, b, blk, b2);
+                } else {
+                    crate::avx512_sk::store_block_avx512(a, b, blk);
+                }
+            }
+            return;
+        }
+    }
+    store_block_scalar(a, b, blk, blk2);
+}
+
+pub fn quantize_act_row(x: &[f32], hi: bool, out: &mut ActRow) {
+    assert_eq!(x.len(), HY4_D);
+    let mut q1 = [BlockQ8_1G64::default(); HY4_NB];
+    quantize_q8_1_g64(x, &mut q1);
+    if hi {
+        let mut q2 = [BlockQ8_1G64::default(); HY4_NB];
+        residual_blocks_q8_1(x, &q1, &mut q2);
+        for b in 0..HY4_NB {
+            store_act_block(out, b, &q1[b], Some(&q2[b]));
+        }
+    } else {
+        for b in 0..HY4_NB {
+            store_act_block(out, b, &q1[b], None);
+        }
+    }
+}
+
+/// Reconstruct `[BlockQ8_1G64; 24]` from `ActRow` for the portable scalar fallback path.
+fn unpack_act_row_blocks(a: &ActRow, hi: bool, q1: &mut [BlockQ8_1G64; HY4_NB], q2: &mut [BlockQ8_1G64; HY4_NB]) {
+    for b in 0..HY4_NB {
+        let sb = b >> 2;
+        let l = b & 3;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        for k in 0..16 {
+            for j in 0..4 {
+                let v1 = a.xj[sb][j][l * 16 + k];
+                q1[b].qs[4 * k + j] = v1;
+                s1 += v1 as i32;
+                if hi {
+                    let v2 = a.xjb[sb][j][l * 16 + k];
+                    q2[b].qs[4 * k + j] = v2;
+                    s2 += v2 as i32;
+                }
+            }
+        }
+        q1[b].d = a.xd[sb][l * 4];
+        q1[b].s = q1[b].d * (s1 as f32);
+        if hi {
+            q2[b].d = a.xdb[sb][l * 4];
+            q2[b].s = q2[b].d * (s2 as f32);
+        }
+    }
+}
+
+pub fn rows_gemm_dispatch(
+    code: SkCode,
+    w: &[u8],
+    nrows: usize,
+    xs: &[*const ActRow],
+    out: &mut [f32],
+    hi: bool,
+    pf_rows: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_cascadelake_vnni() {
+            unsafe {
+                crate::avx512_sk::rows_gemm_avx512(code, w, nrows, xs, out, hi, pf_rows);
+            }
+            return;
+        }
+    }
+    let _ = pf_rows;
+    let rbytes = 6 * code.superblock_bytes();
+    let mut q1 = [BlockQ8_1G64::default(); HY4_NB];
+    let mut q2 = [BlockQ8_1G64::default(); HY4_NB];
+    for (ti, &xp) in xs.iter().enumerate() {
+        let act = unsafe { &*xp };
+        unpack_act_row_blocks(act, hi, &mut q1, &mut q2);
+        for r in 0..nrows {
+            let row = &w[r * rbytes..(r + 1) * rbytes];
+            out[ti * nrows + r] =
+                dot_sk_q8_1_row_scalar(row, code, &q1, if hi { Some(&q2) } else { None });
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------- Arena allocation (`MADV_HUGEPAGE` on Linux)
+
+const PROT_READ_WRITE: i32 = 0x1 | 0x2;
+const MAP_PRIVATE_ANON: i32 = {
+    #[cfg(target_os = "linux")]
+    {
+        0x02 | 0x20
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0x0002 | 0x1000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0x02 | 0x20
+    }
+};
+const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    #[cfg(target_os = "linux")]
+    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertMeta {
+    pub arena_off: usize,
+    pub body_bytes: usize,
+    pub dn_off: usize,
+    pub gu_code: SkCode,
+    pub dn_code: SkCode,
+    pub resident: bool,
+}
+
+/// `MADV_HUGEPAGE` DDR4 resident arena holding `Hy4-Flash` MoE experts (`layers x 512`).
+pub struct Hy4ExpertArena {
+    base_ptr: *mut c_void,
+    map_size: usize,
+    arena_ptr: *mut u8,
+    arena_bytes: usize,
+    n_layers: usize,
+    experts: Vec<ExpertMeta>,
+}
+
+unsafe impl Send for Hy4ExpertArena {}
+unsafe impl Sync for Hy4ExpertArena {}
+
+impl Drop for Hy4ExpertArena {
+    fn drop(&mut self) {
+        if !self.base_ptr.is_null() && self.map_size > 0 {
+            unsafe {
+                munmap(self.base_ptr, self.map_size);
+            }
+        }
+    }
+}
+
+impl Hy4ExpertArena {
+    /// Allocate an empty `2 MiB`-aligned anonymous arena (`MADV_HUGEPAGE` on Linux).
+    fn alloc_raw(bytes: usize) -> Result<(*mut c_void, usize, *mut u8), String> {
+        let hp = 2usize << 20;
+        let map_size = bytes.max(4096) + hp;
+        let p = unsafe { mmap(core::ptr::null_mut(), map_size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
+        if p == MAP_FAILED {
+            return Err(format!("mmap failed for expert arena ({} MiB)", bytes >> 20));
+        }
+        let aligned = ((p as usize + hp - 1) & !(hp - 1)) as *mut u8;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            const MADV_HUGEPAGE: i32 = 14;
+            let _ = madvise(aligned as *mut c_void, bytes.max(4096), MADV_HUGEPAGE);
+        }
+        Ok((p, map_size, aligned))
+    }
+
+    /// Construct an arena from pre-populated synthetic expert buffers (for unit tests / benchmarks).
+    pub fn from_synthetic(
+        n_layers: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        fill_seed: u64,
+    ) -> Result<Self, String> {
+        Self::from_synthetic_limit(n_layers, HY4_E, gu_code, dn_code, fill_seed)
+    }
+
+    /// Construct a synthetic arena populating only `0..populate_experts` per layer as resident (fast for debug unit tests).
+    pub fn from_synthetic_limit(
+        n_layers: usize,
+        populate_experts: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        fill_seed: u64,
+    ) -> Result<Self, String> {
+        let gsb = gu_code.superblock_bytes();
+        let dsb = dn_code.superblock_bytes();
+        let dn_off = 3072 + 18432 * gsb;
+        let body_bytes = dn_off + 9216 * dsb;
+        let stride = (body_bytes + 4095) & !4095;
+        let pop = populate_experts.min(HY4_E);
+        let total = n_layers * pop.max(1) * stride;
+        let (base_ptr, map_size, arena_ptr) = Self::alloc_raw(total)?;
+
+        let mut experts = Vec::with_capacity(n_layers * HY4_E);
+        let slice = unsafe { core::slice::from_raw_parts_mut(arena_ptr, total) };
+        let mut prng = fill_seed;
+        for layer in 0..n_layers {
+            for eid in 0..HY4_E {
+                if eid < pop {
+                    let slot = layer * pop + eid;
+                    let off = slot * stride;
+                    let body = &mut slice[off..off + body_bytes];
+                    for d in 0..HY4_D {
+                        body[d * 2..d * 2 + 2].copy_from_slice(&0x3C00u16.to_le_bytes()); // 1.0 in fp16
+                    }
+                    for (proj_off, rows, code, sb) in [
+                        (3072usize, 2 * HY4_D, gu_code, gsb),
+                        (dn_off, HY4_D, dn_code, dsb),
+                    ] {
+                        let rbytes = 6 * sb;
+                        for r in 0..rows {
+                            let row = &mut body[proj_off + r * rbytes..proj_off + (r + 1) * rbytes];
+                            for s in 0..6 {
+                                let blk = &mut row[s * sb..(s + 1) * sb];
+                                blk[0..2].copy_from_slice(&0x3000u16.to_le_bytes());
+                                blk[2..6].copy_from_slice(&[200, 210, 220, 230]);
+                                for b in &mut blk[6..] {
+                                    prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                    *b = if code == SkCode::S1_5 {
+                                        ((prng >> 32) as u8) % 243
+                                    } else {
+                                        (prng >> 32) as u8
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    experts.push(ExpertMeta {
+                        arena_off: off,
+                        body_bytes,
+                        dn_off,
+                        gu_code,
+                        dn_code,
+                        resident: true,
+                    });
+                } else {
+                    experts.push(ExpertMeta {
+                        arena_off: 0,
+                        body_bytes: 0,
+                        dn_off,
+                        gu_code,
+                        dn_code,
+                        resident: false,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            base_ptr,
+            map_size,
+            arena_ptr,
+            arena_bytes: total,
+            n_layers,
+            experts,
+        })
+    }
+
+    /// Load experts from a real `.strata` file (optionally limiting to `max_layers`, e.g. `None` = all 41 layers).
+    pub fn load_strata(path: &Path, max_layers: Option<usize>) -> Result<Self, String> {
+        let sf = StrataFile::open(path)?;
+        let dir = sf.experts();
+        let s4_off = sf.header().sections[4].file_offset;
+        if dir.is_empty() || dir.len() % HY4_E != 0 {
+            return Err(format!(
+                "expert directory len {} is not a non-zero multiple of {HY4_E}",
+                dir.len()
+            ));
+        }
+        let total_layers = dir.len() / HY4_E;
+        let n_layers = max_layers.map_or(total_layers, |m| m.min(total_layers));
+        let ndir = n_layers * HY4_E;
+
+        let mut experts = vec![
+            ExpertMeta {
+                arena_off: 0,
+                body_bytes: 0,
+                dn_off: 0,
+                gu_code: SkCode::S4K,
+                dn_code: SkCode::S4K,
+                resident: false,
+            };
+            ndir
+        ];
+
+        let mut cursor = 0usize;
+        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+        for (i, e) in dir.iter().take(ndir).enumerate() {
+            let layer = i / HY4_E;
+            let eid = e.expert_id as usize;
+            if eid >= HY4_E {
+                return Err(format!("invalid expert_id {eid}"));
+            }
+            let gu = SkCode::from_u8(e.gu_code_id)?;
+            let dn = SkCode::from_u8(e.dn_code_id)?;
+            let gsb = gu.superblock_bytes();
+            let dsb = dn.superblock_bytes();
+            if e.dn_offset as usize != 3072 + 18432 * gsb
+                || (e.dn_offset as usize) + 9216 * dsb > (e.body_bytes as usize)
+            {
+                return Err(format!(
+                    "inconsistent expert body layout at layer={layer} expert={eid}"
+                ));
+            }
+            let fo = s4_off + e.body_offset;
+            let alen = ((e.body_bytes as usize) + 4095) & !4095;
+            experts[layer * HY4_E + eid] = ExpertMeta {
+                arena_off: cursor,
+                body_bytes: e.body_bytes as usize,
+                dn_off: e.dn_offset as usize,
+                gu_code: gu,
+                dn_code: dn,
+                resident: true,
+            };
+            if let Some(last) = runs.last_mut() {
+                if last.0 + (last.2 as u64) == fo
+                    && last.1 + last.2 == cursor
+                    && last.2 + alen <= (128 << 20)
+                {
+                    last.2 += alen;
+                    cursor += alen;
+                    continue;
+                }
+            }
+            runs.push((fo, cursor, alen));
+            cursor += alen;
+        }
+        drop(sf);
+
+        let (base_ptr, map_size, arena_ptr) = Self::alloc_raw(cursor)?;
+        let arena_slice = unsafe { core::slice::from_raw_parts_mut(arena_ptr, cursor) };
+        let file_len = std::fs::metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?
+            .len();
+
+        // Parallel run reader (up to 4 threads) matching hy4_cpu_experts.cpp
+        let next_run = AtomicUsize::new(0);
+        let io_err: Mutex<Option<String>> = Mutex::new(None);
+        let n_readers = runs.len().clamp(1, 4);
+        thread::scope(|s| {
+            for _ in 0..n_readers {
+                s.spawn(|| {
+                    let mut f = match File::open(path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            *io_err.lock().unwrap() = Some(format!("open {}: {e}", path.display()));
+                            return;
+                        }
+                    };
+                    loop {
+                        let k = next_run.fetch_add(1, Ordering::Relaxed);
+                        if k >= runs.len() {
+                            break;
+                        }
+                        let (fo, ao, len) = runs[k];
+                        if f.seek(SeekFrom::Start(fo)).is_err() {
+                            *io_err.lock().unwrap() = Some(format!("seek {fo} failed"));
+                            return;
+                        }
+                        let max_avail = file_len.saturating_sub(fo) as usize;
+                        let to_read = len.min(max_avail);
+                        if to_read > 0 {
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    arena_slice.as_ptr().add(ao) as *mut u8,
+                                    to_read,
+                                )
+                            };
+                            if let Err(e) = f.read_exact(dst) {
+                                *io_err.lock().unwrap() = Some(format!("read_exact at {fo}: {e}"));
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = io_err.into_inner().unwrap() {
+            unsafe { munmap(base_ptr, map_size) };
+            return Err(err);
+        }
+
+        Ok(Self {
+            base_ptr,
+            map_size,
+            arena_ptr,
+            arena_bytes: cursor,
+            n_layers,
+            experts,
+        })
+    }
+
+    #[inline]
+    pub fn n_layers(&self) -> usize {
+        self.n_layers
+    }
+
+    #[inline]
+    pub fn arena_bytes(&self) -> usize {
+        self.arena_bytes
+    }
+
+    #[inline]
+    pub fn expert(&self, layer: usize, expert_id: usize) -> Option<(&ExpertMeta, &[u8])> {
+        if layer >= self.n_layers || expert_id >= HY4_E {
+            return None;
+        }
+        let m = &self.experts[layer * HY4_E + expert_id];
+        if !m.resident {
+            return None;
+        }
+        let bytes = unsafe {
+            core::slice::from_raw_parts(self.arena_ptr.add(m.arena_off), m.body_bytes)
+        };
+        Some((m, bytes))
+    }
+}
+
+// ----------------------------------------------------------------------------- Physical-core pinning & spin-wait pool
+
+#[cfg(target_os = "linux")]
+pub fn detect_physical_cores() -> Vec<usize> {
+    #[repr(C)]
+    struct CpuSet([u64; 16]);
+    extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
+    }
+    let mut set = CpuSet([0u64; 16]);
+    let rc = unsafe { sched_getaffinity(0, core::mem::size_of::<CpuSet>(), &mut set) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let mut prim = Vec::new();
+    let mut sec = Vec::new();
+    for c in 0..1024usize {
+        if (set.0[c / 64] & (1u64 << (c % 64))) == 0 {
+            continue;
+        }
+        let sib_path = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
+        let first = std::fs::read_to_string(&sib_path)
+            .ok()
+            .and_then(|s| s.split([',', '-', '\n']).next()?.trim().parse::<usize>().ok())
+            .unwrap_or(c);
+        if first == c {
+            prim.push(c);
+        } else {
+            sec.push(c);
+        }
+    }
+    prim.extend(sec);
+    prim
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_physical_cores() -> Vec<usize> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread_linux(cpu: usize) {
+    #[repr(C)]
+    struct CpuSet([u64; 16]);
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_setaffinity_np(thread: usize, cpusetsize: usize, cpuset: *const CpuSet) -> i32;
+    }
+    if cpu < 1024 {
+        let mut set = CpuSet([0u64; 16]);
+        set.0[cpu / 64] |= 1u64 << (cpu % 64);
+        unsafe {
+            pthread_setaffinity_np(pthread_self(), core::mem::size_of::<CpuSet>(), &set);
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PadCounter(AtomicUsize);
+
+#[repr(align(64))]
+struct SpinBarrier {
+    count: AtomicUsize,
+    sense: AtomicUsize,
+    n: usize,
+}
+
+impl SpinBarrier {
+    fn new(n: usize) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            sense: AtomicUsize::new(0),
+            n: n.max(1),
+        }
+    }
+
+    fn wait(&self, local_sense: &mut usize) {
+        *local_sense ^= 1;
+        if self.n <= 1 {
+            return;
+        }
+        if self.count.fetch_add(1, Ordering::AcqRel) == self.n - 1 {
+            self.count.store(0, Ordering::Relaxed);
+            self.sense.store(*local_sense, Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.sense.load(Ordering::Acquire) != *local_sense {
+                core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if (spins & 0xFFFF) == 0 {
+                    thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PoolJob {
+    arena: *const Hy4ExpertArena,
+    layer: usize,
+    tokens: usize,
+    z: *const f32,
+    idx: *const i32,
+    w: *const f32,
+    z_out: *mut f32,
+    hi: bool,
+    pf_rows: usize,
+}
+
+unsafe impl Send for PoolJob {}
+unsafe impl Sync for PoolJob {}
+
+struct PoolShared {
+    mu: Mutex<(u64, u64)>, // (submitted_gen, done_gen)
+    cv_work: Condvar,
+    cv_done: Condvar,
+    gen: AtomicU64,
+    stop: AtomicBool,
+    n_threads: usize,
+    bar: SpinBarrier,
+    job: Mutex<Option<PoolJob>>,
+    // Coalesced active experts for current job (written by thread 0 before barrier)
+    plan_state: Mutex<PlanScratch>,
+    q_ctr: PadCounter,
+    flow_ctr: PadCounter,
+    gdone: Vec<PadCounter>,
+    dn_cc: Vec<PadCounter>,
+}
+
+struct PlanScratch {
+    tok_used: Vec<bool>,
+    tok_act: Vec<ActRow>,
+    h2_act: Vec<ActRow>,
+    y_buf: Vec<f32>, // [total_pairs * 1536]
+    nact: usize,
+    act_e: Vec<usize>,
+    act_o: Vec<usize>,
+    act_n: Vec<usize>,
+    pair_tok: Vec<usize>,
+    pos_of: Vec<i32>, // [tokens * HY4_TOPK]
+}
+
+impl PlanScratch {
+    fn new(max_tokens: usize) -> Self {
+        let max_pairs = max_tokens * HY4_TOPK;
+        Self {
+            tok_used: vec![false; max_tokens],
+            tok_act: vec![ActRow::default(); max_tokens],
+            h2_act: vec![ActRow::default(); max_pairs],
+            y_buf: vec![0.0; max_pairs * HY4_D],
+            nact: 0,
+            act_e: vec![0; HY4_E],
+            act_o: vec![0; HY4_E],
+            act_n: vec![0; HY4_E],
+            pair_tok: vec![0; max_pairs],
+            pos_of: vec![-1; max_pairs],
+        }
+    }
+
+    fn ensure_tokens(&mut self, tokens: usize) {
+        let max_pairs = tokens * HY4_TOPK;
+        if self.tok_used.len() < tokens {
+            self.tok_used.resize(tokens, false);
+            self.tok_act.resize(tokens, ActRow::default());
+        }
+        if self.h2_act.len() < max_pairs {
+            self.h2_act.resize(max_pairs, ActRow::default());
+            self.y_buf.resize(max_pairs * HY4_D, 0.0);
+            self.pair_tok.resize(max_pairs, 0);
+            self.pos_of.resize(max_pairs, -1);
+        }
+    }
+}
+
+/// Persistent physical-core pinned MoE pool executing cross-slot coalesced `gate_up -> SwiGLU -> down -> combine`.
+pub struct MoePool {
+    shared: Arc<PoolShared>,
+    threads: Vec<JoinHandle<()>>,
+    pinned_cpus: Vec<usize>,
+}
+
+impl Drop for MoePool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _lk = self.shared.mu.lock().unwrap();
+            self.shared.cv_work.notify_all();
+        }
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl MoePool {
+    pub fn new(requested_threads: usize) -> Self {
+        let phys = detect_physical_cores();
+        let n_threads = requested_threads.max(1);
+        let pinned_cpus: Vec<usize> = if !phys.is_empty() && n_threads <= phys.len() {
+            phys.into_iter().take(n_threads).collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut gdone = Vec::with_capacity(HY4_E);
+        for _ in 0..HY4_E {
+            gdone.push(PadCounter(AtomicUsize::new(0)));
+        }
+        let mut dn_cc = Vec::with_capacity(HY4_NUNIT);
+        for _ in 0..HY4_NUNIT {
+            dn_cc.push(PadCounter(AtomicUsize::new(0)));
+        }
+
+        let shared = Arc::new(PoolShared {
+            mu: Mutex::new((0, 0)),
+            cv_work: Condvar::new(),
+            cv_done: Condvar::new(),
+            gen: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            n_threads,
+            bar: SpinBarrier::new(n_threads),
+            job: Mutex::new(None),
+            plan_state: Mutex::new(PlanScratch::new(16)),
+            q_ctr: PadCounter(AtomicUsize::new(0)),
+            flow_ctr: PadCounter(AtomicUsize::new(0)),
+            gdone,
+            dn_cc,
+        });
+
+        let mut threads = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let sh = Arc::clone(&shared);
+            let pin_cpu = pinned_cpus.get(tid).copied();
+            threads.push(thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(c) = pin_cpu {
+                    pin_current_thread_linux(c);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = pin_cpu;
+                worker_loop(tid, &sh);
+            }));
+        }
+
+        Self {
+            shared,
+            threads,
+            pinned_cpus,
+        }
+    }
+
+    #[inline]
+    pub fn n_threads(&self) -> usize {
+        self.shared.n_threads
+    }
+
+    #[inline]
+    pub fn pinned_cpus(&self) -> &[usize] {
+        &self.pinned_cpus
+    }
+
+    /// Execute one MoE layer across `tokens` (`M = 1..16`), coalescing shared experts across slots.
+    pub fn forward_layer(
+        &self,
+        arena: &Hy4ExpertArena,
+        layer: usize,
+        tokens: usize,
+        z: &[f32],
+        expert_ids: &[i32],
+        weights: &[f32],
+        z_out: &mut [f32],
+        hi: bool,
+        pf_rows: usize,
+    ) {
+        assert_eq!(z.len(), tokens * HY4_D);
+        assert_eq!(expert_ids.len(), tokens * HY4_TOPK);
+        assert_eq!(weights.len(), tokens * HY4_TOPK);
+        assert_eq!(z_out.len(), tokens * HY4_D);
+
+        {
+            let mut jg = self.shared.job.lock().unwrap();
+            *jg = Some(PoolJob {
+                arena: arena as *const Hy4ExpertArena,
+                layer,
+                tokens,
+                z: z.as_ptr(),
+                idx: expert_ids.as_ptr(),
+                w: weights.as_ptr(),
+                z_out: z_out.as_mut_ptr(),
+                hi,
+                pf_rows,
+            });
+        }
+
+        let target_gen;
+        {
+            let mut st = self.shared.mu.lock().unwrap();
+            st.0 += 1;
+            target_gen = st.0;
+            self.shared.gen.store(target_gen, Ordering::Release);
+            self.shared.cv_work.notify_all();
+            while st.1 < target_gen {
+                st = self.shared.cv_done.wait(st).unwrap();
+            }
+        }
+    }
+}
+
+fn worker_loop(tid: usize, sh: &PoolShared) {
+    let mut seen = 0u64;
+    let mut sense = 0usize;
+
+    loop {
+        // Spin briefly before sleeping on condvar for low decode step latency
+        let mut spin = 0u32;
+        while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+            spin += 1;
+            if spin >= 8192 {
+                let mut lk = sh.mu.lock().unwrap();
+                while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
+                    lk = sh.cv_work.wait(lk).unwrap();
+                }
+                break;
+            }
+        }
+        if sh.stop.load(Ordering::Acquire) {
+            return;
+        }
+        seen = sh.gen.load(Ordering::Acquire);
+
+        run_job_on_worker(tid, sh, &mut sense);
+
+        if tid == 0 {
+            let mut lk = sh.mu.lock().unwrap();
+            lk.1 = seen;
+            sh.cv_done.notify_all();
+        }
+    }
+}
+
+#[inline]
+fn swiglu_limit(g: f32, u: f32, sq: f32) -> f32 {
+    let si = g / (1.0 + (-g).exp());
+    let sc = si.min(SWIGLU_LIMIT);
+    let uc = u.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+    (sc * uc) / sq
+}
+
+fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
+    let job = {
+        let jg = sh.job.lock().unwrap();
+        *jg.as_ref().unwrap()
+    };
+    let arena = unsafe { &*job.arena };
+    let tokens = job.tokens;
+    let layer = job.layer;
+    let hi = job.hi;
+    let pf_rows = job.pf_rows;
+
+    if tid == 0 {
+        let mut ps = sh.plan_state.lock().unwrap();
+        ps.ensure_tokens(tokens);
+        ps.tok_used[..tokens].fill(false);
+        let idx_slice = unsafe { core::slice::from_raw_parts(job.idx, tokens * HY4_TOPK) };
+        let mut cnt = [0usize; HY4_E];
+        for t in 0..tokens {
+            for s in 0..HY4_TOPK {
+                let e = idx_slice[t * HY4_TOPK + s];
+                if e >= 0 && (e as usize) < HY4_E && arena.expert(layer, e as usize).is_some() {
+                    cnt[e as usize] += 1;
+                    ps.tok_used[t] = true;
+                }
+            }
+        }
+        let mut nact = 0usize;
+        let mut off = 0usize;
+        let mut aoff = [0usize; HY4_E + 1];
+        for e in 0..HY4_E {
+            aoff[e] = off;
+            if cnt[e] > 0 {
+                ps.act_e[nact] = e;
+                ps.act_o[nact] = off;
+                ps.act_n[nact] = cnt[e];
+                nact += 1;
+                off += cnt[e];
+            }
+        }
+        aoff[HY4_E] = off;
+        ps.nact = nact;
+        let mut fill = aoff;
+        ps.pos_of[..tokens * HY4_TOPK].fill(-1);
+        for t in 0..tokens {
+            for s in 0..HY4_TOPK {
+                let q = t * HY4_TOPK + s;
+                let e = idx_slice[q];
+                if e >= 0 && (e as usize) < HY4_E && arena.expert(layer, e as usize).is_some() {
+                    let p = fill[e as usize];
+                    fill[e as usize] += 1;
+                    ps.pair_tok[p] = t;
+                    ps.pos_of[q] = p as i32;
+                }
+            }
+        }
+        sh.q_ctr.0.store(0, Ordering::Relaxed);
+        sh.flow_ctr.0.store(0, Ordering::Relaxed);
+        for a in 0..nact {
+            sh.gdone[a].0.store(0, Ordering::Relaxed);
+        }
+        for c in 0..HY4_NUNIT {
+            sh.dn_cc[c].0.store(0, Ordering::Relaxed);
+        }
+    }
+    sh.bar.wait(sense);
+
+    // Grab raw pointers to plan buffers (disjoint per work unit)
+    let (tok_used_ptr, tok_act_ptr, h2_act_ptr, y_ptr, nact, act_e_ptr, act_o_ptr, act_n_ptr, pair_tok_ptr, pos_of_ptr) = {
+        let mut ps = sh.plan_state.lock().unwrap();
+        (
+            ps.tok_used.as_ptr(),
+            ps.tok_act.as_mut_ptr(),
+            ps.h2_act.as_mut_ptr(),
+            ps.y_buf.as_mut_ptr(),
+            ps.nact,
+            ps.act_e.as_ptr(),
+            ps.act_o.as_ptr(),
+            ps.act_n.as_ptr(),
+            ps.pair_tok.as_ptr(),
+            ps.pos_of.as_ptr(),
+        )
+    };
+
+    // Phase 1: Parallel activation quantization (3 units of 8 blocks per active token)
+    loop {
+        let u = sh.q_ctr.0.fetch_add(1, Ordering::Relaxed);
+        if u >= tokens * 3 {
+            break;
+        }
+        let t = u / 3;
+        let part = u % 3;
+        if !unsafe { *tok_used_ptr.add(t) } {
+            continue;
+        }
+        let zs = unsafe { core::slice::from_raw_parts(job.z.add(t * HY4_D + part * 512), 512) };
+        let mut q1 = [BlockQ8_1G64::default(); 8];
+        quantize_q8_1_g64(zs, &mut q1);
+        let act = unsafe { &mut *tok_act_ptr.add(t) };
+        if hi {
+            let mut q2 = [BlockQ8_1G64::default(); 8];
+            residual_blocks_q8_1(zs, &q1, &mut q2);
+            for i in 0..8 {
+                store_act_block(act, part * 8 + i, &q1[i], Some(&q2[i]));
+            }
+        } else {
+            for i in 0..8 {
+                store_act_block(act, part * 8 + i, &q1[i], None);
+            }
+        }
+    }
+    sh.bar.wait(sense);
+
+    // Phase 2: Dataflow gate/up -> SwiGLU -> down -> slot-ordered combine
+    if nact == 0 {
+        for c in (tid..HY4_NUNIT).step_by(sh.n_threads) {
+            for tl in 0..tokens {
+                unsafe {
+                    core::slice::from_raw_parts_mut(
+                        job.z_out.add(tl * HY4_D + c * HY4_RB),
+                        HY4_RB,
+                    )
+                    .fill(0.0);
+                }
+            }
+        }
+        sh.bar.wait(sense);
+        return;
+    }
+
+    let g_units = nact * HY4_NUNIT;
+    let total_units = 2 * g_units;
+    let mut tg = [0.0f32; 32 * HY4_RB];
+    let mut tu = [0.0f32; 32 * HY4_RB];
+
+    loop {
+        let u = sh.flow_ctr.0.fetch_add(1, Ordering::Relaxed);
+        if u >= total_units {
+            break;
+        }
+        if u < g_units {
+            let a = u / HY4_NUNIT;
+            let b = u % HY4_NUNIT;
+            let eid = unsafe { *act_e_ptr.add(a) };
+            let p0 = unsafe { *act_o_ptr.add(a) };
+            let m = unsafe { *act_n_ptr.add(a) };
+            let (meta, body) = arena.expert(layer, eid).unwrap();
+            let row_b = 6 * meta.gu_code.superblock_bytes();
+            let wgu = &body[3072..];
+            let wg = &wgu[b * HY4_RB * row_b..(b + 1) * HY4_RB * row_b];
+            let wu = &wgu[(HY4_D + b * HY4_RB) * row_b..(HY4_D + (b + 1) * HY4_RB) * row_b];
+
+            let mut sq = [0.0f32; HY4_RB];
+            for i in 0..HY4_RB {
+                let off = (b * HY4_RB + i) * 2;
+                sq[i] = fp16_to_fp32(u16::from_le_bytes([body[off], body[off + 1]]));
+            }
+
+            let mut g0 = 0;
+            while g0 < m {
+                let mg = (m - g0).min(32);
+                let mut xp = [core::ptr::null::<ActRow>(); 32];
+                for i in 0..mg {
+                    let pt = unsafe { *pair_tok_ptr.add(p0 + g0 + i) };
+                    xp[i] = unsafe { tok_act_ptr.add(pt) as *const ActRow };
+                }
+                rows_gemm_dispatch(
+                    meta.gu_code,
+                    wg,
+                    HY4_RB,
+                    &xp[..mg],
+                    &mut tg[..mg * HY4_RB],
+                    hi,
+                    pf_rows,
+                );
+                rows_gemm_dispatch(
+                    meta.gu_code,
+                    wu,
+                    HY4_RB,
+                    &xp[..mg],
+                    &mut tu[..mg * HY4_RB],
+                    hi,
+                    pf_rows,
+                );
+
+                for i in 0..mg {
+                    let mut h = [0.0f32; HY4_RB];
+                    let g_sl = &tg[i * HY4_RB..(i + 1) * HY4_RB];
+                    let u_sl = &tu[i * HY4_RB..(i + 1) * HY4_RB];
+                    for d in 0..HY4_RB {
+                        h[d] = swiglu_limit(g_sl[d], u_sl[d], sq[d]);
+                    }
+                    let mut blk = BlockQ8_1G64::default();
+                    quantize_q8_1_g64(&h, core::slice::from_mut(&mut blk));
+                    let h2 = unsafe { &mut *h2_act_ptr.add(p0 + g0 + i) };
+                    if hi {
+                        let mut blk2 = BlockQ8_1G64::default();
+                        residual_blocks_q8_1(&h, core::slice::from_ref(&blk), core::slice::from_mut(&mut blk2));
+                        store_act_block(h2, b, &blk, Some(&blk2));
+                    } else {
+                        store_act_block(h2, b, &blk, None);
+                    }
+                }
+                g0 += mg;
+            }
+            sh.gdone[a].0.fetch_add(1, Ordering::Release);
+        } else {
+            let v = u - g_units;
+            let a = v / HY4_NUNIT;
+            let c = v % HY4_NUNIT;
+            let mut spins = 0u32;
+            while sh.gdone[a].0.load(Ordering::Acquire) < HY4_NUNIT {
+                core::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if (spins & 0xFFFF) == 0 {
+                    thread::yield_now();
+                }
+            }
+            let eid = unsafe { *act_e_ptr.add(a) };
+            let p0 = unsafe { *act_o_ptr.add(a) };
+            let m = unsafe { *act_n_ptr.add(a) };
+            let (meta, body) = arena.expert(layer, eid).unwrap();
+            let row_b = 6 * meta.dn_code.superblock_bytes();
+            let wd = &body[meta.dn_off + c * HY4_RB * row_b..meta.dn_off + (c + 1) * HY4_RB * row_b];
+
+            let mut g0 = 0;
+            while g0 < m {
+                let mg = (m - g0).min(32);
+                let mut xp = [core::ptr::null::<ActRow>(); 32];
+                for i in 0..mg {
+                    xp[i] = unsafe { h2_act_ptr.add(p0 + g0 + i) as *const ActRow };
+                }
+                rows_gemm_dispatch(
+                    meta.dn_code,
+                    wd,
+                    HY4_RB,
+                    &xp[..mg],
+                    &mut tg[..mg * HY4_RB],
+                    hi,
+                    pf_rows,
+                );
+                for i in 0..mg {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            tg.as_ptr().add(i * HY4_RB),
+                            y_ptr.add((p0 + g0 + i) * HY4_D + c * HY4_RB),
+                            HY4_RB,
+                        );
+                    }
+                }
+                g0 += mg;
+            }
+
+            if sh.dn_cc[c].0.fetch_add(1, Ordering::AcqRel) == nact - 1 {
+                for tl in 0..tokens {
+                    let mut acc = [0.0f32; HY4_RB];
+                    for s in 0..HY4_TOPK {
+                        let p = unsafe { *pos_of_ptr.add(tl * HY4_TOPK + s) };
+                        if p < 0 {
+                            continue;
+                        }
+                        let wt = unsafe { *job.w.add(tl * HY4_TOPK + s) };
+                        let y_sl = unsafe {
+                            core::slice::from_raw_parts(
+                                y_ptr.add((p as usize) * HY4_D + c * HY4_RB),
+                                HY4_RB,
+                            )
+                        };
+                        for i in 0..HY4_RB {
+                            acc[i] += wt * y_sl[i];
+                        }
+                    }
+                    let zo = unsafe {
+                        core::slice::from_raw_parts_mut(job.z_out.add(tl * HY4_D + c * HY4_RB), HY4_RB)
+                    };
+                    zo.copy_from_slice(&acc);
+                }
+            }
+        }
+    }
+    sh.bar.wait(sense);
+}
+
+/// Scalar `f64` oracle for full SwiGLU expert forward (`gate_up -> SwiGLU -> down`) against raw expert body.
+pub fn expert_forward_f64_oracle(
+    body: &[u8],
+    meta: &ExpertMeta,
+    x_f32: &[f32],
+) -> Vec<f32> {
+    assert_eq!(x_f32.len(), HY4_D);
+    let g_row_b = 6 * meta.gu_code.superblock_bytes();
+    let d_row_b = 6 * meta.dn_code.superblock_bytes();
+    let wgu = &body[3072..];
+    let wd = &body[meta.dn_off..];
+    let mut h = vec![0.0f32; HY4_D];
+
+    for d in 0..HY4_D {
+        let g = crate::sk_formats::dot_sk_f64_oracle(
+            &wgu[d * g_row_b..(d + 1) * g_row_b],
+            meta.gu_code,
+            x_f32,
+        ) as f32;
+        let u = crate::sk_formats::dot_sk_f64_oracle(
+            &wgu[(HY4_D + d) * g_row_b..(HY4_D + d + 1) * g_row_b],
+            meta.gu_code,
+            x_f32,
+        ) as f32;
+        let sq = fp16_to_fp32(u16::from_le_bytes([body[d * 2], body[d * 2 + 1]]));
+        h[d] = swiglu_limit(g, u, sq);
+    }
+
+    let mut out = vec![0.0f32; HY4_D];
+    for c in 0..HY4_D {
+        out[c] = crate::sk_formats::dot_sk_f64_oracle(
+            &wd[c * d_row_b..(c + 1) * d_row_b],
+            meta.dn_code,
+            &h,
+        ) as f32;
+    }
+    out
+}

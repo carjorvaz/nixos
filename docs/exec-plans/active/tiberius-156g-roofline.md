@@ -1,6 +1,6 @@
 # Tiberius 156 GiB DDR4 + 5× Optane Phase 0 Hardware Roofline
 
-Status: **Optane pool live (`496 GiB` / `490 GiB` avail); CPU DDR4, Cascade Lake VNNI, `/optane-pool` `fsdax`, and `sm_75` GPU/PCIe silicon rooflines measured `[M]`.**
+Status: **Optane pool live (`496 GiB` / `490 GiB` avail); CPU DDR4, Cascade Lake VNNI, `/optane-pool` `fsdax`, `sm_75` GPU/PCIe, and Phase 1/1b (`ti-format`, `ti-engram`, `ti-cpu`, `ti-cuda`) verified `[M]`.**
 
 Labels:
 - **`[M]`** — Measured directly on `tiberius` in this session (2026-11-26).
@@ -150,6 +150,20 @@ Built and tested on `tiberius` (`cargo test --workspace` **12/12 passed**, 0 war
 | `ti-inspect Hy4-Flash-Engram-Q8.strata` | `profile=EngramShard`, `16,500,161` pages (`62.94 GiB`), `total_rows=660,006,416`, `4` modules (`layers=[1, 11, 21, 31]`), `pad_id=120002 (cid=91804)` | `engram_shard_sha256 == sections[4].sha256` (`176944953bf2b601645d206171964f7fa51b77522ef5dc14ae61b0eb1c803d74`) |
 | `ti-engram-bench` Batch (`1024` tok, `65,536` lookups, `7` reps) | Gather+Dequant **`6.754 ms` (`6.60 µs/tok`, `9.70 M rows/s`)**; End-to-End (Hash+Gather+Dequant) **`7.215 ms` (`7.05 µs/tok`)** | `ZSTD_LIB` (`6.831 / 7.275 ms` via `zstd` CLI); `seed_hits=81`, `misses=65,455` across `62.94 GiB` `MAP_SHARED` |
 | `ti-engram-bench` `c=1` Decode Step (`64` lookups / tok) | **`11.40 µs/tok`** (`ZSTD_LIB`) / **`11.46 µs/tok`** (CLI) | `<0.05%` of a decode step on `tiberius`; zero `O_DIRECT` `pread` syscalls |
+
+### 2.7 Rust Phase 1b (`ti-cpu` + `ti-cuda`) Cascade Lake & `sm_75` Verification `[M]`
+
+Built and verified on `tiberius` (`cargo test --workspace` **15/15 passed**, 0 warnings; `objdump -d target/release/ti-cpu-bench` confirmed **`0` VBMI opcodes** and **`864` `vpdpbusd` opcodes**; `nvcc -O3 -arch=sm_75 -ptx sm75_rmsnorm_rope.cu` confirmed **`0`** `m16n8k16`/`cp.async`/`bf16` opcodes):
+
+| Check / Benchmark | Parameters | Measured Result `[M]` | Notes / Parity |
+|---|---|---:|---|
+| `ti-cpu-bench` (`q8`, `M=1`) | `41` layers (`98.50 GiB` arena, `12` phys cores, `7` reps) | **`78.09 ms`** (`41.09 GB/s`) → **`12.81 agg tok/s`** | `3.21 GB` unique weights; `0%` VRAM hit vs `strata-hy4` `9.34 tok/s` e2e |
+| `ti-cpu-bench` (`q8`, `M=4`) | `41` layers (`12` phys cores, `7` reps) | **`295.22 ms`** (`42.10 GB/s`) → **`13.55 agg tok/s`** | `12.43 GB` unique weights; `62.1%` of `67.79 GB/s` 12C THP roofline |
+| `ti-cpu-bench` (`q8`, `M=8`) | `41` layers (`12` phys cores, `7` reps) | **`550.92 ms`** (`42.20 GB/s`) → **`14.52 agg tok/s`** | `23.25 GB` unique weights (`62.2%` of 12C THP roofline) |
+| `ti-cpu-bench` (`hi=2xQ8_1`, `M=1/4/8`) | `41` layers (`12` phys cores, `7` reps) | **`79.09 / 299.25 / 553.34 ms`** (`40.57 / 41.54 / 42.02 GB/s`) | `12.64 / 13.37 / 14.46 agg tok/s`; oracle parity **`rel_l2 = 4.083e-5`** (`< 1e-4` vs `f64`) |
+| `ti-cuda-smoke` (`RTX 2080 Ti`, `sm_75`) | `rows=16, dim=3072` RMSNorm + `[RMSNorm→RoPE]` Graph | **`max_abs_err = 3.576e-7`**; **`9.85 µs/step`** (100× replay) | Bit-exact vs eager; `driver=13020`, 68 SMs, `65536 B` SMEM/SM |
+
+- **Takeaway:** Zero-VBMI Cascade Lake VNNI (`5.97×` `Q8_1×INT4` / `3.43×` `Q8_1×INT8` single-core speedup over scalar in §2.1b) drives real 41-layer `Hy4-Flash-SQ-128` CPU-only MoE at **`41.09–42.20 GB/s`** (`78.09 ms/tok` at `M=1` with `0%` VRAM hit, already `1.37×` `strata-hy4`'s `9.34 tok/s` baseline even before GPU dense/VRAM-expert overlap), and two-term `hi(2xQ8_1)` adds only `~1.3%` overhead (`+1.00 ms` at `M=1`).
 
 ---
 

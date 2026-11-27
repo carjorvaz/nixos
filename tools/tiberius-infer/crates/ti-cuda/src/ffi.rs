@@ -1,0 +1,203 @@
+//! Zero-dependency dynamic `libcuda.so.1` Driver API FFI (`dlopen` / `dlsym`).
+
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+
+pub type CUresult = c_int;
+pub type CUdevice = c_int;
+pub type CUdeviceptr = u64;
+pub type CUcontext = *mut c_void;
+pub type CUmodule = *mut c_void;
+pub type CUfunction = *mut c_void;
+pub type CUstream = *mut c_void;
+pub type CUevent = *mut c_void;
+pub type CUgraph = *mut c_void;
+pub type CUgraphExec = *mut c_void;
+pub type CUgraphNode = *mut c_void;
+
+pub const CUDA_SUCCESS: CUresult = 0;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
+pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+
+const RTLD_LAZY: c_int = 0x1;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+pub struct LibCuda {
+    handle: *mut c_void,
+    pub cu_init: unsafe extern "C" fn(c_uint) -> CUresult,
+    pub cu_driver_get_version: unsafe extern "C" fn(*mut c_int) -> CUresult,
+    pub cu_device_get_count: unsafe extern "C" fn(*mut c_int) -> CUresult,
+    pub cu_device_get: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
+    pub cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult,
+    pub cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
+    pub cu_ctx_create: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
+    pub cu_ctx_destroy: unsafe extern "C" fn(CUcontext) -> CUresult,
+    pub cu_module_load_data: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
+    pub cu_module_unload: unsafe extern "C" fn(CUmodule) -> CUresult,
+    pub cu_module_get_function:
+        unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
+    pub cu_mem_alloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
+    pub cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+    pub cu_memcpy_htod_async:
+        unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
+    pub cu_memcpy_dtoh_async:
+        unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
+    pub cu_stream_create: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
+    pub cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
+    pub cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
+    pub cu_launch_kernel: unsafe extern "C" fn(
+        CUfunction,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        CUstream,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> CUresult,
+    pub cu_event_create: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
+    pub cu_event_destroy: unsafe extern "C" fn(CUevent) -> CUresult,
+    pub cu_event_record: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
+    pub cu_event_synchronize: unsafe extern "C" fn(CUevent) -> CUresult,
+    pub cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult,
+    pub cu_stream_begin_capture: unsafe extern "C" fn(CUstream, c_int) -> CUresult,
+    pub cu_stream_end_capture: unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUresult,
+    pub cu_graph_instantiate: unsafe extern "C" fn(
+        *mut CUgraphExec,
+        CUgraph,
+        *mut CUgraphNode,
+        *mut c_char,
+        usize,
+    ) -> CUresult,
+    pub cu_graph_launch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult,
+    pub cu_graph_exec_destroy: unsafe extern "C" fn(CUgraphExec) -> CUresult,
+    pub cu_graph_destroy: unsafe extern "C" fn(CUgraph) -> CUresult,
+    pub cu_get_error_string: Option<unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult>,
+}
+
+unsafe impl Send for LibCuda {}
+unsafe impl Sync for LibCuda {}
+
+impl Drop for LibCuda {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { dlclose(self.handle) };
+        }
+    }
+}
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
+    let p = dlsym(handle, name.as_ptr());
+    if p.is_null() {
+        return Err(format!("missing libcuda symbol: {}", name.to_string_lossy()));
+    }
+    Ok(core::mem::transmute_copy(&p))
+}
+
+impl LibCuda {
+    pub fn load() -> Result<Self, String> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("CUDA_DRIVER_LIB") {
+            if !p.is_empty() {
+                candidates.push(p);
+            }
+        }
+        candidates.extend([
+            "libcuda.so.1".to_string(),
+            "libcuda.so".to_string(),
+            "/run/opengl-driver/lib/libcuda.so.1".to_string(),
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1".to_string(),
+        ]);
+
+        let mut handle = core::ptr::null_mut();
+        for c in &candidates {
+            let Ok(cs) = CString::new(c.as_str()) else {
+                continue;
+            };
+            let h = unsafe { dlopen(cs.as_ptr(), RTLD_LAZY) };
+            if !h.is_null() {
+                handle = h;
+                break;
+            }
+        }
+        if handle.is_null() {
+            return Err("could not dlopen libcuda.so.1 (set CUDA_DRIVER_LIB if non-standard)"
+                .to_string());
+        }
+
+        unsafe {
+            let res = (|| -> Result<Self, String> {
+                let err_p = dlsym(handle, c"cuGetErrorString".as_ptr());
+                let cu_get_error_string = if err_p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute_copy(&err_p))
+                };
+                Ok(Self {
+                    handle,
+                    cu_init: load_sym(handle, c"cuInit")?,
+                    cu_driver_get_version: load_sym(handle, c"cuDriverGetVersion")?,
+                    cu_device_get_count: load_sym(handle, c"cuDeviceGetCount")?,
+                    cu_device_get: load_sym(handle, c"cuDeviceGet")?,
+                    cu_device_get_name: load_sym(handle, c"cuDeviceGetName")?,
+                    cu_device_get_attribute: load_sym(handle, c"cuDeviceGetAttribute")?,
+                    cu_ctx_create: load_sym(handle, c"cuCtxCreate_v2")?,
+                    cu_ctx_destroy: load_sym(handle, c"cuCtxDestroy_v2")?,
+                    cu_module_load_data: load_sym(handle, c"cuModuleLoadData")?,
+                    cu_module_unload: load_sym(handle, c"cuModuleUnload")?,
+                    cu_module_get_function: load_sym(handle, c"cuModuleGetFunction")?,
+                    cu_mem_alloc: load_sym(handle, c"cuMemAlloc_v2")?,
+                    cu_mem_free: load_sym(handle, c"cuMemFree_v2")?,
+                    cu_memcpy_htod_async: load_sym(handle, c"cuMemcpyHtoDAsync_v2")?,
+                    cu_memcpy_dtoh_async: load_sym(handle, c"cuMemcpyDtoHAsync_v2")?,
+                    cu_stream_create: load_sym(handle, c"cuStreamCreate")?,
+                    cu_stream_destroy: load_sym(handle, c"cuStreamDestroy_v2")?,
+                    cu_stream_synchronize: load_sym(handle, c"cuStreamSynchronize")?,
+                    cu_launch_kernel: load_sym(handle, c"cuLaunchKernel")?,
+                    cu_event_create: load_sym(handle, c"cuEventCreate")?,
+                    cu_event_destroy: load_sym(handle, c"cuEventDestroy_v2")?,
+                    cu_event_record: load_sym(handle, c"cuEventRecord")?,
+                    cu_event_synchronize: load_sym(handle, c"cuEventSynchronize")?,
+                    cu_event_elapsed_time: load_sym(handle, c"cuEventElapsedTime")?,
+                    cu_stream_begin_capture: load_sym(handle, c"cuStreamBeginCapture_v2")?,
+                    cu_stream_end_capture: load_sym(handle, c"cuStreamEndCapture")?,
+                    cu_graph_instantiate: load_sym(handle, c"cuGraphInstantiate_v2")?,
+                    cu_graph_launch: load_sym(handle, c"cuGraphLaunch")?,
+                    cu_graph_exec_destroy: load_sym(handle, c"cuGraphExecDestroy")?,
+                    cu_graph_destroy: load_sym(handle, c"cuGraphDestroy")?,
+                    cu_get_error_string,
+                })
+            })();
+            if res.is_err() {
+                dlclose(handle);
+            }
+            res
+        }
+    }
+
+    pub fn check(&self, rc: CUresult, op: &str) -> Result<(), String> {
+        if rc == CUDA_SUCCESS {
+            return Ok(());
+        }
+        if let Some(f) = self.cu_get_error_string {
+            let mut p: *const c_char = core::ptr::null();
+            unsafe {
+                if f(rc, &mut p) == CUDA_SUCCESS && !p.is_null() {
+                    let s = CStr::from_ptr(p).to_string_lossy();
+                    return Err(format!("{op} failed (CUresult={rc}): {s}"));
+                }
+            }
+        }
+        Err(format!("{op} failed (CUresult={rc})"))
+    }
+}

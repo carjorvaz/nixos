@@ -3,6 +3,10 @@ name = "ti-cuda"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "sm_75 (RTX 2080 Ti 22 GiB, turing-unlock) CUDA kernel descriptors and microbenchmark kernels for tiberius-infer"
+description = "Thin libcuda.so.1 PTX driver wrapper and sm_75 (RTX 2080 Ti) kernels for tiberius-infer"
+
+[[bin]]
+name = "ti-cuda-smoke"
+path = "src/bin/ti_cuda_smoke.rs"
 
 [dependencies]

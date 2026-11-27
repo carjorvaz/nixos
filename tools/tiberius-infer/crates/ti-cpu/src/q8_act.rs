@@ -1,0 +1,156 @@
+//! Two-term `Q8_1` activation quantization, `fwht64_f32`, and `4224`-byte transposed `ActRow`.
+//!
+//! Matches `Niko1221/Strata/engine/src/hy4flash/run/hy4_cpu_k512.h` and `sk_codecs.cpp`.
+
+use crate::sk_formats::{NUM_SUB, SUB_G};
+
+pub const HY4_D: usize = 1536;
+pub const HY4_NB: usize = HY4_D / SUB_G; // 24
+pub const HY4_NSB: usize = HY4_NB / NUM_SUB; // 6 super-blocks of 256
+
+/// 64-element Q8_1 activation block (`qs` aligned to 64 bytes).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct BlockQ8_1G64 {
+    pub qs: [i8; 64],
+    pub d: f32,
+    pub s: f32, // d * sum(qs[0..64])
+}
+
+impl Default for BlockQ8_1G64 {
+    fn default() -> Self {
+        Self {
+            qs: [0; 64],
+            d: 0.0,
+            s: 0.0,
+        }
+    }
+}
+
+/// Transposed 4-plane activation row for `K = 1536` (`6` superblocks of `256`).
+/// Exact match to `hy4::ActRow` (`4224` bytes, 64-byte aligned).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct ActRow {
+    pub xj: [[[i8; 64]; 4]; HY4_NSB],
+    pub xd: [[f32; 16]; HY4_NSB],
+    pub xs4: [[f32; 16]; HY4_NSB],
+    pub xjb: [[[i8; 64]; 4]; HY4_NSB],
+    pub xdb: [[f32; 16]; HY4_NSB],
+}
+
+impl Default for ActRow {
+    fn default() -> Self {
+        Self {
+            xj: [[[0; 64]; 4]; HY4_NSB],
+            xd: [[0.0; 16]; HY4_NSB],
+            xs4: [[0.0; 16]; HY4_NSB],
+            xjb: [[[0; 64]; 4]; HY4_NSB],
+            xdb: [[0.0; 16]; HY4_NSB],
+        }
+    }
+}
+
+/// Quantize `x` (`x.len() == out.len() * 64`) into `BlockQ8_1G64` (`sk_codecs.cpp:475-495`).
+pub fn quantize_q8_1_g64(x: &[f32], out: &mut [BlockQ8_1G64]) {
+    assert_eq!(x.len(), out.len() * SUB_G);
+    for (chunk, blk) in x.chunks_exact(SUB_G).zip(out.iter_mut()) {
+        let mut amax = 0.0f32;
+        for &v in chunk {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let d = amax / 127.0f32;
+        let inv = if d > 0.0 { 1.0f32 / d } else { 0.0 };
+        let mut sum = 0i32;
+        for (i, &v) in chunk.iter().enumerate() {
+            // round_ties_even matches C++ std::nearbyintf under default IEEE rounding
+            let q = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i32;
+            blk.qs[i] = q as i8;
+            sum += q;
+        }
+        blk.d = d;
+        blk.s = d * (sum as f32);
+    }
+}
+
+/// Compute second-term residual `Q8_1` blocks: `r = x - q1.d * q1.qs` (`hy4_cpu_experts.cpp:1286`).
+pub fn residual_blocks_q8_1(x: &[f32], q1: &[BlockQ8_1G64], q2: &mut [BlockQ8_1G64]) {
+    assert_eq!(x.len(), q1.len() * SUB_G);
+    assert_eq!(q1.len(), q2.len());
+    let mut r = [0.0f32; SUB_G];
+    for (b, (b1, b2)) in q1.iter().zip(q2.iter_mut()).enumerate() {
+        let xb = &x[b * SUB_G..(b + 1) * SUB_G];
+        let d = b1.d;
+        for i in 0..SUB_G {
+            r[i] = xb[i] - d * (b1.qs[i] as f32);
+        }
+        quantize_q8_1_g64(&r, core::slice::from_mut(b2));
+    }
+}
+
+/// Normalized 64-wide Block-Hadamard transform (`sk_codecs.cpp:497-516`).
+pub fn fwht64_f32(input: &[f32], output: &mut [f32]) {
+    assert_eq!(input.len(), output.len());
+    assert_eq!(input.len() % 64, 0);
+    const INV8: f32 = 0.125;
+    let mut tmp = [0.0f32; 64];
+    for (src, dst) in input.chunks_exact(64).zip(output.chunks_exact_mut(64)) {
+        tmp.copy_from_slice(src);
+        let mut len = 1usize;
+        while len < 64 {
+            let step = len << 1;
+            let mut i = 0;
+            while i < 64 {
+                for j in 0..len {
+                    let u = tmp[i + j];
+                    let v = tmp[i + j + len];
+                    tmp[i + j] = u + v;
+                    tmp[i + j + len] = u - v;
+                }
+                i += step;
+            }
+            len <<= 1;
+        }
+        for (d, &t) in dst.iter_mut().zip(tmp.iter()) {
+            *d = t * INV8;
+        }
+    }
+}
+
+/// Portable scalar store of one `BlockQ8_1G64` (and optional residual `blk2`) into `ActRow`.
+#[inline]
+pub fn store_block_scalar(
+    a: &mut ActRow,
+    b: usize,
+    blk: &BlockQ8_1G64,
+    blk2: Option<&BlockQ8_1G64>,
+) {
+    let sb = b >> 2;
+    let l = b & 3;
+    for k in 0..16 {
+        for j in 0..4 {
+            a.xj[sb][j][l * 16 + k] = blk.qs[4 * k + j];
+        }
+    }
+    for o in 0..4 {
+        a.xd[sb][l * 4 + o] = blk.d;
+    }
+    if let Some(b2) = blk2 {
+        for k in 0..16 {
+            for j in 0..4 {
+                a.xjb[sb][j][l * 16 + k] = b2.qs[4 * k + j];
+            }
+        }
+        for o in 0..4 {
+            a.xdb[sb][l * 4 + o] = b2.d;
+            a.xs4[sb][l * 4 + o] = 0.25 * (blk.s + b2.s);
+        }
+    } else {
+        for o in 0..4 {
+            a.xs4[sb][l * 4 + o] = 0.25 * blk.s;
+        }
+    }
+}

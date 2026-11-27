@@ -65,7 +65,11 @@ $$\text{Prefill}_{\max}(L) = \min\!\left(\frac{0.5 \cdot \text{PeakFLOPs}_{\text
   - `220B` total (`64B` Engram + `156B` backbone), **`12B` active/token**, `42` layers (`1` dense + `41` MoE × `512` experts, `top_k = 16`, `moe_intermediate = 1536`, `hidden = 3072`).
   - Hybrid attention: `12` DSA sparse layers (`kv_lora = 512`, `qk_nope = 192`, `qk_rope = 64`, `heads_sparse = 32`, `kpool = 4`, `index_topk = 2048`) + `30` SWA layers (`window = 512`, `heads_swa = 64`).
   - `4` Engram modules (`layers 1, 11, 21, 31`), `16` hash cols/token/module = `64` row lookups/token (`100 B/row`, `40 rows/4 KiB page`).
-  - Pack footprints: `Hy4-Flash-Engram-Q8.strata` = `67.58 GB` on `/optane-pool`; `SQ-96` = `89.58 GB` (`~13 GiB` VRAM + `~70 GiB` RAM, `~86 GiB` RAM left); `SQ-128` = `113.65 GB` (`~13 GiB` VRAM + `~93 GiB` RAM, `~63 GiB` RAM left).
+  - Pack footprints: `Hy4-Flash-Engram-Q8.strata` = `67.58 GB` on `/optane-pool`; `SQ-96` = `89.58 GB` (`83.43 GiB`, `~13 GiB` VRAM + `~70 GiB` RAM, `~86 GiB` RAM left); `SQ-128` = `113.65 GB` (`105.85 GiB`, `~13 GiB` VRAM + `~93 GiB` RAM, `~63 GiB` RAM left).
+  - Real `S_K` format histograms (`[M]`, `41 × 512 = 20,992` experts, `trunk_tensors = 1433`, `flags = 0`, `has_vram_order = false`):
+    - **`SQ-128`**: `(S4_K, S5_K)` = `5,248` (`4,005,888 B`), `(S5_K, S6_K)` = `9,184` (`4,890,624 B`), `(S6_K, S8_K)` = `6,560` (`6,070,272 B`).
+    - **`SQ-96`**: `(S3_K, S4_K)` = `6,560` (`3,121,152 B`), `(S4_K, S5_K)` = `9,184` (`4,005,888 B`), `(S5_K, S6_K)` = `5,248` (`4,890,624 B`).
+  - Empirical `strata-hy4` `SQ-128` `c=1` baseline (`[M]`): **`9.34 tok/s`** (`kernel=fast(avx2)` fallback because `hy4_cpu_k512.cpp` requires `avx512vbmi` — `ti-cpu` removes this VBMI gate to unlock Cascade Lake `vpdpbusd` + 5-ch DDR4 ceiling `29.0–36.3 tok/s`).
 
 - **Engram I/O floor (`[D]` & `[M]`):**
   - `strata-hy4` (`O_DIRECT` 4 KiB `pread`, `1.95 µs` serialized / `513.7k` IOPS 1T): `64` pages × `1.95 µs` ≈ `125 µs` serialized (or `~25–40 µs` across 8 threads + mutex pool overhead).
