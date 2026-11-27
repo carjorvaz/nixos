@@ -1,12 +1,14 @@
 //! 12-physical-core pinned worker pool + `MADV_HUGEPAGE` DDR4 expert arena + batched SwiGLU MoE.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use ti_format::StrataFile;
 
@@ -38,6 +40,7 @@ pub fn has_cascadelake_vnni() -> bool {
             && std::is_x86_feature_detected!("avx512bw")
             && std::is_x86_feature_detected!("avx512vl")
             && std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("f16c")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -800,18 +803,22 @@ unsafe impl Send for PoolJob {}
 unsafe impl Sync for PoolJob {}
 
 struct PoolShared {
-    mu: Mutex<(u64, u64)>, // (submitted_gen, done_gen)
+    mu: Mutex<(u64, u64)>, // sleep condvar guard
     cv_work: Condvar,
     cv_done: Condvar,
+    submitted_gen: AtomicU64,
     gen: AtomicU64,
     done_gen: AtomicU64,
+    sleeping_workers: AtomicUsize,
+    main_sleeping: AtomicBool,
+    spin_us: u64,
     stop: AtomicBool,
     n_threads: usize,
     bar: SpinBarrier,
-    job: Mutex<Option<PoolJob>>,
+    job: UnsafeCell<PoolJob>,
     // Coalesced active experts for current job (written by thread 0 before barrier)
     plan_state: Mutex<PlanScratch>,
-    plan_ptrs: std::cell::UnsafeCell<PlanPtrs>,
+    plan_ptrs: UnsafeCell<PlanPtrs>,
     q_ctr: PadCounter,
     flow_ctr: PadCounter,
     gdone: Vec<PadCounter>,
@@ -918,7 +925,7 @@ pub struct MoePool {
 
 impl Drop for MoePool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::SeqCst);
         {
             let _lk = self.shared.mu.lock().unwrap();
             self.shared.cv_work.notify_all();
@@ -938,6 +945,10 @@ impl MoePool {
         } else {
             Vec::new()
         };
+        let spin_us = std::env::var("TI_CPU_SPIN_US")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(2500);
 
         let mut gdone = Vec::with_capacity(HY4_E);
         for _ in 0..HY4_E {
@@ -952,14 +963,18 @@ impl MoePool {
             mu: Mutex::new((0, 0)),
             cv_work: Condvar::new(),
             cv_done: Condvar::new(),
+            submitted_gen: AtomicU64::new(0),
             gen: AtomicU64::new(0),
             done_gen: AtomicU64::new(0),
+            sleeping_workers: AtomicUsize::new(0),
+            main_sleeping: AtomicBool::new(false),
+            spin_us,
             stop: AtomicBool::new(false),
             n_threads,
             bar: SpinBarrier::new(n_threads),
-            job: Mutex::new(None),
+            job: UnsafeCell::new(PlanPtrs::default().job),
             plan_state: Mutex::new(PlanScratch::new(256)),
-            plan_ptrs: std::cell::UnsafeCell::new(PlanPtrs::default()),
+            plan_ptrs: UnsafeCell::new(PlanPtrs::default()),
             q_ctr: PadCounter(AtomicUsize::new(0)),
             flow_ctr: PadCounter(AtomicUsize::new(0)),
             gdone,
@@ -1017,9 +1032,12 @@ impl MoePool {
         assert_eq!(weights.len(), tokens * HY4_TOPK);
         assert_eq!(z_out.len(), tokens * HY4_D);
 
-        {
-            let mut jg = self.shared.job.lock().unwrap();
-            *jg = Some(PoolJob {
+        let cur = self.shared.submitted_gen.load(Ordering::Acquire);
+        while self.shared.done_gen.load(Ordering::Acquire) < cur {
+            core::hint::spin_loop();
+        }
+        unsafe {
+            *self.shared.job.get() = PoolJob {
                 arena: arena as *const Hy4ExpertArena,
                 layer,
                 tokens,
@@ -1029,28 +1047,32 @@ impl MoePool {
                 z_out: z_out.as_mut_ptr(),
                 hi,
                 pf_rows,
-            });
+            };
         }
-
-        let mut st = self.shared.mu.lock().unwrap();
-        st.0 += 1;
-        let target_gen = st.0;
-        self.shared.gen.store(target_gen, Ordering::Release);
-        self.shared.cv_work.notify_all();
+        let target_gen = cur + 1;
+        self.shared.submitted_gen.store(target_gen, Ordering::Release);
+        self.shared.gen.store(target_gen, Ordering::SeqCst);
+        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            let _lk = self.shared.mu.lock().unwrap();
+            self.shared.cv_work.notify_all();
+        }
         target_gen
     }
 
     /// Block until an async submission (`target_gen`) finishes on the persistent pool.
     pub fn wait_layer(&self, target_gen: u64) {
         let mut spin = 0u32;
+        let t0 = Instant::now();
         while self.shared.done_gen.load(Ordering::Acquire) < target_gen {
             core::hint::spin_loop();
-            spin += 1;
-            if spin >= 8192 {
+            spin = spin.wrapping_add(1);
+            if (spin & 2047) == 0 && (t0.elapsed().as_micros() as u64) >= self.shared.spin_us {
+                self.shared.main_sleeping.store(true, Ordering::SeqCst);
                 let mut st = self.shared.mu.lock().unwrap();
-                while st.1 < target_gen {
+                while self.shared.done_gen.load(Ordering::Acquire) < target_gen {
                     st = self.shared.cv_done.wait(st).unwrap();
                 }
+                self.shared.main_sleeping.store(false, Ordering::Release);
                 break;
             }
         }
@@ -1080,16 +1102,20 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
     let mut sense = 0usize;
 
     loop {
-        // Spin briefly before sleeping on condvar for low decode step latency
+        // Adaptive warm spin (default 2500 us) before sleeping on condvar
         let mut spin = 0u32;
+        let t0 = Instant::now();
         while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
             core::hint::spin_loop();
-            spin += 1;
-            if spin >= 8192 {
+            spin = spin.wrapping_add(1);
+            if (spin & 2047) == 0 && (t0.elapsed().as_micros() as u64) >= sh.spin_us {
+                sh.sleeping_workers.fetch_add(1, Ordering::SeqCst);
                 let mut lk = sh.mu.lock().unwrap();
                 while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
                     lk = sh.cv_work.wait(lk).unwrap();
                 }
+                drop(lk);
+                sh.sleeping_workers.fetch_sub(1, Ordering::Release);
                 break;
             }
         }
@@ -1102,9 +1128,11 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
 
         if tid == 0 {
             sh.done_gen.store(seen, Ordering::Release);
-            let mut lk = sh.mu.lock().unwrap();
-            lk.1 = seen;
-            sh.cv_done.notify_all();
+            fence(Ordering::SeqCst);
+            if sh.main_sleeping.load(Ordering::Acquire) {
+                let _lk = sh.mu.lock().unwrap();
+                sh.cv_done.notify_all();
+            }
         }
     }
 }
@@ -1117,12 +1145,27 @@ fn swiglu_limit(g: f32, u: f32, sq: f32) -> f32 {
     (sc * uc) / sq
 }
 
+#[inline]
+fn swiglu_limit_64(g: &[f32], u: &[f32], sq: &[f32; HY4_RB], out: &mut [f32; HY4_RB]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_cascadelake_vnni() {
+            unsafe {
+                let g_arr: &[f32; 64] = g[..64].try_into().unwrap();
+                let u_arr: &[f32; 64] = u[..64].try_into().unwrap();
+                crate::avx512_sk::swiglu_limit_64_avx512(g_arr, u_arr, sq, SWIGLU_LIMIT, out);
+            }
+            return;
+        }
+    }
+    for d in 0..HY4_RB {
+        out[d] = swiglu_limit(g[d], u[d], sq[d]);
+    }
+}
+
 fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
     if tid == 0 {
-        let job = {
-            let jg = sh.job.lock().unwrap();
-            *jg.as_ref().unwrap()
-        };
+        let job = unsafe { *sh.job.get() };
         let arena = unsafe { &*job.arena };
         let tokens = job.tokens;
         let layer = job.layer;
@@ -1332,9 +1375,7 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                     let mut h = [0.0f32; HY4_RB];
                     let g_sl = &tg[i * HY4_RB..(i + 1) * HY4_RB];
                     let u_sl = &tu[i * HY4_RB..(i + 1) * HY4_RB];
-                    for d in 0..HY4_RB {
-                        h[d] = swiglu_limit(g_sl[d], u_sl[d], sq[d]);
-                    }
+                    swiglu_limit_64(g_sl, u_sl, &sq, &mut h);
                     let mut blk = BlockQ8_1G64::default();
                     quantize_q8_1_g64(&h, core::slice::from_mut(&mut blk));
                     let h2 = unsafe { &mut *h2_act_ptr.add(p0 + g0 + i) };

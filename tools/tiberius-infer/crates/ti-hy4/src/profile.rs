@@ -19,6 +19,8 @@ pub struct StepProfile {
     pub head_us: u64,
     pub vram_hits: u64,
     pub cpu_misses: u64,
+    pub vcache_slots: u64,
+    pub vcache_promotes_total: u64,
 }
 
 impl StepProfile {
@@ -31,6 +33,8 @@ impl StepProfile {
         self.head_us += other.head_us;
         self.vram_hits += other.vram_hits;
         self.cpu_misses += other.cpu_misses;
+        self.vcache_slots = other.vcache_slots;
+        self.vcache_promotes_total = other.vcache_promotes_total;
     }
 
     pub fn vram_hit_ratio(&self) -> f64 {

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use ti_cuda::CudaBuffer;
+use ti_cuda::{CudaBuffer, CudaPinnedBuffer};
 use ti_format::WeightFormat;
 
 pub const DFLY_NUM_LAYERS: usize = 5;
@@ -21,6 +21,8 @@ pub const DFLY_HIDDEN: usize = 3072;
 pub const DFLY_MASK_ID: i32 = 120009;
 pub const DFLY_KMAX: usize = 7;
 pub const DFLY_BMAX: usize = 8;
+pub const DFLY_DEFAULT_MAX_K: usize = 3;
+pub const DFLY_TOPN_CANDS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DraftMode {
@@ -107,6 +109,12 @@ pub struct DflyDevState {
     // SWA speculative rollback backup (`n_swa_layers * DFLY_KMAX * slot_bytes`)
     pub d_swa_backup: CudaBuffer,
     pub d_swa_snap_slots: CudaBuffer,
+
+    // L8 candidate shortlist buffers (`DFLY_KMAX * DFLY_TOPN_CANDS`)
+    pub d_cand: CudaBuffer,
+    pub d_cscore: CudaBuffer,
+    pub h_cand: CudaPinnedBuffer,
+    pub h_cscore: CudaPinnedBuffer,
 }
 
 pub fn dfly_tensor_candidates(layer_idx: usize, suffix: &str) -> [String; 2] {

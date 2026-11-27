@@ -149,6 +149,135 @@ pub fn sample_token(logits: &[f32], params: &SamplingParams, rng_state: &mut u64
 }
 
 #[derive(Clone, Debug)]
+pub struct DraftCandidate {
+    pub token_id: i32,
+    /// Sparse candidate distribution `(token_id, q_prob)` for lossless stochastic SpecInfer.
+    /// Empty in greedy mode (`temperature <= 0.0 || top_k == 1`).
+    pub q_dist: Vec<(i32, f32)>,
+}
+
+/// Compute target token probability distribution matching `(temperature, top_k, top_p)`
+/// over `logits`, returning sorted `(token_id, p_prob)` pairs over the active nucleus.
+pub fn compute_target_probs(logits: &[f32], params: &SamplingParams) -> Vec<(usize, f64)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let inv_t = 1.0f32 / params.temperature.max(1e-5);
+    let mut candidates: Vec<(usize, f32)> = if params.top_k > 0 && params.top_k < logits.len() {
+        let mut all: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        all.select_nth_unstable_by(params.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        all.truncate(params.top_k);
+        all
+    } else {
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let cutoff = max_l - 25.0 / inv_t;
+        let mut filtered: Vec<(usize, f32)> = logits
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, v)| v >= cutoff)
+            .collect();
+        if filtered.is_empty() {
+            filtered.push((0, logits[0]));
+        }
+        filtered
+    };
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let max_l = candidates[0].1;
+    let mut probs: Vec<(usize, f64)> = Vec::with_capacity(candidates.len());
+    let mut psum = 0.0f64;
+    for &(id, lg) in &candidates {
+        let p = (((lg - max_l) * inv_t) as f64).exp();
+        probs.push((id, p));
+        psum += p;
+    }
+    if psum <= 0.0 {
+        return vec![(candidates[0].0, 1.0)];
+    }
+    let top_p = params.top_p.clamp(1e-6, 1.0) as f64;
+    let mut cum = 0.0f64;
+    let mut keep = probs.len();
+    for (idx, &(_, p)) in probs.iter().enumerate() {
+        cum += p / psum;
+        if cum >= top_p {
+            keep = idx + 1;
+            break;
+        }
+    }
+    probs.truncate(keep);
+    let sub_sum: f64 = probs.iter().map(|x| x.1).sum();
+    if sub_sum > 0.0 {
+        for x in &mut probs {
+            x.1 /= sub_sum;
+        }
+    }
+    probs
+}
+
+/// Lossless speculative verification for stochastic sampling: returns `(accepted, emitted_token)`.
+pub fn specinfer_verify_step(
+    target_logits: &[f32],
+    draft: &DraftCandidate,
+    params: &SamplingParams,
+    rng_state: &mut u64,
+) -> (bool, i32) {
+    let p_vec = compute_target_probs(target_logits, params);
+    if p_vec.is_empty() {
+        return (false, 0);
+    }
+    let p_draft_tok = p_vec
+        .iter()
+        .find(|&&(id, _)| id as i32 == draft.token_id)
+        .map(|&(_, p)| p)
+        .unwrap_or(0.0);
+    let q_draft_tok = draft
+        .q_dist
+        .iter()
+        .find(|&&(id, _)| id == draft.token_id)
+        .map(|&(_, q)| q as f64)
+        .unwrap_or(0.0);
+    let accept_prob = if q_draft_tok > 0.0 {
+        (p_draft_tok / q_draft_tok).min(1.0)
+    } else if p_draft_tok > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let u = ((next_u64(rng_state) >> 11) as f64) / ((1u64 << 53) as f64);
+    if u <= accept_prob {
+        return (true, draft.token_id);
+    }
+    // Sample residual norm(max(0, p - q))
+    let mut rem: Vec<(usize, f64)> = Vec::with_capacity(p_vec.len());
+    let mut rsum = 0.0f64;
+    for &(id, p) in &p_vec {
+        let q = draft
+            .q_dist
+            .iter()
+            .find(|&&(qid, _)| qid == id as i32)
+            .map(|&(_, qv)| qv as f64)
+            .unwrap_or(0.0);
+        let d = (p - q).max(0.0);
+        if d > 0.0 {
+            rem.push((id, d));
+            rsum += d;
+        }
+    }
+    if rsum <= 0.0 {
+        return (false, p_vec[0].0 as i32);
+    }
+    let u2 = ((next_u64(rng_state) >> 11) as f64) / ((1u64 << 53) as f64) * rsum;
+    let mut acc = 0.0f64;
+    for &(id, d) in &rem {
+        acc += d;
+        if acc >= u2 {
+            return (false, id as i32);
+        }
+    }
+    (false, rem.last().unwrap().0 as i32)
+}
+
+#[derive(Clone, Debug)]
 pub struct StepDelta {
     pub req_id: u64,
     pub token_id: Option<i32>,
@@ -188,6 +317,8 @@ pub struct RunnerStepMetrics {
     pub gpu_moe_us: u64,
     pub up_post_us: u64,
     pub head_us: u64,
+    pub vcache_slots: u64,
+    pub vcache_promotes_total: u64,
 }
 
 /// Prometheus-friendly atomic engine counters exported on `GET /metrics`.
@@ -211,6 +342,8 @@ pub struct EngineMetrics {
     pub phase_gpu_moe_us_total: AtomicU64,
     pub phase_up_post_us_total: AtomicU64,
     pub phase_head_us_total: AtomicU64,
+    pub vcache_slots: AtomicU64,
+    pub vcache_promotes_total: AtomicU64,
     pub spec_draft_tokens_total: AtomicU64,
     pub spec_accepted_tokens_total: AtomicU64,
     pub spec_verify_steps_total: AtomicU64,
@@ -234,6 +367,9 @@ impl EngineMetrics {
             .fetch_add(m.up_post_us, Ordering::Relaxed);
         self.phase_head_us_total
             .fetch_add(m.head_us, Ordering::Relaxed);
+        self.vcache_slots.store(m.vcache_slots, Ordering::Relaxed);
+        self.vcache_promotes_total
+            .store(m.vcache_promotes_total, Ordering::Relaxed);
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -273,6 +409,8 @@ impl EngineMetrics {
                 "# TYPE ti_phase_gpu_moe_us_total counter\nti_phase_gpu_moe_us_total {}\n",
                 "# TYPE ti_phase_up_post_us_total counter\nti_phase_up_post_us_total {}\n",
                 "# TYPE ti_phase_head_us_total counter\nti_phase_head_us_total {}\n",
+                "# TYPE ti_vcache_slots gauge\nti_vcache_slots {}\n",
+                "# TYPE ti_vcache_promotes_total counter\nti_vcache_promotes_total {}\n",
                 "# TYPE ti_spec_draft_tokens_total counter\nti_spec_draft_tokens_total {}\n",
                 "# TYPE ti_spec_accepted_tokens_total counter\nti_spec_accepted_tokens_total {}\n",
                 "# TYPE ti_spec_verify_steps_total counter\nti_spec_verify_steps_total {}\n",
@@ -297,6 +435,8 @@ impl EngineMetrics {
             self.phase_gpu_moe_us_total.load(Ordering::Relaxed),
             self.phase_up_post_us_total.load(Ordering::Relaxed),
             self.phase_head_us_total.load(Ordering::Relaxed),
+            self.vcache_slots.load(Ordering::Relaxed),
+            self.vcache_promotes_total.load(Ordering::Relaxed),
             spec_draft,
             spec_acc,
             spec_steps,
@@ -332,7 +472,9 @@ pub trait ModelRunner {
         _anchor_pos: usize,
         _seq: &SeqKvState,
         _max_draft: usize,
-    ) -> Result<Vec<i32>, String> {
+        _sampling: &SamplingParams,
+        _rng_state: &mut u64,
+    ) -> Result<Vec<DraftCandidate>, String> {
         Ok(Vec::new())
     }
     fn snapshot_swa_for_spec(&mut self, _swa_slots: &[usize]) -> Result<(), String> {
@@ -493,14 +635,12 @@ impl<R: ModelRunner> Scheduler<R> {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        // Lossless speculative decoding fast-path when exactly 1 slot is active in greedy decode.
-        // Multi-slot continuous batching (`running.len() > 1`) bypasses drafting automatically.
+        // Lossless speculative decoding fast-path when exactly 1 slot is active in decode
+        // (supports both greedy & stochastic SpecInfer). Auto-bypassed when `running.len() > 1`.
         if self.running.len() == 1 {
             let can_spec = {
                 let r = &self.running[0];
-                r.prefill_cursor == r.prompt_tokens.len()
-                    && r.next_decode_tok.is_some()
-                    && (r.sampling.temperature <= 0.0 || r.sampling.top_k == 1)
+                r.prefill_cursor == r.prompt_tokens.len() && r.next_decode_tok.is_some()
             };
             if can_spec {
                 let a = self.running[0].all_tokens.len();
@@ -516,12 +656,18 @@ impl<R: ModelRunner> Scheduler<R> {
                     .min(room_in_win.saturating_sub(1))
                     .min(self.cfg.max_batch_tokens.saturating_sub(1));
                 if max_draft > 0 {
+                    let sampling_clone = self.running[0].sampling.clone();
+                    let kv_clone = self.running[0].kv_state.clone();
+                    let mut rng = self.running[0].rng_state;
                     let drafted = self.runner.draft_tokens(
                         anchor_tok,
                         a,
-                        &self.running[0].kv_state,
+                        &kv_clone,
                         max_draft,
+                        &sampling_clone,
+                        &mut rng,
                     )?;
+                    self.running[0].rng_state = rng;
                     if !drafted.is_empty() {
                         let m = drafted.len();
                         let slots = self
@@ -539,9 +685,9 @@ impl<R: ModelRunner> Scheduler<R> {
                         tokens.push(anchor_tok);
                         positions.push(a as i32);
                         histories.push(cur_hist.clone());
-                        for (i, &ytok) in drafted.iter().enumerate() {
-                            cur_hist.push(ytok);
-                            tokens.push(ytok);
+                        for (i, dc) in drafted.iter().enumerate() {
+                            cur_hist.push(dc.token_id);
+                            tokens.push(dc.token_id);
                             positions.push((a + 1 + i) as i32);
                             histories.push(cur_hist.clone());
                         }
@@ -560,21 +706,47 @@ impl<R: ModelRunner> Scheduler<R> {
                         self.metrics.record_step_metrics(&step_met);
                         let vocab = self.runner.vocab_size();
 
+                        let is_greedy = sampling_clone.temperature <= 0.0 || sampling_clone.top_k == 1;
                         let mut accepted_draft = 0usize;
                         let mut emitted = Vec::with_capacity(1 + m);
                         let mut bonus = 0i32;
                         for i in 0..=m {
                             let row = &logits[i * vocab..(i + 1) * vocab];
                             let mut rng = self.running[0].rng_state;
-                            let t_i = sample_token(row, &self.running[0].sampling, &mut rng);
-                            self.running[0].rng_state = rng;
-                            if i < m && t_i == drafted[i] {
-                                emitted.push(drafted[i]);
-                                accepted_draft += 1;
+                            if i < m {
+                                if is_greedy {
+                                    let t_i = sample_token(row, &sampling_clone, &mut rng);
+                                    self.running[0].rng_state = rng;
+                                    if t_i == drafted[i].token_id {
+                                        emitted.push(drafted[i].token_id);
+                                        accepted_draft += 1;
+                                    } else {
+                                        bonus = t_i;
+                                        emitted.push(t_i);
+                                        break;
+                                    }
+                                } else {
+                                    let (ok, tok) = specinfer_verify_step(
+                                        row,
+                                        &drafted[i],
+                                        &sampling_clone,
+                                        &mut rng,
+                                    );
+                                    self.running[0].rng_state = rng;
+                                    if ok {
+                                        emitted.push(tok);
+                                        accepted_draft += 1;
+                                    } else {
+                                        bonus = tok;
+                                        emitted.push(tok);
+                                        break;
+                                    }
+                                }
                             } else {
+                                let t_i = sample_token(row, &sampling_clone, &mut rng);
+                                self.running[0].rng_state = rng;
                                 bonus = t_i;
                                 emitted.push(t_i);
-                                break;
                             }
                         }
 
@@ -588,7 +760,9 @@ impl<R: ModelRunner> Scheduler<R> {
                         )?;
                         let req = &mut self.running[0];
                         req.all_tokens.push(anchor_tok);
-                        req.all_tokens.extend_from_slice(&drafted[..accepted_draft]);
+                        for dc in &drafted[..accepted_draft] {
+                            req.all_tokens.push(dc.token_id);
+                        }
                         let n_full = req.all_tokens.len() / ti_kv::KV_BLOCK_SIZE;
                         if n_full > req.committed_blocks {
                             self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
@@ -1126,10 +1300,18 @@ mod tests {
                 _anchor_pos: usize,
                 _seq: &SeqKvState,
                 max_draft: usize,
-            ) -> Result<Vec<i32>, String> {
+                _sampling: &SamplingParams,
+                _rng_state: &mut u64,
+            ) -> Result<Vec<DraftCandidate>, String> {
                 // Draft [12, 13, 77, 88] where 12,13 match reply [11, 12, 13, 14, 15, 16] and 77 rejects
                 let cand = [12, 13, 77, 88];
-                Ok(cand[..cand.len().min(max_draft)].to_vec())
+                Ok(cand[..cand.len().min(max_draft)]
+                    .iter()
+                    .map(|&token_id| DraftCandidate {
+                        token_id,
+                        q_dist: Vec::new(),
+                    })
+                    .collect())
             }
             fn finish_spec_verify(
                 &mut self,
@@ -1183,5 +1365,50 @@ mod tests {
         assert!(metrics.spec_accepted_tokens_total.load(Ordering::Relaxed) >= 2);
         assert!(!sched.runner.rollbacks.is_empty());
         assert_eq!(sched.runner.inner.kv_pool.free_dsa_blocks(), 256);
+    }
+
+    #[test]
+    fn specinfer_stochastic_preserves_target_distribution() {
+        // Biased draft distribution vs skewed 4-token target logits; empirical counts must match target p(v).
+        let target_logits = [2.0f32, 1.0, 0.2, -0.5];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_tokens: 1,
+            seed: 42,
+            stop_tokens: Vec::new(),
+        };
+        let p_ref = compute_target_probs(&target_logits, &params);
+        let q_dist = vec![(0, 0.20f32), (1, 0.50f32), (2, 0.30f32)]; // token 3 intentionally omitted (q=0)!
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut counts = [0usize; 4];
+        let trials = 40_000usize;
+        for _ in 0..trials {
+            let u = ((next_u64(&mut rng) >> 11) as f64) / ((1u64 << 53) as f64);
+            let mut acc = 0.0f64;
+            let mut ytok = 2;
+            for &(id, q) in &q_dist {
+                acc += q as f64;
+                if acc >= u {
+                    ytok = id;
+                    break;
+                }
+            }
+            let cand = DraftCandidate {
+                token_id: ytok,
+                q_dist: q_dist.clone(),
+            };
+            let (_, out_tok) = specinfer_verify_step(&target_logits, &cand, &params, &mut rng);
+            counts[out_tok as usize] += 1;
+        }
+        for &(id, p_exp) in &p_ref {
+            let p_emp = counts[id] as f64 / trials as f64;
+            assert!(
+                (p_emp - p_exp).abs() < 0.015,
+                "token {id}: emp={p_emp:.4} vs target={p_exp:.4}"
+            );
+        }
     }
 }

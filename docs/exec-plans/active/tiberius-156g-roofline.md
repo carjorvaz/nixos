@@ -224,6 +224,28 @@ Verified on `tiberius` (`0` external Cargo dependencies; `cargo test --workspace
 
 - **Takeaway:** Lever **L4** (`cuBLAS` strided-batched prefill attention + warp-coalesced `S_K` MLA + 8-warp FlashDecoding + `k_gather_rows_f32`) cuts `attn_router` by **`2.36×`** and `gpu_moe` by **`1.98×`**, accelerating `4K` prefill **`3.32×`** to **`187.0 tok/s`** (**`168.9 tok/s`** at `32K`) and `c=8` decode to **`18.37 agg tok/s`** (`1.97×` `strata-hy4` `DFly2`). Lever **L5** (`DFly2`) verifies lossless (`1.0` greedy equivalence, `34.81%` acceptance, clean `c=8` auto-bypass), while showing `--draft off` stays optimal for `c=1` (`11.27` vs `11.13 tok/s`) until VRAM expert hit ratio rises above `~60%` so multi-token verify stops enlarging the CPU miss union.
 
+### 2.12 Phase 3d Live Engine Optimization & End-to-End Serving (`L6` + `L7` + `L8`, `2026-11-27`) `[M]`
+
+Building on Phase 3c (§2.11), Phase 3d implements Levers **L6** (`f16c` superblock scale decode, const-specialized `unpack_planes_no_vbmi`, 2-row `row_dot_2r`, AVX-512 `quantize_q8_1_g64_avx512`/`swiglu_limit`, lock-free pool dispatch), **L7** (adaptive `vcache` replacing the static cold tail via `--vcache-frac 0.35`, `stream_xfer` D2H/H2D async overlap, `prepare_linear_input` dedup), and **L8** (`k_dfly_topn_f32` + `k_dfly_cand_score_s8k` top-256 `DFly2` rescore, `--dfly-max-k 3`, lossless stochastic `SpecInfer`) inside `tools/tiberius-infer` (`0` external crates, `0` warnings).
+
+- **Cascade Lake & `sm_75` ISA / SMEM verification:**
+  - `cargo test --workspace` and `cargo test --release --workspace` on `tiberius`: **38/38 passed**, `0` warnings.
+  - `objdump -d` across `ti-cpu-bench`, `ti-hy4-parity`, and `ti-server`: `0` VBMI-only opcodes (`vpermb`/`vpermi2b`/`vpermt2b`/`vpmultishiftqb`/`vpcompressb`/`vpexpandb`), `vpdpbusd = 7,176`, `vcvtph2ps = 290`.
+  - `nvcc -O3 -arch=sm_75 --use_fast_math -ptx` across all 5 `.cu` files: `0` `sm_80+` ops; `ptxas -v` max SMEM `16,384 B` (`k_mla_vup_gate_sk`), `12,288 B` (`k_dfly_cand_score_s8k`), `1,036 B` (`k_dfly_topn_f32`), all `<= 17.5 KiB/CTA`.
+- **CPU MoE ceiling (`ti-cpu-bench --layers 31 --threads 12 --reps 5`, clean DDR4, `144,994 MiB` available, `rel_l2 = 4.096e-5`):**
+  - `--moe-act q8`: `M=1/4/8 = 52.93 / 201.73 / 379.78 ms` (**`46.05 / 46.78 / 46.28 GB/s`**, 41L MoE-only `14.28 / 14.99 / 15.93 agg tok/s`).
+  - `--moe-act hi`: `M=1/4/8 = 53.30 / 202.43 / 381.94 ms` (**`45.73 / 46.62 / 46.01 GB/s`**, 41L MoE-only `14.19 / 14.94 / 15.84 agg tok/s`).
+  - Confirms 12-core Cascade Lake CPU MoE sits squarely at its `~46.0–46.8 GB/s` DDR4 bandwidth ceiling. In full 42-layer GPU parity (`--draft off --vcache-frac 0.35 --vram-experts-mib 12800`), `--moe-act hi` passes **`8/8`** greedy parity (`cpu_moe = 4,431.80 ms`, peak VRAM `20,528 MiB`), whereas `q8` diverges on token 8 (`7/8`, `cpu_moe = 4,451.89 ms`); `--moe-act hi` stays default. With `--draft dfly2 --dfly-max-k 3 --dfly-conf 0.30 --vram-experts-mib 12288`, GPU parity also passes **`8/8`** (`spec = 3/11` over 4 steps, peak VRAM `20,442 MiB`).
+- **End-to-end `ti-server` serving (`--kv-q8 --fp16-act --preload-experts --max-kv-tokens 32768 --max-slots 8 --threads 12 --prefill-chunk 256 --vcache-frac 0.35 --moe-act hi`):**
+
+| Benchmark run | VRAM experts (`vcache`) | `c=1` (`temp=0.6`) | `c=4` agg | `c=8` agg | `4K` prefill | `32K` prefill | `vcache` hit / Spec accept | Peak `nvidia-smi` / Optane |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Phase 8 (`L4`, `--draft off`) | `2,196` (`0`) | `11.27 tok/s` | `15.07 tok/s` | `18.37 tok/s` | `187.0 tok/s` | `168.9 tok/s` | `69.99%` / `—` | `—` |
+| **B2 (`L6+L7`, `--draft off`)** | `2,379` (`772`) | **`12.04 tok/s`** | **`16.95 tok/s`** | **`19.33 tok/s`** | **`205.3 tok/s`** | **`222.5 tok/s`** | **`72.61%`** (`6,917` prom) / `—` | `20,778 MiB` / `57–69 °C` (`ok`) |
+| **B3 (`L6+L7+L8`, `--draft dfly2`)** | `2,299` (`747`) | **`13.36 tok/s`** | `15.51 tok/s` | `18.83 tok/s` | `201.0 tok/s` | `—` | `55.26%` (`5,665` prom) / **`55.24%`** (`749/1,356`) | `20,796 MiB` / `65–71 °C` (`ok`) |
+
+- **Takeaway:** Lever **L7** adaptive `vcache` raises VRAM expert hit ratio to **`72.61%`** and eliminates stream serialization overhead, lifting `32K` prefill by **`+31.7%`** to **`222.5 tok/s`** and `c=8` decode to **`19.33 agg tok/s`** (**`2.07×`** `strata-hy4` `DFly2`). Combining **L7** with Lever **L8** (`k_dfly_topn_f32` + `k_dfly_cand_score_s8k` + `--dfly-max-k 3` + stochastic `SpecInfer`) jumps `DFly2` acceptance from `34.81%` to **`55.24%`** while preserving **`1.0` greedy equivalence**, propelling `c=1` `temp=0.6` decode to **`13.36 tok/s`** (**`+20.0%`** over Phase 8 `DFly2`, **`+43.0%`** over `strata-hy4` `DFly2`, **`+67.4%`** over `strata-hy4` plain) inside the `20.31 GiB` VRAM and `ok` Optane thermal envelopes.
+
 ---
 
 ## 3. Derived Model Ceilings `[D]` (per `ceilings.md`)

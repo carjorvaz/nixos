@@ -15,6 +15,7 @@ pub type CUgraphExec = *mut c_void;
 pub type CUgraphNode = *mut c_void;
 
 pub const CUDA_SUCCESS: CUresult = 0;
+pub const CUDA_ERROR_NOT_READY: CUresult = 600;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
@@ -59,6 +60,7 @@ pub struct LibCuda {
     pub cu_stream_create: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
     pub cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
+    pub cu_stream_wait_event: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
     pub cu_launch_kernel: unsafe extern "C" fn(
         CUfunction,
         c_uint,
@@ -75,6 +77,7 @@ pub struct LibCuda {
     pub cu_event_create: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
     pub cu_event_destroy: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cu_event_record: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
+    pub cu_event_query: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cu_event_synchronize: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult,
     pub cu_stream_begin_capture: unsafe extern "C" fn(CUstream, c_int) -> CUresult,
@@ -182,10 +185,12 @@ impl LibCuda {
                     cu_stream_create: load_sym(handle, c"cuStreamCreate")?,
                     cu_stream_destroy: load_sym(handle, c"cuStreamDestroy_v2")?,
                     cu_stream_synchronize: load_sym(handle, c"cuStreamSynchronize")?,
+                    cu_stream_wait_event: load_sym(handle, c"cuStreamWaitEvent")?,
                     cu_launch_kernel: load_sym(handle, c"cuLaunchKernel")?,
                     cu_event_create: load_sym(handle, c"cuEventCreate")?,
                     cu_event_destroy: load_sym(handle, c"cuEventDestroy_v2")?,
                     cu_event_record: load_sym(handle, c"cuEventRecord")?,
+                    cu_event_query: load_sym(handle, c"cuEventQuery")?,
                     cu_event_synchronize: load_sym(handle, c"cuEventSynchronize")?,
                     cu_event_elapsed_time: load_sym(handle, c"cuEventElapsedTime")?,
                     cu_stream_begin_capture: load_sym(handle, c"cuStreamBeginCapture_v2")?,

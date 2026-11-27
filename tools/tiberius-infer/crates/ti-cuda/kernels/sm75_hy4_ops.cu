@@ -1535,3 +1535,164 @@ extern "C" __global__ __launch_bounds__(256) void k_swa_restore_slots(
         dst[i] = src[i];
     }
 }
+
+__device__ __forceinline__ uint32_t f32_to_ord(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0) {
+        u = 0xFF7FFFFFu;
+    }
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+// 30. 4-pass 8-bit radix top-N (N <= 256) selection over logits[K, V] -> out_ids[K, N].
+// Grid (K), Block (256), SMEM = 1036 B (<= 17.5 KiB).
+extern "C" __global__ __launch_bounds__(256) void k_dfly_topn_f32(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int V,
+    int K,
+    int N
+) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_count;
+    int k = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (k >= K || N <= 0 || V <= 0) return;
+
+    const float* row = logits + (size_t)k * V;
+    int target_n = min(N, V);
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem = (uint32_t)target_n;
+    }
+    __syncthreads();
+
+    uint32_t prefix_mask = 0u;
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = 24 - pass * 8;
+        uint32_t prefix = s_prefix;
+        uint32_t rem = s_rem;
+        hist[tid] = 0u;
+        __syncthreads();
+
+        for (int i = tid; i < V; i += 256) {
+            uint32_t ord = f32_to_ord(row[i]);
+            if ((ord & prefix_mask) == prefix) {
+                atomicAdd(&hist[(ord >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t acc = 0u;
+            int cut = 0;
+            for (int b = 255; b >= 0; --b) {
+                uint32_t c = hist[b];
+                if (acc + c >= rem) {
+                    cut = b;
+                    s_rem = rem - acc;
+                    break;
+                }
+                acc += c;
+            }
+            s_prefix = prefix | ((uint32_t)cut << shift);
+        }
+        prefix_mask |= (0xFFu << shift);
+        __syncthreads();
+    }
+
+    uint32_t cutoff = s_prefix;
+    if (tid == 0) s_count = 0u;
+    __syncthreads();
+
+    int32_t* dst = out_ids + (size_t)k * N;
+    for (int i = tid; i < V; i += 256) {
+        uint32_t ord = f32_to_ord(row[i]);
+        if (ord > cutoff) {
+            uint32_t p = atomicAdd(&s_count, 1u);
+            if (p < (uint32_t)target_n) dst[p] = i;
+        }
+    }
+    __syncthreads();
+
+    if (s_count < (uint32_t)target_n) {
+        for (int i = tid; i < V; i += 256) {
+            if (s_count >= (uint32_t)target_n) break;
+            uint32_t ord = f32_to_ord(row[i]);
+            if (ord == cutoff) {
+                uint32_t p = atomicAdd(&s_count, 1u);
+                if (p < (uint32_t)target_n) dst[p] = i;
+            }
+        }
+    }
+}
+
+// 31. Sparse candidate lm_head scoring (1 warp/row, 8 warps/CTA). Grid ((N+7)/8), Block (256), SMEM = 12288 B.
+extern "C" __global__ __launch_bounds__(256) void k_dfly_cand_score_s8k(
+    const uint8_t* __restrict__ W,
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ x,
+    float* __restrict__ out_scores,
+    int N,
+    int HID,
+    int code_id
+) {
+    __shared__ float sx[3072];
+    int tid = (int)threadIdx.x;
+    for (int d = tid; d < HID && d < 3072; d += 256) {
+        sx[d] = x[d];
+    }
+    __syncthreads();
+
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int c_idx = (int)blockIdx.x * 8 + warp;
+    if (c_idx >= N) return;
+
+    int tok = cand_ids[c_idx];
+    float acc = 0.0f;
+    if (code_id == 0) {
+        const float* row = reinterpret_cast<const float*>(W) + (size_t)tok * HID;
+        for (int d = lane; d < HID; d += 32) {
+            acc += row[d] * sx[d];
+        }
+    } else {
+        int n_sb = HID >> 8;
+        int sb_bytes = sk_sb_bytes(code_id);
+        float half_bias = sk_half_bias(code_id);
+        const uint8_t* row = W + (size_t)tok * n_sb * sb_bytes;
+        for (int s = 0; s < n_sb; ++s) {
+            const uint8_t* blk = row + (size_t)s * sb_bytes;
+            uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float base_d = fp16_bits_to_f32(dh) / 255.0f;
+            float eff[4];
+            eff[0] = base_d * (float)blk[2];
+            eff[1] = base_d * (float)blk[3];
+            eff[2] = base_d * (float)blk[4];
+            eff[3] = base_d * (float)blk[5];
+            int s_off = s * 256;
+            if (code_id == 8) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int d = lane + 32 * k;
+                    acc += ((float)(int8_t)blk[6 + d] * eff[d >> 6]) * sx[s_off + d];
+                }
+            } else {
+                for (int k = 0; k < 8; ++k) {
+                    int d = lane + 32 * k;
+                    acc += sk_decode_elem(blk, code_id, half_bias, d, eff[d >> 6]) * sx[s_off + d];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+    }
+    if (lane == 0) {
+        out_scores[c_idx] = acc;
+    }
+}

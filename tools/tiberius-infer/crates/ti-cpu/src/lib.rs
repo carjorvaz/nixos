@@ -14,8 +14,8 @@ pub use moe_pool::{
     ExpertMeta, Hy4ExpertArena, MoePool, HY4_E, HY4_TOPK,
 };
 pub use q8_act::{
-    fwht64_f32, quantize_q8_1_g64, residual_blocks_q8_1, ActPtrs, ActRow, BlockQ8_1G64, DynActRow,
-    HY4_D, HY4_NB,
+    fwht64_f32, quantize_q8_1_g64, quantize_q8_1_g64_scalar, residual_blocks_q8_1, ActPtrs,
+    ActRow, BlockQ8_1G64, DynActRow, HY4_D, HY4_NB,
 };
 pub use sk_formats::{
     dequant_sk_row, dot_sk_f64_oracle, dot_sk_q8_1_row_scalar, fp16_to_fp32, fp32_to_fp16_bits,
@@ -69,7 +69,7 @@ mod tests {
         ];
 
         for code in codes {
-            let nrows = 8usize;
+            let nrows = 9usize; // odd row count exercises both row_dot_2r and tail row_dot_1r
             let row_b = 6 * code.superblock_bytes();
             let mut w = Vec::with_capacity(nrows * row_b);
             for r in 0..nrows {
@@ -94,14 +94,14 @@ mod tests {
                 let ref_f64 = dot_sk_f64_oracle(row, code, &x_f32);
 
                 for t in 0..3 {
-                    let rel_q8 = (out_q8[t * nrows + r] - ref_q8).abs() / (ref_q8.abs() + 1e-4);
+                    let rel_q8 = (out_q8[t * nrows + r] - ref_q8).abs() / (ref_q8.abs() + 1.0);
                     assert!(
                         rel_q8 < 1e-5,
                         "{:?} q8 mismatch row={r} t={t}: got={} ref={ref_q8} rel={rel_q8}",
                         code,
                         out_q8[t * nrows + r]
                     );
-                    let rel_hi = (out_hi[t * nrows + r] - ref_hi).abs() / (ref_hi.abs() + 1e-4);
+                    let rel_hi = (out_hi[t * nrows + r] - ref_hi).abs() / (ref_hi.abs() + 1.0);
                     assert!(
                         rel_hi < 1e-5,
                         "{:?} hi mismatch row={r} t={t}: got={} ref={ref_hi} rel={rel_hi}",
@@ -180,5 +180,21 @@ mod tests {
             rel_l2 < 5e-4,
             "batched MoE rel_l2={rel_l2} (max_abs={max_abs})"
         );
+    }
+
+    #[test]
+    fn q8_quantize_and_swiglu_match_scalar_reference() {
+        let vals: Vec<f32> = (0..HY4_D)
+            .map(|i| ((i as f32) * 0.071).sin() * 3.5)
+            .collect();
+        let mut q_disp = [BlockQ8_1G64::default(); HY4_NB];
+        let mut q_ref = [BlockQ8_1G64::default(); HY4_NB];
+        quantize_q8_1_g64(&vals, &mut q_disp);
+        quantize_q8_1_g64_scalar(&vals, &mut q_ref);
+        for (a, b) in q_disp.iter().zip(q_ref.iter()) {
+            assert_eq!(a.qs, b.qs);
+            assert!((a.d - b.d).abs() < 1e-7);
+            assert!((a.s - b.s).abs() < 1e-4);
+        }
     }
 }

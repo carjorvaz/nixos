@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use ffi::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUmodule,
-    CUstream, LibCuda, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    CUstream, LibCuda, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
 };
@@ -502,6 +502,13 @@ impl CudaStream {
         )
     }
 
+    pub fn wait_event(&self, ev: &CudaEvent) -> Result<(), String> {
+        self.lib.check(
+            unsafe { (self.lib.cu_stream_wait_event)(self.stream, ev.ev, 0) },
+            "cuStreamWaitEvent",
+        )
+    }
+
     pub fn begin_capture(&self) -> Result<(), String> {
         self.lib.check(
             unsafe {
@@ -577,12 +584,25 @@ pub struct CudaEvent {
     ev: CUevent,
 }
 
+unsafe impl Send for CudaEvent {}
+
 impl CudaEvent {
     pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
         self.lib.check(
             unsafe { (self.lib.cu_event_record)(self.ev, stream.raw()) },
             "cuEventRecord",
         )
+    }
+
+    pub fn query(&self) -> Result<bool, String> {
+        let rc = unsafe { (self.lib.cu_event_query)(self.ev) };
+        if rc == CUDA_SUCCESS {
+            Ok(true)
+        } else if rc == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            self.lib.check(rc, "cuEventQuery").map(|_| false)
+        }
     }
 
     pub fn synchronize(&self) -> Result<(), String> {

@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_hy4::attn::AttnPrecision;
-use ti_hy4::dfly2::DraftMode;
+use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, BatchTokenStep, Hy4GpuRuntime, Hy4Runtime};
 use ti_kv::KvDtype;
+use ti_sched::SamplingParams;
 
 fn parse_ids_file(path: &std::path::Path) -> Result<Vec<i32>, String> {
     let txt = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -54,7 +55,10 @@ fn main() {
     let mut use_gpu = false;
     let mut use_cuda_graphs = true;
     let mut prefill_chunk = DEFAULT_PREFILL_CHUNK;
+    let mut vcache_frac = 0.35f32;
+    let mut moe_hi = true;
     let mut draft_mode = DraftMode::Off;
+    let mut dfly_max_k = DFLY_DEFAULT_MAX_K;
     let mut dfly_conf = 0.30f32;
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
@@ -87,6 +91,25 @@ fn main() {
             "--prefill-chunk" => {
                 i += 1;
                 prefill_chunk = args[i].parse().expect("valid --prefill-chunk");
+            }
+            "--vcache-frac" => {
+                i += 1;
+                vcache_frac = args[i].parse::<f32>().expect("valid --vcache-frac").clamp(0.0, 0.8);
+            }
+            "--moe-act" => {
+                i += 1;
+                match args[i].as_str() {
+                    "q8" | "Q8" => moe_hi = false,
+                    "hi" | "HI" => moe_hi = true,
+                    other => {
+                        eprintln!("unknown --moe-act: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--dfly-max-k" => {
+                i += 1;
+                dfly_max_k = args[i].parse::<usize>().expect("valid --dfly-max-k").clamp(1, DFLY_KMAX);
             }
             "--draft" => {
                 i += 1;
@@ -122,7 +145,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--draft off|dfly2] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
                 return;
             }
@@ -156,7 +179,10 @@ fn main() {
                 max_swa_slots: 2,
                 use_cuda_graphs,
                 prefill_chunk,
+                vcache_frac,
+                moe_hi,
                 draft_mode,
+                dfly_max_k,
                 dfly_conf_threshold: dfly_conf,
                 expert_profile_path: expert_profile,
                 record_profile_path: record_expert_profile,
@@ -224,8 +250,10 @@ fn main() {
                 let win = gpu.kv_pool.window.max(1);
                 let room = win - (a % win);
                 let max_d = 7.min(rem.saturating_sub(1)).min(room.saturating_sub(1));
+                let greedy_sp = SamplingParams::default();
+                let mut spec_rng = 1u64;
                 let drafted = if max_d > 0 {
-                    gpu.dfly_draft_tokens(next_tok, a, &seq_state, max_d)
+                    gpu.dfly_draft_tokens(next_tok, a, &seq_state, max_d, &greedy_sp, &mut spec_rng)
                         .expect("dfly draft")
                 } else {
                     Vec::new()
@@ -252,9 +280,9 @@ fn main() {
                 v_toks.push(next_tok);
                 v_pos.push(a as i32);
                 v_hists.push(hist.clone());
-                for (k, &yt) in drafted.iter().enumerate() {
-                    hist.push(yt);
-                    v_toks.push(yt);
+                for (k, dc) in drafted.iter().enumerate() {
+                    hist.push(dc.token_id);
+                    v_toks.push(dc.token_id);
                     v_pos.push((a + 1 + k) as i32);
                     v_hists.push(hist.clone());
                 }
@@ -277,7 +305,7 @@ fn main() {
                 for k in 0..=m {
                     let row = &logits[k * vocab..(k + 1) * vocab];
                     let t_k = argmax_f32(row).0 as i32;
-                    if k < m && t_k == drafted[k] {
+                    if k < m && t_k == drafted[k].token_id {
                         acc += 1;
                     } else {
                         bonus = t_k;
@@ -291,9 +319,9 @@ fn main() {
                 hist.truncate(new_len);
                 gpu.finish_spec_verify(&mut seq_state, new_len, acc, &swa_slots, acc)
                     .expect("spec rollback");
-                for &yt in &drafted[..acc] {
+                for dc in &drafted[..acc] {
                     if gen_ids.len() < gen_steps {
-                        gen_ids.push(yt);
+                        gen_ids.push(dc.token_id);
                     }
                 }
                 next_tok = bonus;

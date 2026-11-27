@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ti_format::StrataFile;
-use ti_hy4::dfly2::DraftMode;
+use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
@@ -62,7 +62,10 @@ fn print_help() {
            --threads <N>               Cascade Lake MoE worker threads (default: 12)\n\
            --prefill-chunk <N>         Max batched prefill chunk size (default: 256)\n\
            --no-cuda-graphs            Disable decode CUDA Graph capture\n\
+           --vcache-frac <F32>         Fraction of VRAM expert budget used as adaptive vcache (default: 0.35)\n\
+           --moe-act <q8|hi>           MoE activation precision: q8 (1-term) or hi (2-term, default)\n\
            --draft <off|dfly2>         Speculative decoder mode (default: off; bypassed if slots>1)\n\
+           --dfly-max-k <N>            Max DFly2 draft depth 1..=7 (default: 3)\n\
            --dfly-conf <F32>           DFly2 early-stop confidence threshold (default: 0.30)\n\
            --expert-profile <PATH>     Load TIEXPROF histogram to rank VRAM experts\n\
            --record-expert-profile <P> Save TIEXPROF routing histogram during serving\n\
@@ -87,7 +90,10 @@ fn main() {
     let mut threads: usize = 12;
     let mut prefill_chunk: usize = DEFAULT_PREFILL_CHUNK;
     let mut use_cuda_graphs: bool = true;
+    let mut vcache_frac: f32 = 0.35;
+    let mut moe_hi: bool = true;
     let mut draft_mode = DraftMode::Off;
+    let mut dfly_max_k: usize = DFLY_DEFAULT_MAX_K;
     let mut dfly_conf: f32 = 0.30;
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
@@ -169,6 +175,35 @@ fn main() {
             }
             "--no-cuda-graphs" => use_cuda_graphs = false,
             "--cuda-graphs" => use_cuda_graphs = true,
+            "--vcache-frac" => {
+                i += 1;
+                vcache_frac = args
+                    .get(i)
+                    .expect("--vcache-frac requires float")
+                    .parse::<f32>()
+                    .expect("invalid --vcache-frac")
+                    .clamp(0.0, 0.8);
+            }
+            "--moe-act" => {
+                i += 1;
+                match args.get(i).expect("--moe-act requires q8|hi").as_str() {
+                    "q8" | "Q8" => moe_hi = false,
+                    "hi" | "HI" => moe_hi = true,
+                    other => {
+                        eprintln!("unknown --moe-act '{other}' (expected q8|hi)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--dfly-max-k" => {
+                i += 1;
+                dfly_max_k = args
+                    .get(i)
+                    .expect("--dfly-max-k requires integer")
+                    .parse::<usize>()
+                    .expect("invalid --dfly-max-k")
+                    .clamp(1, DFLY_KMAX);
+            }
             "--draft" => {
                 i += 1;
                 draft_mode = DraftMode::parse(
@@ -314,7 +349,10 @@ fn main() {
             max_swa_slots: max_slots,
             use_cuda_graphs,
             prefill_chunk,
+            vcache_frac,
+            moe_hi,
             draft_mode,
+            dfly_max_k,
             dfly_conf_threshold: dfly_conf,
             expert_profile_path: expert_profile,
             record_profile_path: record_expert_profile,
@@ -328,11 +366,14 @@ fn main() {
     let total_vram_bytes = rt.total_vram_bytes;
     let vram_experts_loaded = rt.vram_experts_loaded;
     eprintln!(
-        "[ti-server] loaded {} | vram={:.2} GiB | vram_experts={} | draft={} | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | http://{}",
+        "[ti-server] loaded {} | vram={:.2} GiB | vram_experts={} (vcache={}) | moe_act={} | draft={} (k={}) | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | http://{}",
         sp.display(),
         total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         vram_experts_loaded,
+        rt.vcache.n_slots,
+        if moe_hi { "hi" } else { "q8" },
         draft_mode.as_str(),
+        dfly_max_k,
         rt.has_cublas,
         rt.use_cuda_graphs,
         rt.prefill_chunk,

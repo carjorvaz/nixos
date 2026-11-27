@@ -54,6 +54,21 @@ impl Default for ActRow {
 /// Quantize `x` (`x.len() == out.len() * 64`) into `BlockQ8_1G64` (`sk_codecs.cpp:475-495`).
 pub fn quantize_q8_1_g64(x: &[f32], out: &mut [BlockQ8_1G64]) {
     assert_eq!(x.len(), out.len() * SUB_G);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::moe_pool::has_cascadelake_vnni() {
+            unsafe {
+                crate::avx512_sk::quantize_q8_1_g64_avx512(x, out);
+            }
+            return;
+        }
+    }
+    quantize_q8_1_g64_scalar(x, out);
+}
+
+/// Scalar `Q8_1` 64-element quantization (used on non-AVX512 hosts & oracle parity checks).
+pub fn quantize_q8_1_g64_scalar(x: &[f32], out: &mut [BlockQ8_1G64]) {
+    assert_eq!(x.len(), out.len() * SUB_G);
     for (chunk, blk) in x.chunks_exact(SUB_G).zip(out.iter_mut()) {
         let mut amax = 0.0f32;
         for &v in chunk {

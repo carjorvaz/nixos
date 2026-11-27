@@ -9,6 +9,7 @@ pub mod model;
 pub mod moe_layer;
 pub mod npy;
 pub mod profile;
+pub mod vcache;
 pub mod weights;
 
 pub use gpu_runtime::{BatchTokenStep, Hy4GpuRuntime};
