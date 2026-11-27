@@ -96,6 +96,24 @@ All 5 modules remained at `spares_percentage=100`, `health_state=ok`, zero therm
 
 > **Thermal Caveat:** All Optane temperatures above (`51–67 °C` media / `54–72 °C` controller) were measured at **nighttime ambient with the chassis side panel removed**. Closed-case daytime temperatures under sustained load will run hotter and must be re-checked with `ndctl list -DH` once the side panel is reinstalled.
 
+### 2.4b Closed-Case Thermal Verification (2-Minute Sustained `/optane-pool` Read) `[M]`
+
+Measured closed-case (`2026-11-27 08:15–08:17 UTC`) during a continuous 120.00 s 8-thread `MAP_SHARED` AVX-512 read soak over `Hy4-Flash-SQ-128.strata` (`1,636.04 GB` read, **`13.63 GB/s`** sustained):
+
+| Sensor / Subsystem | Pre-Soak (`0 s`) | Mid-Soak (`60 s`) | End-Soak (`120 s`, Peak) | Post-Soak (`+15 s`) |
+|---|---:|---:|---:|---:|
+| `tiberius-fan-quiet` PWM / `SYS_FAN_1` / `SYS_FAN_3` | `30%` (`9e`) / `500` / `900 RPM` | `30%` (`9e`) / `500` / `900 RPM` | **`50%` (`b2`) / `800` / `1300 RPM`** | `50%` (`b2`) / `800` / `1300 RPM` |
+| `CPU_Temp` / `CPU_MOS` (°C) | `44` / `47` | `55` / `54` | `56` / `58` | `45` / `53` |
+| `P0_MC0_DIM_CH_A..C` (°C) | `53 / 58 / 52` | `55 / 66 / 53` | `55 / 69 / 52` | `55 / 68 / 53` |
+| `P0_MC1_DIM_CH_D..F` (°C) | `53 / 58 / 58` | `60 / 65 / 64` | **`65 / 69 / 68`** | `64 / 69 / 67` |
+| `nmem0` (`pmem0`, idle) Media / Ctrl (°C) | `53 / 56` | `54 / 57` | `55 / 58` | `54 / 58` |
+| `nmem1` (`/optane-pool`) Media / Ctrl (°C) | `58 / 64` | `67 / 72` | **`70 / 75`** | `69 / 74` |
+| `nmem3` (`/optane-pool`) Media / Ctrl (°C) | `53 / 55` | `60 / 65` | `65 / 68` | `64 / 65` |
+| `nmem4` (`/optane-pool`) Media / Ctrl (°C) | `58 / 61` | `65 / 70` | `69 / 72` | `67 / 71` |
+| `nmem5` (`/optane-pool`) Media / Ctrl (°C) | `58 / 63` | `65 / 72` | `68 / 74` | `67 / 72` |
+
+- **Takeaway:** Closed-case peak Optane temperatures reached **`70 °C` media / `75 °C` controller** (`nmem1`, `+3/+3 °C` over open-case peak, zero alarms on all 5 DIMMs) and DDR4 DIMMs peaked at **`69 °C`** (well below the `84 °C` BMC handback / `85 °C` upper-critical limit). `tiberius-fan-quiet` stepped up cleanly from `30%` (`500/900 RPM`) to `50%` (`800/1300 RPM`) on its `08:16:16 UTC` tick once `max_dimm > 60 °C`. Note that `MC0_CH_B` and `MC1_CH_E/F` sit close to the old `60 °C` idle boundary closed-case, justifying hysteresis in `tiberius-fan-quiet`.
+
 ### 2.5 GPU (`sm_75` RTX 2080 Ti 22 GiB) & PCIe Gen3 x16 Ceilings `[M]`
 
 Measured directly on `tiberius` (`NVIDIA GeForce RTX 2080 Ti`, `sm_75`, `68 SMs`, `22,184 MiB` / `21.66 GiB` CUDA-reported VRAM, `5.50 MiB` L2, `280.00 W` cap, volatile `turing-unlock` active, `tiberius-strata` stopped cleanly for an idle GPU):
@@ -114,9 +132,24 @@ Measured directly on `tiberius` (`NVIDIA GeForce RTX 2080 Ti`, `sm_75`, `68 SMs`
 | `cuBLAS` FP16→FP32 prefill (`M=2048, N=4096, K=2560`) | **`92.21 TFLOPS`** | `[min=89.09, max=92.44]` |
 | `cuBLAS` FP16→FP16 (`hmma` TensorOp, `4096³` / `8192³`) | **`112.62 / 113.81 TFLOPS`** | `8192³` `[min=113.39, max=115.33]` |
 | `cuBLAS` FP32→FP32 SIMT (`4096³`) | **`15.33 TFLOPS`** | `[min=15.07, max=15.34]` |
-| Raw `mma.sync.aligned.m16n8k8` FP16→FP32 (register-bound) | **`128.6 TFLOPS`** | `sm75_moe_bench` (`9.081 ms`, median of 7) |
+| Raw `mma.sync.aligned.m16n8k8` FP16→FP32 (register-bound) | **`85.3–128.6 TFLOPS`** | `sm75_moe_bench` (`128.6` pre-switch; `85.3 TFLOPS` / `13.693 ms` post-switch `541.6 GB/s` D2D) |
+| MoE `__dp4a` INT4 (`16 × [1536, 1536]`, `M=1`) | **`0.054 ms` → `373.0 GB/s`** | Effective weight BW; `Q8_1` oracle `q8_max_rel=1.355e-05` |
+| MoE `__dp4a` INT4 (`16 × [1536, 1536]`, `M=4`) | **`0.082 ms` → `244.8 GB/s`** | **`~979 GB/s`** slot-amortized weight BW |
+| MoE `__dp4a` INT4 (`16 × [1536, 1536]`, `M=8`) | **`0.141 ms` → `142.1 GB/s`** | **`~1,137 GB/s`** slot-amortized; `q8_max_rel=4.097e-05` |
+| MoE `__dp4a` INT4 (`16 × [1536, 1536]`, `M=16`) | **`0.264 ms` → `75.9 GB/s`** | **`~1,214 GB/s`** slot-amortized weight BW |
 
-- **MoE `__dp4a` INT4 (`sm75_moe_bench`) Note `[M]`:** `sm75_moe_bench` exited at the `M=1` host oracle check (`max_rel_err=3.890e-02` vs `2e-2` threshold) because `verify_moe_oracle` compares `Q8_1`-quantized `X` inside the kernel against unquantized `double` `X` on near-zero `1536`-element dot products; the `[3] MoE __dp4a INT4` bandwidth sweep (`M=1..16`) therefore did not execute until the oracle compares against `Q8_1`-quantized activations.
+- **Takeaway on batched MoE `__dp4a`:** Batching `M=1 → 16` across 16 active `1536×1536` experts reduces per-slot latency from `54 µs` to `16.5 µs/slot` (`1,214 GB/s` slot-amortized effective weight BW, `3.25×` throughput gain over `M=1`).
+
+### 2.6 Rust Phase 1 (`ti-format` + `ti-engram`) Real-Shard Verification `[M]`
+
+Built and tested on `tiberius` (`cargo test --workspace` **12/12 passed**, 0 warnings) and run against the live `Hy4-Flash-SQ-128.strata` (`105.85 GiB`) + `Hy4-Flash-Engram-Q8.strata` (`62.94 GiB`) shards on `/optane-pool` (`fsdax`, `dax=always`):
+
+| Check / Benchmark | Observed Result `[M]` | Notes |
+|---|---|---|
+| `ti-inspect Hy4-Flash-SQ-128.strata` | `profile=Tiered`, `20,992` experts (`41×512`, `top_k=16`), `1,433` trunk tensors (`7.29 GiB`), `42` layers (`30` SWA `win=512`, `12` sparse `topk=2048`), `vocab=120832` | `Section 2 ENGR` seed: `format_id=8`, `524,288` rows (`100 B/row`); both `zstd -d -c` CLI fallback and `ZSTD_LIB` `dlopen` verified |
+| `ti-inspect Hy4-Flash-Engram-Q8.strata` | `profile=EngramShard`, `16,500,161` pages (`62.94 GiB`), `total_rows=660,006,416`, `4` modules (`layers=[1, 11, 21, 31]`), `pad_id=120002 (cid=91804)` | `engram_shard_sha256 == sections[4].sha256` (`176944953bf2b601645d206171964f7fa51b77522ef5dc14ae61b0eb1c803d74`) |
+| `ti-engram-bench` Batch (`1024` tok, `65,536` lookups, `7` reps) | Gather+Dequant **`6.754 ms` (`6.60 µs/tok`, `9.70 M rows/s`)**; End-to-End (Hash+Gather+Dequant) **`7.215 ms` (`7.05 µs/tok`)** | `ZSTD_LIB` (`6.831 / 7.275 ms` via `zstd` CLI); `seed_hits=81`, `misses=65,455` across `62.94 GiB` `MAP_SHARED` |
+| `ti-engram-bench` `c=1` Decode Step (`64` lookups / tok) | **`11.40 µs/tok`** (`ZSTD_LIB`) / **`11.46 µs/tok`** (CLI) | `<0.05%` of a decode step on `tiberius`; zero `O_DIRECT` `pread` syscalls |
 
 ---
 
@@ -144,7 +177,7 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
 
 - **Model geometry (`tencent/Hy4-flash/config.json`, `Hy4-Flash-Strata/README.md`, `pkgs/strata-hy4`):** 220B total (`64B` Engram + `156B` backbone), **12B active/token**, 42 layers (`1` dense + `41` MoE with `512` experts/layer, `top_k = 16`, `moe_intermediate = 1536`), `hidden = 3072`, MLA (`12` DSA layers) + SWA (`30` layers, `win=512`), 4 Engram layers (`64` n-gram lookups/tok ≈ `50 KB/tok`).
 - **Pack sizes & 156 GiB Residency:**
-  - `Hy4-Flash-Engram-Q8.strata`: `67.58 GB` on `/optane-pool` `fsdax` (64 random lookups/tok = `~15–40 µs/tok` at `427.5 ns` / `23.3M IOPS` `[M]`, `<0.2%` of step time).
+  - `Hy4-Flash-Engram-Q8.strata`: `67.58 GB` on `/optane-pool` `fsdax` (64 random lookups/tok = **`11.40 µs/tok`** measured `[M]` in `ti-engram-bench`, `6.60–7.05 µs/tok` batched, `<0.05%` of step time).
   - `SQ-96`: `89.58 GB` (`~13 GiB` VRAM + `~70 GiB` RAM, `~86 GiB` RAM headroom). Routed active ≈ `2.50 GB/tok`.
   - `SQ-128`: `113.65 GB` (`~13 GiB` VRAM + `~93 GiB` RAM, `~63 GiB` RAM headroom). Routed active ≈ `3.25 GB/tok`.
   - **CPU ISA note:** Xeon Gold 6246 lacks `AVX512-VBMI`, so `strata-hy4` uses its runtime **AVX2+FMA+F16C** CPU kernel `[M/source]`.
@@ -170,6 +203,6 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
 ## 4. Key Architecture Conclusions
 
 1. **156 GiB 5-channel DDR4 removes the Optane decode & prefill wall for all three models:** Qwen3.8 `IQ3_S` (`46.84 GiB`), Hy4-Flash `SQ-96`/`SQ-128` (`89.6`/`113.7 GB`), and DeepSeek-V4.1 `IQ1_M` (`114.6 GB`) all fit **100% in RAM+VRAM** without touching Optane during backbone execution.
-2. **`/optane-pool` (`17.53 GB/s` seq, `427.5 ns` / `23.3M IOPS` 64 B random) eliminates the Engram & spill bottleneck:** 64 Engram lookups per Hy4-Flash token cost `<40 µs` on `dax=always` `MAP_SHARED`, and any `IQ2_XXS` spill streams 2.6× faster than single-DIMM `/optane`.
+2. **`/optane-pool` (`17.53 GB/s` seq, `427.5 ns` / `23.3M IOPS` 64 B random) eliminates the Engram & spill bottleneck:** 64 real-shard Engram lookups + Q8 dequant per Hy4-Flash token measure **`11.40 µs/tok`** (`c=1`) and **`7.05 µs/tok`** (batched) on `dax=always` `MAP_SHARED` (`ti-engram-bench` `[M]`), and any `IQ2_XXS` spill streams 2.6× faster than single-DIMM `/optane`.
 3. **2M THP is verified active-beneficial (`+1.5–2.9%` DDR4 BW):** `70.70 GB/s` vs `69.68 GB/s` at 24T (`67.79` vs `66.24 GB/s` at 12C).
 4. **`turing-unlock` + Cascade Lake VNNI confirm substantial headroom:** `105.71–106.09 TFLOPS` `cuBLAS` FP16→FP32 (`128.6 TFLOPS` raw `m16n8k8`) and `585.75 GB/s` VRAM read eliminate GPU Tensor Core bottlenecks during prefill, while `ti-roofline`'s zero-VBMI `vpdpbusd` kernel (`22.43–26.51 GB/s` on 1 core) proves 4–6 Cascade Lake cores can saturate the `70.70 GB/s` DDR4 bus once integrated into `tiberius-infer`.

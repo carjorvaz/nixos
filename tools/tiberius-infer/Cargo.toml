@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/ti-roofline",
     "crates/ti-cuda",
+    "crates/ti-format",
+    "crates/ti-engram",
 ]
 
 [workspace.package]

@@ -1,0 +1,13 @@
+[package]
+name = "ti-engram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Direct MAP_SHARED fsdax Optane Engram 100-byte row gather, Section-2 ENGR seed lookup, Hy4-Flash n-gram hashing, and Q8 dequant"
+
+[[bin]]
+name = "ti-engram-bench"
+path = "src/bin/ti_engram_bench.rs"
+
+[dependencies]
+ti-format = { path = "../ti-format" }

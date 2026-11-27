@@ -7,5 +7,16 @@ name = "ti-cuda"
 version = "0.1.0"
 
 [[package]]
+name = "ti-engram"
+version = "0.1.0"
+dependencies = [
+ "ti-format",
+]
+
+[[package]]
+name = "ti-format"
+version = "0.1.0"
+
+[[package]]
 name = "ti-roofline"
 version = "0.1.0"

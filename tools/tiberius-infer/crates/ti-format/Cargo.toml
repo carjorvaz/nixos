@@ -1,0 +1,12 @@
+[package]
+name = "ti-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy mmap .strata v1.0 container reader, zstd Section 0 manifest parser, Section 2 ENGR seed parser, and SHA-256 verifier"
+
+[[bin]]
+name = "ti-inspect"
+path = "src/bin/ti_inspect.rs"
+
+[dependencies]

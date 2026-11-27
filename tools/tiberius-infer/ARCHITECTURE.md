@@ -28,11 +28,12 @@
 | `/optane-pool` random 64B `MAP_SHARED` (1T serialized / 8T indep) | **`427.5 ns` (`2.34M` IOPS)** / **`23.27M` IOPS** | `[M]` | Eliminates syscall overhead; `< 40 µs/tok` for 64 Engram lookups |
 | `/optane-pool` `ti-roofline --io` 100B `MAP_SHARED` (1T / 8T) | **`9.13M`** / **`51.06M` row/s** | `[M]` | `7.18 ms` (1T) / `1.28 ms` (8T) for 65,536 random Engram rows |
 | `/optane-pool` `ti-roofline --io` 4K `MAP_SHARED` vs `O_DIRECT` (8T) | **`16.48 GB/s`** vs `11.05 GB/s` | `[M]` | `16.28 ms` vs `24.30 ms` (`+49%` 8T throughput, matches `4.00M` vs `2.71M` IOPS) |
-| Optane thermals post-sustained-read (`nmem0,1,3,4,5`) | `53–67 °C` media / `55–72 °C` ctrl | `[M]` | All `ok`, zero alarms (**nighttime ambient, side panel off**; re-check closed-case daytime) |
+| Optane thermals (open-case vs closed-case 2-min `13.63 GB/s` soak) | `53–67 °C` open / **`70 °C` media / `75 °C` ctrl** closed (`nmem1`) | `[M]` | Zero alarms; DDR4 closed-case peak `69 °C`; `fanQuiet` `30% -> 50%` (`800/1300 RPM`) |
 | PCIe Gen3 x16 pinned (5-ch DDR4 ↔ GPU, 1 GiB) | **`12.26`** H2D / **`13.20`** D2H / **`22.67 GB/s`** bidir | `[M]` | Measured live with 5-ch DDR4 |
-| VRAM `cudaMemcpy` D2D / `float4` copy / `float4` read-only | **`543.39`** / **`499.98`** / **`585.75 GB/s`** | `[M]` | `95.1%` of `616 GB/s` theoretical (`sm75_moe_bench` 512 MiB D2D: `526.0 GB/s`) |
-| `sm_75` FP16→FP32 (`cuBLAS` `4096³`/`8192³` · prefill · raw `m16n8k8`) | **`105.71`/`106.09`** · **`92.21–95.19`** · **`128.6 TFLOPS`** | `[M]` | Confirms `turing-unlock` full-rate FMLA32 (~2× stock `53.8 TFLOPS`); FP16→FP16 `112.62/113.81`, FP32 `15.33` |
-| `sm_75` MoE `__dp4a` INT4 `M=1..16` sweep | `Q8_1` oracle updated | `[PENDING]` | Initial run stopped at `M=1` due to unquantized-FP64 oracle threshold; re-run staged |
+| VRAM `cudaMemcpy` D2D / `float4` copy / `float4` read-only | **`543.39`** / **`499.98`** / **`585.75 GB/s`** | `[M]` | `95.1%` of `616 GB/s` theoretical (`sm75_moe_bench` 512 MiB D2D: `541.6 GB/s`) |
+| `sm_75` FP16→FP32 (`cuBLAS` `4096³`/`8192³` · prefill · raw `m16n8k8`) | **`105.71`/`106.09`** · **`92.21–95.19`** · **`85.3–128.6 TFLOPS`** | `[M]` | Confirms `turing-unlock` full-rate FMLA32 (~2× stock `53.8 TFLOPS`); FP16→FP16 `112.62/113.81`, FP32 `15.33` |
+| `sm_75` MoE `__dp4a` INT4 (`16 × [1536,1536]`, `M=1,4,8,16`) | **`373.0 / 244.8 / 142.1 / 75.9 GB/s`** (`0.054 -> 0.264 ms`) | `[M]` | **`~1,214 GB/s` slot-amortized** at `M=16` (`3.25×` over `M=1`); `q8_max_rel = 1.355e-05` (`M=1`), `4.097e-05` (`M=8`) |
+| `ti-engram` real `Hy4-Flash-SQ-128` + `Engram-Q8` (`62.94 GiB`) | **`6.60 µs/tok`** batch (`9.70M row/s`) · **`11.40 µs/tok`** `c=1` | `[M]` | `1024` tok / `65,536` lookups (`seed_hits=81`, `misses=65,455`); `16,500,161` pages, SHA-256 paired |
 
 **Derived `Hy4-Flash` `c=1` Decode Ceilings (`[D]`, 41 MoE layers × 512 experts, `top_k=16`, `hidden=3072`, `moe_intermediate=1536`):**
 - **`Hy4-Flash SQ-96` (`89.58 GB` + `67.58 GB` Engram):** `~13 GiB` VRAM + `~70 GiB` RAM (`100%` fits in 156 GiB DDR4 + VRAM; `~86 GiB` RAM headroom). Routed active `2.50 GB/tok`; at VRAM hit rate `h=0.25..0.40`, miss bytes = `1.50–1.88 GB/tok` → **5-ch DDR4 ceiling `37.7–47.1 tok/s`** (vs PCIe H2D ceiling `6.5–8.2 tok/s`; prefill `~900–1,300 tok/s`).

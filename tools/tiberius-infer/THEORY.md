@@ -41,9 +41,9 @@
 | **`/optane-pool` random 100B Engram gather (`ti-roofline`)** | **`9.13M row/s` (1T)** · **`51.06M row/s` (8T)** | `[M]` | `1024 MiB` file, 65,536 pages, 7-rep median (`7.18 ms` / `1.28 ms`) |
 | **`/optane-pool` random 4K (`MAP_SHARED` vs `O_DIRECT`)** | `16.40–16.48 GB/s` (`4.00M` IOPS, 8T) vs `11.05–11.09 GB/s` (`2.71M` IOPS, 8T) | `[M]` | `ti-roofline --io` (`16.28 ms` vs `24.30 ms`) + 16 GiB C++ bench |
 | **PCIe Gen3 x16 pinned (5-ch DDR4 ↔ GPU, 1 GiB)** | **`12.26 GB/s`** H2D · **`13.20 GB/s`** D2H · **`22.67 GB/s`** bidir | `[M]` | Measured live on `tiberius` (`[min=12.25, max=12.26]` H2D) |
-| **RTX 2080 Ti VRAM BW (`cudaMemcpy` / `float4` copy / `float4` ro)** | **`543.39`** / **`499.98`** / **`585.75 GB/s`** | `[M]` | `95.1%` of `616 GB/s` GDDR6 theoretical (`sm75_moe_bench` 512 MiB D2D: `526.0 GB/s`) |
-| **RTX 2080 Ti `sm_75` Tensor Core (`turing-unlock`, 280 W)** | **`105.71`/`106.09 TFLOPS`** (`cuBLAS` FP16→FP32 `4096³`/`8192³`) · **`128.6 TFLOPS`** raw `m16n8k8` | `[M]` | Prefill `M=512,N=K=4096`: **`95.19 TFLOPS`**; `M=2048,N=4096,K=2560`: **`92.21 TFLOPS`**; FP16→FP16 `112.62/113.81`, FP32 SIMT `15.33` |
-| **RTX 2080 Ti MoE `__dp4a` INT4 (`M=1..16`, `16×[1536,1536]`)** | `Q8_1` parity oracle updated in `sm75_moe_bench.cu` | `[PENDING]` | Live sweep pending re-run (initial run hit `3.89e-2` vs unquantized FP64 denominator near zero) |
+| **RTX 2080 Ti VRAM BW (`cudaMemcpy` / `float4` copy / `float4` ro)** | **`543.39`** / **`499.98`** / **`585.75 GB/s`** | `[M]` | `95.1%` of `616 GB/s` GDDR6 theoretical (`sm75_moe_bench` 512 MiB D2D: `541.6 GB/s`) |
+| **RTX 2080 Ti `sm_75` Tensor Core (`turing-unlock`, 280 W)** | **`105.71`/`106.09 TFLOPS`** (`cuBLAS` FP16→FP32 `4096³`/`8192³`) · **`85.3–128.6 TFLOPS`** raw `m16n8k8` | `[M]` | Prefill `M=512,N=K=4096`: **`95.19 TFLOPS`**; `M=2048,N=4096,K=2560`: **`92.21 TFLOPS`**; FP16→FP16 `112.62/113.81`, FP32 SIMT `15.33` |
+| **RTX 2080 Ti MoE `__dp4a` INT4 (`M=1..16`, `16×[1536,1536]`)** | **`0.054 → 0.264 ms`** (`373.0 GB/s` `M=1` → **`1,214 GB/s`** slot-amortized `M=16`) | `[M]` | `Q8_1` oracle `q8_max_rel = 1.355e-05` (`M=1`) / `4.097e-05` (`M=8`); `3.25×` batching gain |
 
 > **CPU Compute-to-Bandwidth Ratio (`[M]`):** Because a single Cascade Lake core running `ti-cpu`'s zero-VBMI `vpdpbusd` kernel reaches **`22.43–26.51 GB/s`** (exceeding 1-core DDR4 streaming BW of `13.60 GB/s`), **`4–6` physical cores** saturate the full **`70.70 GB/s`** 5-channel DDR4 memory bus. Assigning 12 physical cores (avoiding SMT `12..23` contention) ensures CPU-hybrid MoE execution is strictly DDR4-bandwidth bound rather than compute-bound.
 
@@ -67,9 +67,9 @@ $$\text{Prefill}_{\max}(L) = \min\!\left(\frac{0.5 \cdot \text{PeakFLOPs}_{\text
   - `4` Engram modules (`layers 1, 11, 21, 31`), `16` hash cols/token/module = `64` row lookups/token (`100 B/row`, `40 rows/4 KiB page`).
   - Pack footprints: `Hy4-Flash-Engram-Q8.strata` = `67.58 GB` on `/optane-pool`; `SQ-96` = `89.58 GB` (`~13 GiB` VRAM + `~70 GiB` RAM, `~86 GiB` RAM left); `SQ-128` = `113.65 GB` (`~13 GiB` VRAM + `~93 GiB` RAM, `~63 GiB` RAM left).
 
-- **Engram I/O floor (`[D]` from `[M]`):**
+- **Engram I/O floor (`[D]` & `[M]`):**
   - `strata-hy4` (`O_DIRECT` 4 KiB `pread`, `1.95 µs` serialized / `513.7k` IOPS 1T): `64` pages × `1.95 µs` ≈ `125 µs` serialized (or `~25–40 µs` across 8 threads + mutex pool overhead).
-  - `ti-engram` (`MAP_SHARED` `fsdax` `mmap`, `100 B` row loads at `427.5 ns` 1T / `51.06M row/s` 8T): `64` lookups cost **`1.25–27 µs/tok`** (`< 0.2%` of a `20–30 ms` step), zero syscalls, zero bounce buffers.
+  - `ti-engram` (`MAP_SHARED` `fsdax` `mmap`, `100 B` row loads + Q8 dequant, measured live `[M]` on `Hy4-Flash-SQ-128.strata` + `Hy4-Flash-Engram-Q8.strata`, `16,500,161` pages, `524,288` Section-2 seed rows): **`11.40 µs/tok`** at `c=1` (`64` lookups across 4 modules) and **`6.60 µs/tok` gather+dequant / `7.05 µs/tok` e2e** (`9.70 M rows/s`) in `1024`-token batches (`< 0.05%` of a `20–30 ms` step), zero syscalls, zero bounce buffers.
 
 - **Decode & Concurrency Ceilings (`SQ-96`: `2.50 GB/tok` routed; `SQ-128`: `3.25 GB/tok` routed):**
 
