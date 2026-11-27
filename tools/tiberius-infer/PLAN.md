@@ -16,19 +16,27 @@
 | 2026-11-27 | Milestone A | `ti-server` `--verify-tokenizer` + `--mock` + `sm_75` PTX | `cargo test --release --workspace` **27/27** (`0` warnings); `0` VBMI / `864` `vpdpbusd`; `0` `sm_80+` across all 5 `.cu` PTX files; `--verify-tokenizer` exact `8/8` match to `oracle_gen8`; `--mock` HTTP/SSE + `SIGTERM` drain `PASS` | **PASS** |
 | 2026-11-27 | Milestone B1 | `ti-hy4-parity --gpu` (`--vram-experts-mib 0` & `10240`) | `vram=0`: `7,365.8 MiB` VRAM, `cos=0.988648`, **`8/8` parity**; `vram=10240`: `17,605.8 MiB` VRAM (`2,124` experts), `cos=0.990239`, **`8/8` parity**; clean exit (`0 MiB` leaked) | **PASS** |
 | 2026-11-27 | Milestone B2 | Live `ti-server` (`SQ-128`, `--vram-experts-mib 11264`, `2,336` experts, `18.31 GiB` VRAM) | **`c=1 = 8.49 tok/s`** (`+6.4%` vs `strata-hy4` plain `7.98`), **`c=4 = 11.54 tok/s`** (`+35.9%`), **`c=8 = 14.10 tok/s`** (`+66.1%`, **`1.51×`** `strata-hy4` `DFly2` `9.34`); `4K` needle **`3/3`**, `greedy_equivalence` **`1.0` (`554/554`)**, Anthropic SSE `PASS`, `tools` (`lookup_secret`) `PASS`, warm radix **`272/294` tok (`18.67→5.43 s`)**; `SIGTERM` clean (`1 MiB` VRAM); Optane `53–75 °C` (`ok`) | **PASS** |
+| 2026-11-27 | Phase 7 A | `ti-cpu-bench` (`_mm_prefetch` + lock-free pool) + `sm_75` PTX + `libcublas` | `cargo test --release --workspace` **31/31** (`0` warnings); `0` VBMI / `864` `vpdpbusd`; `0` `sm_80+` across all 5 `.cu` PTX files; `ti-cpu-bench` (`31L`, `12C`, `reps=7`): **`46.26 / 46.20 / 46.37 GB/s`** (`14.35 / 14.81 / 15.96 agg tok/s` 41L, **`+9.7–12.6%`** vs Phase 1b) | **PASS** |
+| 2026-11-27 | Phase 7 B1 | `ti-hy4-parity --gpu` (`vram=10240`, `--prefill-chunk 256`, `cublas=true`) | Both `--no-cuda-graphs` & `--cuda-graphs` bit-identical: `17,949.8 MiB` VRAM (`2,124` experts), `cos=0.973843`, `prefill=2.56 s`, `2.57 tok/s`, **`8/8` greedy parity** (`0 MiB` leaked) | **PASS** |
+| 2026-11-27 | Phase 7 B2 | Live `ti-server` (`L1+L2`, `2,336` sequential experts, `18.62 GiB` VRAM) | **`c=1 = 10.17 tok/s`** (`+19.8%` vs Phase 6), **`c=4 = 12.83`**, **`c=8 = 15.81`**, `4K` prefill **`37.7 tok/s`** (`2.0×`), `ttft_short=970.2 ms`; `11.16%` VRAM hit; flushed `/optane-pool/hy4-expert-profile.bin` (`top_2336=62.34%` of `5.64M` hits) | **PASS** |
+| 2026-11-27 | Phase 7 B3 | Live `ti-server` (`L1+L2+L3`, `--expert-profile`, `2,196` hot experts, `18.62 GiB` VRAM) | **`c=1 = 11.54 tok/s`** (`+35.9%` vs Phase 6, **`+44.6%`** vs `strata-hy4` plain, **`+23.6%`** vs `DFly2`), **`c=4 = 14.61`**, **`c=8 = 17.82`** (**`1.91×` `DFly2`**), **`4K` prefill = `56.4 tok/s`** (`2.95×`), `ttft_short=852.2 ms`; **`60.92%`** VRAM hit (`5.46×` vs B2); `4K` needle `3/3`, `greedy=1.0`, Anthropic SSE, warm radix `272/294` (`7.47→2.24 s`); `SIGTERM` clean (`1 MiB` VRAM) | **PASS** |
 
 ---
 
-## Phase 3b Optimization Plan (Post-Milestone B Hill-Climb)
+## Phase 3b Completed Results & Next Levers (Post-Phase 7)
 
-### Measured Phase 3 Baseline (`[M]`, Milestone B2)
-- `Hy4-Flash-SQ-128.strata` + `Engram-Q8.strata` (`18.31 GiB` VRAM / `18,870 MiB` `nvidia-smi`, `114.28 GiB` RAM used, `42.58 GiB` free, `max_slots=8`, `max_kv=32768`):
-  - Decode: **`8.49 tok/s`** (`c=1` 6-rep median `[8.48, 8.60, 8.34, 8.50, 8.59, 8.47]`), **`11.54 tok/s`** (`c=4`), **`14.10 tok/s`** (`c=8`).
-  - Prefill / TTFT: `19.1 tok/s` (`4K` prompt), `ttft_short = 1,393.6 ms` (`620.4 ms` `c=8` run).
-  - Final `/metrics` snapshot: `ti_requests_total=33`, `ti_prompt_tokens_total=7828`, `ti_cached_tokens_total=880`, `ti_generation_tokens_total=2125`, `ti_decode_steps_total=1906`, `ti_batch_tokens_total=9040`.
+### Measured Phase 3b Progression (`[M]`, `Hy4-Flash-SQ-128` + `Engram-Q8` on `tiberius`)
+- **Phase 3 (Phase 6 baseline, `18.31 GiB` VRAM)**: `c=1 = 8.49 tok/s`, `c=4 = 11.54 tok/s`, `c=8 = 14.10 tok/s`, `4K` prefill `19.1 tok/s`, `ttft_short = 1,393.6 ms`.
+- **Phase 3b B2 (`L1` `cuBLAS` `prefill=256` + `L2` fused `S_K` MLA + pre-resolved handles + async `MoePool` + Decode CUDA Graphs, `11.16%` VRAM hit)**:
+  - `c=1 = 10.17 tok/s` (`[10.08, 10.28, 9.89, 10.26, 10.56, 10.06]`), `c=4 = 12.83 tok/s`, `c=8 = 15.81 tok/s`, `4K` prefill `37.7 tok/s` (`2,942` tok in `78.1 s`), `ttft_short = 970.2 ms` (`600.8 ms` `c=8`).
+  - `/metrics` phase totals (`s`): `engram=0.33`, `attn_router=138.46`, `cpu_moe=219.42`, `gpu_moe=7.22`, `up_post=1.53`, `head=1.81` (`628,915 / 5,636,352` = `11.16%` VRAM hit).
+- **Phase 3b B3 (`L1+L2+L3` `TIEXPROF` `/optane-pool/hy4-expert-profile.bin`, `2,196` hot experts, `18.62 GiB` VRAM)**:
+  - **`c=1 = 11.54 tok/s`** (`[12.01, 11.37, 11.57, 11.51, 11.34, 11.57]`), **`c=4 = 14.61 tok/s`**, **`c=8 = 17.82 tok/s`**, **`4K` prefill = `56.4 tok/s`** (`2,942` tok in `52.2 s`), `ttft_short = 852.2 ms` (`525.2 ms` `c=8`), warm radix `272/294` tok (`7.47 -> 2.24 s`).
+  - `/metrics`: `ti_vram_expert_hit_ratio = 0.609156` (`3,446,602` hits / `2,211,398` misses at bench end; `0.599046` at shutdown), `cpu_moe` dropped `219.42 -> 150.83 s` (`gpu_moe=25.09 s`, `attn_router=136.12 s`).
+  - Thermals (`hw_end`): GPU `37 -> 58 °C` (`164.12 W`), Optane `62–70 °C` media / `65–75 °C` ctrl (`ok`), DIMMs `62–70 °C`, `CPU_Temp 70 °C`.
 
-### Ordered Hill-Climb Levers (`control -> candidate -> control`, `>= 6` reps)
-1. **L1 — `sm_75` `hmma.m16n8k8` Prefill GEMM (`chunk = 128..512`)**: replace `M<=16` `__dp4a` GEMV prefill (`19.1 tok/s`) with Tensor Core FP16→FP32 prefill (`92–106 TFLOPS` `[M]`) to unlock `800–1,100 tok/s` cold prefill.
-2. **L2 — Decode CUDA Graphs + GPU Argmax**: capture steady-state GPU trunk regions across `M=1/2/4/8` (`CudaGraphExec` pool keyed by `M`) to remove per-layer host launch jitter (`13.88–34.85 ms` trunk floor `[M]`).
-3. **L3 — Real-Trace Hot-Expert Profiling (`vram_load_order`)**: profile `41 × 512` routing frequencies on agent/code traces and pin hottest experts (`--vram-experts-mib 11264..12288`) to raise VRAM hit rate from `11.1%` uniform toward `25–40%` (`29–45 tok/s` DDR4 ceiling).
-4. **L4 — Speculative Decoding (`model.dfly_layers.*` DFlash2)**: load the `442.9 MB` DFlash2 head into VRAM once base trunk+KV+hot-expert budgets are locked and benchmark `c=1` vs `c=4..16` speedup/regression separately.
+### Next Hill-Climb Bottlenecks Revealed by `/metrics`
+1. **Attention/Router Graph Consolidation (`attn_router = 136.12 s` across B3, ~43% of total compute)**:
+   - Currently each layer breaks CUDA Graph across `download_async(eids, ew, z_in)` + `stream.synchronize()`, plus 30 SWA layers use scalar `k_mla_paged_attn_f32` / `k_mla_vup_gate_sk` instead of FP16 tensor-core batched prefill attention (`56.4 tok/s` prefill bottlenecked inside attention + sequential `quantize_and_linear_raw` calls on `M >= 16` where `k_dequant_sk_matrix_f16` runs per-projection). Caching `k_dequant_sk_matrix_f16` across fused QKV projections or writing a warp-cooperative `sm_75` FlashMLA prefill kernel (`hmma.m16n8k8`) will push prefill toward `400–800+ tok/s`.
+2. **VRAM Hit Rate + DFlash2 (`L4`)**:
+   - Replacing `d_kv_b_f32` or trimming `max_kv_tokens` (`16K` vs `32K`) frees `~1–2 GiB` for additional `TIEXPROF` hot experts (`top_4096 = 74.35%` hit rate), and loading `model.dfly_layers.*` (`442.9 MB`) unlocks speculative multi-token verification for `c=1`.

@@ -3,7 +3,10 @@
 //! Strictly targets `sm_75` (TU102): `hmma.m16n8k8` + `__dp4a`, <= 64 KB/SM SMEM, zero `sm_80`-only
 //! (`m16n8k16`, `cp.async`, `bf16`) instructions.
 
+pub mod cublas;
 pub mod ffi;
+
+pub use cublas::CublasHandle;
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::Arc;
@@ -547,6 +550,8 @@ pub struct CudaGraphExec {
     lib: Arc<LibCuda>,
     exec: CUgraphExec,
 }
+
+unsafe impl Send for CudaGraphExec {}
 
 impl CudaGraphExec {
     pub fn launch(&self, stream: &CudaStream) -> Result<(), String> {

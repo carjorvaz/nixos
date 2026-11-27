@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ti_format::StrataFile;
+use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
 use ti_sched::{MockModelRunner, SchedulerConfig};
@@ -58,6 +59,10 @@ fn print_help() {
            --mmap-experts              Stream experts via mmap instead of preloading (default: on)\n\
            --preload-experts           Preload all MoE experts into DDR4\n\
            --threads <N>               Cascade Lake MoE worker threads (default: 12)\n\
+           --prefill-chunk <N>         Max batched prefill chunk size (default: 256)\n\
+           --no-cuda-graphs            Disable decode CUDA Graph capture\n\
+           --expert-profile <PATH>     Load TIEXPROF histogram to rank VRAM experts\n\
+           --record-expert-profile <P> Save TIEXPROF routing histogram during serving\n\
            --verify-tokenizer <TEXT>   Print Section-0 BPE encode/decode self-check and exit\n\
            --mock                      Run mock CPU scheduler (for tests without GPU/.strata)\n\
            -h, --help                  Show this help"
@@ -77,6 +82,10 @@ fn main() {
     let mut fp16_act = true;
     let mut mmap_experts = true;
     let mut threads: usize = 12;
+    let mut prefill_chunk: usize = DEFAULT_PREFILL_CHUNK;
+    let mut use_cuda_graphs: bool = true;
+    let mut expert_profile: Option<PathBuf> = None;
+    let mut record_expert_profile: Option<PathBuf> = None;
     let mut mock = false;
     let mut verify_tok: Option<String> = None;
 
@@ -145,6 +154,28 @@ fn main() {
                     .parse()
                     .expect("invalid --threads");
             }
+            "--prefill-chunk" => {
+                i += 1;
+                prefill_chunk = args
+                    .get(i)
+                    .expect("--prefill-chunk requires value")
+                    .parse()
+                    .expect("invalid --prefill-chunk");
+            }
+            "--no-cuda-graphs" => use_cuda_graphs = false,
+            "--cuda-graphs" => use_cuda_graphs = true,
+            "--expert-profile" => {
+                i += 1;
+                expert_profile = Some(PathBuf::from(
+                    args.get(i).expect("--expert-profile requires path"),
+                ));
+            }
+            "--record-expert-profile" => {
+                i += 1;
+                record_expert_profile = Some(PathBuf::from(
+                    args.get(i).expect("--record-expert-profile requires path"),
+                ));
+            }
             "--mock" => mock = true,
             "--verify-tokenizer" => {
                 i += 1;
@@ -197,9 +228,9 @@ fn main() {
     });
     let sched_cfg = SchedulerConfig {
         max_slots,
-        max_batch_tokens: 16,
-        prefill_chunk_size: 16,
-        interactive_batch_prefill_cap: 4,
+        max_batch_tokens: prefill_chunk.max(16),
+        prefill_chunk_size: prefill_chunk.max(16),
+        interactive_batch_prefill_cap: 16,
     };
 
     if mock {
@@ -248,15 +279,21 @@ fn main() {
             std::process::exit(1);
         })
     };
-    let mut rt = Hy4GpuRuntime::load(
+    let mut rt = Hy4GpuRuntime::load_with_options(
         &sp,
         engram_path.as_deref(),
-        mmap_experts,
-        threads,
-        vram_experts_mib,
-        max_kv_tokens,
-        kv_dtype,
-        max_slots,
+        GpuRuntimeOptions {
+            mmap_experts,
+            threads,
+            vram_experts_mib,
+            max_kv_tokens,
+            kv_dtype,
+            max_swa_slots: max_slots,
+            use_cuda_graphs,
+            prefill_chunk,
+            expert_profile_path: expert_profile,
+            record_profile_path: record_expert_profile,
+        },
     )
     .unwrap_or_else(|e| {
         eprintln!("Hy4GpuRuntime::load failed: {e}");
@@ -266,10 +303,13 @@ fn main() {
     let total_vram_bytes = rt.total_vram_bytes;
     let vram_experts_loaded = rt.vram_experts_loaded;
     eprintln!(
-        "[ti-server] loaded {} | vram={:.2} GiB | vram_experts={} | max_kv={} | slots={} | http://{}",
+        "[ti-server] loaded {} | vram={:.2} GiB | vram_experts={} | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | http://{}",
         sp.display(),
         total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         vram_experts_loaded,
+        rt.has_cublas,
+        rt.use_cuda_graphs,
+        rt.prefill_chunk,
         max_kv_tokens,
         max_slots,
         addr

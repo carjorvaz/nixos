@@ -321,6 +321,19 @@ unsafe fn row_dot_m<const M: usize, const HI: bool>(
     let effidx = _mm512_loadu_si512(EFF_IDX.as_ptr() as *const __m512i);
 
     for s in 0..n_sb {
+        if s + 2 < n_sb {
+            let pf_blk = row.add((s + 2) * sb);
+            _mm_prefetch(pf_blk as *const i8, _MM_HINT_T0);
+            if sb > 64 {
+                _mm_prefetch(pf_blk.add(64) as *const i8, _MM_HINT_T0);
+            }
+            if sb > 128 {
+                _mm_prefetch(pf_blk.add(128) as *const i8, _MM_HINT_T0);
+            }
+            if sb > 192 {
+                _mm_prefetch(pf_blk.add(192) as *const i8, _MM_HINT_T0);
+            }
+        }
         let blk = row.add(s * sb);
         let dh = core::ptr::read_unaligned(blk as *const u16);
         let u32v = core::ptr::read_unaligned(blk.add(2) as *const u32);

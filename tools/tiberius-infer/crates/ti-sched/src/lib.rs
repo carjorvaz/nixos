@@ -171,11 +171,23 @@ impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             max_slots: 8,
-            max_batch_tokens: 16,
-            prefill_chunk_size: 16,
-            interactive_batch_prefill_cap: 4,
+            max_batch_tokens: 256,
+            prefill_chunk_size: 256,
+            interactive_batch_prefill_cap: 16,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunnerStepMetrics {
+    pub vram_hits: u64,
+    pub cpu_misses: u64,
+    pub engram_us: u64,
+    pub attn_router_us: u64,
+    pub cpu_moe_us: u64,
+    pub gpu_moe_us: u64,
+    pub up_post_us: u64,
+    pub head_us: u64,
 }
 
 /// Prometheus-friendly atomic engine counters exported on `GET /metrics`.
@@ -191,10 +203,44 @@ pub struct EngineMetrics {
     pub interactive_steps_total: AtomicU64,
     pub vram_bytes_used: AtomicU64,
     pub vram_experts_loaded: AtomicU64,
+    pub vram_expert_hits_total: AtomicU64,
+    pub cpu_expert_misses_total: AtomicU64,
+    pub phase_engram_us_total: AtomicU64,
+    pub phase_attn_router_us_total: AtomicU64,
+    pub phase_cpu_moe_us_total: AtomicU64,
+    pub phase_gpu_moe_us_total: AtomicU64,
+    pub phase_up_post_us_total: AtomicU64,
+    pub phase_head_us_total: AtomicU64,
 }
 
 impl EngineMetrics {
+    pub fn record_step_metrics(&self, m: &RunnerStepMetrics) {
+        self.vram_expert_hits_total
+            .fetch_add(m.vram_hits, Ordering::Relaxed);
+        self.cpu_expert_misses_total
+            .fetch_add(m.cpu_misses, Ordering::Relaxed);
+        self.phase_engram_us_total
+            .fetch_add(m.engram_us, Ordering::Relaxed);
+        self.phase_attn_router_us_total
+            .fetch_add(m.attn_router_us, Ordering::Relaxed);
+        self.phase_cpu_moe_us_total
+            .fetch_add(m.cpu_moe_us, Ordering::Relaxed);
+        self.phase_gpu_moe_us_total
+            .fetch_add(m.gpu_moe_us, Ordering::Relaxed);
+        self.phase_up_post_us_total
+            .fetch_add(m.up_post_us, Ordering::Relaxed);
+        self.phase_head_us_total
+            .fetch_add(m.head_us, Ordering::Relaxed);
+    }
+
     pub fn render_prometheus(&self) -> String {
+        let hits = self.vram_expert_hits_total.load(Ordering::Relaxed);
+        let misses = self.cpu_expert_misses_total.load(Ordering::Relaxed);
+        let hit_ratio = if hits + misses > 0 {
+            hits as f64 / (hits + misses) as f64
+        } else {
+            0.0
+        };
         format!(
             concat!(
                 "# TYPE ti_requests_total counter\nti_requests_total {}\n",
@@ -207,6 +253,15 @@ impl EngineMetrics {
                 "# TYPE ti_interactive_steps_total counter\nti_interactive_steps_total {}\n",
                 "# TYPE ti_vram_bytes_used gauge\nti_vram_bytes_used {}\n",
                 "# TYPE ti_vram_experts_loaded gauge\nti_vram_experts_loaded {}\n",
+                "# TYPE ti_vram_expert_hits_total counter\nti_vram_expert_hits_total {}\n",
+                "# TYPE ti_cpu_expert_misses_total counter\nti_cpu_expert_misses_total {}\n",
+                "# TYPE ti_vram_expert_hit_ratio gauge\nti_vram_expert_hit_ratio {:.6}\n",
+                "# TYPE ti_phase_engram_us_total counter\nti_phase_engram_us_total {}\n",
+                "# TYPE ti_phase_attn_router_us_total counter\nti_phase_attn_router_us_total {}\n",
+                "# TYPE ti_phase_cpu_moe_us_total counter\nti_phase_cpu_moe_us_total {}\n",
+                "# TYPE ti_phase_gpu_moe_us_total counter\nti_phase_gpu_moe_us_total {}\n",
+                "# TYPE ti_phase_up_post_us_total counter\nti_phase_up_post_us_total {}\n",
+                "# TYPE ti_phase_head_us_total counter\nti_phase_head_us_total {}\n",
             ),
             self.requests_total.load(Ordering::Relaxed),
             self.requests_active.load(Ordering::Relaxed),
@@ -218,6 +273,15 @@ impl EngineMetrics {
             self.interactive_steps_total.load(Ordering::Relaxed),
             self.vram_bytes_used.load(Ordering::Relaxed),
             self.vram_experts_loaded.load(Ordering::Relaxed),
+            hits,
+            misses,
+            hit_ratio,
+            self.phase_engram_us_total.load(Ordering::Relaxed),
+            self.phase_attn_router_us_total.load(Ordering::Relaxed),
+            self.phase_cpu_moe_us_total.load(Ordering::Relaxed),
+            self.phase_gpu_moe_us_total.load(Ordering::Relaxed),
+            self.phase_up_post_us_total.load(Ordering::Relaxed),
+            self.phase_head_us_total.load(Ordering::Relaxed),
         )
     }
 }
@@ -230,6 +294,10 @@ pub trait ModelRunner {
     fn kv_window(&self) -> usize {
         512
     }
+    fn take_step_metrics(&mut self) -> RunnerStepMetrics {
+        RunnerStepMetrics::default()
+    }
+    fn flush_profile(&self) {}
     fn vocab_size(&self) -> usize;
     fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String>;
     fn reserve_positions(
@@ -246,7 +314,7 @@ pub trait ModelRunner {
         tok_histories: &[&[i32]],
         seq_states: &[&SeqKvState],
         phys_slots: &[(usize, usize)],
-        compute_logits: bool,
+        logit_rows: &[usize],
     ) -> Result<Vec<f32>, String>;
 }
 
@@ -460,15 +528,17 @@ impl<R: ModelRunner> Scheduler<R> {
             .iter()
             .map(|&idx| &self.running[idx].kv_state)
             .collect();
-        let need_logits = !emit_for_req.is_empty();
+        let logit_rows: Vec<usize> = emit_for_req.iter().map(|&(_, bi)| bi).collect();
         let logits = self.runner.step_batch(
             &batch_tokens,
             &batch_pos,
             &hist_refs,
             &seq_refs,
             &batch_slots,
-            need_logits,
+            &logit_rows,
         )?;
+        let step_met = self.runner.take_step_metrics();
+        self.metrics.record_step_metrics(&step_met);
         let vocab = self.runner.vocab_size();
 
         self.metrics
@@ -489,8 +559,8 @@ impl<R: ModelRunner> Scheduler<R> {
         }
 
         let mut finished_indices = Vec::new();
-        for (req_idx, batch_i) in emit_for_req {
-            let row = &logits[batch_i * vocab..(batch_i + 1) * vocab];
+        for (emit_k, (req_idx, _batch_i)) in emit_for_req.into_iter().enumerate() {
+            let row = &logits[emit_k * vocab..(emit_k + 1) * vocab];
             let req = &mut self.running[req_idx];
             let tok = sample_token(row, &req.sampling, &mut req.rng_state);
             req.completion_tokens += 1;
@@ -594,20 +664,19 @@ impl ModelRunner for MockModelRunner {
 
     fn step_batch(
         &mut self,
-        tokens: &[i32],
+        _tokens: &[i32],
         _positions: &[i32],
         tok_histories: &[&[i32]],
         _seq_states: &[&SeqKvState],
         _phys_slots: &[(usize, usize)],
-        compute_logits: bool,
+        logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
-        if !compute_logits {
+        if logit_rows.is_empty() {
             return Ok(Vec::new());
         }
-        let m = tokens.len();
-        let mut logits = vec![-10.0f32; m * self.vocab];
-        for i in 0..m {
-            let hist = tok_histories[i];
+        let mut logits = vec![-10.0f32; logit_rows.len() * self.vocab];
+        for (out_i, &bi) in logit_rows.iter().enumerate() {
+            let hist = tok_histories[bi];
             let mut matched = 0usize;
             for k in (1..=self.reply_tokens.len()).rev() {
                 if hist.ends_with(&self.reply_tokens[..k]) {
@@ -621,7 +690,7 @@ impl ModelRunner for MockModelRunner {
                 self.eos_token
             };
             let cid = (chosen as usize).min(self.vocab - 1);
-            logits[i * self.vocab + cid] = 20.0;
+            logits[out_i * self.vocab + cid] = 20.0;
         }
         Ok(logits)
     }
@@ -765,11 +834,11 @@ mod tests {
                 tok_histories: &[&[i32]],
                 seq_states: &[&SeqKvState],
                 phys_slots: &[(usize, usize)],
-                compute_logits: bool,
+                logit_rows: &[usize],
             ) -> Result<Vec<f32>, String> {
                 self.seen_batches.push(positions.to_vec());
                 self.inner
-                    .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, compute_logits)
+                    .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, logit_rows)
             }
         }
 

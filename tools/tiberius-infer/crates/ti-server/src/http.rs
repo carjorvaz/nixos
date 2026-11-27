@@ -99,6 +99,7 @@ impl EngineHandle {
                         }
                     }
                     if should_exit {
+                        sched.runner.flush_profile();
                         break;
                     }
                     if sched.has_work() {

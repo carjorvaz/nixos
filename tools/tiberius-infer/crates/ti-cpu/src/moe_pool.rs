@@ -804,16 +804,64 @@ struct PoolShared {
     cv_work: Condvar,
     cv_done: Condvar,
     gen: AtomicU64,
+    done_gen: AtomicU64,
     stop: AtomicBool,
     n_threads: usize,
     bar: SpinBarrier,
     job: Mutex<Option<PoolJob>>,
     // Coalesced active experts for current job (written by thread 0 before barrier)
     plan_state: Mutex<PlanScratch>,
+    plan_ptrs: std::cell::UnsafeCell<PlanPtrs>,
     q_ctr: PadCounter,
     flow_ctr: PadCounter,
     gdone: Vec<PadCounter>,
     dn_cc: Vec<PadCounter>,
+}
+
+unsafe impl Send for PoolShared {}
+unsafe impl Sync for PoolShared {}
+
+#[derive(Clone, Copy)]
+struct PlanPtrs {
+    job: PoolJob,
+    tok_used: *const bool,
+    tok_act: *mut ActRow,
+    h2_act: *mut ActRow,
+    y_buf: *mut f32,
+    nact: usize,
+    act_e: *const usize,
+    act_o: *const usize,
+    act_n: *const usize,
+    pair_tok: *const usize,
+    pos_of: *const i32,
+}
+
+impl Default for PlanPtrs {
+    fn default() -> Self {
+        Self {
+            job: PoolJob {
+                arena: core::ptr::null(),
+                layer: 0,
+                tokens: 0,
+                z: core::ptr::null(),
+                idx: core::ptr::null(),
+                w: core::ptr::null(),
+                z_out: core::ptr::null_mut(),
+                hi: false,
+                pf_rows: 0,
+            },
+            tok_used: core::ptr::null(),
+            tok_act: core::ptr::null_mut(),
+            h2_act: core::ptr::null_mut(),
+            y_buf: core::ptr::null_mut(),
+            nact: 0,
+            act_e: core::ptr::null(),
+            act_o: core::ptr::null(),
+            act_n: core::ptr::null(),
+            pair_tok: core::ptr::null(),
+            pos_of: core::ptr::null(),
+        }
+    }
 }
 
 struct PlanScratch {
@@ -905,11 +953,13 @@ impl MoePool {
             cv_work: Condvar::new(),
             cv_done: Condvar::new(),
             gen: AtomicU64::new(0),
+            done_gen: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             n_threads,
             bar: SpinBarrier::new(n_threads),
             job: Mutex::new(None),
-            plan_state: Mutex::new(PlanScratch::new(16)),
+            plan_state: Mutex::new(PlanScratch::new(256)),
+            plan_ptrs: std::cell::UnsafeCell::new(PlanPtrs::default()),
             q_ctr: PadCounter(AtomicUsize::new(0)),
             flow_ctr: PadCounter(AtomicUsize::new(0)),
             gdone,
@@ -948,8 +998,9 @@ impl MoePool {
         &self.pinned_cpus
     }
 
-    /// Execute one MoE layer across `tokens` (`M = 1..16`), coalescing shared experts across slots.
-    pub fn forward_layer(
+    /// Submit one MoE layer asynchronously across the persistent physical-core worker pool.
+    /// Returns a generation token to pass to `wait_layer()`.
+    pub fn submit_layer_async(
         &self,
         arena: &Hy4ExpertArena,
         layer: usize,
@@ -960,7 +1011,7 @@ impl MoePool {
         z_out: &mut [f32],
         hi: bool,
         pf_rows: usize,
-    ) {
+    ) -> u64 {
         assert_eq!(z.len(), tokens * HY4_D);
         assert_eq!(expert_ids.len(), tokens * HY4_TOPK);
         assert_eq!(weights.len(), tokens * HY4_TOPK);
@@ -981,17 +1032,46 @@ impl MoePool {
             });
         }
 
-        let target_gen;
-        {
-            let mut st = self.shared.mu.lock().unwrap();
-            st.0 += 1;
-            target_gen = st.0;
-            self.shared.gen.store(target_gen, Ordering::Release);
-            self.shared.cv_work.notify_all();
-            while st.1 < target_gen {
-                st = self.shared.cv_done.wait(st).unwrap();
+        let mut st = self.shared.mu.lock().unwrap();
+        st.0 += 1;
+        let target_gen = st.0;
+        self.shared.gen.store(target_gen, Ordering::Release);
+        self.shared.cv_work.notify_all();
+        target_gen
+    }
+
+    /// Block until an async submission (`target_gen`) finishes on the persistent pool.
+    pub fn wait_layer(&self, target_gen: u64) {
+        let mut spin = 0u32;
+        while self.shared.done_gen.load(Ordering::Acquire) < target_gen {
+            core::hint::spin_loop();
+            spin += 1;
+            if spin >= 8192 {
+                let mut st = self.shared.mu.lock().unwrap();
+                while st.1 < target_gen {
+                    st = self.shared.cv_done.wait(st).unwrap();
+                }
+                break;
             }
         }
+    }
+
+    /// Execute one MoE layer across `tokens` (`M = 1..256`), coalescing shared experts across slots.
+    pub fn forward_layer(
+        &self,
+        arena: &Hy4ExpertArena,
+        layer: usize,
+        tokens: usize,
+        z: &[f32],
+        expert_ids: &[i32],
+        weights: &[f32],
+        z_out: &mut [f32],
+        hi: bool,
+        pf_rows: usize,
+    ) {
+        let target_gen =
+            self.submit_layer_async(arena, layer, tokens, z, expert_ids, weights, z_out, hi, pf_rows);
+        self.wait_layer(target_gen);
     }
 }
 
@@ -1021,6 +1101,7 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
         run_job_on_worker(tid, sh, &mut sense);
 
         if tid == 0 {
+            sh.done_gen.store(seen, Ordering::Release);
             let mut lk = sh.mu.lock().unwrap();
             lk.1 = seen;
             sh.cv_done.notify_all();
@@ -1037,17 +1118,15 @@ fn swiglu_limit(g: f32, u: f32, sq: f32) -> f32 {
 }
 
 fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
-    let job = {
-        let jg = sh.job.lock().unwrap();
-        *jg.as_ref().unwrap()
-    };
-    let arena = unsafe { &*job.arena };
-    let tokens = job.tokens;
-    let layer = job.layer;
-    let hi = job.hi;
-    let pf_rows = job.pf_rows;
-
     if tid == 0 {
+        let job = {
+            let jg = sh.job.lock().unwrap();
+            *jg.as_ref().unwrap()
+        };
+        let arena = unsafe { &*job.arena };
+        let tokens = job.tokens;
+        let layer = job.layer;
+
         let mut ps = sh.plan_state.lock().unwrap();
         ps.ensure_tokens(tokens);
         ps.tok_used[..tokens].fill(false);
@@ -1099,25 +1178,54 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
         for c in 0..HY4_NUNIT {
             sh.dn_cc[c].0.store(0, Ordering::Relaxed);
         }
+        unsafe {
+            *sh.plan_ptrs.get() = PlanPtrs {
+                job,
+                tok_used: ps.tok_used.as_ptr(),
+                tok_act: ps.tok_act.as_mut_ptr(),
+                h2_act: ps.h2_act.as_mut_ptr(),
+                y_buf: ps.y_buf.as_mut_ptr(),
+                nact,
+                act_e: ps.act_e.as_ptr(),
+                act_o: ps.act_o.as_ptr(),
+                act_n: ps.act_n.as_ptr(),
+                pair_tok: ps.pair_tok.as_ptr(),
+                pos_of: ps.pos_of.as_ptr(),
+            };
+        }
     }
     sh.bar.wait(sense);
 
-    // Grab raw pointers to plan buffers (disjoint per work unit)
-    let (tok_used_ptr, tok_act_ptr, h2_act_ptr, y_ptr, nact, act_e_ptr, act_o_ptr, act_n_ptr, pair_tok_ptr, pos_of_ptr) = {
-        let mut ps = sh.plan_state.lock().unwrap();
-        (
-            ps.tok_used.as_ptr(),
-            ps.tok_act.as_mut_ptr(),
-            ps.h2_act.as_mut_ptr(),
-            ps.y_buf.as_mut_ptr(),
-            ps.nact,
-            ps.act_e.as_ptr(),
-            ps.act_o.as_ptr(),
-            ps.act_n.as_ptr(),
-            ps.pair_tok.as_ptr(),
-            ps.pos_of.as_ptr(),
-        )
-    };
+    let ptrs = unsafe { *sh.plan_ptrs.get() };
+    let job = ptrs.job;
+    let arena = unsafe { &*job.arena };
+    let tokens = job.tokens;
+    let layer = job.layer;
+    let hi = job.hi;
+    let pf_rows = job.pf_rows;
+    let (
+        tok_used_ptr,
+        tok_act_ptr,
+        h2_act_ptr,
+        y_ptr,
+        nact,
+        act_e_ptr,
+        act_o_ptr,
+        act_n_ptr,
+        pair_tok_ptr,
+        pos_of_ptr,
+    ) = (
+        ptrs.tok_used,
+        ptrs.tok_act,
+        ptrs.h2_act,
+        ptrs.y_buf,
+        ptrs.nact,
+        ptrs.act_e,
+        ptrs.act_o,
+        ptrs.act_n,
+        ptrs.pair_tok,
+        ptrs.pos_of,
+    );
 
     // Phase 1: Parallel activation quantization (3 units of 8 blocks per active token)
     loop {

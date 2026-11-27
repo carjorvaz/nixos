@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_hy4::attn::AttnPrecision;
+use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, Hy4GpuRuntime, Hy4Runtime};
 use ti_kv::KvDtype;
 
@@ -50,6 +51,10 @@ fn main() {
     let mut kv_q8 = false;
     let mut fp16_act = false;
     let mut use_gpu = false;
+    let mut use_cuda_graphs = true;
+    let mut prefill_chunk = DEFAULT_PREFILL_CHUNK;
+    let mut expert_profile: Option<PathBuf> = None;
+    let mut record_expert_profile: Option<PathBuf> = None;
     let mut vram_experts_mib = 0usize;
     let mut max_kv_tokens = 8192usize;
     let mut gen_steps = 8usize;
@@ -74,6 +79,20 @@ fn main() {
             "--kv-q8" => kv_q8 = true,
             "--fp16-act" => fp16_act = true,
             "--gpu" => use_gpu = true,
+            "--no-cuda-graphs" => use_cuda_graphs = false,
+            "--cuda-graphs" => use_cuda_graphs = true,
+            "--prefill-chunk" => {
+                i += 1;
+                prefill_chunk = args[i].parse().expect("valid --prefill-chunk");
+            }
+            "--expert-profile" => {
+                i += 1;
+                expert_profile = Some(PathBuf::from(&args[i]));
+            }
+            "--record-expert-profile" => {
+                i += 1;
+                record_expert_profile = Some(PathBuf::from(&args[i]));
+            }
             "--vram-experts-mib" => {
                 i += 1;
                 vram_experts_mib = args[i].parse().expect("valid --vram-experts-mib");
@@ -92,7 +111,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
                 return;
             }
@@ -114,26 +133,35 @@ fn main() {
     let t_load = Instant::now();
     if use_gpu {
         let kv_dtype = if kv_q8 { KvDtype::Q8 } else { KvDtype::Fp16 };
-        let mut gpu = Hy4GpuRuntime::load(
+        let mut gpu = Hy4GpuRuntime::load_with_options(
             &strata_path,
             engram.as_deref(),
-            mmap_experts,
-            threads,
-            vram_experts_mib,
-            max_kv_tokens,
-            kv_dtype,
-            2,
+            GpuRuntimeOptions {
+                mmap_experts,
+                threads,
+                vram_experts_mib,
+                max_kv_tokens,
+                kv_dtype,
+                max_swa_slots: 2,
+                use_cuda_graphs,
+                prefill_chunk,
+                expert_profile_path: expert_profile,
+                record_profile_path: record_expert_profile,
+            },
         )
         .expect("load Hy4GpuRuntime");
         gpu.set_precision(AttnPrecision { kv_q8, fp16_act });
         let (free_b, total_b) = gpu.ctx.mem_info().unwrap_or((0, 0));
         let used_mib = (total_b.saturating_sub(free_b)) as f64 / (1024.0 * 1024.0);
         println!(
-            "Loaded Hy4GpuRuntime in {:.2} s (VRAM={:.1} MiB used, budget_est={:.2} GiB, vram_experts={}, mmap_experts={}, kv_q8={}, fp16_act={}, VmRSS={:.1} MiB)",
+            "Loaded Hy4GpuRuntime in {:.2} s (VRAM={:.1} MiB used, budget_est={:.2} GiB, vram_experts={}, cublas={}, cuda_graphs={}, prefill_chunk={}, mmap_experts={}, kv_q8={}, fp16_act={}, VmRSS={:.1} MiB)",
             t_load.elapsed().as_secs_f64(),
             used_mib,
             gpu.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             gpu.vram_experts_loaded,
+            gpu.has_cublas,
+            gpu.use_cuda_graphs,
+            gpu.prefill_chunk,
             mmap_experts,
             kv_q8,
             fp16_act,
@@ -190,6 +218,20 @@ fn main() {
             read_rss_mib(),
             ref_gen_ids.len().min(gen_ids.len())
         );
+        let tp = &gpu.total_profile;
+        println!(
+            "  [GPU profile] engram={:.2}ms attn_router={:.2}ms cpu_moe={:.2}ms gpu_moe={:.2}ms up_post={:.2}ms head={:.2}ms vram_hits={} cpu_misses={} hit_ratio={:.3}",
+            tp.engram_us as f64 / 1000.0,
+            tp.attn_router_us as f64 / 1000.0,
+            tp.cpu_moe_us as f64 / 1000.0,
+            tp.gpu_moe_us as f64 / 1000.0,
+            tp.up_post_us as f64 / 1000.0,
+            tp.head_us as f64 / 1000.0,
+            tp.vram_hits,
+            tp.cpu_misses,
+            tp.vram_hit_ratio(),
+        );
+        let _ = gpu.flush_expert_profile();
         gpu.kv_pool.free_seq(seq_state);
         if !ref_gen_ids.is_empty() && matches != ref_gen_ids.len().min(gen_ids.len()) {
             std::process::exit(1);

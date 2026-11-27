@@ -5,7 +5,7 @@ use ti_cpu::round_f16;
 use crate::mhc::{add_rms_post, hc_pre_mix_norm, rmsnorm_rows, sigmoid_f32};
 use crate::weights::Hy4Weights;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AttnPrecision {
     pub kv_q8: bool,
     pub fp16_act: bool,

@@ -306,6 +306,49 @@ extern "C" __global__ __launch_bounds__(256) void k_kv_write_paged_q8(
     }
 }
 
+// 7a. Shared S_K superblock element decoder (matches ti-cpu S3_K..S8_K bit layouts).
+__device__ __forceinline__ int sk_sb_bytes(int code_id) {
+    return (code_id == 3) ? 102
+         : (code_id == 4) ? 134
+         : (code_id == 5) ? 166
+         : (code_id == 6) ? 198
+         : 262;
+}
+
+__device__ __forceinline__ float sk_half_bias(int code_id) {
+    return (code_id == 3) ? 3.5f
+         : (code_id == 4) ? 7.5f
+         : (code_id == 5) ? 15.5f
+         : (code_id == 6) ? 31.5f
+         : 0.0f;
+}
+
+__device__ __forceinline__ float sk_decode_elem(
+    const uint8_t* blk,
+    int code_id,
+    float half_bias,
+    int i,
+    float eff
+) {
+    const uint8_t* pl = blk + 6;
+    if (code_id == 8) {
+        return (float)(int8_t)pl[i] * eff;
+    } else if (code_id == 3) {
+        int q2 = (pl[i >> 2] >> ((i & 3) * 2)) & 3;
+        int hb = (pl[64 + (i >> 3)] >> (i & 7)) & 1;
+        return ((float)(q2 | (hb << 2)) - half_bias) * eff;
+    } else {
+        uint8_t nb = pl[i >> 1];
+        int q = (i & 1) ? ((nb >> 4) & 0x0F) : (nb & 0x0F);
+        if (code_id == 5) {
+            q |= ((pl[128 + (i >> 3)] >> (i & 7)) & 1) << 4;
+        } else if (code_id == 6) {
+            q |= ((pl[128 + (i >> 2)] >> ((i & 3) * 2)) & 3) << 4;
+        }
+        return ((float)q - half_bias) * eff;
+    }
+}
+
 // 7. Dequantize S_K [N, K] matrix into FP32 [N, K] (used for kv_b_proj scratch). Grid (N), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f32(
     const uint8_t* __restrict__ W,
@@ -318,16 +361,8 @@ extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f32(
     int i = (int)threadIdx.x;
     if (r >= N) return;
     int n_sb = K >> 8;
-    int sb_bytes = (code_id == 3) ? 102
-                 : (code_id == 4) ? 134
-                 : (code_id == 5) ? 166
-                 : (code_id == 6) ? 198
-                 : 262;
-    float half_bias = (code_id == 3) ? 3.5f
-                    : (code_id == 4) ? 7.5f
-                    : (code_id == 5) ? 15.5f
-                    : (code_id == 6) ? 31.5f
-                    : 0.0f;
+    int sb_bytes = sk_sb_bytes(code_id);
+    float half_bias = sk_half_bias(code_id);
 
     const uint8_t* row = W + (size_t)r * n_sb * sb_bytes;
     int g = i >> 6;
@@ -335,27 +370,61 @@ extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f32(
         const uint8_t* blk = row + s * sb_bytes;
         uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
         float eff = fp16_bits_to_f32(dh) * ((float)blk[2 + g] / 255.0f);
-        const uint8_t* pl = blk + 6;
-
-        float wv = 0.0f;
-        if (code_id == 8) {
-            wv = (float)(int8_t)pl[i] * eff;
-        } else if (code_id == 3) {
-            int q2 = (pl[i >> 2] >> ((i & 3) * 2)) & 3;
-            int hb = (pl[64 + (i >> 3)] >> (i & 7)) & 1;
-            wv = ((float)(q2 | (hb << 2)) - half_bias) * eff;
-        } else {
-            uint8_t nb = pl[i >> 1];
-            int q = (i & 1) ? ((nb >> 4) & 0x0F) : (nb & 0x0F);
-            if (code_id == 5) {
-                q |= ((pl[128 + (i >> 3)] >> (i & 7)) & 1) << 4;
-            } else if (code_id == 6) {
-                q |= ((pl[128 + (i >> 2)] >> ((i & 3) * 2)) & 3) << 4;
-            }
-            wv = ((float)q - half_bias) * eff;
-        }
-        out[(size_t)r * K + s * 256 + i] = wv;
+        out[(size_t)r * K + s * 256 + i] = sk_decode_elem(blk, code_id, half_bias, i, eff);
     }
+}
+
+// 7b. Dequantize S_K [N, K] matrix into FP16 [N, K] (reusable cuBLAS prefill staging). Grid (N), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f16(
+    const uint8_t* __restrict__ W,
+    uint16_t* __restrict__ out_f16,
+    int N,
+    int K,
+    int code_id
+) {
+    int r = (int)blockIdx.x;
+    int i = (int)threadIdx.x;
+    if (r >= N) return;
+    int n_sb = K >> 8;
+    int sb_bytes = sk_sb_bytes(code_id);
+    float half_bias = sk_half_bias(code_id);
+
+    const uint8_t* row = W + (size_t)r * n_sb * sb_bytes;
+    int g = i >> 6;
+    for (int s = 0; s < n_sb; ++s) {
+        const uint8_t* blk = row + s * sb_bytes;
+        uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        float eff = fp16_bits_to_f32(dh) * ((float)blk[2 + g] / 255.0f);
+        float wv = sk_decode_elem(blk, code_id, half_bias, i, eff);
+        out_f16[(size_t)r * K + s * 256 + i] = __half_as_ushort(__float2half(wv));
+    }
+}
+
+// 7c. Dequantize Q8_ROW ([N f32 scales] | [N*K i8]) into FP16 [N, K]. Grid ((N*K+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_dequant_q8row_f16(
+    const uint8_t* __restrict__ W,
+    uint16_t* __restrict__ out_f16,
+    int N,
+    int K
+) {
+    size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
+    size_t total = (size_t)N * K;
+    if (idx >= total) return;
+    int r = (int)(idx / (size_t)K);
+    const float* scales = reinterpret_cast<const float*>(W);
+    const int8_t* qs = reinterpret_cast<const int8_t*>(W + (size_t)N * 4);
+    out_f16[idx] = __half_as_ushort(__float2half((float)qs[idx] * scales[r]));
+}
+
+// 7d. Cast FP32 buffer [n] -> FP16 [n]. Grid ((n+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_f32_to_f16(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int n
+) {
+    int idx = (int)(blockIdx.x * 256 + threadIdx.x);
+    if (idx >= n) return;
+    dst[idx] = __half_as_ushort(__float2half(src[idx]));
 }
 
 // 8. MLA prep_q: qa[m, h, 0..512] = q_nope @ wk_b[h], qa[m, h, 512..576] = rope64(q_pe). Grid (NH, M), Block (256).
@@ -391,6 +460,75 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_f32(
     float* qa_h = qa + ((size_t)m * NH + h) * 576;
     qa_h[2 * tid] = fp16_round ? round_f16_f32(acc0) : acc0;
     qa_h[2 * tid + 1] = fp16_round ? round_f16_f32(acc1) : acc1;
+
+    if (tid < 32) {
+        float freq = 1.0f / powf(theta, (float)(2 * tid) / 64.0f);
+        float ang = (float)pos_arr[m] * freq;
+        float sn, cs;
+        sincosf(ang, &sn, &cs);
+        float q0 = qb_h[192 + 2 * tid];
+        float q1 = qb_h[192 + 2 * tid + 1];
+        float r0 = q0 * cs - q1 * sn;
+        float r1 = q0 * sn + q1 * cs;
+        qa_h[512 + 2 * tid] = fp16_round ? round_f16_f32(r0) : r0;
+        qa_h[512 + 2 * tid + 1] = fp16_round ? round_f16_f32(r1) : r1;
+    }
+}
+
+// 8b. Fused S_K / F32 MLA prep_q directly on compressed kv_b_proj (skips 58.7 MB scratch write/read).
+// Grid (NH, M), Block (256), SMEM = 768 B.
+extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_sk(
+    const float* __restrict__ q_b,
+    const uint8_t* __restrict__ kv_b_raw,
+    const int32_t* __restrict__ pos_arr,
+    float* __restrict__ qa,
+    int M,
+    int NH,
+    float theta,
+    int fp16_round,
+    int code_id
+) {
+    __shared__ float qs[192];
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= NH || m >= M) return;
+
+    const float* qb_h = q_b + ((size_t)m * NH + h) * 256;
+    if (tid < 192) {
+        qs[tid] = qb_h[tid];
+    }
+    __syncthreads();
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (code_id == 0) {
+        const float* wk = reinterpret_cast<const float*>(kv_b_raw) + (size_t)h * 448 * 512;
+        for (int i = 0; i < 192; ++i) {
+            float qv = qs[i];
+            acc0 += qv * wk[(size_t)i * 512 + tid];
+            acc1 += qv * wk[(size_t)i * 512 + 256 + tid];
+        }
+    } else {
+        int sb_bytes = sk_sb_bytes(code_id);
+        float half_bias = sk_half_bias(code_id);
+        int g = tid >> 6;
+        size_t row_bytes = (size_t)2 * sb_bytes;
+        const uint8_t* wk = kv_b_raw + (size_t)h * 448 * row_bytes;
+        for (int i = 0; i < 192; ++i) {
+            float qv = qs[i];
+            const uint8_t* b0 = wk + (size_t)i * row_bytes;
+            const uint8_t* b1 = b0 + sb_bytes;
+            uint16_t dh0 = (uint16_t)b0[0] | ((uint16_t)b0[1] << 8);
+            uint16_t dh1 = (uint16_t)b1[0] | ((uint16_t)b1[1] << 8);
+            float e0 = fp16_bits_to_f32(dh0) * ((float)b0[2 + g] / 255.0f);
+            float e1 = fp16_bits_to_f32(dh1) * ((float)b1[2 + g] / 255.0f);
+            acc0 += qv * sk_decode_elem(b0, code_id, half_bias, tid, e0);
+            acc1 += qv * sk_decode_elem(b1, code_id, half_bias, tid, e1);
+        }
+    }
+    float* qa_h = qa + ((size_t)m * NH + h) * 576;
+    qa_h[tid] = fp16_round ? round_f16_f32(acc0) : acc0;
+    qa_h[256 + tid] = fp16_round ? round_f16_f32(acc1) : acc1;
 
     if (tid < 32) {
         float freq = 1.0f / powf(theta, (float)(2 * tid) / 64.0f);
@@ -524,6 +662,60 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_f32(
     float acc = 0.0f;
     for (int d = 0; d < 512; ++d) {
         acc += wv[d] * sctx[d];
+    }
+    size_t gi = ((size_t)m * NH + h) * 256 + j;
+    float val = acc * sigmoidf_(gate[gi]);
+    o_out[gi] = fp16_round ? round_f16_f32(val) : val;
+}
+
+// 10b. Fused S_K / F32 MLA v_up + sigmoid(gate) directly on compressed kv_b_proj.
+// Grid (NH, M), Block (256), SMEM = 2048 B.
+extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_sk(
+    const float* __restrict__ ctx,
+    const uint8_t* __restrict__ kv_b_raw,
+    const float* __restrict__ gate,
+    float* __restrict__ o_out,
+    int NH,
+    int M,
+    int fp16_round,
+    int code_id
+) {
+    __shared__ float sctx[512];
+    int h = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int j = (int)threadIdx.x;
+    if (h >= NH || m >= M) return;
+
+    const float* ch = ctx + ((size_t)m * NH + h) * 512;
+    sctx[j] = ch[j];
+    sctx[256 + j] = ch[256 + j];
+    __syncthreads();
+
+    float acc = 0.0f;
+    if (code_id == 0) {
+        const float* wv = reinterpret_cast<const float*>(kv_b_raw) + ((size_t)h * 448 + 192 + j) * 512;
+        for (int d = 0; d < 512; ++d) {
+            acc += wv[d] * sctx[d];
+        }
+    } else {
+        int sb_bytes = sk_sb_bytes(code_id);
+        float half_bias = sk_half_bias(code_id);
+        size_t row_bytes = (size_t)2 * sb_bytes;
+        const uint8_t* wrow = kv_b_raw + ((size_t)h * 448 + 192 + j) * row_bytes;
+        for (int s = 0; s < 2; ++s) {
+            const uint8_t* blk = wrow + (size_t)s * sb_bytes;
+            uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+            float base_d = fp16_bits_to_f32(dh) / 255.0f;
+            float eff[4];
+            eff[0] = base_d * (float)blk[2];
+            eff[1] = base_d * (float)blk[3];
+            eff[2] = base_d * (float)blk[4];
+            eff[3] = base_d * (float)blk[5];
+            int s_off = s * 256;
+            for (int d = 0; d < 256; ++d) {
+                acc += sk_decode_elem(blk, code_id, half_bias, d, eff[d >> 6]) * sctx[s_off + d];
+            }
+        }
     }
     size_t gi = ((size_t)m * NH + h) * 256 + j;
     float val = acc * sigmoidf_(gate[gi]);

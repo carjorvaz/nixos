@@ -194,6 +194,21 @@ Built and verified on `tiberius` (`0` external Cargo dependencies; `cargo test -
 
 - **Takeaway:** Zero-dependency `ti-server` (`Hy4GpuRuntime` + `ti-kv` + `ti-sched`) reaches **`8/8`** GPU+CPU greedy parity, serves full OpenAI + Anthropic SSE with working radix SWA+DSA prefix caching (`880 / 7,828` prompt tokens cached) within **`18.43 GiB`** VRAM (`<= 21.0 GiB`) and **`114.28 GiB`** RAM (`<= 145.0 GiB`), and achieves **`8.49 tok/s` (`c=1`)** to **`14.10 agg tok/s` (`c=8`)** live on `Hy4-Flash-SQ-128`.
 
+### 2.10 Phase 3b Hill-Climb: `cuBLAS` Prefill (L1), Persistent Prefetch + Fused MLA + CUDA Graphs (L2), & Trace-Guided Hot Experts (L3)
+
+Verified on `tiberius` (`0` external Cargo dependencies; `cargo test --workspace` and `cargo test --release --workspace` **31/31 passed**, `0` warnings; `cargo build --release --workspace` clean in `10.10 s`; `objdump -d` on `ti-cpu-bench`/`ti-hy4-parity`/`ti-server` confirmed **`0` VBMI-only opcodes** and **`864` `vpdpbusd` opcodes**; `nvcc -O3 -arch=sm_75 --use_fast_math -ptx` confirmed **`0`** `m16n8k16`/`cp.async`/`.bf16` opcodes across all 5 `.cu` kernels):
+
+| Stage / Benchmark | Parameters | Measured Result `[M]` | Delta / Notes |
+|---|---|---:|---|
+| `ti-cpu-bench` (L2 prefetch + atomic pool) | `31` layers (`74.47 GiB`), `12` pinned cores, `reps=7`, `q8` | `M=1/4/8`: **`46.26 / 46.20 / 46.37 GB/s`** (`14.35 / 14.81 / 15.96 agg tok/s` 41L) | **`+9.7–12.6%`** vs Phase 1b (`41.09–42.20 GB/s`); `hi` `rel_l2 = 4.083e-5` |
+| B1 `ti-hy4-parity --gpu` (`--no-cuda-graphs` & `--cuda-graphs`) | `--vram-experts-mib 10240` (`2,124` experts), `--prefill-chunk 256`, `cublas=true` | **`VRAM = 17,949.8 MiB`**, `prefill = 2.56 s`, `2.57 tok/s`, **`8/8` match** | Both eager and CUDA Graphs bit-identical (`rel_l2=2.274e-1`, `cos=0.973843`, top-1 `120029`); `1,586 / 15,088` hits (`10.5%`) |
+| B2 `ti-server` (`L1+L2`, recording `TIEXPROF`) | `--vram-experts-mib 11264` (`2,336` experts), `18.62 GiB` VRAM, `114.18 GiB` RAM, `slots=8` | `c=1`: **`10.17 tok/s`**; `c=4`: **`12.83`**; `c=8`: **`15.81 agg`**; `4K` prefill: **`37.7 tok/s`** | **`+19.8%`** `c=1` decode & **`2.0×`** prefill vs Phase 6; `/metrics`: `628,915 / 5,636,352` (`11.16%` hits), `cpu_moe=219.42 s` |
+| `TIEXPROF` profile (`5,636,352` selections) | `/optane-pool/hy4-expert-profile.bin` (`167,956 B`, `20,666 / 20,992` active) | `top_2336`: **`62.34%`** (`top_512=33.12%`, `top_1024=45.96%`, `top_4096=74.35%`) | Heavy Zipfian routing skew enables `>5×` VRAM hit-ratio gain at identical VRAM cap |
+| B3 `ti-server` (`L1+L2+L3`, `--expert-profile`) | `2,196` hot experts (`18.62 GiB` VRAM / `19,218–19,268 MiB`), `slots=8` | `c=1`: **`11.54 tok/s`**; `c=4`: **`14.61`**; `c=8`: **`17.82 agg`**; `4K` prefill: **`56.4 tok/s`** | **`+35.9%`** `c=1` & **`2.95×`** prefill vs Phase 6; **`+23.6%`** vs `strata-hy4` `DFly2` (`9.34`); **`1.91×`** `c=8` vs `DFly2` |
+| B3 `/metrics`, quality & thermals | Same live run (`33` reqs, `7,828` prompt / `880` cached, `2,056` gen) | **`60.92%` bench / `59.90%` final hit ratio** (`3,525,374 / 5,884,976`) | `cpu_moe` cut `219.42 s → 156.56 s` (`150.83 s` bench); all quality/`3/3` needle/Anthropic/radix gates passed; GPU `37→58 °C`, Optane `62–71 °C` (`ok`), `0 MiB` leaked |
+
+- **Takeaway:** Combining `cuBLAS` `FP16` batched prefill (`L1`), persistent `_mm_prefetch` CPU `MoePool` + fused `S_K` MLA + Decode CUDA Graphs (`L2`), and trace-guided VRAM expert pinning (`L3`, **`11.16% → 60.92%`** hit ratio) lifts `Hy4-Flash-SQ-128` live `c=1` decode to **`11.54 tok/s`** (**+44.6%** vs `strata-hy4` plain `7.98`, **+23.6%** vs `DFly2` `9.34` with zero drafter), **`17.82 tok/s`** at `c=8` (**1.91×** `DFly2`), and **`56.4 tok/s`** `4K` prefill (**2.95×** Phase 6).
+
 ---
 
 ## 3. Derived Model Ceilings `[D]` (per `ceilings.md`)
