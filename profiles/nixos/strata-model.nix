@@ -10,6 +10,8 @@
 # anything else (serve/server.py, model_for: "Other names are still served"), so
 # an alias would only keep a name that describes a pack the lane no longer
 # loads.  Record the old spelling in the commit/decision note instead.
+#
+# Prior general lane: "qwen3.8-flash-next-unsloth-ud-iq2_xs" (until 2026-11-27).
 {
-  general = "qwen3.8-flash-next-unsloth-ud-iq2_xs";
+  general = "qwen3.8-flash-next-iq3_s";
 }

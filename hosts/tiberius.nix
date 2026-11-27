@@ -461,10 +461,10 @@ in
     noCheck = true;
   };
 
-  # Strata (Qwen3.8-Flash-Next, Unsloth UD-IQ2_XS) is the boot engine on this
-  # host: 156 GiB RAM holds the full 46.84 GiB ExpertArena in DDR4 with
-  # --kv-grow active for the 262K int8-KV window and a 16 GiB conversation
-  # cache, backed by Optane PMEM (/optane) for packs/sessions/spill.
+  # Strata (Qwen3.8-Flash-Next, GSQ-RCO IQ3_S) is the boot engine on this host:
+  # 156 GiB RAM holds the full 46.84 GiB ExpertArena in DDR4 with --kv-grow
+  # active for the 262K int8-KV window and a 16 GiB conversation cache, backed
+  # by /optane-pool for the IQ3_S pack/shards and /optane for DFlash2/sessions.
   services = {
     lvm.enable = true;
 
@@ -485,7 +485,7 @@ in
     tiberius-strata = {
       enable = true;
       package = pkgs.strata-sm75;
-      lane = "ud-iq2_xs";
+      lane = "gsq-rco-iq3_s";
       context = 262144;
       formatOptane = false;
       kv = "int8";

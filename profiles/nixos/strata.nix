@@ -5,8 +5,8 @@
   ...
 }:
 
-# Strata (Qwen3.8-Flash-Next, Unsloth Dynamic V3.1 UD-IQ2_XS) on tiberius:
-# - Optane PMEM fsdax + XFS(dax=always) mount (/optane)
+# Strata (Qwen3.8-Flash-Next: GSQ-RCO IQ3_S default on /optane-pool or Unsloth UD-IQ2_XS on /optane):
+# - Optane PMEM fsdax + XFS(dax=always) mount (/optane) and 4-way Optane pool (/optane-pool)
 # - Loopback Strata server (127.0.0.1:8081) via pkgs/strata-sm75
 # - Lease proxy on :8080 (pkgs/strata-lease-proxy.py) protecting interactive turns
 # - Conflicts with parked vLLM fallback lanes so only one engine holds the GPU
@@ -47,7 +47,7 @@ let
       pleName = "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf";
       pleSource = "${cfg.dataDir}/ple/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf";
       profile = "expert-profile.bin";
-      modelName = strataModel.general;
+      modelName = "qwen3.8-flash-next-unsloth-ud-iq2_xs";
       mounts = [
         cfg.dataDir
         cfg.modelsRoot
@@ -62,7 +62,7 @@ let
       pleName = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf";
       pleSource = "/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf";
       profile = "expert-profile.bin";
-      modelName = "qwen3.8-flash-next-iq3_s";
+      modelName = strataModel.general;
       mounts = [
         cfg.dataDir
         "/optane-pool"
@@ -71,6 +71,21 @@ let
   };
 
   selectedLane = lanes.${cfg.lane};
+
+  # drafting.py resolves DFlash2 assets at Path(packDir).parents[1] / "dflash2".
+  # When serving a pack under /optane-pool, link /optane-pool/dflash2 to
+  # ${cfg.dataDir}/dflash2 if absent or already a symlink (never clobber a real dir).
+  ensureDflash2 = pkgs.writeShellScript "strata-link-dflash2" ''
+    set -eu
+    target=${lib.escapeShellArg "${cfg.dataDir}/dflash2"}
+    link=/optane-pool/dflash2
+    if [ -L "$link" ] || [ ! -e "$link" ]; then
+      ${pkgs.coreutils}/bin/ln -sfn "$target" "$link"
+    elif [ ! -d "$link" ]; then
+      echo "$link exists and is neither a directory nor a symlink" >&2
+      exit 1
+    fi
+  '';
 
   # upstream's gguf_split_paths() requires every split sibling beside --native;
   # ExecStartPre links all shards for the selected lane into one directory.
@@ -251,8 +266,8 @@ in
         "ud-iq2_xs"
         "gsq-rco-iq3_s"
       ];
-      default = "ud-iq2_xs";
-      description = "Model lane served by tiberius-strata (ud-iq2_xs on /optane or gsq-rco-iq3_s on /optane-pool).";
+      default = "gsq-rco-iq3_s";
+      description = "Model lane served by tiberius-strata (gsq-rco-iq3_s on /optane-pool or ud-iq2_xs on /optane).";
     };
 
     context = lib.mkOption {
@@ -380,6 +395,7 @@ in
             "${pkgs.coreutils}/bin/mkdir -p ${nativeDir}"
             "${pkgs.coreutils}/bin/ln -sfn ${selectedLane.shard1Source} ${nativeDir}/${selectedLane.shard1Name}"
           ]
+          ++ lib.optional (selectedLane.id == "gsq-rco-iq3_s") "${ensureDflash2}"
           ++ map (
             s: "${pkgs.coreutils}/bin/ln -sfn ${s.source} ${nativeDir}/${s.name}"
           ) selectedLane.midShards
