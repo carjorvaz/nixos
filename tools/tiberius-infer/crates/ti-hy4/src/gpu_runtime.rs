@@ -351,7 +351,9 @@ pub struct Hy4GpuRuntime {
     decode_graphs: HashMap<usize, DecodeGraphSet>,
     cublas: Option<CublasHandle>,
     pub stream: CudaStream,
-    stream_xfer: CudaStream,
+    stream_d2h: CudaStream,
+    stream_vprom: CudaStream,
+    stream_pcie: CudaStream,
     ev_router_ready: CudaEvent,
     ev_d2h_done: CudaEvent,
     kernels: Kernels,
@@ -472,6 +474,9 @@ pub struct Hy4GpuRuntime {
     pub dfly: Option<DflyDevState>,
     pub dfly_conf_threshold: f32,
 
+    arena_pinned: bool,
+    pinned_ranges: Vec<(usize, usize)>,
+    _arena_pins: Vec<ti_cuda::CudaHostRegistration>,
     // Keep CudaContext dead last so all CUDA objects destroy before cuCtxDestroy_v2!
     pub ctx: CudaContext,
 }
@@ -479,7 +484,9 @@ pub struct Hy4GpuRuntime {
 impl Drop for Hy4GpuRuntime {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
-        let _ = self.stream_xfer.synchronize();
+        let _ = self.stream_d2h.synchronize();
+        let _ = self.stream_vprom.synchronize();
+        let _ = self.stream_pcie.synchronize();
         let _ = self.flush_expert_profile();
     }
 }
@@ -539,7 +546,9 @@ impl Hy4GpuRuntime {
             ));
         }
         let stream = ctx.new_stream()?;
-        let stream_xfer = ctx.new_stream()?;
+        let stream_d2h = ctx.new_stream()?;
+        let stream_vprom = ctx.new_stream()?;
+        let stream_pcie = ctx.new_stream()?;
         let ev_router_ready = ctx.new_event()?;
         let ev_d2h_done = ctx.new_event()?;
         let cublas = CublasHandle::new().ok();
@@ -1284,6 +1293,67 @@ impl Hy4GpuRuntime {
         }
 
         stream.synchronize()?;
+        let t_pin = Instant::now();
+        let ranges = weights.arena.raw_arena_ranges();
+        let mut arena_pins: Vec<ti_cuda::CudaHostRegistration> = Vec::with_capacity(ranges.len());
+        let mut pinned_ranges: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        let mut pinned_bytes = 0usize;
+        let mut arena_pinned = !ranges.is_empty();
+        for (ptr, len) in ranges {
+            match ctx.register_host_memory(ptr, len) {
+                Ok(reg) => {
+                    pinned_bytes += len;
+                    pinned_ranges.push((ptr as usize, ptr as usize + len));
+                    arena_pins.push(reg);
+                }
+                Err(e) if len > (2usize << 30) => {
+                    let chunk = 2usize << 30;
+                    let mut off = 0usize;
+                    let mut chunk_ok = true;
+                    while off < len {
+                        let sub = ((len - off).min(chunk) + 4095) & !4095;
+                        let p = unsafe { ptr.add(off) };
+                        match ctx.register_host_memory(p, sub) {
+                            Ok(reg) => {
+                                pinned_bytes += sub;
+                                pinned_ranges.push((p as usize, p as usize + sub));
+                                arena_pins.push(reg);
+                            }
+                            Err(ce) => {
+                                eprintln!("[ti-hy4] host pinning disabled (fallback to staged copy): {ce}");
+                                arena_pins.clear();
+                                pinned_ranges.clear();
+                                arena_pinned = false;
+                                pinned_bytes = 0;
+                                chunk_ok = false;
+                                break;
+                            }
+                        }
+                        off += (len - off).min(chunk);
+                    }
+                    let _ = e;
+                    if !chunk_ok {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ti-hy4] host pinning disabled (fallback to staged copy): {e}");
+                    arena_pins.clear();
+                    pinned_ranges.clear();
+                    arena_pinned = false;
+                    pinned_bytes = 0;
+                    break;
+                }
+            }
+        }
+        if arena_pinned {
+            eprintln!(
+                "[ti-hy4] cuMemHostRegister pinned {:.2} GiB across {} slabs in {:.2}s",
+                pinned_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                arena_pins.len(),
+                t_pin.elapsed().as_secs_f64()
+            );
+        }
         let total_vram_bytes = base_vram + expert_vram_bytes;
         Ok(Self {
             weights,
@@ -1303,7 +1373,9 @@ impl Hy4GpuRuntime {
             decode_graphs: HashMap::new(),
             cublas,
             stream,
-            stream_xfer,
+            stream_d2h,
+            stream_vprom,
+            stream_pcie,
             ev_router_ready,
             ev_d2h_done,
             kernels,
@@ -1404,6 +1476,9 @@ impl Hy4GpuRuntime {
             recorded_steps: 0,
             dfly,
             dfly_conf_threshold: opts.dfly_conf_threshold,
+            arena_pinned,
+            pinned_ranges,
+            _arena_pins: arena_pins,
             ctx,
         })
     }
@@ -2939,20 +3014,35 @@ impl Hy4GpuRuntime {
             return Ok(());
         };
         let slot = &mut self.vprom_ring[ridx];
-        let copy_len = {
-            let stage = slot.h_stage.as_mut_slice();
-            let n = body.len().min(stage.len());
-            stage[..n].copy_from_slice(&body[..n]);
-            n
-        };
         slot.ev_evict_safe.record(&self.stream)?;
-        self.stream_xfer.wait_event(&slot.ev_evict_safe)?;
-        vram_buf.upload_at_async(
-            cmd.dev_offset,
-            &slot.h_stage.as_slice()[..copy_len],
-            &self.stream_xfer,
-        )?;
-        slot.ev_done.record(&self.stream_xfer)?;
+        self.stream_vprom.wait_event(&slot.ev_evict_safe)?;
+        let addr = body.as_ptr() as usize;
+        let can_zero_copy = self.arena_pinned
+            && self
+                .pinned_ranges
+                .iter()
+                .any(|&(s, e)| addr >= s && addr + body.len() <= e);
+        if can_zero_copy {
+            vram_buf.upload_at_async_raw(
+                cmd.dev_offset,
+                body.as_ptr(),
+                body.len(),
+                &self.stream_vprom,
+            )?;
+        } else {
+            let copy_len = {
+                let stage = slot.h_stage.as_mut_slice();
+                let n = body.len().min(stage.len());
+                stage[..n].copy_from_slice(&body[..n]);
+                n
+            };
+            vram_buf.upload_at_async(
+                cmd.dev_offset,
+                &slot.h_stage.as_slice()[..copy_len],
+                &self.stream_vprom,
+            )?;
+        }
+        slot.ev_done.record(&self.stream_vprom)?;
         slot.pending = Some(cmd);
         Ok(())
     }
@@ -3188,9 +3278,9 @@ impl Hy4GpuRuntime {
                 continue;
             }
 
-            // Dual-stream overlap: schedule D2H on stream_xfer and queue Part B shared_experts on stream concurrently
+            // Dual-stream overlap: schedule D2H on stream_d2h and queue Part B shared_experts on stream concurrently
             self.ev_router_ready.record(&self.stream)?;
-            self.stream_xfer.wait_event(&self.ev_router_ready)?;
+            self.stream_d2h.wait_event(&self.ev_router_ready)?;
             let n_pairs = m * HY4_TOPK;
             unsafe {
                 let eids_host =
@@ -3199,13 +3289,12 @@ impl Hy4GpuRuntime {
                     core::slice::from_raw_parts_mut(self.h_ew.as_mut_ptr() as *mut f32, n_pairs);
                 let zin_host =
                     core::slice::from_raw_parts_mut(self.h_z_in.as_mut_ptr() as *mut f32, m * HY4_D);
-                self.d_eids.download_async(eids_host, &self.stream_xfer)?;
-                self.d_ew.download_async(ew_host, &self.stream_xfer)?;
-                self.d_z_in.download_async(zin_host, &self.stream_xfer)?;
+                self.d_eids.download_async(eids_host, &self.stream_d2h)?;
+                self.d_ew.download_async(ew_host, &self.stream_d2h)?;
+                self.d_z_in.download_async(zin_host, &self.stream_d2h)?;
             }
-            self.ev_d2h_done.record(&self.stream_xfer)?;
+            self.ev_d2h_done.record(&self.stream_d2h)?;
 
-            let t_gpu_moe = Instant::now();
             if has_graph_ready {
                 self.decode_graphs[&m].part_b[il].as_ref().unwrap().launch(&self.stream)?;
             } else if let Some(ref mut cs) = capture_set {
@@ -3220,6 +3309,7 @@ impl Hy4GpuRuntime {
 
             self.ev_d2h_done.synchronize()?;
             prof.attn_router_us += t_ar.elapsed().as_micros() as u64;
+            let t_gpu_moe = Instant::now();
 
             let ml = il - 1;
             let base_ml = ml * HY4_E;

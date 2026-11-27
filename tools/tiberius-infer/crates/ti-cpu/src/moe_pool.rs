@@ -315,7 +315,7 @@ impl Hy4ExpertArena {
     /// Allocate an empty `2 MiB`-aligned anonymous arena (`MADV_HUGEPAGE` on Linux).
     fn alloc_raw(bytes: usize) -> Result<(*mut c_void, usize, *mut u8), String> {
         let hp = 2usize << 20;
-        let map_size = bytes.max(4096) + hp;
+        let map_size = bytes.max(4096) + hp + 4096;
         let p = unsafe { mmap(core::ptr::null_mut(), map_size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
         if p == MAP_FAILED {
             return Err(format!("mmap failed for expert arena ({} MiB)", bytes >> 20));
@@ -643,6 +643,15 @@ impl Hy4ExpertArena {
     #[inline]
     pub fn arena_bytes(&self) -> usize {
         self.arena_bytes
+    }
+
+    #[inline]
+    pub fn raw_arena_ranges(&self) -> Vec<(*mut u8, usize)> {
+        if self.arena_ptr.is_null() || self.arena_bytes == 0 || self._mmap_file.is_some() {
+            return Vec::new();
+        }
+        let aligned_len = (self.arena_bytes + 4095) & !4095;
+        vec![(self.arena_ptr, aligned_len)]
     }
 
     #[inline]

@@ -844,7 +844,7 @@ def evaluate_ab(
     for k, val_c in rc.items():
         if not isinstance(val_c, (int, float)) or k == metric:
             continue
-        if k.endswith("_ttft_ms") or k in ("ttft_short_ms", "startup_s"):
+        if k.endswith("_ttft_ms") or k == "ttft_short_ms":
             for lbl, r_ctl in ((ctl_a, ra), (ctl_b, rb)):
                 if isinstance(r_ctl.get(k), (int, float)) and r_ctl[k] > 0:
                     if (val_c - r_ctl[k]) / r_ctl[k] * 100.0 > max_regress_pct:

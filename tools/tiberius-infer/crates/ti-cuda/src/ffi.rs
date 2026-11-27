@@ -21,6 +21,7 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
 
 const RTLD_LAZY: c_int = 0x1;
 
@@ -49,6 +50,9 @@ pub struct LibCuda {
     pub cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
     pub cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
     pub cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CUresult,
+    pub cu_mem_host_register:
+        Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult>,
+    pub cu_mem_host_unregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
     pub cu_memset_d8_async: unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
     pub cu_memcpy_htod_async:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
@@ -159,6 +163,18 @@ impl LibCuda {
                 } else {
                     Some(core::mem::transmute_copy(&mem_info_p))
                 };
+                let host_reg_p = dlsym(handle, c"cuMemHostRegister_v2".as_ptr());
+                let cu_mem_host_register = if host_reg_p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute_copy(&host_reg_p))
+                };
+                let host_unreg_p = dlsym(handle, c"cuMemHostUnregister".as_ptr());
+                let cu_mem_host_unregister = if host_unreg_p.is_null() {
+                    None
+                } else {
+                    Some(core::mem::transmute_copy(&host_unreg_p))
+                };
                 Ok(Self {
                     handle,
                     cu_init: load_sym(handle, c"cuInit")?,
@@ -177,6 +193,8 @@ impl LibCuda {
                     cu_mem_free: load_sym(handle, c"cuMemFree_v2")?,
                     cu_mem_host_alloc: load_sym(handle, c"cuMemHostAlloc")?,
                     cu_mem_free_host: load_sym(handle, c"cuMemFreeHost")?,
+                    cu_mem_host_register,
+                    cu_mem_host_unregister,
                     cu_memset_d8_async: load_sym(handle, c"cuMemsetD8Async")?,
                     cu_memcpy_htod_async: load_sym(handle, c"cuMemcpyHtoDAsync_v2")?,
                     cu_memcpy_dtoh_async: load_sym(handle, c"cuMemcpyDtoHAsync_v2")?,

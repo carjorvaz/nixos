@@ -295,6 +295,30 @@ impl CudaBuffer {
         )
     }
 
+    pub fn upload_at_async_raw(
+        &self,
+        byte_offset: usize,
+        host_ptr: *const u8,
+        len: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        assert!(byte_offset + len <= self.bytes);
+        if len == 0 {
+            return Ok(());
+        }
+        self.lib.check(
+            unsafe {
+                (self.lib.cu_memcpy_htod_async)(
+                    self.dptr + byte_offset as u64,
+                    host_ptr as *const c_void,
+                    len,
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyHtoDAsync_v2",
+        )
+    }
+
     pub fn download_at_async<T>(
         &self,
         byte_offset: usize,
@@ -629,6 +653,50 @@ impl Drop for CudaEvent {
                 (self.lib.cu_event_destroy)(self.ev);
             }
         }
+    }
+}
+
+/// RAII guard for host memory registered with `cuMemHostRegister_v2` (unregistered on Drop before `CudaContext`).
+pub struct CudaHostRegistration {
+    lib: Arc<LibCuda>,
+    ptr: *mut c_void,
+}
+
+unsafe impl Send for CudaHostRegistration {}
+unsafe impl Sync for CudaHostRegistration {}
+
+impl Drop for CudaHostRegistration {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            if let Some(unreg) = self.lib.cu_mem_host_unregister {
+                unsafe {
+                    let _ = unreg(self.ptr);
+                }
+            }
+        }
+    }
+}
+
+impl CudaContext {
+    pub fn register_host_memory(
+        &self,
+        ptr: *mut u8,
+        bytes: usize,
+    ) -> Result<CudaHostRegistration, String> {
+        if ptr.is_null() || bytes == 0 {
+            return Err("cannot register null or empty host range".to_string());
+        }
+        self.set_current()?;
+        let reg = self
+            .lib
+            .cu_mem_host_register
+            .ok_or_else(|| "cuMemHostRegister_v2 unavailable in libcuda".to_string())?;
+        let rc = unsafe { reg(ptr as *mut c_void, bytes, 0) };
+        self.lib.check(rc, "cuMemHostRegister_v2")?;
+        Ok(CudaHostRegistration {
+            lib: Arc::clone(&self.lib),
+            ptr: ptr as *mut c_void,
+        })
     }
 }
 
