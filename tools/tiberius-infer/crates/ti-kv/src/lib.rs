@@ -192,21 +192,23 @@ impl RadixPrefixTree {
                 self.nodes.push(RadixNode {
                     children: HashMap::new(),
                     parent: Some((cur, key)),
-                    block_id: Some(block_ids[b]),
+                    block_id: None,
                     last_used: now,
                     swa_block: None,
                 });
                 self.nodes[cur].children.insert(key, id);
                 id
             };
-            self.nodes[next].block_id = Some(block_ids[b]);
+            if self.nodes[next].block_id.is_none() {
+                self.nodes[next].block_id = Some(block_ids[b]);
+                self.block_to_node.insert(block_ids[b], next);
+            }
             self.nodes[next].last_used = now;
-            self.block_to_node.insert(block_ids[b], next);
             node_path.push(next);
             cur = next;
         }
         for (b, arc) in swa_blocks {
-            if *b < node_path.len() {
+            if *b < node_path.len() && self.nodes[node_path[*b]].swa_block.is_none() {
                 self.nodes[node_path[*b]].swa_block = Some(Arc::clone(arc));
             }
         }
@@ -219,6 +221,7 @@ impl RadixPrefixTree {
         for (&bid, &nid) in &self.block_to_node {
             let n = &self.nodes[nid];
             if n.children.is_empty()
+                && n.block_id == Some(bid)
                 && (bid as usize) < ref_counts.len()
                 && ref_counts[bid as usize] == 0
                 && n.last_used < oldest
@@ -365,13 +368,31 @@ impl PagedKvPool {
         seq: &mut SeqKvState,
         add_tokens: usize,
     ) -> Result<Vec<(usize, usize)>, String> {
+        let orig_blocks = seq.block_table.len();
         let mut slots = Vec::with_capacity(add_tokens);
         for off in 0..add_tokens {
             let pos = seq.seq_len + off;
             let blk_idx = pos / KV_BLOCK_SIZE;
             if blk_idx >= seq.block_table.len() {
-                let bid = self.alloc_one_dsa_block()?;
-                seq.block_table.push(bid);
+                match self.alloc_one_dsa_block() {
+                    Ok(bid) => seq.block_table.push(bid),
+                    Err(e) => {
+                        while seq.block_table.len() > orig_blocks {
+                            if let Some(bid) = seq.block_table.pop() {
+                                let idx = bid as usize;
+                                if idx < self.block_refs.len() && self.block_refs[idx] > 0 {
+                                    self.block_refs[idx] -= 1;
+                                    if self.block_refs[idx] == 0
+                                        && !self.radix.block_to_node.contains_key(&bid)
+                                    {
+                                        self.free_dsa_blocks.push_back(bid);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
             }
             let dsa_slot = (seq.block_table[blk_idx] as usize) * KV_BLOCK_SIZE + (pos % KV_BLOCK_SIZE);
             let swa_slot = seq.swa_ring_id * self.window + (pos % self.window);
@@ -546,5 +567,39 @@ mod tests {
 
         pool.free_seq(seq);
         assert_eq!(pool.free_dsa_blocks(), 8);
+    }
+
+    #[test]
+    fn concurrent_duplicate_prefix_commit_and_evict() {
+        let is_swa = test_is_swa();
+        let mut pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, 6, 4);
+        let prompt: Vec<i32> = (1..=32).collect();
+
+        // Two concurrent requests start with cold prefix and write duplicate blocks for identical tokens.
+        let (mut seq1, _) = pool.allocate_seq(&prompt).unwrap();
+        let (mut seq2, _) = pool.allocate_seq(&prompt).unwrap();
+        pool.reserve_positions(&mut seq1, 32).unwrap();
+        pool.reserve_positions(&mut seq2, 32).unwrap();
+        assert_eq!(pool.free_dsa_blocks(), 2);
+
+        pool.commit_prefix(&seq1, &prompt, &[]);
+        pool.commit_prefix(&seq2, &prompt, &[]);
+        pool.free_seq(seq1);
+        pool.free_seq(seq2);
+        assert_eq!(pool.free_dsa_blocks(), 4);
+        assert_eq!(pool.radix.num_cached_blocks(), 2);
+
+        // Full 6-block (96-token) fresh sequence must evict both cached blocks without ghost leakage.
+        let fresh: Vec<i32> = (1000..1096).collect();
+        let (mut seq3, _) = pool.allocate_seq(&fresh).unwrap();
+        let slots = pool.reserve_positions(&mut seq3, 96).unwrap();
+        assert_eq!(slots.len(), 96);
+        assert_eq!(pool.free_dsa_blocks(), 0);
+        assert_eq!(pool.radix.num_cached_blocks(), 0);
+
+        // Overflowing beyond pool capacity must cleanly fail atomically without leaking blocks.
+        assert!(pool.reserve_positions(&mut seq3, 16).is_err());
+        pool.free_seq(seq3);
+        assert_eq!(pool.free_dsa_blocks(), 6);
     }
 }

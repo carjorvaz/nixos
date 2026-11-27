@@ -105,6 +105,7 @@ impl EngineHandle {
                     if sched.has_work() {
                         if let Err(e) = sched.step() {
                             eprintln!("[ti-scheduler] step error: {e}");
+                            std::thread::sleep(Duration::from_millis(5));
                         }
                     }
                 }

@@ -618,6 +618,23 @@ impl<R: ModelRunner> Scheduler<R> {
         Ok(())
     }
 
+    fn abort_request_kv_oom(&mut self, idx: usize) {
+        let req = self.running.remove(idx);
+        let _ = req.tx.send(StepDelta {
+            req_id: req.req_id,
+            token_id: None,
+            finished: true,
+            finish_reason: Some(FinishReason::Length),
+            prompt_tokens: req.prompt_tokens.len(),
+            cached_tokens: req.kv_state.cached_tokens,
+            completion_tokens: req.completion_tokens,
+        });
+        self.runner.free_seq(req.kv_state);
+        self.metrics
+            .requests_active
+            .store(self.running.len() as u64, Ordering::Relaxed);
+    }
+
     /// Execute one scheduler iteration across admitted slots. Returns number of tokens processed.
     pub fn step(&mut self) -> Result<usize, String> {
         self.admit_pending()?;
@@ -669,10 +686,11 @@ impl<R: ModelRunner> Scheduler<R> {
                     )?;
                     self.running[0].rng_state = rng;
                     if !drafted.is_empty() {
-                        let m = drafted.len();
-                        let slots = self
+                        if let Ok(slots) = self
                             .runner
-                            .reserve_positions(&mut self.running[0].kv_state, 1 + m)?;
+                            .reserve_positions(&mut self.running[0].kv_state, 1 + drafted.len())
+                        {
+                        let m = drafted.len();
                         let swa_slots: Vec<usize> = slots[1..].iter().map(|s| s.1).collect();
                         self.runner.snapshot_swa_for_spec(&swa_slots)?;
 
@@ -825,6 +843,7 @@ impl<R: ModelRunner> Scheduler<R> {
                             self.running[0].next_decode_tok = Some(bonus);
                         }
                         return Ok(1 + m);
+                        }
                     }
                 }
             }
@@ -844,9 +863,18 @@ impl<R: ModelRunner> Scheduler<R> {
                 break;
             }
             if let Some(tok) = self.running[idx].next_decode_tok {
+                let p = self.running[idx].all_tokens.len();
+                let slots = match self.runner.reserve_positions(&mut self.running[idx].kv_state, 1) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if !batch_tokens.is_empty() {
+                            break;
+                        }
+                        self.abort_request_kv_oom(idx);
+                        return Err(e);
+                    }
+                };
                 let req = &mut self.running[idx];
-                let p = req.all_tokens.len();
-                let slots = self.runner.reserve_positions(&mut req.kv_state, 1)?;
                 req.all_tokens.push(tok);
                 let batch_i = batch_tokens.len();
                 batch_tokens.push(tok);
@@ -865,21 +893,30 @@ impl<R: ModelRunner> Scheduler<R> {
             if budget == 0 {
                 break;
             }
-            let req = &mut self.running[idx];
-            if req.prefill_cursor < req.prompt_tokens.len() {
-                let rem = req.prompt_tokens.len() - req.prefill_cursor;
-                let cap = if has_interactive && req.priority == Priority::Batch {
+            if self.running[idx].prefill_cursor < self.running[idx].prompt_tokens.len() {
+                let rem = self.running[idx].prompt_tokens.len() - self.running[idx].prefill_cursor;
+                let cap = if has_interactive && self.running[idx].priority == Priority::Batch {
                     self.cfg.interactive_batch_prefill_cap.min(budget)
                 } else {
                     self.cfg.prefill_chunk_size.min(budget)
                 };
-                let p0 = req.prefill_cursor;
+                let p0 = self.running[idx].prefill_cursor;
                 // Never cross an SWA ring wrap boundary within a single step_batch
                 // (k_kv_write_paged runs before k_mla_paged_attn across all batch tokens).
                 let win = self.runner.kv_window().max(1);
                 let room_in_win = win - (p0 % win);
                 let take = rem.min(cap).min(room_in_win).max(1);
-                let slots = self.runner.reserve_positions(&mut req.kv_state, take)?;
+                let slots = match self.runner.reserve_positions(&mut self.running[idx].kv_state, take) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if !batch_tokens.is_empty() {
+                            break;
+                        }
+                        self.abort_request_kv_oom(idx);
+                        return Err(e);
+                    }
+                };
+                let req = &mut self.running[idx];
                 for j in 0..take {
                     let tok = req.prompt_tokens[p0 + j];
                     req.all_tokens.push(tok);
@@ -1410,5 +1447,40 @@ mod tests {
                 "token {id}: emp={p_emp:.4} vs target={p_exp:.4}"
             );
         }
+    }
+
+    #[test]
+    fn kv_oom_aborts_cleanly_without_spinning_or_leaking() {
+        let mut runner = MockModelRunner::new(256, vec![11], 99);
+        // Shrink pool to 4 DSA blocks (64 tokens)
+        runner.kv_pool = ti_kv::PagedKvPool::new(
+            runner.kv_pool.is_swa.clone(),
+            512,
+            ti_kv::KvDtype::Q8,
+            4,
+            4,
+        );
+        let metrics = Arc::new(EngineMetrics::default());
+        let mut sched = Scheduler::new(runner, SchedulerConfig::default(), metrics.clone());
+        let (tx, rx) = mpsc::channel();
+        sched.submit(RequestSubmission {
+            req_id: 42,
+            priority: Priority::Interactive,
+            prompt_tokens: (1..=128).collect(),
+            sampling: SamplingParams {
+                max_tokens: 4,
+                ..Default::default()
+            },
+            tx,
+        });
+        let err = sched.step().expect_err("oversized prompt should fail KV reservation");
+        assert!(err.contains("PagedKvPool"), "unexpected err: {err}");
+        assert!(!sched.has_work(), "aborted request must not spin in scheduler");
+        let deltas: Vec<StepDelta> = rx.try_iter().collect();
+        assert_eq!(deltas.len(), 1);
+        assert!(deltas[0].finished);
+        assert_eq!(deltas[0].finish_reason, Some(FinishReason::Length));
+        assert_eq!(sched.runner.kv_pool.free_dsa_blocks(), 4);
+        assert_eq!(sched.runner.kv_pool.free_swa_rings(), 4);
     }
 }
