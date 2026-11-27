@@ -11,6 +11,16 @@ let
   telemetryUnit = tiberius.config.systemd.units."tiberius-strata-telemetry.service".text or "";
   telemetryTimerUnit = tiberius.config.systemd.units."tiberius-strata-telemetry.timer".text or "";
   strataExecStart = tiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
+  fanQuietExec = toString (
+    tiberius.config.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart or ""
+  );
+  iq3sTiberius = tiberius.extendModules {
+    modules = [
+      { services.tiberius-strata.lane = lib.mkForce "gsq-rco-iq3_s"; }
+    ];
+  };
+  iq3sStrataUnit = iq3sTiberius.config.systemd.units."tiberius-strata.service".text or "";
+  iq3sExecStart = iq3sTiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
 
   # The rendered unit file separates sections with a blank line, so the body of a
   # section runs from its header line up to the first blank or "[Header]" line.
@@ -93,6 +103,15 @@ let
     ++ lib.optional (
       (tiberius.config.services.tiberius-strata.parallel or null) != 1
     ) "tiberius-strata must default parallel to 1"
+    ++ lib.optional (
+      (tiberius.config.services.tiberius-strata.lane or null) != "ud-iq2_xs"
+    ) "tiberius-strata must keep lane = \"ud-iq2_xs\" until IQ3_S baseline passes"
+    ++ lib.optional (
+      !(builtins.any (p: (p.pname or "") == "strata-hy4") tiberius.config.environment.systemPackages)
+    ) "hosts/tiberius.nix must include pkgs.strata-hy4 in environment.systemPackages"
+    ++ lib.optional (
+      !(lib.hasInfix "/optane-pool" (sectionOf "Unit" iq3sStrataUnit))
+    ) "gsq-rco-iq3_s lane must include /optane-pool in WantsMountsFor="
     ++ lib.optional (
       !(lib.hasInfix "StartLimitIntervalSec=600" unitSection)
     ) "tiberius-strata.service [Unit] must set StartLimitIntervalSec=600"
@@ -320,16 +339,32 @@ in
         }
         ''
           cfg=$(printf '%s\n' ${lib.escapeShellArg strataExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
+          iq3s_cfg=$(printf '%s\n' ${lib.escapeShellArg iq3sExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
+          fan_quiet=${lib.escapeShellArg fanQuietExec}
           if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
             echo "missing strata-general.json in tiberius-strata ExecStart" >&2
             exit 1
           fi
-          python3 - "$cfg" <<'PY'
+          if [ -z "$iq3s_cfg" ] || [ ! -f "$iq3s_cfg" ]; then
+            echo "missing gsq-rco-iq3_s strata-general.json in ExecStart" >&2
+            exit 1
+          fi
+          if [ -z "$fan_quiet" ] || [ ! -f "$fan_quiet" ]; then
+            echo "missing tiberius-fan-quiet script" >&2
+            exit 1
+          fi
+          grep -q -- 'max_dimm_sensor' "$fan_quiet"
+          grep -q -- '-ge 65' "$fan_quiet"
+          grep -q -- '-le 58' "$fan_quiet"
+          grep -q -- '-ge 84' "$fan_quiet"
+          python3 - "$cfg" "$iq3s_cfg" <<'PY'
           import json
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as fh:
               data = json.load(fh)
+          with open(sys.argv[2], encoding="utf-8") as fh:
+              iq3s = json.load(fh)
 
           args = data.get("args", [])
           env = data.get("env", {})
@@ -349,6 +384,17 @@ in
           assert "STRATA_REGISTER_DAX" not in env, "STRATA_REGISTER_DAX must be gated off when experts live in RAM"
           assert "STRATA_REGISTER_DAX_MIB" not in env, "STRATA_REGISTER_DAX_MIB must be gated off when experts live in RAM"
           assert "parallel" not in data, "strata-general.json must omit parallel when set to 1"
+
+          iq3s_args = iq3s.get("args", [])
+          assert iq3s_args[iq3s_args.index("--pack") + 1] == "/optane-pool/packs/iq3_s"
+          assert iq3s_args[iq3s_args.index("--native") + 1] == (
+              "/persist/strata/native/gsq-rco-iq3_s/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+          )
+          assert iq3s_args[iq3s_args.index("--ple-gguf") + 1] == (
+              "/persist/strata/native/gsq-rco-iq3_s/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
+          )
+          assert iq3s.get("tokenizer") == "/optane-pool/packs/iq3_s/tokenizer"
+          assert iq3s.get("model_name") == "qwen3.8-flash-next-iq3_s"
           PY
           touch $out
         ''

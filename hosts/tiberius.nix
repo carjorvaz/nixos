@@ -111,20 +111,36 @@ let
 
     # After a trip, stay on the BMC's curve until the chassis has genuinely
     # cooled - a wide band against fan oscillation at the trip points.
-    if [ -e "$state" ] && [ "$(${pkgs.coreutils}/bin/cat "$state")" = auto ]; then
+    cur=""
+    if [ -e "$state" ]; then
+      cur=$(${pkgs.coreutils}/bin/cat "$state" 2>/dev/null || true)
+    fi
+    if [ "$cur" = auto ]; then
       if [ "$cpu" -le 70 ] && [ "$dimm" -le 75 ] && [ "$mos" -le 70 ]; then
-        ${pkgs.coreutils}/bin/echo quiet > "$state"
+        if [ "$cpu" -le 58 ] && [ "$dimm" -le 58 ] && [ "$mos" -le 58 ]; then
+          cur=30
+        else
+          cur=50
+        fi
+        ${pkgs.coreutils}/bin/echo "$cur" > "$state"
         "$logger" -t tiberius-fan-quiet "cooled (CPU=$cpu DIMM=$dimm MOS=$mos); re-arming the quiet pin"
       else
         exit 0
       fi
     fi
 
-    if [ "$cpu" -le 60 ] && [ "$dimm" -le 60 ] && [ "$mos" -le 60 ]; then
-      duty=0x1e want=9e pct=30
-    else
+    # Hysteresis deadband between 58 C and 65 C prevents 30%<->50% hunting when
+    # closed-case P0_MC1_DIM_CH_E idles around 60-61 C.
+    if [ "$cpu" -ge 65 ] || [ "$dimm" -ge 65 ] || [ "$mos" -ge 65 ]; then
       duty=0x32 want=b2 pct=50
+    elif [ "$cpu" -le 58 ] && [ "$dimm" -le 58 ] && [ "$mos" -le 58 ]; then
+      duty=0x1e want=9e pct=30
+    elif [ "$cur" = 50 ]; then
+      duty=0x32 want=b2 pct=50
+    else
+      duty=0x1e want=9e pct=30
     fi
+    ${pkgs.coreutils}/bin/echo "$pct" > "$state"
 
     # Re-assert the pin: a BMC config reset drops it and the duty write is
     # idempotent.  A pinned channel reads back as 0x80|duty ("9e" or "b2").
@@ -429,6 +445,8 @@ in
   # Override zramSwap.nix's 150% default (~235 GiB on 156 GiB RAM -> ~23 GiB).
   zramSwap.memoryPercent = lib.mkForce 15;
 
+  environment.systemPackages = [ pkgs.strata-hy4 ];
+
   # 4-way 2 MiB-striped LVM2 pool across Optane pmem1..4 (/dev/vg-optane/pool).
   fileSystems."/optane-pool" = {
     device = "/dev/disk/by-uuid/10a6705a-9711-4983-a4d3-e31117705d00";
@@ -467,6 +485,7 @@ in
     tiberius-strata = {
       enable = true;
       package = pkgs.strata-sm75;
+      lane = "ud-iq2_xs";
       context = 262144;
       formatOptane = false;
       kv = "int8";

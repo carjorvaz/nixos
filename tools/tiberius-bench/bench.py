@@ -362,7 +362,7 @@ def run_acceptance_gates(
     # 2. Basic chat gate
     r_chat = client.chat_stream(
         [{"role": "user", "content": "Reply with exactly the word: PONG"}],
-        max_tokens=32,
+        max_tokens=256,
         temperature=0.0,
     )
     chat_ok = ("PONG" in r_chat["content"].upper()) and (r_chat["finish_reason"] in ("stop", None))

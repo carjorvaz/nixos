@@ -30,21 +30,51 @@ let
     ps.jsonschema
   ]);
 
-  lane = {
-    pack = "ud-iq2_xs";
-    models = "UD-IQ2_XS";
-    shard1 = "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf";
-    midShards = [ "Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf" ];
-    pleShard = "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf";
-    pleFile = "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf";
-    profile = "expert-profile.bin";
-    modelName = strataModel.general;
-    defaultContext = 262144;
+  defaultContext = 262144;
+
+  lanes = {
+    ud-iq2_xs = {
+      id = "ud-iq2_xs";
+      packDir = "${cfg.dataDir}/packs/ud-iq2_xs";
+      shard1Name = "Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf";
+      shard1Source = "${cfg.modelsRoot}/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf";
+      midShards = [
+        {
+          name = "Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf";
+          source = "${cfg.modelsRoot}/UD-IQ2_XS/Qwen3.8-Flash-Next-UD-IQ2_XS-00002-of-00003.gguf";
+        }
+      ];
+      pleName = "Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf";
+      pleSource = "${cfg.dataDir}/ple/Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf";
+      profile = "expert-profile.bin";
+      modelName = strataModel.general;
+      mounts = [
+        cfg.dataDir
+        cfg.modelsRoot
+      ];
+    };
+    gsq-rco-iq3_s = {
+      id = "gsq-rco-iq3_s";
+      packDir = "/optane-pool/packs/iq3_s";
+      shard1Name = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
+      shard1Source = "/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
+      midShards = [ ];
+      pleName = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf";
+      pleSource = "/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf";
+      profile = "expert-profile.bin";
+      modelName = "qwen3.8-flash-next-iq3_s";
+      mounts = [
+        cfg.dataDir
+        "/optane-pool"
+      ];
+    };
   };
 
+  selectedLane = lanes.${cfg.lane};
+
   # upstream's gguf_split_paths() requires every split sibling beside --native;
-  # ExecStartPre links all three shards into one per-lane directory.
-  nativeDir = "${cfg.stateDir}/native/${lane.pack}";
+  # ExecStartPre links all shards for the selected lane into one directory.
+  nativeDir = "${cfg.stateDir}/native/${selectedLane.id}";
 
   strataJson = pkgs.writeText "strata-general.json" (
     builtins.toJSON (
@@ -52,15 +82,15 @@ let
         exe = "${cfg.package}/bin/strata";
         args = [
           "--pack"
-          "${cfg.dataDir}/packs/${lane.pack}"
+          selectedLane.packDir
           "--native"
-          "${nativeDir}/${lane.shard1}"
+          "${nativeDir}/${selectedLane.shard1Name}"
           "--ple-gguf"
-          "${nativeDir}/${lane.pleShard}"
+          "${nativeDir}/${selectedLane.pleName}"
           "--ple-io"
           "mmap"
           "--expert-profile"
-          "${cfg.package}/share/strata/data/${lane.profile}"
+          "${cfg.package}/share/strata/data/${selectedLane.profile}"
           "--expert-cache"
           "auto"
           # 16384 bounds the prompt borrow so --kv-grow maps the full 262K window.
@@ -99,8 +129,8 @@ let
           "1"
         ];
         cwd = "${cfg.package}/share/strata";
-        tokenizer = "${cfg.dataDir}/packs/${lane.pack}/tokenizer";
-        model_name = lane.modelName;
+        tokenizer = "${selectedLane.packDir}/tokenizer";
+        model_name = selectedLane.modelName;
         drafting = "dflash2";
         log = "${cfg.stateDir}/strata-general.log";
         lib_dirs = [ "${config.hardware.nvidia.package}/lib" ];
@@ -216,9 +246,18 @@ in
       description = "Persistent engine log and symlink directory.";
     };
 
+    lane = lib.mkOption {
+      type = lib.types.enum [
+        "ud-iq2_xs"
+        "gsq-rco-iq3_s"
+      ];
+      default = "ud-iq2_xs";
+      description = "Model lane served by tiberius-strata (ud-iq2_xs on /optane or gsq-rco-iq3_s on /optane-pool).";
+    };
+
     context = lib.mkOption {
       type = lib.types.int;
-      default = lane.defaultContext;
+      default = defaultContext;
       description = "Maximum context in tokens (native window 262144).";
     };
 
@@ -321,10 +360,7 @@ in
           "tiberius-ninfer.service"
         ];
         # WantsMountsFor (not RequiresMountsFor) lets Restart= retry late mounts.
-        unitConfig.WantsMountsFor = [
-          cfg.dataDir
-          cfg.modelsRoot
-        ];
+        unitConfig.WantsMountsFor = selectedLane.mounts;
         startLimitIntervalSec = 600;
         startLimitBurst = 10;
         environment = {
@@ -338,16 +374,17 @@ in
           ExecStartPre = [
             "${pkgs.coreutils}/bin/mkdir -p ${cfg.stateDir}"
             # Refuse to start without experts.bin; silent GGUF fallback on SATA is ~20x slower.
-            "${pkgs.coreutils}/bin/test -f ${cfg.dataDir}/packs/${lane.pack}/experts.bin"
-            "${pkgs.coreutils}/bin/test -f ${cfg.modelsRoot}/${lane.models}/${lane.shard1}"
+            "${pkgs.coreutils}/bin/test -f ${selectedLane.packDir}/experts.bin"
+            "${pkgs.coreutils}/bin/test -f ${selectedLane.shard1Source}"
+            "${pkgs.coreutils}/bin/test -f ${selectedLane.pleSource}"
             "${pkgs.coreutils}/bin/mkdir -p ${nativeDir}"
-            "${pkgs.coreutils}/bin/ln -sfn ${cfg.modelsRoot}/${lane.models}/${lane.shard1} ${nativeDir}/${lane.shard1}"
+            "${pkgs.coreutils}/bin/ln -sfn ${selectedLane.shard1Source} ${nativeDir}/${selectedLane.shard1Name}"
           ]
           ++ map (
-            s: "${pkgs.coreutils}/bin/ln -sfn ${cfg.modelsRoot}/${lane.models}/${s} ${nativeDir}/${s}"
-          ) lane.midShards
+            s: "${pkgs.coreutils}/bin/ln -sfn ${s.source} ${nativeDir}/${s.name}"
+          ) selectedLane.midShards
           ++ [
-            "${pkgs.coreutils}/bin/ln -sfn ${cfg.dataDir}/ple/${lane.pleFile} ${nativeDir}/${lane.pleShard}"
+            "${pkgs.coreutils}/bin/ln -sfn ${selectedLane.pleSource} ${nativeDir}/${selectedLane.pleName}"
             "${pkgs.coreutils}/bin/mkdir -p ${cfg.dataDir}/sessions"
           ];
           ExecStart = lib.escapeShellArgs [
