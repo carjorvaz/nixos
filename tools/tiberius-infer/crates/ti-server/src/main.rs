@@ -63,6 +63,9 @@ fn print_help() {
            --prefill-chunk <N>         Max batched prefill chunk size (default: 256)\n\
            --no-cuda-graphs            Disable decode CUDA Graph capture\n\
            --vcache-frac <F32>         Fraction of VRAM expert budget used as adaptive vcache (default: 0.35)\n\
+           --vcache-decay <F64>        Vcache EMA decay per step (default: 0.992)\n\
+           --vcache-max-swaps <N>      Max vcache swaps per layer per step (default: 2)\n\
+           --pcie-miss-frac <F32>      Fraction of decode misses computed over PCIe (-1=auto, 0=off)\n\
            --moe-act <q8|hi>           MoE activation precision: q8 (1-term) or hi (2-term, default)\n\
            --draft <off|dfly2>         Speculative decoder mode (default: off; bypassed if slots>1)\n\
            --dfly-max-k <N>            Max DFly2 draft depth 1..=7 (default: 3)\n\
@@ -91,6 +94,9 @@ fn main() {
     let mut prefill_chunk: usize = DEFAULT_PREFILL_CHUNK;
     let mut use_cuda_graphs: bool = true;
     let mut vcache_frac: f32 = 0.35;
+    let mut vcache_decay: f64 = 0.992;
+    let mut vcache_max_swaps: usize = 2;
+    let mut pcie_miss_frac: f32 = -1.0;
     let mut moe_hi: bool = true;
     let mut draft_mode = DraftMode::Off;
     let mut dfly_max_k: usize = DFLY_DEFAULT_MAX_K;
@@ -183,6 +189,30 @@ fn main() {
                     .parse::<f32>()
                     .expect("invalid --vcache-frac")
                     .clamp(0.0, 0.8);
+            }
+            "--vcache-decay" => {
+                i += 1;
+                vcache_decay = args
+                    .get(i)
+                    .expect("--vcache-decay requires float")
+                    .parse::<f64>()
+                    .expect("invalid --vcache-decay");
+            }
+            "--vcache-max-swaps" => {
+                i += 1;
+                vcache_max_swaps = args
+                    .get(i)
+                    .expect("--vcache-max-swaps requires integer")
+                    .parse::<usize>()
+                    .expect("invalid --vcache-max-swaps");
+            }
+            "--pcie-miss-frac" => {
+                i += 1;
+                pcie_miss_frac = args
+                    .get(i)
+                    .expect("--pcie-miss-frac requires float")
+                    .parse::<f32>()
+                    .expect("invalid --pcie-miss-frac");
             }
             "--moe-act" => {
                 i += 1;
@@ -350,6 +380,9 @@ fn main() {
             use_cuda_graphs,
             prefill_chunk,
             vcache_frac,
+            vcache_decay,
+            vcache_max_swaps,
+            pcie_miss_frac,
             moe_hi,
             draft_mode,
             dfly_max_k,

@@ -48,9 +48,10 @@ pub struct AdaptiveVcache {
     pub slot_stride: usize,
     pub base_offset: usize,
     pub moe_layers: usize,
+    pub decay: f64,
     pub slots: Vec<VcacheSlotState>,
     pub vscore: Vec<f32>,      // [moe_layers * HY4_E]
-    pub inv_scale: f64,        // starts at 1.0, divided by 0.992 per decode/prefill step
+    pub inv_scale: f64,        // starts at 1.0, divided by `decay` per decode/prefill step
     pub promoting_mask: Vec<bool>, // [moe_layers * HY4_E]
     pub step_count: u64,
     pub promotes_total: u64,
@@ -63,6 +64,7 @@ impl AdaptiveVcache {
             slot_stride,
             base_offset,
             moe_layers,
+            decay: VCACHE_DECAY,
             slots: vec![VcacheSlotState::Free; n_slots],
             vscore: vec![0.0f32; moe_layers * HY4_E],
             inv_scale: 1.0,
@@ -73,9 +75,19 @@ impl AdaptiveVcache {
     }
 
     #[inline]
+    pub fn score(&self, ml: usize, eid: usize) -> f32 {
+        let idx = ml * HY4_E + eid;
+        if idx < self.vscore.len() {
+            (self.vscore[idx] as f64 / self.inv_scale.max(1e-12)) as f32
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
     pub fn advance_step(&mut self) {
         self.step_count += 1;
-        self.inv_scale /= VCACHE_DECAY;
+        self.inv_scale /= self.decay;
         if self.inv_scale > 1.0e12 {
             let norm = (1.0 / self.inv_scale) as f32;
             for s in &mut self.vscore {
@@ -101,6 +113,87 @@ impl AdaptiveVcache {
         } else {
             VCACHE_HYST_STEADY
         }
+    }
+
+    fn reserve_victim_slot(
+        &mut self,
+        ml: usize,
+        cand_eid: usize,
+        cand_score: f32,
+        resident: &mut [Option<GpuExpertEntry>],
+        body_bytes: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        hyst: f32,
+    ) -> Option<VcachePromoteCmd> {
+        if body_bytes > self.slot_stride {
+            return None;
+        }
+        // Pick Free slot first, otherwise lowest-score Ready victim not belonging to active layer `ml`
+        // (so we never race with `stream` still reading layer `ml` or same-step eviction).
+        let mut best_slot: Option<(usize, f32, Option<(usize, usize)>)> = None;
+        for (s_idx, &st) in self.slots.iter().enumerate() {
+            match st {
+                VcacheSlotState::Free => {
+                    best_slot = Some((s_idx, -1.0, None));
+                    break;
+                }
+                VcacheSlotState::Ready { ml: vml, eid: veid } => {
+                    if vml == ml {
+                        continue;
+                    }
+                    let vs = self.vscore[vml * HY4_E + veid];
+                    if cand_score > vs * hyst {
+                        let take = best_slot
+                            .as_ref()
+                            .map(|&(_, bv, _)| vs < bv)
+                            .unwrap_or(true);
+                        if take {
+                            best_slot = Some((s_idx, vs, Some((vml, veid))));
+                        }
+                    }
+                }
+                VcacheSlotState::Promoting { .. } => {}
+            }
+        }
+
+        let (vslot, _, evicted) = best_slot?;
+        if let Some((eml, eeid)) = evicted {
+            resident[eml * HY4_E + eeid] = None;
+        }
+        self.promoting_mask[ml * HY4_E + cand_eid] = true;
+        self.slots[vslot] = VcacheSlotState::Promoting { ml, eid: cand_eid };
+        Some(VcachePromoteCmd {
+            ml,
+            eid: cand_eid,
+            vslot,
+            dev_offset: self.base_offset + vslot * self.slot_stride,
+            dn_off,
+            gu_code,
+            dn_code,
+            evicted,
+        })
+    }
+
+    /// Attempt to reserve a vcache slot for an expert `(ml, cand_eid)` already on GPU (D2D promotion).
+    pub fn try_promote_eid(
+        &mut self,
+        ml: usize,
+        cand_eid: usize,
+        resident: &mut [Option<GpuExpertEntry>],
+        body_bytes: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+    ) -> Option<VcachePromoteCmd> {
+        let idx = ml * HY4_E + cand_eid;
+        if self.n_slots == 0 || idx >= self.vscore.len() || resident[idx].is_some() || self.promoting_mask[idx] {
+            return None;
+        }
+        let cand_score = self.vscore[idx];
+        let hyst = self.hyst_threshold();
+        self.reserve_victim_slot(ml, cand_eid, cand_score, resident, body_bytes, dn_off, gu_code, dn_code, hyst)
     }
 
     /// Pick up to `max_cmds` `(ml, eid)` misses from `layer_misses` to promote into `vcache`.
@@ -146,54 +239,18 @@ impl AdaptiveVcache {
             let Some((body_bytes, dn_off, gu_code, dn_code)) = meta_of(ml, cand_eid) else {
                 continue;
             };
-            if body_bytes > self.slot_stride {
-                continue;
-            }
-
-            // Pick Free slot first, otherwise lowest-score Ready victim not belonging to active layer `ml`
-            // (so we never race with `stream` still reading layer `ml` or same-step eviction).
-            let mut best_slot: Option<(usize, f32, Option<(usize, usize)>)> = None;
-            for (s_idx, &st) in self.slots.iter().enumerate() {
-                match st {
-                    VcacheSlotState::Free => {
-                        best_slot = Some((s_idx, -1.0, None));
-                        break;
-                    }
-                    VcacheSlotState::Ready { ml: vml, eid: veid } => {
-                        if vml == ml {
-                            continue;
-                        }
-                        let vs = self.vscore[vml * HY4_E + veid];
-                        if cand_score > vs * hyst {
-                            let take = best_slot
-                                .as_ref()
-                                .map(|&(_, bv, _)| vs < bv)
-                                .unwrap_or(true);
-                            if take {
-                                best_slot = Some((s_idx, vs, Some((vml, veid))));
-                            }
-                        }
-                    }
-                    VcacheSlotState::Promoting { .. } => {}
-                }
-            }
-
-            if let Some((vslot, _, evicted)) = best_slot {
-                if let Some((eml, eeid)) = evicted {
-                    resident[eml * HY4_E + eeid] = None;
-                }
-                self.promoting_mask[ml * HY4_E + cand_eid] = true;
-                self.slots[vslot] = VcacheSlotState::Promoting { ml, eid: cand_eid };
-                cmds.push(VcachePromoteCmd {
-                    ml,
-                    eid: cand_eid,
-                    vslot,
-                    dev_offset: self.base_offset + vslot * self.slot_stride,
-                    dn_off,
-                    gu_code,
-                    dn_code,
-                    evicted,
-                });
+            if let Some(cmd) = self.reserve_victim_slot(
+                ml,
+                cand_eid,
+                cand_score,
+                resident,
+                body_bytes,
+                dn_off,
+                gu_code,
+                dn_code,
+                hyst,
+            ) {
+                cmds.push(cmd);
             }
         }
         cmds

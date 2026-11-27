@@ -109,6 +109,9 @@ pub struct GpuRuntimeOptions {
     pub threads: usize,
     pub vram_experts_mib: usize,
     pub vcache_frac: f32,
+    pub vcache_decay: f64,
+    pub vcache_max_swaps: usize,
+    pub pcie_miss_frac: f32,
     pub moe_hi: bool,
     pub max_kv_tokens: usize,
     pub kv_dtype: KvDtype,
@@ -129,6 +132,9 @@ impl Default for GpuRuntimeOptions {
             threads: 12,
             vram_experts_mib: 0,
             vcache_frac: 0.35,
+            vcache_decay: crate::vcache::VCACHE_DECAY,
+            vcache_max_swaps: 2,
+            pcie_miss_frac: -1.0,
             moe_hi: true,
             max_kv_tokens: 32768,
             kv_dtype: KvDtype::Q8,
@@ -373,6 +379,14 @@ pub struct Hy4GpuRuntime {
     pub vcache: AdaptiveVcache,
     vprom_ring: Vec<VpromSlot>,
     vprom_cursor: usize,
+    d_pcie_scratch: [CudaBuffer; 2],
+    h_pcie_stage: [CudaPinnedBuffer; 2],
+    ev_pcie_ready: [CudaEvent; 2],
+    ev_pcie_done: [CudaEvent; 2],
+    pcie_miss_frac: f32,
+    pcie_auto: bool,
+    vcache_max_swaps: usize,
+    pending_d2d_promotes: Vec<VcachePromoteCmd>,
 
     // L1 reusable FP16 staging (excl. lm_head) + L4 prefill FlashAttention layout
     max_w_f16_elems: usize,
@@ -461,6 +475,9 @@ pub struct Hy4GpuRuntime {
     scratch_gpu_cursors: [usize; HY4_E],
     scratch_gpu_q_flat: Vec<usize>,
     scratch_layer_misses: Vec<(usize, f32)>,
+    scratch_pcie_eids: Vec<usize>,
+    scratch_miss_counts: [usize; HY4_E],
+    scratch_pcie_scores: Vec<(usize, f32)>,
     scratch_row_ids: [u64; ENGRAM_COLS],
     dfly_cand_ids: Vec<i32>,
     dfly_cand_scores: Vec<f32>,
@@ -1152,22 +1169,44 @@ impl Hy4GpuRuntime {
         for _ in 0..(moe_layers * HY4_E) {
             vram_experts.push(None);
         }
+        let mut max_expert_body = 0usize;
+        for ml in 0..moe_layers {
+            for eid in 0..HY4_E {
+                if let Some((meta, _)) = weights.arena.expert(ml, eid) {
+                    max_expert_body = max_expert_body.max(meta.body_bytes);
+                }
+            }
+        }
+        let pcie_slot_bytes = ((max_expert_body.max(4096) + 4095) & !4095).min(12usize << 20);
+        let d_pcie_scratch = [
+            ctx.alloc_bytes(pcie_slot_bytes)?,
+            ctx.alloc_bytes(pcie_slot_bytes)?,
+        ];
+        let h_pcie_stage = [
+            ctx.alloc_pinned_bytes(pcie_slot_bytes)?,
+            ctx.alloc_pinned_bytes(pcie_slot_bytes)?,
+        ];
+        let ev_pcie_ready = [ctx.new_event()?, ctx.new_event()?];
+        let ev_pcie_done = [ctx.new_event()?, ctx.new_event()?];
+        ev_pcie_done[0].record(&stream)?;
+        ev_pcie_done[1].record(&stream)?;
+        let pcie_vram_bytes = d_pcie_scratch[0].bytes() + d_pcie_scratch[1].bytes();
+
         let mut d_vram_experts: Option<CudaBuffer> = None;
         let mut vram_experts_loaded = 0usize;
-        let mut expert_vram_bytes = 0usize;
+        let mut expert_vram_bytes = pcie_vram_bytes;
         let mut vcache = AdaptiveVcache::new(moe_layers, 0, 0, 0);
+        vcache.decay = opts.vcache_decay.clamp(0.5, 0.99999);
         let mut vprom_ring: Vec<VpromSlot> = Vec::new();
 
         if opts.vram_experts_mib > 0 {
-            let max_headroom = VRAM_HARD_CAP_BYTES.saturating_sub(base_vram + 256 * 1024 * 1024);
+            let max_headroom = VRAM_HARD_CAP_BYTES.saturating_sub(base_vram + pcie_vram_bytes + 256 * 1024 * 1024);
             let budget = (opts.vram_experts_mib * 1024 * 1024).min(max_headroom);
             if budget > 8 * 1024 * 1024 {
                 let mut candidates: Vec<(usize, usize, usize, usize, SkCode, SkCode)> = Vec::new();
-                let mut max_expert_body = 0usize;
                 for ml in 0..moe_layers {
                     for eid in 0..HY4_E {
                         if let Some((meta, _)) = weights.arena.expert(ml, eid) {
-                            max_expert_body = max_expert_body.max(meta.body_bytes);
                             candidates.push((ml, eid, meta.body_bytes, meta.dn_off, meta.gu_code, meta.dn_code));
                         }
                     }
@@ -1249,6 +1288,7 @@ impl Hy4GpuRuntime {
                     }
 
                     vcache = AdaptiveVcache::new(moe_layers, n_vcache_slots, slot_stride, vcache_base);
+                    vcache.decay = opts.vcache_decay.clamp(0.5, 0.99999);
                     if n_vcache_slots > 0 {
                         let mut slot = 0usize;
                         for &(ml, eid) in &ordered_pairs {
@@ -1286,7 +1326,7 @@ impl Hy4GpuRuntime {
                     }
 
                     stream.synchronize()?;
-                    expert_vram_bytes = total_buf_bytes;
+                    expert_vram_bytes = pcie_vram_bytes + total_buf_bytes;
                     d_vram_experts = Some(buf);
                 }
             }
@@ -1354,6 +1394,16 @@ impl Hy4GpuRuntime {
                 t_pin.elapsed().as_secs_f64()
             );
         }
+        let pcie_auto = opts.pcie_miss_frac < 0.0;
+        let pcie_miss_frac = if pcie_auto {
+            if arena_pinned {
+                0.15
+            } else {
+                0.0
+            }
+        } else {
+            opts.pcie_miss_frac.clamp(0.0, 1.0)
+        };
         let total_vram_bytes = base_vram + expert_vram_bytes;
         Ok(Self {
             weights,
@@ -1392,6 +1442,14 @@ impl Hy4GpuRuntime {
             vcache,
             vprom_ring,
             vprom_cursor: 0,
+            d_pcie_scratch,
+            h_pcie_stage,
+            ev_pcie_ready,
+            ev_pcie_done,
+            pcie_miss_frac,
+            pcie_auto,
+            vcache_max_swaps: opts.vcache_max_swaps,
+            pending_d2d_promotes: Vec::with_capacity(VPROM_MAX_PER_LAYER * 2),
             max_w_f16_elems,
             prefill_layout,
             d_w_f16,
@@ -1468,6 +1526,9 @@ impl Hy4GpuRuntime {
             scratch_gpu_cursors: [0; HY4_E],
             scratch_gpu_q_flat: Vec::with_capacity(MAX_BATCH * HY4_TOPK),
             scratch_layer_misses: Vec::with_capacity(MAX_BATCH * HY4_TOPK),
+            scratch_pcie_eids: Vec::with_capacity(HY4_TOPK * 4),
+            scratch_miss_counts: [0; HY4_E],
+            scratch_pcie_scores: Vec::with_capacity(HY4_TOPK * 4),
             scratch_row_ids: [0u64; ENGRAM_COLS],
             dfly_cand_ids: vec![0; DFLY_TOPN_CANDS],
             dfly_cand_scores: vec![0.0; DFLY_TOPN_CANDS],
@@ -2983,11 +3044,161 @@ impl Hy4GpuRuntime {
                 self.vcache.complete_promotion(&cmd, &mut self.vram_experts);
             }
         }
+        for cmd in self.pending_d2d_promotes.drain(..) {
+            self.vcache.complete_promotion(&cmd, &mut self.vram_experts);
+        }
         Ok(())
     }
 
     fn free_vprom_slots(&self) -> usize {
         self.vprom_ring.iter().filter(|s| s.pending.is_none()).count()
+    }
+
+    #[inline]
+    fn is_host_pinned(&self, ptr: *const u8, len: usize) -> bool {
+        if !self.arena_pinned || len == 0 {
+            return false;
+        }
+        let addr = ptr as usize;
+        self.pinned_ranges
+            .iter()
+            .any(|&(s, e)| addr >= s && addr + len <= e)
+    }
+
+    fn enqueue_pcie_upload(&mut self, buf: usize, ml: usize, eid: usize) -> Result<(), String> {
+        let Some((_, body)) = self.weights.arena.expert(ml, eid) else {
+            return Ok(());
+        };
+        self.stream_pcie.wait_event(&self.ev_pcie_done[buf])?;
+        if self.is_host_pinned(body.as_ptr(), body.len()) {
+            self.d_pcie_scratch[buf].upload_at_async_raw(
+                0,
+                body.as_ptr(),
+                body.len(),
+                &self.stream_pcie,
+            )?;
+        } else {
+            let n = {
+                let stage = self.h_pcie_stage[buf].as_mut_slice();
+                let copy_n = body.len().min(stage.len());
+                stage[..copy_n].copy_from_slice(&body[..copy_n]);
+                copy_n
+            };
+            self.d_pcie_scratch[buf].upload_at_async(
+                0,
+                &self.h_pcie_stage[buf].as_slice()[..n],
+                &self.stream_pcie,
+            )?;
+        }
+        self.ev_pcie_ready[buf].record(&self.stream_pcie)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_one_gpu_expert(
+        &self,
+        base: u64,
+        dev_offset: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        mg: usize,
+        p_off: usize,
+        swiglu_limit: f32,
+    ) -> Result<(), String> {
+        {
+            let (mut psrc, mut pidx, mut pdst) = (
+                self.d_z_in.as_device_ptr(),
+                self.d_gpu_tok_idx.as_device_ptr() + (p_off * 4) as u64,
+                self.d_mlp_h.as_device_ptr(),
+            );
+            let (mut m_out, mut d_i) = (mg as i32, HY4_D as i32);
+            unsafe {
+                let mut a: [*mut c_void; 5] = [
+                    &mut psrc as *mut _ as *mut c_void,
+                    &mut pidx as *mut _ as *mut c_void,
+                    &mut pdst as *mut _ as *mut c_void,
+                    &mut m_out as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_gather_rows.launch(
+                    (mg as u32, ((HY4_D + 255) / 256) as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        let gu_fmt = sk_code_to_weight_fmt(gu_code)?;
+        let dn_fmt = sk_code_to_weight_fmt(dn_code)?;
+        let rbytes_gu = 6 * gu_code.superblock_bytes();
+        let wg_ptr = base + (dev_offset + 3072) as u64;
+        let wu_ptr = wg_ptr + (HY4_D * rbytes_gu) as u64;
+        let wd_ptr = base + (dev_offset + dn_off) as u64;
+        let sq_ptr = base + dev_offset as u64;
+
+        let prep_exp =
+            self.prepare_linear_input(self.d_mlp_h.as_device_ptr(), mg, HY4_D, self.moe_hi)?;
+        self.linear_prepared_raw(
+            prep_exp,
+            wg_ptr,
+            gu_fmt,
+            HY4_D,
+            HY4_D,
+            self.d_mlp_h.as_device_ptr(),
+            self.d_mlp_g.as_device_ptr(),
+            mg,
+            self.moe_hi,
+        )?;
+        self.linear_prepared_raw(
+            prep_exp,
+            wu_ptr,
+            gu_fmt,
+            HY4_D,
+            HY4_D,
+            self.d_mlp_h.as_device_ptr(),
+            self.d_mlp_u.as_device_ptr(),
+            mg,
+            self.moe_hi,
+        )?;
+        {
+            let (mut pg, mut pu, mut psq, mut po) = (
+                self.d_mlp_g.as_device_ptr(),
+                self.d_mlp_u.as_device_ptr(),
+                sq_ptr,
+                self.d_mlp_h.as_device_ptr(),
+            );
+            let (mut n_i, mut dm, mut lim) = ((mg * HY4_D) as i32, HY4_D as i32, swiglu_limit);
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pu as *mut _ as *mut c_void,
+                    &mut psq as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut dm as *mut _ as *mut c_void,
+                    &mut lim as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_swiglu_clamp_sq.launch(
+                    (((mg * HY4_D + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        self.quantize_and_linear_raw(
+            wd_ptr,
+            dn_fmt,
+            HY4_D,
+            HY4_D,
+            self.d_mlp_h.as_device_ptr(),
+            self.d_y_pairs.as_device_ptr() + (p_off * HY4_D * 4) as u64,
+            mg,
+            self.moe_hi,
+        )
     }
 
     fn dispatch_vcache_cmd(&mut self, cmd: VcachePromoteCmd) -> Result<(), String> {
@@ -3013,15 +3224,10 @@ impl Hy4GpuRuntime {
         let Some((_, body)) = self.weights.arena.expert(cmd.ml, cmd.eid) else {
             return Ok(());
         };
+        let can_zero_copy = self.is_host_pinned(body.as_ptr(), body.len());
         let slot = &mut self.vprom_ring[ridx];
         slot.ev_evict_safe.record(&self.stream)?;
         self.stream_vprom.wait_event(&slot.ev_evict_safe)?;
-        let addr = body.as_ptr() as usize;
-        let can_zero_copy = self.arena_pinned
-            && self
-                .pinned_ranges
-                .iter()
-                .any(|&(s, e)| addr >= s && addr + body.len() <= e);
         if can_zero_copy {
             vram_buf.upload_at_async_raw(
                 cmd.dev_offset,
@@ -3047,9 +3253,9 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    fn schedule_vcache_decode_promotes(&mut self, ml: usize) -> Result<(), String> {
+    fn schedule_vcache_decode_promotes(&mut self, ml: usize, max_swaps: usize) -> Result<(), String> {
         self.poll_vcache_completions()?;
-        let avail = self.free_vprom_slots().min(VPROM_MAX_PER_LAYER);
+        let avail = self.free_vprom_slots().min(max_swaps);
         if avail == 0 {
             return Ok(());
         }
@@ -3325,9 +3531,11 @@ impl Hy4GpuRuntime {
                 self.scratch_cpu_eids[..n_pairs].copy_from_slice(eids_host);
                 self.scratch_pos_of[..n_pairs].fill(-1);
                 self.scratch_gpu_eids.clear();
+                self.scratch_pcie_eids.clear();
                 self.scratch_gpu_q_flat.clear();
                 self.scratch_layer_misses.clear();
 
+                let use_pcie_decode = m < 16 && self.pcie_miss_frac > 0.0;
                 let record_prof = self.record_profile_path.is_some();
                 for q in 0..n_pairs {
                     let e = eids_host[q] as usize;
@@ -3352,6 +3560,54 @@ impl Hy4GpuRuntime {
                         if self.vcache.n_slots > 0 && e < HY4_E {
                             self.scratch_layer_misses.push((e, ew));
                         }
+                        if use_pcie_decode && e < HY4_E && self.weights.arena.expert(ml, e).is_some() {
+                            if self.scratch_miss_counts[e] == 0 {
+                                self.scratch_pcie_eids.push(e);
+                            }
+                            self.scratch_miss_counts[e] += 1;
+                        }
+                    }
+                }
+                if !self.scratch_pcie_eids.is_empty() {
+                    self.scratch_pcie_scores.clear();
+                    for &e in &self.scratch_pcie_eids {
+                        if !self.pcie_auto || self.scratch_miss_counts[e] >= 2 {
+                            let s = (self.scratch_miss_counts[e] as f32) * 100.0 + self.vcache.score(ml, e);
+                            self.scratch_pcie_scores.push((e, s));
+                        } else {
+                            self.scratch_miss_counts[e] = 0;
+                        }
+                    }
+                    let n_cand = self.scratch_pcie_scores.len();
+                    let raw = ((self.scratch_pcie_eids.len() as f32) * self.pcie_miss_frac).round() as usize;
+                    let n_pcie = if n_cand == 0 {
+                        0
+                    } else {
+                        let min_take = if self.pcie_miss_frac >= 0.12 { 1 } else { 0 };
+                        raw.clamp(min_take, n_cand)
+                    };
+                    self.scratch_pcie_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    self.scratch_pcie_eids.clear();
+                    for &(e, _) in self.scratch_pcie_scores.iter().take(n_pcie) {
+                        self.scratch_pcie_eids.push(e);
+                    }
+                    for &(e, _) in self.scratch_pcie_scores.iter().skip(n_pcie) {
+                        self.scratch_miss_counts[e] = 0;
+                    }
+                    if !self.scratch_pcie_eids.is_empty() {
+                        has_cpu = false;
+                        for q in 0..n_pairs {
+                            let e_i = self.scratch_cpu_eids[q];
+                            if e_i >= 0 {
+                                let eu = e_i as usize;
+                                if eu < HY4_E && self.scratch_miss_counts[eu] > 0 {
+                                    self.scratch_cpu_eids[q] = -1;
+                                    total_gpu_pairs += 1;
+                                } else {
+                                    has_cpu = true;
+                                }
+                            }
+                        }
                     }
                 }
                 self.scratch_gpu_tok_idx.clear();
@@ -3361,6 +3617,11 @@ impl Hy4GpuRuntime {
                         self.scratch_gpu_offsets[e] = off;
                         self.scratch_gpu_cursors[e] = off;
                         off += self.scratch_gpu_counts[e];
+                    }
+                    for &e in &self.scratch_pcie_eids {
+                        self.scratch_gpu_offsets[e] = off;
+                        self.scratch_gpu_cursors[e] = off;
+                        off += self.scratch_miss_counts[e];
                     }
                     self.scratch_gpu_q_flat.resize(total_gpu_pairs, 0);
                     for q in 0..n_pairs {
@@ -3379,7 +3640,7 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            // Overlap: submit ti-cpu MoePool asynchronously BEFORE GPU VRAM experts
+            // Overlap: submit ti-cpu MoePool asynchronously BEFORE GPU VRAM + PCIe experts
             let t_cpu_start = Instant::now();
             let cpu_gen = if has_cpu {
                 let zin_host = unsafe {
@@ -3411,19 +3672,23 @@ impl Hy4GpuRuntime {
             };
 
             let n_gp = self.scratch_gpu_eids.len();
+            let n_pcie = self.scratch_pcie_eids.len();
+            if total_gpu_pairs > 0 {
+                let idx_host = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.h_gpu_tok_idx.as_mut_ptr() as *mut i32,
+                        self.scratch_gpu_tok_idx.len(),
+                    )
+                };
+                idx_host.copy_from_slice(&self.scratch_gpu_tok_idx);
+                self.d_gpu_tok_idx.upload_async(idx_host, &self.stream)?;
+            }
+            if n_pcie > 0 {
+                let first_eid = self.scratch_pcie_eids[0];
+                self.enqueue_pcie_upload(0, ml, first_eid)?;
+            }
             if n_gp > 0 {
                 if let Some(ref vram_buf) = self.d_vram_experts {
-                    let n_tot_gp = self.scratch_gpu_tok_idx.len();
-                    {
-                        let idx_host = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                self.h_gpu_tok_idx.as_mut_ptr() as *mut i32,
-                                n_tot_gp,
-                            )
-                        };
-                        idx_host.copy_from_slice(&self.scratch_gpu_tok_idx);
-                        self.d_gpu_tok_idx.upload_async(idx_host, &self.stream)?;
-                    }
                     let base = vram_buf.as_device_ptr();
                     for gi in 0..n_gp {
                         let eid = self.scratch_gpu_eids[gi];
@@ -3431,103 +3696,15 @@ impl Hy4GpuRuntime {
                         let p_off = self.scratch_gpu_offsets[eid];
                         self.scratch_gpu_counts[eid] = 0;
                         let ge = self.vram_experts[base_ml + eid].as_ref().unwrap();
-                        {
-                            let (mut psrc, mut pidx, mut pdst) = (
-                                self.d_z_in.as_device_ptr(),
-                                self.d_gpu_tok_idx.as_device_ptr() + (p_off * 4) as u64,
-                                self.d_mlp_h.as_device_ptr(),
-                            );
-                            let (mut m_out, mut d_i) = (mg as i32, HY4_D as i32);
-                            unsafe {
-                                let mut a: [*mut c_void; 5] = [
-                                    &mut psrc as *mut _ as *mut c_void,
-                                    &mut pidx as *mut _ as *mut c_void,
-                                    &mut pdst as *mut _ as *mut c_void,
-                                    &mut m_out as *mut _ as *mut c_void,
-                                    &mut d_i as *mut _ as *mut c_void,
-                                ];
-                                self.kernels.k_gather_rows.launch(
-                                    (mg as u32, ((HY4_D + 255) / 256) as u32, 1),
-                                    (256, 1, 1),
-                                    0,
-                                    &self.stream,
-                                    &mut a,
-                                )?;
-                            }
-                        }
-                        let gu_fmt = sk_code_to_weight_fmt(ge.gu_code)?;
-                        let dn_fmt = sk_code_to_weight_fmt(ge.dn_code)?;
-                        let rbytes_gu = 6 * ge.gu_code.superblock_bytes();
-                        let wg_ptr = base + (ge.dev_offset + 3072) as u64;
-                        let wu_ptr = wg_ptr + (HY4_D * rbytes_gu) as u64;
-                        let wd_ptr = base + (ge.dev_offset + ge.dn_off) as u64;
-                        let sq_ptr = base + ge.dev_offset as u64;
-
-                        let prep_exp = self.prepare_linear_input(
-                            self.d_mlp_h.as_device_ptr(),
+                        self.launch_one_gpu_expert(
+                            base,
+                            ge.dev_offset,
+                            ge.dn_off,
+                            ge.gu_code,
+                            ge.dn_code,
                             mg,
-                            HY4_D,
-                            self.moe_hi,
-                        )?;
-                        self.linear_prepared_raw(
-                            prep_exp,
-                            wg_ptr,
-                            gu_fmt,
-                            HY4_D,
-                            HY4_D,
-                            self.d_mlp_h.as_device_ptr(),
-                            self.d_mlp_g.as_device_ptr(),
-                            mg,
-                            self.moe_hi,
-                        )?;
-                        self.linear_prepared_raw(
-                            prep_exp,
-                            wu_ptr,
-                            gu_fmt,
-                            HY4_D,
-                            HY4_D,
-                            self.d_mlp_h.as_device_ptr(),
-                            self.d_mlp_u.as_device_ptr(),
-                            mg,
-                            self.moe_hi,
-                        )?;
-                        {
-                            let (mut pg, mut pu, mut psq, mut po) = (
-                                self.d_mlp_g.as_device_ptr(),
-                                self.d_mlp_u.as_device_ptr(),
-                                sq_ptr,
-                                self.d_mlp_h.as_device_ptr(),
-                            );
-                            let (mut n_i, mut dm, mut lim) =
-                                ((mg * HY4_D) as i32, HY4_D as i32, cfg.swiglu_limit);
-                            unsafe {
-                                let mut a: [*mut c_void; 7] = [
-                                    &mut pg as *mut _ as *mut c_void,
-                                    &mut pu as *mut _ as *mut c_void,
-                                    &mut psq as *mut _ as *mut c_void,
-                                    &mut po as *mut _ as *mut c_void,
-                                    &mut n_i as *mut _ as *mut c_void,
-                                    &mut dm as *mut _ as *mut c_void,
-                                    &mut lim as *mut _ as *mut c_void,
-                                ];
-                                self.kernels.k_swiglu_clamp_sq.launch(
-                                    (((mg * HY4_D + 255) / 256) as u32, 1, 1),
-                                    (256, 1, 1),
-                                    0,
-                                    &self.stream,
-                                    &mut a,
-                                )?;
-                            }
-                        }
-                        self.quantize_and_linear_raw(
-                            wd_ptr,
-                            dn_fmt,
-                            HY4_D,
-                            HY4_D,
-                            self.d_mlp_h.as_device_ptr(),
-                            self.d_y_pairs.as_device_ptr() + (p_off * HY4_D * 4) as u64,
-                            mg,
-                            self.moe_hi,
+                            p_off,
+                            cfg.swiglu_limit,
                         )?;
                     }
                 } else {
@@ -3536,10 +3713,68 @@ impl Hy4GpuRuntime {
                     }
                 }
             }
+            let mut d2d_swaps = 0usize;
+            if n_pcie > 0 {
+                for pi in 0..n_pcie {
+                    let buf = pi & 1;
+                    let eid = self.scratch_pcie_eids[pi];
+                    let mg = self.scratch_miss_counts[eid];
+                    let p_off = self.scratch_gpu_offsets[eid];
+                    self.scratch_miss_counts[eid] = 0;
+                    if pi + 1 < n_pcie {
+                        let next_eid = self.scratch_pcie_eids[pi + 1];
+                        self.enqueue_pcie_upload((pi + 1) & 1, ml, next_eid)?;
+                    }
+                    let Some((body_bytes, dn_off, gu_code, dn_code)) = self
+                        .weights
+                        .arena
+                        .expert(ml, eid)
+                        .map(|(mt, _)| (mt.body_bytes, mt.dn_off, mt.gu_code, mt.dn_code))
+                    else {
+                        continue;
+                    };
+                    self.stream.wait_event(&self.ev_pcie_ready[buf])?;
+                    let scratch_ptr = self.d_pcie_scratch[buf].as_device_ptr();
+                    self.launch_one_gpu_expert(
+                        scratch_ptr,
+                        0,
+                        dn_off,
+                        gu_code,
+                        dn_code,
+                        mg,
+                        p_off,
+                        cfg.swiglu_limit,
+                    )?;
+                    if self.vcache.n_slots > 0 && d2d_swaps < self.vcache_max_swaps {
+                        if let Some(ref vram_buf) = self.d_vram_experts {
+                            if let Some(cmd) = self.vcache.try_promote_eid(
+                                ml,
+                                eid,
+                                &mut self.vram_experts,
+                                body_bytes,
+                                dn_off,
+                                gu_code,
+                                dn_code,
+                            ) {
+                                vram_buf.copy_from_dev_async(
+                                    cmd.dev_offset,
+                                    scratch_ptr,
+                                    body_bytes,
+                                    &self.stream,
+                                )?;
+                                self.pending_d2d_promotes.push(cmd);
+                                d2d_swaps += 1;
+                            }
+                        }
+                    }
+                    self.ev_pcie_done[buf].record(&self.stream)?;
+                }
+            }
             prof.gpu_moe_us += t_gpu_moe.elapsed().as_micros() as u64;
 
-            if self.vcache.n_slots > 0 && m < 16 && !self.scratch_layer_misses.is_empty() {
-                self.schedule_vcache_decode_promotes(ml)?;
+            let rem_swaps = self.vcache_max_swaps.saturating_sub(d2d_swaps);
+            if self.vcache.n_slots > 0 && m < 16 && rem_swaps > 0 && !self.scratch_layer_misses.is_empty() {
+                self.schedule_vcache_decode_promotes(ml, rem_swaps)?;
             }
 
             // Join CPU miss experts after GPU shared_experts + VRAM experts have been queued

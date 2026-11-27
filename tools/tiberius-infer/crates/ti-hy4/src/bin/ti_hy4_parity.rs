@@ -56,6 +56,9 @@ fn main() {
     let mut use_cuda_graphs = true;
     let mut prefill_chunk = DEFAULT_PREFILL_CHUNK;
     let mut vcache_frac = 0.35f32;
+    let mut vcache_decay = 0.992f64;
+    let mut vcache_max_swaps = 4usize;
+    let mut pcie_miss_frac = -1.0f32;
     let mut moe_hi = true;
     let mut draft_mode = DraftMode::Off;
     let mut dfly_max_k = DFLY_DEFAULT_MAX_K;
@@ -95,6 +98,18 @@ fn main() {
             "--vcache-frac" => {
                 i += 1;
                 vcache_frac = args[i].parse::<f32>().expect("valid --vcache-frac").clamp(0.0, 0.8);
+            }
+            "--vcache-decay" => {
+                i += 1;
+                vcache_decay = args[i].parse::<f64>().expect("valid --vcache-decay");
+            }
+            "--vcache-max-swaps" => {
+                i += 1;
+                vcache_max_swaps = args[i].parse::<usize>().expect("valid --vcache-max-swaps");
+            }
+            "--pcie-miss-frac" => {
+                i += 1;
+                pcie_miss_frac = args[i].parse::<f32>().expect("valid --pcie-miss-frac");
             }
             "--moe-act" => {
                 i += 1;
@@ -180,6 +195,9 @@ fn main() {
                 use_cuda_graphs,
                 prefill_chunk,
                 vcache_frac,
+                vcache_decay,
+                vcache_max_swaps,
+                pcie_miss_frac,
                 moe_hi,
                 draft_mode,
                 dfly_max_k,
