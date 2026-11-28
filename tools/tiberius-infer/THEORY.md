@@ -126,3 +126,14 @@ All Phase 1–3 experiments live under a dedicated run directory alongside `THEO
   1. Single GPU lock (`flock`), `turing-unlock` active, idle host, `≥ 6` reps median, `control -> candidate -> control` interleaving.
   2. Accept only if candidate beats both flanking controls on its target metric with `≤ 3%` regression elsewhere.
   3. Before promoting `best-config.json`: greedy parity check, `50%` & `100%` context 3-needle exact match, `N`-stream concurrent soak under memory watchdog (`VRAM ≤ 21.0 GiB`, `RAM ≤ 145.0 GiB`), and clean-checkout rebuild A/B parity.
+
+## 4. `Hy4-Flash-SQ-96` Measured Inventory & Roofline Ceilings
+
+- **File (`ti-inspect`)**: `/optane-pool/models/hy4-flash/Hy4-Flash-SQ-96.strata` (`83.43 GiB` / `89,577,742,336 B`) + `Hy4-Flash-Engram-Q8.strata` (`63 GiB`).
+- **Trunk (`Section 1`)**: `6,576,608,576 B` (`6.12 GiB`, `1,433` tensors) vs `7.29 GiB` on `SQ-128` (`-1.16 GiB` VRAM footprint, yielding `+1.16 GiB` extra expert VRAM headroom under `VRAM_HARD_CAP_BYTES = 21,018 MiB`).
+- **Routed Experts (`Section 4`)**: `82,930,827,264 B` (`77.235 GiB`) across `20,992` experts (`41 x 512`, `top_k = 16`); mean expert body `3,950,592 B` (`3.768 MiB`) vs `4.805 MiB` on `SQ-128` (`-21.6%`).
+- **VRAM Expert Capacity**: With `13.5-14.5 GiB` of expert VRAM budget (after trunk + KV + scratch), `SQ-96` can pin/cache `~3,600-3,850 / 20,992` (`~17.1-18.3%`) experts in VRAM vs `~2,300-2,358` (`~11.0-11.2%`) on `SQ-128`.
+- **Host RAM Residency (`156.86 GiB` DDR4)**: All `77.24 GiB` of experts + `6.12 GiB` trunk + `36K` Q8 KV + runtime (~`95-100 GiB` total SysRAM peak) fit comfortably inside DDR4 (`<= 145.0 GiB` watchdog cap) with zero steady-state Optane eviction when `--preload-experts` completes.
+- **DDR4 `66.3 GB/s` Decode Bandwidth Arithmetic (`c=1`, `656` expert evals/tok)**:
+  - At `75-82%` VRAM hit rate (`118-164` CPU misses/tok), CPU MoE reads `445-618 MiB/tok` from DDR4 -> `6.7-9.3 ms/tok` pure DDR4 MatVec transfer floor at `66.3 GB/s` (actual single-batch overlapped CPU+GPU+dispatch floor is higher due to per-layer D2H/upload/sync latency and non-uniform miss skew).
+  - Combined with `~22-28 ms/step` GPU trunk + attention + dispatch overhead, single-stream (`c=1`, `draft=off`) ceiling is `~24-31 tok/s`; with `dfly2` multi-token verification (`~55%` accept rate), effective decode ceiling rises proportionally to net accepted tokens per step minus draft overhead.
