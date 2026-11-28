@@ -22,9 +22,8 @@ use ti_sched::{
 };
 
 use crate::tokenizer::{
-    format_hy4_prompt, json_escape, jval_to_json, parse_assistant_completion, ChatMessage,
-    Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec, HY4_THINK_CLOSE_ID,
-    HY4_THINK_OPEN_ID, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALL_OPEN,
+    json_escape, jval_to_json, ChatMessage, Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder,
+    ToolCall, ToolSpec,
 };
 
 #[derive(Clone)]
@@ -643,7 +642,7 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
     let priority = parse_priority(&root, req);
     let sampling = parse_sampling(&root, &engine.tokenizer.stop_tokens);
 
-    let prompt_str = format_hy4_prompt(&messages, &tools, effort, true);
+    let prompt_str = engine.tokenizer.format_prompt(&messages, &tools, effort, true);
     let prompt_tokens = engine.tokenizer.encode(&prompt_str, false);
     let prompt_count = prompt_tokens.len();
     let model = root
@@ -676,7 +675,7 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
             }
         }
         let raw = engine.tokenizer.decode(&tok_ids, true);
-        let parsed = parse_assistant_completion(&raw, started_in_think);
+        let parsed = engine.tokenizer.parse_completion(&raw, started_in_think);
         let fr = openai_finish_reason_str(finish_reason, !parsed.tool_calls.is_empty());
 
         let content_json = if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
@@ -733,16 +732,16 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         completion_tokens = ev.completion_tokens;
         if let Some(tid) = ev.token_id {
             if !engine.tokenizer.stop_tokens.contains(&tid) {
-                if tid == HY4_THINK_OPEN_ID {
+                if engine.tokenizer.think_open_id == Some(tid) {
                     in_think = true;
-                    raw_full.push_str(TOK_THINK_OPEN);
-                } else if tid == HY4_THINK_CLOSE_ID {
+                    raw_full.push_str(engine.tokenizer.think_open_str);
+                } else if engine.tokenizer.think_close_id == Some(tid) {
                     in_think = false;
-                    raw_full.push_str(TOK_THINK_CLOSE);
+                    raw_full.push_str(engine.tokenizer.think_close_str);
                 } else {
                     let piece = dec.push_token(&engine.tokenizer, tid, true);
                     raw_full.push_str(&piece);
-                    if piece.contains(TOK_TOOL_CALL_OPEN) {
+                    if engine.tokenizer.is_tool_call_marker(&piece, &raw_full) {
                         in_tool = true;
                     }
                     if !piece.is_empty() && !in_tool {
@@ -786,7 +785,7 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         }
     }
 
-    let parsed = parse_assistant_completion(&raw_full, started_in_think);
+    let parsed = engine.tokenizer.parse_completion(&raw_full, started_in_think);
     if !parsed.tool_calls.is_empty() {
         let tc_delta = format!(
             "{{\"tool_calls\":{}}}",
@@ -960,7 +959,7 @@ fn handle_anthropic_messages(
     let priority = parse_priority(&root, req);
     let sampling = parse_sampling(&root, &engine.tokenizer.stop_tokens);
 
-    let prompt_str = format_hy4_prompt(&messages, &tools, effort, true);
+    let prompt_str = engine.tokenizer.format_prompt(&messages, &tools, effort, true);
     let prompt_tokens = engine.tokenizer.encode(&prompt_str, false);
     let input_tokens = prompt_tokens.len();
     let model = root
@@ -992,7 +991,7 @@ fn handle_anthropic_messages(
             }
         }
         let raw = engine.tokenizer.decode(&tok_ids, true);
-        let parsed = parse_assistant_completion(&raw, started_in_think);
+        let parsed = engine.tokenizer.parse_completion(&raw, started_in_think);
         let mut blocks = Vec::new();
         if !parsed.reasoning_content.is_empty() {
             blocks.push(format!(
@@ -1091,16 +1090,16 @@ fn handle_anthropic_messages(
         out_tokens = ev.completion_tokens;
         if let Some(tid) = ev.token_id {
             if !engine.tokenizer.stop_tokens.contains(&tid) {
-                if tid == HY4_THINK_OPEN_ID {
+                if engine.tokenizer.think_open_id == Some(tid) {
                     in_think = true;
-                    raw_full.push_str(TOK_THINK_OPEN);
-                } else if tid == HY4_THINK_CLOSE_ID {
+                    raw_full.push_str(engine.tokenizer.think_open_str);
+                } else if engine.tokenizer.think_close_id == Some(tid) {
                     in_think = false;
-                    raw_full.push_str(TOK_THINK_CLOSE);
+                    raw_full.push_str(engine.tokenizer.think_close_str);
                 } else {
                     let piece = dec.push_token(&engine.tokenizer, tid, true);
                     raw_full.push_str(&piece);
-                    if piece.contains(TOK_TOOL_CALL_OPEN) {
+                    if engine.tokenizer.is_tool_call_marker(&piece, &raw_full) {
                         in_tool = true;
                     }
                     if !piece.is_empty() && !in_tool {
@@ -1158,7 +1157,7 @@ fn handle_anthropic_messages(
         block_idx += 1;
     }
 
-    let parsed = parse_assistant_completion(&raw_full, started_in_think);
+    let parsed = engine.tokenizer.parse_completion(&raw_full, started_in_think);
     for tc in &parsed.tool_calls {
         let bs = format!(
             "{{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{{}}}}}}",
@@ -1195,7 +1194,7 @@ fn handle_anthropic_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tokenizer::HY4_EOS_ID;
+    use crate::tokenizer::{HY4_EOS_ID, HY4_THINK_CLOSE_ID};
     use ti_sched::MockModelRunner;
 
     fn http_post_raw(addr: std::net::SocketAddr, path: &str, body: &str) -> String {

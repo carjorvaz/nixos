@@ -71,7 +71,7 @@ fn find_nvcc() -> PathBuf {
     PathBuf::from("nvcc")
 }
 
-/// Load precompiled PTX (`TI_DSV41_PTX_PATH`) or compile `dsv41_sm75.cu` via `nvcc` for `sm_75`.
+/// Load precompiled PTX (`TI_DSV41_PTX_PATH` or `$TI_PTX_DIR/dsv41_sm75.ptx`) or compile `dsv41_sm75.cu` via `nvcc` for `sm_75`.
 pub fn load_or_compile_dsv41_ptx() -> Result<Vec<u8>, String> {
     if let Ok(path) = std::env::var("TI_DSV41_PTX_PATH") {
         if !path.is_empty() && Path::new(&path).exists() {
@@ -81,6 +81,19 @@ pub fn load_or_compile_dsv41_ptx() -> Result<Vec<u8>, String> {
             let mut b = s.into_bytes();
             b.push(0);
             return Ok(b);
+        }
+    }
+    if let Ok(dir) = std::env::var("TI_PTX_DIR") {
+        if !dir.is_empty() {
+            let cand = Path::new(&dir).join("dsv41_sm75.ptx");
+            if cand.exists() {
+                let s = std::fs::read_to_string(&cand)
+                    .map_err(|e| format!("failed reading {}: {e}", cand.display()))?;
+                audit_ptx_sm75(&s)?;
+                let mut b = s.into_bytes();
+                b.push(0);
+                return Ok(b);
+            }
         }
     }
 

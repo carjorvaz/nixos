@@ -72,12 +72,19 @@ let
     };
   };
 
-  selectedModel = modelSpecs.${cfg.model};
+  dsv41Spec = {
+    ggufPath = "/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf";
+    profilePath = "/optane-pool/dsv41-expert-profile.bin";
+    prefillPcieFrac = "0.40";
+  };
+
+  isDsv41 = cfg.model == "dsv41";
+  selectedModel = modelSpecs.${if isDsv41 then "sq128" else cfg.model};
   selectedDraft = selectedModel.draftPresets.${cfg.draftMode};
 in
 {
   options.services.tiberius-infer = {
-    enable = lib.mkEnableOption "tiberius-infer Hy4-Flash inference service";
+    enable = lib.mkEnableOption "tiberius-infer Hy4-Flash / DeepSeek-V4.1-Flash inference service";
 
     package = lib.mkPackageOption pkgs "tiberius-infer" { };
 
@@ -85,9 +92,10 @@ in
       type = lib.types.enum [
         "sq128"
         "sq96"
+        "dsv41"
       ];
       default = "sq128";
-      description = "Quantization preset for Hy4-Flash (.strata).";
+      description = "Model preset: Hy4-Flash (`sq128`, `sq96`) or DeepSeek-V4.1-Flash GGUF (`dsv41`).";
     };
 
     draftMode = lib.mkOption {
@@ -154,7 +162,14 @@ in
         "tiberius-qwen38-uncensored.service"
         "tiberius-ninfer.service"
       ];
-      unitConfig.WantsMountsFor = [ "/optane-pool" ];
+      unitConfig.WantsMountsFor =
+        if isDsv41 then
+          [
+            "/optane-pool"
+            "/data"
+          ]
+        else
+          [ "/optane-pool" ];
       environment = {
         LD_LIBRARY_PATH = "${config.hardware.nvidia.package}/lib";
         TI_CPU_SPIN_US = "2500";
@@ -166,39 +181,65 @@ in
         AmbientCapabilities = [ "CAP_SYS_ADMIN" ];
         Restart = "on-failure";
         RestartSec = "10s";
-        ExecStartPre = [
-          "${pkgs.coreutils}/bin/test -f ${selectedModel.strataPath}"
-          "${pkgs.coreutils}/bin/test -f ${cfg.engramPath}"
-          "${pkgs.coreutils}/bin/test -f ${selectedModel.profilePath}"
-        ];
+        ExecStartPre =
+          if isDsv41 then
+            [
+              "${pkgs.coreutils}/bin/test -f ${dsv41Spec.ggufPath}"
+              "${pkgs.coreutils}/bin/test -f ${dsv41Spec.profilePath}"
+            ]
+          else
+            [
+              "${pkgs.coreutils}/bin/test -f ${selectedModel.strataPath}"
+              "${pkgs.coreutils}/bin/test -f ${cfg.engramPath}"
+              "${pkgs.coreutils}/bin/test -f ${selectedModel.profilePath}"
+            ];
         ExecStart = lib.escapeShellArgs (
-          [
-            "${cfg.package}/bin/ti-server"
-            "--strata"
-            selectedModel.strataPath
-            "--engram"
-            cfg.engramPath
-            "--expert-profile"
-            selectedModel.profilePath
-            "--preload-experts"
-            "--threads"
-            (toString cfg.threads)
-            "--vram-experts-mib"
-            selectedDraft.vramExpertsMib
-            "--vcache-frac"
-            selectedDraft.vcacheFrac
-            "--vcache-max-swaps"
-            selectedDraft.vcacheMaxSwaps
-            "--moe-act"
-            "hi"
-            "--max-kv-tokens"
-            (toString cfg.maxKvTokens)
-            "--prefill-chunk"
-            "2048"
-            "--prefill-cpu-frac"
-            selectedModel.prefillCpuFrac
-          ]
-          ++ selectedDraft.extraDraftArgs
+          (
+            if isDsv41 then
+              [
+                "${cfg.package}/bin/ti-server"
+                "--gguf"
+                dsv41Spec.ggufPath
+                "--model-id"
+                "deepseek-v4.1-flash"
+                "--expert-profile"
+                dsv41Spec.profilePath
+                "--max-kv-tokens"
+                (toString cfg.maxKvTokens)
+                "--prefill-chunk"
+                "4096"
+                "--prefill-pcie-frac"
+                dsv41Spec.prefillPcieFrac
+              ]
+            else
+              [
+                "${cfg.package}/bin/ti-server"
+                "--strata"
+                selectedModel.strataPath
+                "--engram"
+                cfg.engramPath
+                "--expert-profile"
+                selectedModel.profilePath
+                "--preload-experts"
+                "--threads"
+                (toString cfg.threads)
+                "--vram-experts-mib"
+                selectedDraft.vramExpertsMib
+                "--vcache-frac"
+                selectedDraft.vcacheFrac
+                "--vcache-max-swaps"
+                selectedDraft.vcacheMaxSwaps
+                "--moe-act"
+                "hi"
+                "--max-kv-tokens"
+                (toString cfg.maxKvTokens)
+                "--prefill-chunk"
+                "2048"
+                "--prefill-cpu-frac"
+                selectedModel.prefillCpuFrac
+              ]
+              ++ selectedDraft.extraDraftArgs
+          )
           ++ [
             "--host"
             cfg.host

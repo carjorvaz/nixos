@@ -8,6 +8,7 @@ use ti_format::gguf::GgmlType;
 
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::moe::CpuMoeExperts;
+use crate::profile::rank_layer_experts;
 
 pub const DSV41_VRAM_HARD_CAP_BYTES: usize = 20_900usize * 1024 * 1024; // ~20.41 GiB (< 21,504 MiB watchdog)
 const VPROM_RING_LEN: usize = 40;
@@ -97,6 +98,7 @@ impl Dsv41Vcache {
         n_expert: usize,
         budget_mib: Option<usize>,
         pool: &Dsv41CpuPool,
+        initial_profile: Option<&[u64]>,
     ) -> Result<Self, String> {
         let copy_stream = ctx.new_stream()?;
         let (free_b, total_b) = ctx.mem_info()?;
@@ -155,10 +157,23 @@ impl Dsv41Vcache {
             let mut exp_to_slot = vec![-1i16; n_expert];
             let mut ema_score = vec![0.0f32; n_expert];
 
-            for s in 0..n_slots {
-                slot_to_exp[s] = s as u16;
-                exp_to_slot[s] = s as i16;
-                ema_score[s] = 0.05;
+            if let Some(counts) = initial_profile {
+                let ranked = rank_layer_experts(counts, il, n_expert);
+                let base = il * n_expert;
+                let max_c = counts[base..base + n_expert].iter().copied().max().unwrap_or(0).max(1) as f32;
+                for s in 0..n_slots {
+                    let eid = ranked[s];
+                    slot_to_exp[s] = eid as u16;
+                    exp_to_slot[eid] = s as i16;
+                    let norm = (counts[base + eid] as f32) / max_c;
+                    ema_score[eid] = 0.05 + 0.45 * norm;
+                }
+            } else {
+                for s in 0..n_slots {
+                    slot_to_exp[s] = s as u16;
+                    exp_to_slot[s] = s as i16;
+                    ema_score[s] = 0.05;
+                }
             }
             resident_experts += n_slots;
             layers.push(LayerVcache {
@@ -230,6 +245,7 @@ impl Dsv41Vcache {
 
                 struct CopyBatchCtx<'a> {
                     lr: &'a crate::moe::LayerMoERef,
+                    slot_to_exp: &'a [u16],
                     gate_off: usize,
                     up_off: usize,
                     down_off: usize,
@@ -239,6 +255,7 @@ impl Dsv41Vcache {
                 }
                 let cctx = CopyBatchCtx {
                     lr,
+                    slot_to_exp: &lv.slot_to_exp,
                     gate_off: lv.gate_off,
                     up_off: lv.up_off,
                     down_off: lv.down_off,
@@ -249,7 +266,7 @@ impl Dsv41Vcache {
                 pool.parallel_for(count * 3, &cctx, |c, item| unsafe {
                     let local = item / 3;
                     let part = item % 3;
-                    let eid = c.s0 + local;
+                    let eid = c.slot_to_exp[c.s0 + local] as usize;
                     let dst_base = (c.stage_ptr as *mut u8).add(local * c.slot_stride);
                     let (src, dst, bytes) = match part {
                         0 => (
@@ -282,7 +299,7 @@ impl Dsv41Vcache {
 
                 unsafe {
                     for local in 0..count {
-                        let eid = s0 + local;
+                        let eid = lv.slot_to_exp[s0 + local] as usize;
                         madvise_dontneed(lr.gate_ptr.add(eid * lr.gate_mat_bytes), lr.gate_mat_bytes);
                         madvise_dontneed(lr.up_ptr.add(eid * lr.up_mat_bytes), lr.up_mat_bytes);
                         madvise_dontneed(lr.down_ptr.add(eid * lr.down_mat_bytes), lr.down_mat_bytes);

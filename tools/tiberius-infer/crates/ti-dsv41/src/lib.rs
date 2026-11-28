@@ -3,6 +3,7 @@ pub mod cpu_iq;
 pub mod engram;
 pub mod kv;
 pub mod moe;
+pub mod profile;
 pub mod ptx;
 pub mod quants;
 pub mod runtime;

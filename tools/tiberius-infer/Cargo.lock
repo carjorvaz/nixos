@@ -66,6 +66,7 @@ dependencies = [
 name = "ti-server"
 version = "0.1.0"
 dependencies = [
+ "ti-dsv41",
  "ti-format",
  "ti-hy4",
  "ti-kv",

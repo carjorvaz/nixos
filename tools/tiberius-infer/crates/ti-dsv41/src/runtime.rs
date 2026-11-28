@@ -1,7 +1,7 @@
 //! Hybrid `sm_75` GPU (`__dp4a` + `cuBLAS` + `~14 GiB` `vcache` + PCIe streaming) + 12-core AVX-512 + `fsdax` `pread` runtime for `DeepSeek-V4.1-Flash`.
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ti_cuda::{
@@ -15,6 +15,7 @@ use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
 use crate::kv::{Dsv41KvCache, DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_IDX_DIM};
 use crate::moe::CpuMoeExperts;
+use crate::profile::{load_expert_profile, save_expert_profile};
 use crate::ptx::load_or_compile_dsv41_ptx;
 use crate::quants::{
     dequantize_row_q5_k, dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar,
@@ -508,8 +509,34 @@ pub struct Dsv41Runtime {
     access_eids: Vec<usize>,
     host_engram_ids: Vec<u32>,
 
+    // Optional TIEXPROF routing histogram recorder
+    profile_counts: Option<Vec<u64>>,
+    record_profile_path: Option<PathBuf>,
+
+    pub vocab_size: usize,
     pub trunk_vram_bytes: usize,
     pub ctx: CudaContext,
+}
+
+#[derive(Clone, Debug)]
+pub struct Dsv41RuntimeOptions {
+    pub max_ctx: usize,
+    pub vram_cache_mib: Option<usize>,
+    pub prefill_pcie_frac: Option<f32>,
+    pub expert_profile_path: Option<PathBuf>,
+    pub record_profile_path: Option<PathBuf>,
+}
+
+impl Default for Dsv41RuntimeOptions {
+    fn default() -> Self {
+        Self {
+            max_ctx: 8192,
+            vram_cache_mib: None,
+            prefill_pcie_frac: None,
+            expert_profile_path: None,
+            record_profile_path: None,
+        }
+    }
 }
 
 #[inline]
@@ -555,22 +582,78 @@ impl Dsv41Runtime {
         max_ctx: usize,
         vram_cache_mib: Option<usize>,
     ) -> Result<Self, String> {
+        let expert_profile_path = std::env::var("TI_DSV41_EXPERT_PROFILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let record_profile_path = std::env::var("TI_DSV41_RECORD_EXPERT_PROFILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self::load_with_config(
+            model_path,
+            Dsv41RuntimeOptions {
+                max_ctx,
+                vram_cache_mib,
+                prefill_pcie_frac: None,
+                expert_profile_path,
+                record_profile_path,
+            },
+        )
+    }
+
+    pub fn load_with_config(
+        model_path: &Path,
+        opts: Dsv41RuntimeOptions,
+    ) -> Result<Self, String> {
+        let max_ctx = opts.max_ctx;
+        let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
         if std::env::var("CUDA_DRIVER_LIB").unwrap_or_default().is_empty() {
-            for cand in [
-                "/run/opengl-driver/lib/libcuda.so.1",
-                "/nix/store/ss98wc4qpvf7f3p0xkv9f4hyhli5i1g5-nvidia-x11-595.71.05/lib/libcuda.so.1",
-            ] {
-                if Path::new(cand).exists() {
-                    std::env::set_var("CUDA_DRIVER_LIB", cand);
-                    break;
+            let mut found = false;
+            if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
+                for dir in ldp.split(':') {
+                    if dir.is_empty() {
+                        continue;
+                    }
+                    let cand = Path::new(dir).join("libcuda.so.1");
+                    if cand.exists() {
+                        std::env::set_var("CUDA_DRIVER_LIB", &cand);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                for cand in [
+                    "/run/opengl-driver/lib/libcuda.so.1",
+                    "/nix/store/ss98wc4qpvf7f3p0xkv9f4hyhli5i1g5-nvidia-x11-595.71.05/lib/libcuda.so.1",
+                ] {
+                    if Path::new(cand).exists() {
+                        std::env::set_var("CUDA_DRIVER_LIB", cand);
+                        break;
+                    }
                 }
             }
         }
-        if std::env::var("CUBLAS_LIB").unwrap_or_default().is_empty()
-            && Path::new(DEFAULT_CUBLAS_PATH).exists()
-        {
-            std::env::set_var("CUBLAS_LIB", DEFAULT_CUBLAS_PATH);
+        if std::env::var("CUBLAS_LIB").unwrap_or_default().is_empty() {
+            let mut found = false;
+            if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
+                for dir in ldp.split(':') {
+                    if dir.is_empty() {
+                        continue;
+                    }
+                    let cand = Path::new(dir).join("libcublas.so.12");
+                    if cand.exists() {
+                        std::env::set_var("CUBLAS_LIB", &cand);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found && Path::new(DEFAULT_CUBLAS_PATH).exists() {
+                std::env::set_var("CUBLAS_LIB", DEFAULT_CUBLAS_PATH);
+            }
         }
 
         let model = GgufModel::open(model_path)
@@ -806,7 +889,27 @@ impl Dsv41Runtime {
             madvise_dontneed(ptr as *const u8, len);
         }
 
-        let vcache = Dsv41Vcache::new(&ctx, &moe, cfg.n_expert, vram_cache_mib, pool)?;
+        let initial_profile = match opts.expert_profile_path.as_deref() {
+            Some(p) => {
+                let c = load_expert_profile(p, cfg.block_count, cfg.n_expert)?;
+                eprintln!("[ti-dsv41] loaded expert profile {}", p.display());
+                Some(c)
+            }
+            None => None,
+        };
+        let vcache = Dsv41Vcache::new(
+            &ctx,
+            &moe,
+            cfg.n_expert,
+            vram_cache_mib,
+            pool,
+            initial_profile.as_deref(),
+        )?;
+        let profile_counts = if opts.record_profile_path.is_some() {
+            Some(vec![0u64; cfg.block_count * cfg.n_expert])
+        } else {
+            None
+        };
         let profile_phases = std::env::var("TI_DSV41_PROFILE").ok().as_deref() == Some("1");
         let gpu_breakdown = if std::env::var("TI_DSV41_GPU_BREAKDOWN").ok().as_deref() == Some("1") {
             Some(GpuBreakdown::new(&ctx, cfg.block_count)?)
@@ -816,9 +919,13 @@ impl Dsv41Runtime {
         let use_cuda_graphs = std::env::var("TI_DSV41_CUDA_GRAPHS").ok().as_deref() != Some("0");
         let use_trunk_q8_1 = std::env::var("TI_DSV41_TRUNK_Q8_1").ok().as_deref() != Some("0");
         let use_f32_splitk = std::env::var("TI_DSV41_F32_SPLITK").ok().as_deref() != Some("0");
-        let prefill_pcie_frac = std::env::var("TI_DSV41_PREFILL_PCIE_FRAC")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
+        let prefill_pcie_frac = opts
+            .prefill_pcie_frac
+            .or_else(|| {
+                std::env::var("TI_DSV41_PREFILL_PCIE_FRAC")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+            })
             .unwrap_or(0.40)
             .clamp(0.0, 1.0);
 
@@ -949,9 +1056,43 @@ impl Dsv41Runtime {
             cpu_misses,
             access_eids: Vec::with_capacity(max_chunk * cfg.n_expert_used),
             host_engram_ids: vec![0; ATTN_SUBCHUNK * ple_n_heads],
+            profile_counts,
+            record_profile_path: opts.record_profile_path,
+            vocab_size,
             trunk_vram_bytes,
             ctx,
         })
+    }
+
+    pub fn total_vram_bytes(&self) -> usize {
+        self.trunk_vram_bytes + self.kv.total_vram_bytes() + self.vcache.total_vram_bytes
+    }
+
+    pub fn flush_expert_profile(&self) -> Result<(), String> {
+        if let (Some(ref path), Some(ref counts)) = (&self.record_profile_path, &self.profile_counts) {
+            save_expert_profile(path, self.cfg.block_count, self.cfg.n_expert, counts)?;
+            eprintln!("[ti-dsv41] saved expert profile to {}", path.display());
+        }
+        Ok(())
+    }
+
+    pub fn rewind_kv_even(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if new_seq_len > self.kv.seq_len || (new_seq_len & 1) != 0 {
+            return Err(format!(
+                "invalid rewind_kv_even({new_seq_len}) for seq_len={}",
+                self.kv.seq_len
+            ));
+        }
+        self.vcache.sync_copy_stream()?;
+        self.vcache.poll_completions(&self.moe)?;
+        self.kv.seq_len = new_seq_len;
+        for b in &self.kv.state_kv_r2 {
+            b.memset_zero_async(0, b.bytes(), &self.stream)?;
+        }
+        for b in &self.kv.state_score_r2 {
+            b.memset_zero_async(0, b.bytes(), &self.stream)?;
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
@@ -4752,6 +4893,15 @@ impl Dsv41Runtime {
                 pf_cpu_add_ms += ev[2].elapsed_ms_since(&ev[1])? as f64;
                 pf_ffn_ms += ev[3].elapsed_ms_since(&ev[2])? as f64;
             }
+            // Record routing counts if --record-expert-profile / TI_DSV41_RECORD_EXPERT_PROFILE is enabled.
+            if let Some(ref mut counts) = self.profile_counts {
+                let base = il * self.cfg.n_expert;
+                for &eid in &self.access_eids {
+                    if eid < self.cfg.n_expert {
+                        counts[base + eid] += 1;
+                    }
+                }
+            }
             // Overlap vcache promotion memcpy with GPU ffn_post (ev_evict_safe waits on self.stream).
             self.vcache.record_and_maybe_promote(
                 il,
@@ -4914,6 +5064,7 @@ impl Dsv41Runtime {
 
 impl Drop for Dsv41Runtime {
     fn drop(&mut self) {
+        let _ = self.flush_expert_profile();
         let _ = self.stream.synchronize();
         let _ = self.stream_d2h.synchronize();
         let _ = self.stream_pcie.synchronize();
@@ -4921,3 +5072,5 @@ impl Drop for Dsv41Runtime {
         self.moe.wait_cpu_jobs_bg(self.pool);
     }
 }
+
+unsafe impl Send for Dsv41Runtime {}

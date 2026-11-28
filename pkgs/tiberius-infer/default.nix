@@ -64,7 +64,7 @@ stdenv.mkDerivation {
     runHook preBuild
 
     export CARGO_HOME="$TMPDIR/cargo-home"
-    export RUSTFLAGS="-C target-cpu=cascadelake -D warnings"
+    export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
     cargo build --release --offline --locked --workspace
 
     mkdir -p ptx_out
@@ -72,6 +72,8 @@ stdenv.mkDerivation {
       "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 --use_fast_math -ptx \
         "crates/ti-cuda/kernels/$cu.cu" -o "ptx_out/$cu.ptx"
     done
+    "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
+      "crates/ti-dsv41/kernels/dsv41_sm75.cu" -o "ptx_out/dsv41_sm75.ptx"
 
     runHook postBuild
   '';
@@ -82,10 +84,16 @@ stdenv.mkDerivation {
     runHook preCheck
 
     export CARGO_HOME="$TMPDIR/cargo-home"
-    export RUSTFLAGS="-C target-cpu=cascadelake -D warnings"
+    export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
     cargo test --workspace --offline --locked
 
-    if objdump -d target/release/ti-server target/release/ti-hy4-parity \
+    if objdump -d \
+      target/release/ti-server \
+      target/release/ti-hy4-parity \
+      target/release/ti-dsv41-bench \
+      target/release/ti-dsv41-parity \
+      target/release/ti-dsv41-cpubench \
+      target/release/ti-gguf-inspect \
       | grep -qE 'vpermb|vpermi2b|vpermt2b|vpmultishiftqb'; then
       echo "ERROR: AVX512-VBMI opcode leaked into Cascade Lake binary" >&2
       exit 1
@@ -103,13 +111,28 @@ stdenv.mkDerivation {
     runHook preInstall
 
     mkdir -p "$out/bin" "$out/share/tiberius-infer/ptx"
-    install -m755 target/release/ti-server "$out/bin/ti-server"
-    install -m755 target/release/ti-hy4-parity "$out/bin/ti-hy4-parity"
-    install -m755 target/release/ti-inspect "$out/bin/ti-inspect"
-    install -m755 target/release/ti-roofline "$out/bin/ti-roofline"
+    for bin in \
+      ti-server \
+      ti-hy4-parity \
+      ti-inspect \
+      ti-roofline \
+      ti-dsv41-bench \
+      ti-dsv41-parity \
+      ti-dsv41-cpubench \
+      ti-gguf-inspect; do
+      install -m755 "target/release/$bin" "$out/bin/$bin"
+    done
     install -m644 ptx_out/*.ptx "$out/share/tiberius-infer/ptx/"
 
-    for bin in ti-server ti-hy4-parity ti-inspect ti-roofline; do
+    for bin in \
+      ti-server \
+      ti-hy4-parity \
+      ti-inspect \
+      ti-roofline \
+      ti-dsv41-bench \
+      ti-dsv41-parity \
+      ti-dsv41-cpubench \
+      ti-gguf-inspect; do
       wrapProgram "$out/bin/$bin" \
         --prefix PATH : "${lib.makeBinPath [ zstd ]}" \
         --set-default TI_PTX_DIR "$out/share/tiberius-infer/ptx" \
@@ -125,7 +148,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "tiberius-infer Hy4-Flash inference server and diagnostics (CUDA sm_75, Cascade Lake-SP)";
+    description = "tiberius-infer Hy4-Flash & DeepSeek-V4.1-Flash inference server and diagnostics (CUDA sm_75, Cascade Lake-SP)";
     platforms = [ "x86_64-linux" ];
     mainProgram = "ti-server";
   };

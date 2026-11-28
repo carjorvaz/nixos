@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 use ti_format::json::{parse_json, JVal};
 use ti_format::StrataFile;
 
@@ -18,6 +19,9 @@ pub const HY4_EOT_ID: i32 = 120_008; // <｜hy_EOT｜>
 pub const HY4_EOS_ID: i32 = 120_025; // <｜hy_end:opensource｜>
 pub const HY4_THINK_OPEN_ID: i32 = 120_029;
 pub const HY4_THINK_CLOSE_ID: i32 = 120_030;
+
+pub const DSV41_BOS_ID: i32 = 0; // <｜begin▁of▁sentence｜>
+pub const DSV41_EOS_ID: i32 = 1; // <｜end▁of▁sentence｜>
 
 pub const TOK_BOS: &str = "<｜hy_start:opensource｜>";
 pub const TOK_MID: &str = "<｜hy_middle:opensource｜>";
@@ -35,6 +39,26 @@ pub const TOK_ARG_KEY_OPEN: &str = "<arg_key:opensource>";
 pub const TOK_ARG_KEY_CLOSE: &str = "</arg_key:opensource>";
 pub const TOK_ARG_VAL_OPEN: &str = "<arg_value:opensource>";
 pub const TOK_ARG_VAL_CLOSE: &str = "</arg_value:opensource>";
+
+pub const DSV41_TOK_BOS: &str = "<｜begin▁of▁sentence｜>";
+pub const DSV41_TOK_EOS: &str = "<｜end▁of▁sentence｜>";
+pub const DSV41_TOK_SYS: &str = "<｜System｜>";
+pub const DSV41_TOK_USER: &str = "<｜User｜>";
+pub const DSV41_TOK_ASST: &str = "<｜Assistant｜>";
+pub const DSV41_THINK_OPEN: &str = "<think>";
+pub const DSV41_THINK_CLOSE: &str = "</think>";
+pub const DSV41_DSML_CALLS_OPEN: &str = "<｜DSML｜ calls>";
+pub const DSV41_DSML_CALLS_CLOSE: &str = "</｜DSML｜ calls>";
+pub const DSV41_DSML_INVOKE_PREFIX: &str = "<｜DSML｜ invoke";
+pub const DSV41_DSML_INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
+pub const DSV41_DSML_PARAM_PREFIX: &str = "<｜DSML｜ parameter";
+pub const DSV41_DSML_PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatDialect {
+    Hy4,
+    DeepSeekV41,
+}
 
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
@@ -92,6 +116,13 @@ pub struct Hy4Tokenizer {
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     bpe_cache: RwLock<HashMap<String, Vec<i32>>>,
+    pub dialect: ChatDialect,
+    pub bos_id: Option<i32>,
+    pub eos_id: i32,
+    pub think_open_id: Option<i32>,
+    pub think_close_id: Option<i32>,
+    pub think_open_str: &'static str,
+    pub think_close_str: &'static str,
     pub stop_tokens: Vec<i32>,
 }
 
@@ -243,6 +274,112 @@ impl Hy4Tokenizer {
             byte_to_char,
             char_to_byte,
             bpe_cache: RwLock::new(HashMap::new()),
+            dialect: ChatDialect::Hy4,
+            bos_id: Some(HY4_BOS_ID),
+            eos_id: HY4_EOS_ID,
+            think_open_id: Some(HY4_THINK_OPEN_ID),
+            think_close_id: Some(HY4_THINK_CLOSE_ID),
+            think_open_str: TOK_THINK_OPEN,
+            think_close_str: TOK_THINK_CLOSE,
+            stop_tokens,
+        })
+    }
+
+    /// Load a GPT-2 ByteLevel BPE tokenizer directly from GGUF v3 metadata
+    /// (`tokenizer.ggml.tokens`, `tokenizer.ggml.merges`, `tokenizer.ggml.token_type`).
+    pub fn from_gguf(model: &GgufModel) -> Result<Self, String> {
+        let tokens = model
+            .meta("tokenizer.ggml.tokens")
+            .and_then(|v| v.as_str_slice())
+            .ok_or_else(|| "GGUF missing tokenizer.ggml.tokens string array".to_string())?;
+        let n_vocab = tokens.len();
+        if n_vocab == 0 {
+            return Err("GGUF tokenizer.ggml.tokens is empty".to_string());
+        }
+
+        let token_types: Vec<i32> = match model.meta("tokenizer.ggml.token_type") {
+            Some(GgufValue::Array(GgufArray::I32(v))) => v.clone(),
+            Some(GgufValue::Array(GgufArray::U32(v))) => v.iter().map(|&x| x as i32).collect(),
+            _ => vec![1i32; n_vocab],
+        };
+
+        let mut id_to_piece = Vec::with_capacity(n_vocab);
+        let mut is_special = vec![false; n_vocab];
+        let mut is_added = vec![false; n_vocab];
+        let mut piece_to_id = HashMap::with_capacity(n_vocab);
+        let mut added_by_first_byte: [Vec<AddedToken>; 256] =
+            core::array::from_fn(|_| Vec::new());
+
+        for (idx, piece) in tokens.iter().enumerate() {
+            let id = idx as i32;
+            let ty = token_types.get(idx).copied().unwrap_or(1);
+            id_to_piece.push(piece.clone());
+            piece_to_id.insert(piece.clone(), id);
+            // GGUF token_type: 1=normal, 2=unknown, 3=control(special), 4=user_defined(added non-special)
+            if (ty == 3 || ty == 4) && !piece.is_empty() {
+                let special = ty == 3;
+                is_special[idx] = special;
+                is_added[idx] = true;
+                if let Some(&b0) = piece.as_bytes().first() {
+                    added_by_first_byte[b0 as usize].push(AddedToken {
+                        content: piece.clone(),
+                        id,
+                        special,
+                    });
+                }
+            }
+        }
+        for bucket in &mut added_by_first_byte {
+            bucket.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+        }
+
+        let merges_slice = model
+            .meta("tokenizer.ggml.merges")
+            .and_then(|v| v.as_str_slice())
+            .unwrap_or(&[]);
+        let mut merges = HashMap::with_capacity(merges_slice.len());
+        for (rank, entry) in merges_slice.iter().enumerate() {
+            if let Some((a, b)) = entry.split_once(' ') {
+                merges.insert((a.to_string(), b.to_string()), rank);
+            }
+        }
+
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let bos_id = model
+            .meta("tokenizer.ggml.bos_token_id")
+            .and_then(|v| v.as_i32())
+            .or(Some(DSV41_BOS_ID));
+        let eos_id = model
+            .meta("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.as_i32())
+            .unwrap_or(DSV41_EOS_ID);
+        let think_open_id = piece_to_id.get(DSV41_THINK_OPEN).copied();
+        let think_close_id = piece_to_id.get(DSV41_THINK_CLOSE).copied();
+
+        let mut stop_tokens = vec![eos_id];
+        if let Some(&eot) = piece_to_id.get("<|EOT|>") {
+            if !stop_tokens.contains(&eot) {
+                stop_tokens.push(eot);
+            }
+        }
+
+        Ok(Self {
+            id_to_piece,
+            is_special,
+            is_added,
+            piece_to_id,
+            merges,
+            added_by_first_byte,
+            byte_to_char,
+            char_to_byte,
+            bpe_cache: RwLock::new(HashMap::new()),
+            dialect: ChatDialect::DeepSeekV41,
+            bos_id,
+            eos_id,
+            think_open_id,
+            think_close_id,
+            think_open_str: DSV41_THINK_OPEN,
+            think_close_str: DSV41_THINK_CLOSE,
             stop_tokens,
         })
     }
@@ -299,6 +436,13 @@ impl Hy4Tokenizer {
             byte_to_char,
             char_to_byte,
             bpe_cache: RwLock::new(HashMap::new()),
+            dialect: ChatDialect::Hy4,
+            bos_id: Some(HY4_BOS_ID),
+            eos_id: HY4_EOS_ID,
+            think_open_id: Some(HY4_THINK_OPEN_ID),
+            think_close_id: Some(HY4_THINK_CLOSE_ID),
+            think_open_str: TOK_THINK_OPEN,
+            think_close_str: TOK_THINK_CLOSE,
             stop_tokens: vec![HY4_EOS_ID, HY4_EOT_ID],
         }
     }
@@ -307,10 +451,45 @@ impl Hy4Tokenizer {
         self.id_to_piece.len()
     }
 
+    pub fn format_prompt(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> String {
+        match self.dialect {
+            ChatDialect::Hy4 => format_hy4_prompt(messages, tools, effort, add_generation_prompt),
+            ChatDialect::DeepSeekV41 => {
+                format_dsv41_prompt(messages, tools, effort, add_generation_prompt)
+            }
+        }
+    }
+
+    pub fn parse_completion(&self, raw: &str, started_in_think: bool) -> ParsedCompletion {
+        match self.dialect {
+            ChatDialect::Hy4 => parse_assistant_completion(raw, started_in_think),
+            ChatDialect::DeepSeekV41 => parse_dsv41_completion(raw, started_in_think),
+        }
+    }
+
+    pub fn is_tool_call_marker(&self, piece: &str, raw_full: &str) -> bool {
+        match self.dialect {
+            ChatDialect::Hy4 => piece.contains(TOK_TOOL_CALL_OPEN),
+            ChatDialect::DeepSeekV41 => {
+                piece.contains(DSV41_DSML_CALLS_OPEN) || raw_full.contains(DSV41_DSML_CALLS_OPEN)
+            }
+        }
+    }
+
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
         let mut out = Vec::new();
-        if add_bos && (HY4_BOS_ID as usize) < self.id_to_piece.len() {
-            out.push(HY4_BOS_ID);
+        if add_bos {
+            if let Some(bos) = self.bos_id {
+                if bos >= 0 && (bos as usize) < self.id_to_piece.len() {
+                    out.push(bos);
+                }
+            }
         }
         let b = text.as_bytes();
         let mut i = 0usize;
@@ -875,6 +1054,248 @@ pub fn format_hy4_prompt(
     out
 }
 
+/// Format OpenAI/Anthropic chat messages into the DeepSeek-V4.1 GGUF chat template.
+pub fn format_dsv41_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let is_thinking = effort != ReasoningEffort::NoThink;
+    let budget = match effort {
+        ReasoningEffort::Max => 100,
+        ReasoningEffort::High => 75,
+        ReasoningEffort::NoThink => 0,
+    };
+
+    let mut out = String::new();
+    out.push_str(DSV41_TOK_BOS);
+
+    let mut idx = 0usize;
+    let mut sys_body = String::new();
+    if is_thinking {
+        sys_body.push_str(&format!(
+            "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        ));
+    }
+    if let Some(first) = messages.first() {
+        if first.role == "system" {
+            sys_body.push_str(&first.content);
+            idx = 1;
+        }
+    }
+    if !tools.is_empty() {
+        if !sys_body.is_empty() && !sys_body.ends_with("\n\n") {
+            sys_body.push_str("\n\n");
+        }
+        sys_body.push_str(
+            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n\
+             <｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"$TOOL_NAME\">\n\
+             <｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n\
+             ...\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>\n\n\
+             String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n\
+             If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n\
+             Otherwise, output directly after </think> with tool calls or final response.\n\n\
+             ### Available Tool Schemas\n\n",
+        );
+        for t in tools {
+            sys_body.push_str(&format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}\n",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() {
+                    "{}"
+                } else {
+                    &t.parameters_json
+                },
+            ));
+        }
+    }
+    if !sys_body.is_empty() {
+        out.push_str(DSV41_TOK_SYS);
+        out.push_str(&sys_body);
+    }
+
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let keep_prev_thinking = !tools.is_empty();
+    while idx < messages.len() {
+        let m = &messages[idx];
+        match m.role.as_str() {
+            "system" => {
+                out.push_str(DSV41_TOK_SYS);
+                out.push_str(&m.content);
+            }
+            "user" => {
+                out.push_str(DSV41_TOK_USER);
+                out.push_str(&m.content);
+            }
+            "assistant" => {
+                out.push_str(DSV41_TOK_ASST);
+                if is_thinking && (keep_prev_thinking || idx > last_user_idx) {
+                    out.push_str(DSV41_THINK_OPEN);
+                    if let Some(rc) = &m.reasoning_content {
+                        out.push_str(rc);
+                    }
+                    out.push_str(DSV41_THINK_CLOSE);
+                } else {
+                    out.push_str(DSV41_THINK_CLOSE);
+                }
+                out.push_str(&m.content);
+                if !m.tool_calls.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(DSV41_DSML_CALLS_OPEN);
+                    out.push('\n');
+                    for tc in &m.tool_calls {
+                        out.push_str("<｜DSML｜ invoke name=\"");
+                        out.push_str(&tc.name);
+                        out.push_str("\">\n");
+                        if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true)
+                        {
+                            let mut sorted_args: Vec<(String, JVal)> = args.into_iter().collect();
+                            sorted_args.sort_by(|a, b| a.0.cmp(&b.0));
+                            for (k, v) in sorted_args {
+                                let (is_str, val_s) = match v {
+                                    JVal::Str(s) => (true, s),
+                                    other => (false, jval_to_json(&other)),
+                                };
+                                out.push_str("<｜DSML｜ parameter name=\"");
+                                out.push_str(&k);
+                                out.push_str("\" string=\"");
+                                out.push_str(if is_str { "true" } else { "false" });
+                                out.push_str("\">");
+                                out.push_str(&val_s);
+                                out.push_str(DSV41_DSML_PARAM_CLOSE);
+                                out.push('\n');
+                            }
+                        }
+                        out.push_str(DSV41_DSML_INVOKE_CLOSE);
+                        out.push('\n');
+                    }
+                    out.push_str(DSV41_DSML_CALLS_CLOSE);
+                }
+                out.push_str(DSV41_TOK_EOS);
+            }
+            "tool" => {
+                out.push_str(DSV41_TOK_USER);
+                out.push_str("<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>");
+                out.push_str(&m.content);
+                out.push_str("<｜tool▁output▁end｜><｜tool▁outputs▁end｜>");
+            }
+            _ => {
+                out.push_str(DSV41_TOK_USER);
+                out.push_str(&m.content);
+            }
+        }
+        idx += 1;
+    }
+
+    if add_generation_prompt {
+        out.push_str(DSV41_TOK_ASST);
+        if is_thinking {
+            out.push_str(DSV41_THINK_OPEN);
+        } else {
+            out.push_str(DSV41_THINK_CLOSE);
+        }
+    }
+    out
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+/// Parse `<think>...</think>` and `<｜DSML｜ calls>` blocks from DeepSeek-V4.1 assistant output.
+pub fn parse_dsv41_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    let mut out = ParsedCompletion::default();
+    let work = raw.strip_prefix(DSV41_THINK_OPEN).unwrap_or(raw);
+    let after_think = if started_in_think || raw.contains(DSV41_THINK_OPEN) {
+        if let Some((think, rest)) = work.split_once(DSV41_THINK_CLOSE) {
+            out.reasoning_content = think.trim_matches('\n').to_string();
+            rest
+        } else {
+            out.reasoning_content = work.to_string();
+            ""
+        }
+    } else {
+        work.strip_prefix(DSV41_THINK_CLOSE).unwrap_or(work)
+    };
+
+    let mut pos = 0usize;
+    let mut text_buf = String::new();
+    let mut call_seq = 0usize;
+    while let Some(rel) = after_think[pos..].find(DSV41_DSML_CALLS_OPEN) {
+        text_buf.push_str(&after_think[pos..pos + rel]);
+        let calls_start = pos + rel + DSV41_DSML_CALLS_OPEN.len();
+        let Some(calls_end_rel) = after_think[calls_start..].find(DSV41_DSML_CALLS_CLOSE) else {
+            text_buf.push_str(&after_think[pos + rel..]);
+            pos = after_think.len();
+            break;
+        };
+        let calls_body = &after_think[calls_start..calls_start + calls_end_rel];
+        let mut ipos = 0usize;
+        while let Some(irel) = calls_body[ipos..].find(DSV41_DSML_INVOKE_PREFIX) {
+            let tag_start = ipos + irel;
+            let Some(gt) = calls_body[tag_start..].find('>') else {
+                break;
+            };
+            let open_tag = &calls_body[tag_start..tag_start + gt];
+            let name = extract_xml_attr(open_tag, "name")
+                .unwrap_or("unknown")
+                .to_string();
+            let body_start = tag_start + gt + 1;
+            let Some(end_rel) = calls_body[body_start..].find(DSV41_DSML_INVOKE_CLOSE) else {
+                break;
+            };
+            let inv_body = &calls_body[body_start..body_start + end_rel];
+            let mut args = Vec::new();
+            let mut ppos = 0usize;
+            while let Some(prel) = inv_body[ppos..].find(DSV41_DSML_PARAM_PREFIX) {
+                let pt_start = ppos + prel;
+                let Some(pgt) = inv_body[pt_start..].find('>') else {
+                    break;
+                };
+                let ptag = &inv_body[pt_start..pt_start + pgt];
+                let pname = extract_xml_attr(ptag, "name").unwrap_or("arg");
+                let is_str = extract_xml_attr(ptag, "string").unwrap_or("true") == "true";
+                let pv_start = pt_start + pgt + 1;
+                let Some(pv_end) = inv_body[pv_start..].find(DSV41_DSML_PARAM_CLOSE) else {
+                    break;
+                };
+                let raw_val = &inv_body[pv_start..pv_start + pv_end];
+                let val_json = if is_str {
+                    json_escape(raw_val)
+                } else {
+                    let tr = raw_val.trim();
+                    if tr.is_empty() {
+                        "null".to_string()
+                    } else {
+                        tr.to_string()
+                    }
+                };
+                args.push(format!("{}:{}", json_escape(pname), val_json));
+                ppos = pv_start + pv_end + DSV41_DSML_PARAM_CLOSE.len();
+            }
+            call_seq += 1;
+            out.tool_calls.push(ToolCall {
+                id: format!("call_{call_seq}"),
+                name,
+                arguments_json: format!("{{{}}}", args.join(",")),
+            });
+            ipos = body_start + end_rel + DSV41_DSML_INVOKE_CLOSE.len();
+        }
+        pos = calls_start + calls_end_rel + DSV41_DSML_CALLS_CLOSE.len();
+    }
+    text_buf.push_str(&after_think[pos..]);
+    out.content = text_buf.trim().to_string();
+    out
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ParsedCompletion {
     pub reasoning_content: String,
@@ -1140,5 +1561,45 @@ mod tests {
             let val = parse_json(input, true).unwrap();
             assert_eq!(jval_to_json(&val), expected);
         }
+    }
+
+    #[test]
+    fn dsv41_chat_template_and_dsml_tool_call_parsing() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "Be concise.".to_string(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Check weather in Lisbon".to_string(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ];
+        let tools = vec![ToolSpec {
+            name: "get_weather".to_string(),
+            description: "Fetch weather".to_string(),
+            parameters_json: r#"{"type":"object","properties":{"city":{"type":"string"}}}"#.to_string(),
+        }];
+        let p_think = format_dsv41_prompt(&msgs, &tools, ReasoningEffort::High, true);
+        assert!(p_think.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75"));
+        assert!(p_think.contains("<｜DSML｜ calls>"));
+        assert!(p_think.contains("<｜User｜>Check weather in Lisbon"));
+        assert!(p_think.ends_with("<｜Assistant｜><think>"));
+
+        let p_chat = format_dsv41_prompt(&msgs, &[], ReasoningEffort::NoThink, true);
+        assert!(p_chat.ends_with("<｜Assistant｜></think>"));
+        assert!(!p_chat.contains("Reasoning Effort:"));
+
+        let raw = "Need Lisbon weather.</think>\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Lisbon</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let parsed = parse_dsv41_completion(raw, true);
+        assert_eq!(parsed.reasoning_content, "Need Lisbon weather.");
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "get_weather");
+        assert_eq!(parsed.tool_calls[0].arguments_json, r#"{"city":"Lisbon","days":3}"#);
     }
 }
