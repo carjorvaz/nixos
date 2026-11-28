@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ti-dsv41"
+version = "0.1.0"
+dependencies = [
+ "ti-cuda",
+ "ti-format",
+]
+
+[[package]]
 name = "ti-engram"
 version = "0.1.0"
 dependencies = [

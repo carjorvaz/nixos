@@ -540,6 +540,90 @@ in
   # power cycle re-locks, and a refused unlock logs and continues locked.
   hardware.turingUnlock.enable = true;
 
+  # Boot-time HFT/bare-metal inference A/B specialisation (default boot entry
+  # remains untouched; test via one-shot `systemctl reboot --boot-loader-entry=...`).
+  # Combines the factor-isolated Track A winners (perf gov + EPP=performance,
+  # 2.4 GHz uncore floor, RTX 2080 Ti SM boost floor, GPU IRQ->cpu0) with
+  # boot-only levers: `mitigations=off` (unthrottles Cascade Lake AVX-512
+  # vpgatherqq / removes VERW/eIBRS overhead), `pci=pcie_bus_perf` (unlocks
+  # 256 B MPS + 4096 B MRRS on the RTX 2080 Ti + root port), and tickless
+  # isolation on physical worker cores 1-11 while keeping C6 enabled for idle
+  # DIMM/Optane thermal headroom.
+  specialisation.infer-hft.configuration = {
+    system.nixos.tags = [ "infer-hft" ];
+
+    powerManagement.cpuFreqGovernor = lib.mkForce "performance";
+
+    boot = {
+      kernelModules = [ "msr" ];
+      kernelParams = [
+        "mitigations=off"
+        "pci=pcie_bus_perf"
+        "isolcpus=managed_irq,1-11"
+        "nohz_full=1-11"
+        "rcu_nocbs=1-11"
+        "irqaffinity=0,12"
+        "kthread_cpus=0,12"
+        "nowatchdog"
+        "clocksource=tsc"
+        "tsc=reliable"
+      ];
+      kernel.sysctl = {
+        "vm.stat_interval" = 120;
+      };
+    };
+
+    environment.systemPackages = [
+      pkgs.msr-tools
+      pkgs.pciutils
+    ];
+
+    systemd = {
+      tmpfiles.rules = [
+        # Keep unbound kernel workqueues on core 0 + SMT sibling 12 (0x001001).
+        "w /sys/devices/virtual/workqueue/cpumask - - - - 001001"
+      ];
+
+      services = {
+        irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-11,13-23";
+
+        tiberius-infer-hft-tune = {
+          description = "Apply runtime CPU/uncore/PCIe/GPU HFT inference tuning";
+          wantedBy = [ "multi-user.target" ];
+          after = [
+            "nvidia-persistenced.service"
+            "tiberius-gpu-power-limit.service"
+            "systemd-modules-load.service"
+          ];
+          requires = [ "nvidia-persistenced.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = pkgs.writeShellScript "tiberius-infer-hft-tune" ''
+              set -u
+              for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+                [ -w "$f" ] && echo performance > "$f" || true
+              done
+              unc_min=/sys/devices/system/cpu/intel_uncore_frequency/package_00_die_00/min_freq_khz
+              [ -w "$unc_min" ] && echo 2400000 > "$unc_min" || true
+              ${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi -i 0 -lgc 1500,2100 >/dev/null 2>&1 || true
+              for irq in $(${pkgs.gawk}/bin/awk '/nvidia/ { gsub(":", "", $1); print $1 }' /proc/interrupts); do
+                [ -w "/proc/irq/$irq/smp_affinity_list" ] && echo 0 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+              done
+              devctl=$(${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w 2>/dev/null || true)
+              if [ -n "$devctl" ]; then
+                new_devctl=$(printf '%04x' $(( (0x$devctl & ~0x7000) | 0x5000 )))
+                if [ "$new_devctl" != "$devctl" ]; then
+                  ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w="$new_devctl" || true
+                fi
+              fi
+            '';
+          };
+        };
+      };
+    };
+  };
+
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
 
   system.stateVersion = "26.05";
