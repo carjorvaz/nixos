@@ -888,12 +888,20 @@ impl<R: ModelRunner> Scheduler<R> {
             }
         }
 
-        // Phase B: fill remaining batch budget with prefill chunks (capped for Batch if Interactive present)
+        // Phase B: fill remaining batch budget with prefill chunks (capped for Batch if Interactive present).
+        // When `batch_tokens` is empty and a single request needs > 256 tokens (or would cross an SWA boundary),
+        // schedule it alone up to `prefill_chunk_size` (2048); `ti-hy4` sub-chunks attention at 256 with `d_swa_stage`.
+        // Otherwise pack short/mixed prefills into <= 256 tokens without wrapping SWA so concurrent bursts stay batched.
         for idx in 0..self.running.len() {
             if budget == 0 {
                 break;
             }
             if self.running[idx].prefill_cursor < self.running[idx].prompt_tokens.len() {
+                let is_pure_prefill = batch_tokens.is_empty();
+                let mixed_rem_cap = 256usize.saturating_sub(batch_tokens.len());
+                if !is_pure_prefill && mixed_rem_cap == 0 {
+                    break;
+                }
                 let rem = self.running[idx].prompt_tokens.len() - self.running[idx].prefill_cursor;
                 let cap = if has_interactive && self.running[idx].priority == Priority::Batch {
                     self.cfg.interactive_batch_prefill_cap.min(budget)
@@ -901,11 +909,14 @@ impl<R: ModelRunner> Scheduler<R> {
                     self.cfg.prefill_chunk_size.min(budget)
                 };
                 let p0 = self.running[idx].prefill_cursor;
-                // Never cross an SWA ring wrap boundary within a single step_batch
-                // (k_kv_write_paged runs before k_mla_paged_attn across all batch tokens).
                 let win = self.runner.kv_window().max(1);
                 let room_in_win = win - (p0 % win);
-                let take = rem.min(cap).min(room_in_win).max(1);
+                let large_single_prefill = is_pure_prefill && (rem > 256 || rem > room_in_win);
+                let take = if large_single_prefill {
+                    rem.min(cap).max(1)
+                } else {
+                    rem.min(cap).min(mixed_rem_cap).min(room_in_win).max(1)
+                };
                 let slots = match self.runner.reserve_positions(&mut self.running[idx].kv_state, take) {
                     Ok(s) => s,
                     Err(e) => {
@@ -931,6 +942,9 @@ impl<R: ModelRunner> Scheduler<R> {
                     emit_for_req.push((idx, batch_tokens.len() - 1));
                 }
                 budget -= take;
+                if large_single_prefill {
+                    break;
+                }
             }
         }
 
@@ -1258,7 +1272,7 @@ mod tests {
         }
 
         let spy = SpyRunner {
-            inner: MockModelRunner::new(256, vec![10], 99),
+            inner: MockModelRunner::new(256, vec![10, 11, 12, 13, 14, 15], 99),
             seen_batches: Vec::new(),
             commits: Vec::new(),
         };
@@ -1267,39 +1281,96 @@ mod tests {
             spy,
             SchedulerConfig {
                 max_slots: 2,
-                max_batch_tokens: 16,
-                prefill_chunk_size: 16,
+                max_batch_tokens: 1024,
+                prefill_chunk_size: 1024,
                 interactive_batch_prefill_cap: 16,
             },
             metrics,
         );
-        // Unaligned 520-token prompt crosses pos=512; if offset 504..520 wasn't clamped, it would wrap in 1 batch!
-        let prompt: Vec<i32> = (0..520).collect();
-        let (tx, rx) = mpsc::channel();
+        // Pure prefill >512 crossing pos=512 is allowed as one contiguous single-seq batch (d_swa_stage handles it).
+        let prompt_a: Vec<i32> = (0..600).collect();
+        let (tx_a, rx_a) = mpsc::channel();
         sched.submit(RequestSubmission {
             req_id: 1,
             priority: Priority::Interactive,
-            prompt_tokens: prompt,
+            prompt_tokens: prompt_a,
+            sampling: SamplingParams {
+                max_tokens: 4,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_a,
+        });
+        sched.step().unwrap();
+        assert_eq!(sched.runner.seen_batches[0].len(), 600);
+
+        // Mixed decode + prefill (req 1 decoding alongside req 2 prefill) MUST stay <= 256 and never wrap pos=512!
+        let prompt_b: Vec<i32> = (1000..1530).collect(); // 530 tokens, crosses pos=512
+        let (tx_b, rx_b) = mpsc::channel();
+        sched.submit(RequestSubmission {
+            req_id: 2,
+            priority: Priority::Batch,
+            prompt_tokens: prompt_b,
             sampling: SamplingParams {
                 max_tokens: 1,
                 stop_tokens: vec![99],
                 ..Default::default()
             },
-            tx,
+            tx: tx_b,
         });
         while sched.has_work() {
             sched.step().unwrap();
         }
-        assert_eq!(rx.try_iter().count(), 1);
-        for batch in &sched.runner.seen_batches {
-            let has_below = batch.iter().any(|&p| p < 512);
-            let has_above = batch.iter().any(|&p| p >= 512);
-            assert!(
-                !(has_below && has_above),
-                "batch spanned SWA window=512 wrap boundary: {batch:?}"
-            );
+        assert_eq!(rx_a.try_iter().count(), 4);
+        assert_eq!(rx_b.try_iter().count(), 1);
+        for batch in &sched.runner.seen_batches[1..] {
+            let has_req1_decode = batch.iter().any(|&p| p >= 600);
+            let prefill_pos: Vec<i32> = batch.iter().copied().filter(|&p| p < 600).collect();
+            if has_req1_decode && !prefill_pos.is_empty() {
+                assert!(batch.len() <= 256, "mixed batch exceeded 256: {}", batch.len());
+                let has_below = prefill_pos.iter().any(|&p| p < 512);
+                let has_above = prefill_pos.iter().any(|&p| p >= 512);
+                assert!(
+                    !(has_below && has_above),
+                    "mixed batch spanned SWA window=512 wrap boundary: {prefill_pos:?}"
+                );
+            }
         }
-        assert!(sched.runner.commits.len() >= 32);
+        assert!(!sched.runner.commits.is_empty());
+
+        // 4 concurrent short 40-token prompts must pack into a single 160-token batch.
+        let mut s2 = Scheduler::new(
+            SpyRunner {
+                inner: MockModelRunner::new(256, vec![10], 99),
+                seen_batches: Vec::new(),
+                commits: Vec::new(),
+            },
+            SchedulerConfig {
+                max_slots: 8,
+                max_batch_tokens: 1024,
+                prefill_chunk_size: 1024,
+                interactive_batch_prefill_cap: 16,
+            },
+            Arc::new(EngineMetrics::default()),
+        );
+        let mut rxs = Vec::new();
+        for rid in 1..=4u64 {
+            let (tx, rx) = mpsc::channel();
+            rxs.push(rx);
+            s2.submit(RequestSubmission {
+                req_id: rid,
+                priority: Priority::Interactive,
+                prompt_tokens: vec![rid as i32; 40],
+                sampling: SamplingParams {
+                    max_tokens: 1,
+                    stop_tokens: vec![99],
+                    ..Default::default()
+                },
+                tx,
+            });
+        }
+        s2.step().unwrap();
+        assert_eq!(s2.runner.seen_batches[0].len(), 160);
     }
 
     #[test]

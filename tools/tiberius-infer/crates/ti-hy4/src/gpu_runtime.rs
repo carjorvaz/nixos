@@ -46,10 +46,12 @@ use crate::vcache::{
 use crate::weights::{weight_fmt_to_sk, Hy4Weights};
 
 pub const MAX_BATCH: usize = 256;
+pub const ATTN_SUBCHUNK: usize = MAX_BATCH;
+pub const MAX_PREFILL_CHUNK: usize = 2048;
 pub const MAX_LOGIT_ROWS: usize = 16;
-pub const DEFAULT_PREFILL_CHUNK: usize = 256;
+pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
 pub const PREFILL_K_BLK: usize = 512;
-pub const VRAM_HARD_CAP_BYTES: usize = 20_838usize * 1024 * 1024; // 20.35 GiB
+pub const VRAM_HARD_CAP_BYTES: usize = 21_018usize * 1024 * 1024; // 20.53 GiB (leaves ~480 MiB driver margin below 21,504 MiB watchdog)
 
 #[derive(Clone, Copy)]
 struct PrefillAttnLayout {
@@ -118,6 +120,7 @@ pub struct GpuRuntimeOptions {
     pub max_swa_slots: usize,
     pub use_cuda_graphs: bool,
     pub prefill_chunk: usize,
+    pub prefill_cpu_frac: f32,
     pub draft_mode: DraftMode,
     pub dfly_max_k: usize,
     pub dfly_conf_threshold: f32,
@@ -141,6 +144,7 @@ impl Default for GpuRuntimeOptions {
             max_swa_slots: 8,
             use_cuda_graphs: true,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
+            prefill_cpu_frac: 0.75,
             draft_mode: DraftMode::Off,
             dfly_max_k: DFLY_DEFAULT_MAX_K,
             dfly_conf_threshold: 0.30,
@@ -286,6 +290,9 @@ struct Kernels {
     k_mla_pack_q_rope_f16: CudaFunction,
     k_mla_init_state: CudaFunction,
     k_kv_gather_f16: CudaFunction,
+    k_swa_commit_stage: CudaFunction,
+    k_zero_f32: CudaFunction,
+    k_expert_scatter_add: CudaFunction,
     k_mla_tile_softmax: CudaFunction,
     k_mla_accum_ctx_tile: CudaFunction,
     k_mla_finalize_ctx_f16: CudaFunction,
@@ -346,6 +353,8 @@ pub struct Hy4GpuRuntime {
     pub prec: AttnPrecision,
     pub use_cuda_graphs: bool,
     pub prefill_chunk: usize,
+    pub max_chunk: usize,
+    pub prefill_cpu_frac: f32,
     pub has_cublas: bool,
     pub moe_hi: bool,
     pub dfly_max_k: usize,
@@ -373,6 +382,9 @@ pub struct Hy4GpuRuntime {
     _d_dsa_kv: CudaBuffer,
     d_swa_kv: CudaBuffer,
     swa_layer_stride: usize,
+    swa_slot_bytes: usize,
+    d_swa_stage: CudaBuffer,
+    d_swa_stage_slots: CudaBuffer,
 
     d_vram_experts: Option<CudaBuffer>,
     vram_experts: Vec<Option<GpuExpertEntry>>, // len = 41 * 512
@@ -446,6 +458,7 @@ pub struct Hy4GpuRuntime {
     d_logits: CudaBuffer,
     d_argmax: CudaBuffer,
     d_gpu_tok_idx: CudaBuffer,
+    d_gpu_tok_w: CudaBuffer,
 
     // Pinned host staging buffers
     h_ids: CudaPinnedBuffer,
@@ -463,12 +476,14 @@ pub struct Hy4GpuRuntime {
     h_z_cpu: CudaPinnedBuffer,
     h_pos_of: CudaPinnedBuffer,
     h_gpu_tok_idx: CudaPinnedBuffer,
+    h_gpu_tok_w: CudaPinnedBuffer,
     h_logits: CudaPinnedBuffer,
 
     // Pre-allocated CPU step scratchpads (zero per-layer allocs)
     scratch_cpu_eids: Vec<i32>,
     scratch_pos_of: Vec<i32>,
     scratch_gpu_tok_idx: Vec<i32>,
+    scratch_gpu_tok_w: Vec<f32>,
     scratch_gpu_eids: Vec<usize>,
     scratch_gpu_counts: [usize; HY4_E],
     scratch_gpu_offsets: [usize; HY4_E],
@@ -615,6 +630,9 @@ impl Hy4GpuRuntime {
             k_mla_pack_q_rope_f16: mod_ops.function("k_mla_pack_q_rope_f16")?,
             k_mla_init_state: mod_ops.function("k_mla_init_state_f32")?,
             k_kv_gather_f16: mod_ops.function("k_kv_gather_f16")?,
+            k_swa_commit_stage: mod_ops.function("k_swa_commit_stage")?,
+            k_zero_f32: mod_ops.function("k_zero_f32")?,
+            k_expert_scatter_add: mod_ops.function("k_expert_scatter_add_f32")?,
             k_mla_tile_softmax: mod_ops.function("k_mla_tile_softmax_f32_f16")?,
             k_mla_accum_ctx_tile: mod_ops.function("k_mla_accum_ctx_tile_f32")?,
             k_mla_finalize_ctx_f16: mod_ops.function("k_mla_finalize_ctx_f16")?,
@@ -899,86 +917,97 @@ impl Hy4GpuRuntime {
             lm_head: req_t("lm_head.weight")?,
         };
 
-        // 3. Allocate L1 FP16 staging + MAX_BATCH=256 scratchpads
+        // 3. Allocate L1 FP16 staging + ATTN_SUBCHUNK=256 / max_chunk scratchpads
         let max_k = 16_384usize;
+        let max_chunk = opts.prefill_chunk.clamp(ATTN_SUBCHUNK, MAX_PREFILL_CHUNK);
         let inter0 = layers[0].dense_gate.unwrap().n;
         let max_nh = cfg.heads_swa.max(cfg.heads_sparse);
         let prefill_layout = PrefillAttnLayout::new(max_nh);
+        let mlp_elems = (ATTN_SUBCHUNK * inter0.max(HY4_D).max(DFLY_MLP_INTER))
+            .max(max_chunk * HY4_D);
+        let x_f16_elems = (ATTN_SUBCHUNK * max_k).max(max_chunk * HY4_D);
 
         let d_w_f16 = ctx.alloc_bytes(max_w_f16_elems * 2)?;
-        let d_x_f16 = ctx.alloc_bytes(MAX_BATCH * max_k * 2)?;
+        let d_x_f16 = ctx.alloc_bytes(x_f16_elems * 2)?;
 
-        let d_ids = ctx.alloc_bytes(MAX_BATCH * 4)?;
-        let d_pos = ctx.alloc_bytes(MAX_BATCH * 4)?;
-        let d_phys_dsa = ctx.alloc_bytes(MAX_BATCH * 4)?;
-        let d_phys_swa = ctx.alloc_bytes(MAX_BATCH * 4)?;
-        let d_block_tables = ctx.alloc_bytes(MAX_BATCH * max_dsa_blocks.max(1) * 4)?;
-        let d_swa_rings = ctx.alloc_bytes(MAX_BATCH * 4)?;
-        let d_seq_lens = ctx.alloc_bytes(MAX_BATCH * 4)?;
+        let d_ids = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_pos = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_phys_dsa = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_phys_swa = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_block_tables = ctx.alloc_bytes(ATTN_SUBCHUNK * max_dsa_blocks.max(1) * 4)?;
+        let d_swa_rings = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_seq_lens = ctx.alloc_bytes(max_chunk * 4)?;
+        let d_swa_stage = ctx.alloc_bytes(ATTN_SUBCHUNK * sb)?;
+        let d_swa_stage_slots = ctx.alloc_bytes(ATTN_SUBCHUNK * 4)?;
+        let swa_stage_slot_ids: Vec<i32> = (0..ATTN_SUBCHUNK as i32).collect();
+        d_swa_stage_slots.upload_async(&swa_stage_slot_ids, &stream)?;
 
-        let d_x = ctx.alloc_bytes(MAX_BATCH * cfg.hc_mult * cfg.hidden * 4)?;
+        let d_x = ctx.alloc_bytes(max_chunk * cfg.hc_mult * cfg.hidden * 4)?;
         let d_x_logits = ctx.alloc_bytes(MAX_LOGIT_ROWS * cfg.hc_mult * cfg.hidden * 4)?;
-        let d_cur = ctx.alloc_bytes(MAX_BATCH * cfg.hidden * 4)?;
-        let d_post = ctx.alloc_bytes(MAX_BATCH * cfg.hc_mult * 4)?;
-        let d_q_a = ctx.alloc_bytes(MAX_BATCH * cfg.q_lora.max(DFLY_Q_LORA) * 4)?;
-        let d_qr = ctx.alloc_bytes(MAX_BATCH * cfg.q_lora.max(DFLY_Q_LORA) * 4)?;
-        let d_q_b = ctx.alloc_bytes(MAX_BATCH * max_nh * 256 * 4)?;
-        let d_gate = ctx.alloc_bytes(MAX_BATCH * max_nh * 256 * 4)?;
-        let d_kv_a = ctx.alloc_bytes(MAX_BATCH * 576 * 4)?;
+        let d_cur = ctx.alloc_bytes(max_chunk * cfg.hidden * 4)?;
+        let d_post = ctx.alloc_bytes(max_chunk * cfg.hc_mult * 4)?;
+        let d_q_a = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.q_lora.max(DFLY_Q_LORA) * 4)?;
+        let d_qr = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.q_lora.max(DFLY_Q_LORA) * 4)?;
+        let d_q_b = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 256 * 4)?;
+        let d_gate = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 256 * 4)?;
+        let d_kv_a = ctx.alloc_bytes(ATTN_SUBCHUNK * 576 * 4)?;
         let d_kv_b_f32 = ctx.alloc_bytes((max_nh * 448 * 512 * 4).max(prefill_layout.total_bytes))?;
-        let d_qa = ctx.alloc_bytes(MAX_BATCH * max_nh * 576 * 4)?;
-        let d_ctx = ctx.alloc_bytes(MAX_BATCH * max_nh * 512 * 4)?;
-        let d_o_buf = ctx.alloc_bytes(MAX_BATCH * max_nh * 256 * 4)?;
-        let d_o_proj = ctx.alloc_bytes(MAX_BATCH * cfg.hidden * 4)?;
+        let d_qa = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 576 * 4)?;
+        let d_ctx = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 512 * 4)?;
+        let d_o_buf = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 256 * 4)?;
+        let d_o_proj = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.hidden * 4)?;
 
-        let d_qs1 = ctx.alloc_bytes(MAX_BATCH * (max_k / 4) * 4)?;
-        let d_d1 = ctx.alloc_bytes(MAX_BATCH * (max_k / 64) * 4)?;
-        let d_s1 = ctx.alloc_bytes(MAX_BATCH * (max_k / 64) * 4)?;
-        let d_qs2 = ctx.alloc_bytes(MAX_BATCH * (max_k / 4) * 4)?;
-        let d_d2 = ctx.alloc_bytes(MAX_BATCH * (max_k / 64) * 4)?;
-        let d_s2 = ctx.alloc_bytes(MAX_BATCH * (max_k / 64) * 4)?;
+        let d_qs1 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 4) * 4)?;
+        let d_d1 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
+        let d_s1 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
+        let d_qs2 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 4) * 4)?;
+        let d_d2 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
+        let d_s2 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
 
-        let d_eng_raw = ctx.alloc_bytes(MAX_BATCH * ENGRAM_COLS * ENGRAM_ROW_BYTES)?;
-        let d_eng_valid = ctx.alloc_bytes(MAX_BATCH * ENGRAM_COLS)?;
-        let d_eng_er = ctx.alloc_bytes(MAX_BATCH * 1536 * 4)?;
-        let d_eng_kv = ctx.alloc_bytes(5 * MAX_BATCH * cfg.hidden * 4)?;
+        let d_eng_raw = ctx.alloc_bytes(ATTN_SUBCHUNK * ENGRAM_COLS * ENGRAM_ROW_BYTES)?;
+        let d_eng_valid = ctx.alloc_bytes(ATTN_SUBCHUNK * ENGRAM_COLS)?;
+        let d_eng_er = ctx.alloc_bytes(ATTN_SUBCHUNK * 1536 * 4)?;
+        let d_eng_kv = ctx.alloc_bytes(5 * ATTN_SUBCHUNK * cfg.hidden * 4)?;
 
-        let d_mlp_g = ctx.alloc_bytes(MAX_BATCH * inter0.max(HY4_D).max(DFLY_MLP_INTER) * 4)?;
-        let d_mlp_u = ctx.alloc_bytes(MAX_BATCH * inter0.max(HY4_D).max(DFLY_MLP_INTER) * 4)?;
-        let d_mlp_h = ctx.alloc_bytes(MAX_BATCH * inter0.max(HY4_D).max(DFLY_MLP_INTER) * 4)?;
-        let d_router_logits = ctx.alloc_bytes(MAX_BATCH * HY4_E * 4)?;
-        let d_eids = ctx.alloc_bytes(MAX_BATCH * HY4_TOPK * 4)?;
-        let d_ew = ctx.alloc_bytes(MAX_BATCH * HY4_TOPK * 4)?;
-        let d_z_in = ctx.alloc_bytes(MAX_BATCH * HY4_D * 4)?;
-        let d_z_out = ctx.alloc_bytes(MAX_BATCH * HY4_D * 4)?;
-        let d_z_cpu = ctx.alloc_bytes(MAX_BATCH * HY4_D * 4)?;
-        let d_y_pairs = ctx.alloc_bytes(MAX_BATCH * HY4_TOPK * HY4_D * 4)?;
-        let d_pos_of = ctx.alloc_bytes(MAX_BATCH * HY4_TOPK * 4)?;
-        let d_f2 = ctx.alloc_bytes(MAX_BATCH * cfg.hidden * 4)?;
-        let d_f3m = ctx.alloc_bytes(MAX_BATCH * cfg.hidden * 4)?;
+        let d_mlp_g = ctx.alloc_bytes(mlp_elems * 4)?;
+        let d_mlp_u = ctx.alloc_bytes(mlp_elems * 4)?;
+        let d_mlp_h = ctx.alloc_bytes(mlp_elems * 4)?;
+        let d_router_logits = ctx.alloc_bytes(ATTN_SUBCHUNK * HY4_E * 4)?;
+        let d_eids = ctx.alloc_bytes(max_chunk * HY4_TOPK * 4)?;
+        let d_ew = ctx.alloc_bytes(max_chunk * HY4_TOPK * 4)?;
+        let d_z_in = ctx.alloc_bytes(max_chunk * HY4_D * 4)?;
+        let d_z_out = ctx.alloc_bytes(max_chunk * HY4_D * 4)?;
+        let d_z_cpu = ctx.alloc_bytes(max_chunk * HY4_D * 4)?;
+        let d_y_pairs = ctx.alloc_bytes((ATTN_SUBCHUNK * HY4_TOPK).max(max_chunk) * HY4_D * 4)?;
+        let d_pos_of = ctx.alloc_bytes(ATTN_SUBCHUNK * HY4_TOPK * 4)?;
+        let d_f2 = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.hidden * 4)?;
+        let d_f3m = ctx.alloc_bytes(max_chunk * cfg.hidden * 4)?;
         let d_logits = ctx.alloc_bytes(MAX_LOGIT_ROWS * cfg.vocab * 4)?;
         let d_argmax = ctx.alloc_bytes(MAX_LOGIT_ROWS * 4)?;
-        let d_gpu_tok_idx = ctx.alloc_bytes(MAX_BATCH * HY4_TOPK * 4)?;
+        let d_gpu_tok_idx = ctx.alloc_bytes(max_chunk * HY4_TOPK * 4)?;
+        let d_gpu_tok_w = ctx.alloc_bytes(max_chunk * HY4_TOPK * 4)?;
 
-        let h_ids = ctx.alloc_pinned_bytes(MAX_BATCH * 4)?;
-        let h_pos = ctx.alloc_pinned_bytes(MAX_BATCH * 4)?;
-        let h_phys_dsa = ctx.alloc_pinned_bytes(MAX_BATCH * 4)?;
-        let h_phys_swa = ctx.alloc_pinned_bytes(MAX_BATCH * 4)?;
-        let h_block_tables = ctx.alloc_pinned_bytes(MAX_BATCH * max_dsa_blocks.max(1) * 4)?;
-        let h_swa_rings = ctx.alloc_pinned_bytes(MAX_BATCH * 4)?;
-        let h_seq_lens = ctx.alloc_pinned_bytes(MAX_BATCH * 4)?;
-        let h_eng_raw = ctx.alloc_pinned_bytes(MAX_BATCH * ENGRAM_COLS * ENGRAM_ROW_BYTES)?;
-        let h_eng_valid = ctx.alloc_pinned_bytes(MAX_BATCH * ENGRAM_COLS)?;
-        let h_eids = ctx.alloc_pinned_bytes(MAX_BATCH * HY4_TOPK * 4)?;
-        let h_ew = ctx.alloc_pinned_bytes(MAX_BATCH * HY4_TOPK * 4)?;
-        let h_z_in = ctx.alloc_pinned_bytes(MAX_BATCH * HY4_D * 4)?;
-        let h_z_cpu = ctx.alloc_pinned_bytes(MAX_BATCH * HY4_D * 4)?;
-        let h_pos_of = ctx.alloc_pinned_bytes(MAX_BATCH * HY4_TOPK * 4)?;
-        let h_gpu_tok_idx = ctx.alloc_pinned_bytes(MAX_BATCH * HY4_TOPK * 4)?;
+        let h_ids = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let h_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let h_phys_dsa = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let h_phys_swa = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let h_block_tables = ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * max_dsa_blocks.max(1) * 4)?;
+        let h_swa_rings = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let h_seq_lens = ctx.alloc_pinned_bytes(max_chunk * 4)?;
+        let h_eng_raw = ctx.alloc_pinned_bytes(max_chunk * ENGRAM_COLS * ENGRAM_ROW_BYTES)?;
+        let h_eng_valid = ctx.alloc_pinned_bytes(max_chunk * ENGRAM_COLS)?;
+        let h_eids = ctx.alloc_pinned_bytes(max_chunk * HY4_TOPK * 4)?;
+        let h_ew = ctx.alloc_pinned_bytes(max_chunk * HY4_TOPK * 4)?;
+        let h_z_in = ctx.alloc_pinned_bytes(max_chunk * HY4_D * 4)?;
+        let h_z_cpu = ctx.alloc_pinned_bytes(max_chunk * HY4_D * 4)?;
+        let h_pos_of = ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * HY4_TOPK * 4)?;
+        let h_gpu_tok_idx = ctx.alloc_pinned_bytes(max_chunk * HY4_TOPK * 4)?;
+        let h_gpu_tok_w = ctx.alloc_pinned_bytes(max_chunk * HY4_TOPK * 4)?;
         let h_logits = ctx.alloc_pinned_bytes(MAX_LOGIT_ROWS * cfg.vocab * 4)?;
 
         let scratch_bytes = d_w_f16.bytes()
             + d_x_f16.bytes()
+            + d_swa_stage.bytes()
             + d_x.bytes()
             + d_x_logits.bytes()
             + d_cur.bytes()
@@ -991,6 +1020,12 @@ impl Hy4GpuRuntime {
             + d_mlp_g.bytes()
             + d_mlp_u.bytes()
             + d_mlp_h.bytes()
+            + d_z_in.bytes()
+            + d_z_out.bytes()
+            + d_z_cpu.bytes()
+            + d_f3m.bytes()
+            + d_gpu_tok_idx.bytes()
+            + d_gpu_tok_w.bytes()
             + d_y_pairs.bytes()
             + d_eng_kv.bytes()
             + d_logits.bytes()
@@ -1158,8 +1193,9 @@ impl Hy4GpuRuntime {
             d_trunk.bytes() + d_dsa_kv.bytes() + d_swa_kv.bytes() + scratch_bytes + dfly_vram_bytes;
         if base_vram > VRAM_HARD_CAP_BYTES {
             return Err(format!(
-                "base VRAM {:.2} GiB exceeds 20.35 GiB watchdog cap",
-                base_vram as f64 / (1024.0 * 1024.0 * 1024.0)
+                "base VRAM {:.2} GiB exceeds {:.2} GiB watchdog cap",
+                base_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+                VRAM_HARD_CAP_BYTES as f64 / (1024.0 * 1024.0 * 1024.0)
             ));
         }
 
@@ -1412,7 +1448,9 @@ impl Hy4GpuRuntime {
             kv_pool,
             prec: AttnPrecision::default(),
             use_cuda_graphs: opts.use_cuda_graphs,
-            prefill_chunk: opts.prefill_chunk.clamp(1, MAX_BATCH),
+            prefill_chunk: opts.prefill_chunk.clamp(1, max_chunk),
+            max_chunk,
+            prefill_cpu_frac: opts.prefill_cpu_frac.clamp(0.0, 1.0),
             has_cublas,
             moe_hi: opts.moe_hi,
             dfly_max_k: opts.dfly_max_k.clamp(1, DFLY_KMAX),
@@ -1437,6 +1475,9 @@ impl Hy4GpuRuntime {
             _d_dsa_kv: d_dsa_kv,
             d_swa_kv,
             swa_layer_stride,
+            swa_slot_bytes: sb,
+            d_swa_stage,
+            d_swa_stage_slots,
             d_vram_experts,
             vram_experts,
             vcache,
@@ -1501,6 +1542,7 @@ impl Hy4GpuRuntime {
             d_logits,
             d_argmax,
             d_gpu_tok_idx,
+            d_gpu_tok_w,
             h_ids,
             h_pos,
             h_phys_dsa,
@@ -1516,16 +1558,18 @@ impl Hy4GpuRuntime {
             h_z_cpu,
             h_pos_of,
             h_gpu_tok_idx,
+            h_gpu_tok_w,
             h_logits,
-            scratch_cpu_eids: vec![-1; MAX_BATCH * HY4_TOPK],
-            scratch_pos_of: vec![-1; MAX_BATCH * HY4_TOPK],
-            scratch_gpu_tok_idx: Vec::with_capacity(MAX_BATCH * HY4_TOPK),
-            scratch_gpu_eids: Vec::with_capacity(64),
+            scratch_cpu_eids: vec![-1; max_chunk * HY4_TOPK],
+            scratch_pos_of: vec![-1; ATTN_SUBCHUNK * HY4_TOPK],
+            scratch_gpu_tok_idx: Vec::with_capacity(max_chunk * HY4_TOPK),
+            scratch_gpu_tok_w: Vec::with_capacity(max_chunk * HY4_TOPK),
+            scratch_gpu_eids: Vec::with_capacity(128),
             scratch_gpu_counts: [0; HY4_E],
             scratch_gpu_offsets: [0; HY4_E],
             scratch_gpu_cursors: [0; HY4_E],
-            scratch_gpu_q_flat: Vec::with_capacity(MAX_BATCH * HY4_TOPK),
-            scratch_layer_misses: Vec::with_capacity(MAX_BATCH * HY4_TOPK),
+            scratch_gpu_q_flat: Vec::with_capacity(max_chunk * HY4_TOPK),
+            scratch_layer_misses: Vec::with_capacity(max_chunk * HY4_TOPK),
             scratch_pcie_eids: Vec::with_capacity(HY4_TOPK * 4),
             scratch_miss_counts: [0; HY4_E],
             scratch_pcie_scores: Vec::with_capacity(HY4_TOPK * 4),
@@ -1970,10 +2014,30 @@ impl Hy4GpuRuntime {
         nout: usize,
         m: usize,
     ) -> Result<(), String> {
+        self.launch_hc_pre_slice(hc, x_dptr, nout, 0, m)
+    }
+
+    fn launch_hc_pre_slice(
+        &self,
+        hc: &HcTriple,
+        x_base_dptr: u64,
+        nout: usize,
+        sub0: usize,
+        sub_m: usize,
+    ) -> Result<(), String> {
         let cfg = self.cfg();
-        let (mut px, mut pfn, mut psc, mut pbs, mut pnw) =
-            (x_dptr, hc.fn_ptr, hc.scale_ptr, hc.base_ptr, hc.norm_ptr);
-        let (mut pcur, mut ppost) = (self.d_cur.as_device_ptr(), self.d_post.as_device_ptr());
+        let px_off = (sub0 * cfg.hc_mult * cfg.hidden * 4) as u64;
+        let (mut px, mut pfn, mut psc, mut pbs, mut pnw) = (
+            x_base_dptr + px_off,
+            hc.fn_ptr,
+            hc.scale_ptr,
+            hc.base_ptr,
+            hc.norm_ptr,
+        );
+        let (mut pcur, mut ppost) = (
+            self.d_cur.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64,
+            self.d_post.as_device_ptr() + (sub0 * cfg.hc_mult * 4) as u64,
+        );
         let (mut hid_i, mut nout_i) = (cfg.hidden as i32, nout as i32);
         let (mut re, mut he, mut hm) = (cfg.rms_eps, cfg.hc_eps, cfg.hc_mag);
         unsafe {
@@ -1993,25 +2057,26 @@ impl Hy4GpuRuntime {
             ];
             self.kernels
                 .k_hc_pre
-                .launch((m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut args)?;
+                .launch((sub_m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut args)?;
         }
         Ok(())
     }
 
-    fn launch_hc_post_t(
+    fn launch_hc_post_slice(
         &self,
         a_dptr: u64,
         b_dptr_opt: u64,
         norm_ptr: u64,
-        m: usize,
+        sub0: usize,
+        sub_m: usize,
     ) -> Result<(), String> {
         let cfg = self.cfg();
         let (mut pa, mut pb, mut pnw, mut px, mut ppost) = (
             a_dptr,
             b_dptr_opt,
             norm_ptr,
-            self.d_x.as_device_ptr(),
-            self.d_post.as_device_ptr(),
+            self.d_x.as_device_ptr() + (sub0 * cfg.hc_mult * cfg.hidden * 4) as u64,
+            self.d_post.as_device_ptr() + (sub0 * cfg.hc_mult * 4) as u64,
         );
         let (mut hid_i, mut re) = (cfg.hidden as i32, cfg.rms_eps);
         unsafe {
@@ -2026,7 +2091,7 @@ impl Hy4GpuRuntime {
             ];
             self.kernels
                 .k_hc_post
-                .launch((m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut args)?;
+                .launch((sub_m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut args)?;
         }
         Ok(())
     }
@@ -2054,6 +2119,10 @@ impl Hy4GpuRuntime {
     }
 
     fn launch_engram_gpu(&self, il: usize, m: usize, hi: bool) -> Result<(), String> {
+        self.launch_engram_gpu_slice(il, 0, m, hi)
+    }
+
+    fn launch_engram_gpu_slice(&self, il: usize, sub0: usize, sub_m: usize, hi: bool) -> Result<(), String> {
         let eh = self.engram_handles[il].as_ref().unwrap();
         let ec = &eh.consts;
         let cfg = self.cfg();
@@ -2063,7 +2132,7 @@ impl Hy4GpuRuntime {
             self.d_eng_valid.as_device_ptr(),
             self.d_eng_er.as_device_ptr(),
         );
-        let mut m_i = m as i32;
+        let mut m_i = sub_m as i32;
         unsafe {
             let mut a: [*mut c_void; 5] = [
                 &mut pr as *mut _ as *mut c_void,
@@ -2073,7 +2142,7 @@ impl Hy4GpuRuntime {
                 &mut m_i as *mut _ as *mut c_void,
             ];
             self.kernels.k_engram_rows.launch(
-                (m as u32, 1, 1),
+                (sub_m as u32, 1, 1),
                 (512, 1, 1),
                 0,
                 &self.stream,
@@ -2084,20 +2153,20 @@ impl Hy4GpuRuntime {
             self.trunk_linear_t(
                 &eh.key_projs[j],
                 self.d_eng_er.as_device_ptr(),
-                self.d_eng_kv.as_device_ptr() + (j * m * cfg.hidden * 4) as u64,
-                m,
+                self.d_eng_kv.as_device_ptr() + (j * sub_m * cfg.hidden * 4) as u64,
+                sub_m,
                 hi,
             )?;
         }
         self.trunk_linear_t(
             &eh.value_proj,
             self.d_eng_er.as_device_ptr(),
-            self.d_eng_kv.as_device_ptr() + (4 * m * cfg.hidden * 4) as u64,
-            m,
+            self.d_eng_kv.as_device_ptr() + (4 * sub_m * cfg.hidden * 4) as u64,
+            sub_m,
             hi,
         )?;
         let (mut px, mut pkv, mut pkvb, mut peg, mut ppg, mut phcs) = (
-            self.d_x.as_device_ptr(),
+            self.d_x.as_device_ptr() + (sub0 * cfg.hc_mult * cfg.hidden * 4) as u64,
             self.d_eng_kv.as_device_ptr(),
             ec.d_kvb.as_device_ptr(),
             ec.d_egate.as_device_ptr(),
@@ -2118,7 +2187,7 @@ impl Hy4GpuRuntime {
                 &mut hid_i as *mut _ as *mut c_void,
             ];
             self.kernels.k_engram_apply.launch(
-                (m as u32, 4, 1),
+                (sub_m as u32, 4, 1),
                 (256, 1, 1),
                 0,
                 &self.stream,
@@ -2137,14 +2206,36 @@ impl Hy4GpuRuntime {
         kv_q8_i: i32,
         contig_prefill: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        self.launch_layer_part_a_slice(il, 0, m, m, max_blocks, hi, fp16_i, kv_q8_i, contig_prefill)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_layer_part_a_slice(
+        &self,
+        il: usize,
+        sub0: usize,
+        sub_m: usize,
+        total_m: usize,
+        max_blocks: usize,
+        hi: bool,
+        fp16_i: i32,
+        kv_q8_i: i32,
+        sub_contig_prefill: Option<(i32, i32)>,
+    ) -> Result<(), String> {
         let cfg = self.cfg();
         let l = &self.layers[il];
+        let x_cur = self.d_cur.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64;
+        let pos_ptr = self.d_pos.as_device_ptr() + (sub0 * 4) as u64;
+        let phys_dsa_ptr = self.d_phys_dsa.as_device_ptr() + (sub0 * 4) as u64;
+        let phys_swa_ptr = self.d_phys_swa.as_device_ptr() + (sub0 * 4) as u64;
+        let swa_rings_ptr = self.d_swa_rings.as_device_ptr() + (sub0 * 4) as u64;
+        let seq_lens_ptr = self.d_seq_lens.as_device_ptr() + (sub0 * 4) as u64;
 
-        self.launch_hc_pre_t(&l.attn_hc, self.d_x.as_device_ptr(), 8, m)?;
-        let prep_cur = self.prepare_linear_input(self.d_cur.as_device_ptr(), m, l.q_a.k, hi)?;
-        self.trunk_linear_prepared_t(prep_cur, &l.q_a, self.d_cur.as_device_ptr(), self.d_q_a.as_device_ptr(), m, hi)?;
-        self.trunk_linear_prepared_t(prep_cur, &l.linear_gate, self.d_cur.as_device_ptr(), self.d_gate.as_device_ptr(), m, hi)?;
-        self.trunk_linear_prepared_t(prep_cur, &l.kv_a, self.d_cur.as_device_ptr(), self.d_kv_a.as_device_ptr(), m, hi)?;
+        self.launch_hc_pre_slice(&l.attn_hc, self.d_x.as_device_ptr(), 8, sub0, sub_m)?;
+        let prep_cur = self.prepare_linear_input(x_cur, sub_m, l.q_a.k, hi)?;
+        self.trunk_linear_prepared_t(prep_cur, &l.q_a, x_cur, self.d_q_a.as_device_ptr(), sub_m, hi)?;
+        self.trunk_linear_prepared_t(prep_cur, &l.linear_gate, x_cur, self.d_gate.as_device_ptr(), sub_m, hi)?;
+        self.trunk_linear_prepared_t(prep_cur, &l.kv_a, x_cur, self.d_kv_a.as_device_ptr(), sub_m, hi)?;
         {
             let (mut px, mut pw, mut py) = (
                 self.d_q_a.as_device_ptr(),
@@ -2152,7 +2243,7 @@ impl Hy4GpuRuntime {
                 self.d_qr.as_device_ptr(),
             );
             let (mut d_i, mut m_i, mut eps, mut fr) =
-                (cfg.q_lora as i32, m as i32, cfg.rms_eps, fp16_i);
+                (cfg.q_lora as i32, sub_m as i32, cfg.rms_eps, fp16_i);
             unsafe {
                 let mut a: [*mut c_void; 7] = [
                     &mut px as *mut _ as *mut c_void,
@@ -2165,24 +2256,35 @@ impl Hy4GpuRuntime {
                 ];
                 self.kernels
                     .k_rmsnorm
-                    .launch((m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                    .launch((sub_m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
             }
         }
-        self.trunk_linear_t(&l.q_b, self.d_qr.as_device_ptr(), self.d_q_b.as_device_ptr(), m, hi)?;
+        self.trunk_linear_t(&l.q_b, self.d_qr.as_device_ptr(), self.d_q_b.as_device_ptr(), sub_m, hi)?;
+
+        // L2 (`total_m <= 8`): batch-tiled fused S_K prep_q & warp-coalesced vup_gate + 8-warp FlashDecoding
+        // L4/L9d (`total_m >= 9`): Tensor Core cuBLAS strided-batched prep_q / prefill FlashAttention / vup_gate
+        // Note: checking `total_m <= 8` ensures even a trailing `sub_m <= 8` of a large prefill still stages SWA safely.
+        let use_fused_sk = total_m <= 8;
+        let stage_swa = l.is_swa
+            && sub_contig_prefill.is_some_and(|(p0, _)| p0 + sub_m as i32 > cfg.window as i32)
+            && !use_fused_sk
+            && self.cublas.is_some();
 
         {
             let (mut pkva, mut pnw, mut pc, mut psl, mut ppos) = (
                 self.d_kv_a.as_device_ptr(),
                 l.kv_a_norm_ptr,
-                l.kv_cache_ptr,
-                if l.is_swa {
-                    self.d_phys_swa.as_device_ptr()
+                if stage_swa { self.d_swa_stage.as_device_ptr() } else { l.kv_cache_ptr },
+                if stage_swa {
+                    self.d_swa_stage_slots.as_device_ptr()
+                } else if l.is_swa {
+                    phys_swa_ptr
                 } else {
-                    self.d_phys_dsa.as_device_ptr()
+                    phys_dsa_ptr
                 },
-                self.d_pos.as_device_ptr(),
+                pos_ptr,
             );
-            let (mut m_i, mut th, mut eps) = (m as i32, l.theta, cfg.rms_eps);
+            let (mut m_i, mut th, mut eps) = (sub_m as i32, l.theta, cfg.rms_eps);
             unsafe {
                 let mut a: [*mut c_void; 8] = [
                     &mut pkva as *mut _ as *mut c_void,
@@ -2199,23 +2301,20 @@ impl Hy4GpuRuntime {
                 } else {
                     &self.kernels.k_kv_write_f16
                 };
-                f.launch((m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                f.launch((sub_m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
             }
         }
 
-        // L2 (`M <= 8`): batch-tiled fused S_K prep_q & warp-coalesced vup_gate + 8-warp FlashDecoding
-        // L4 (`M >= 9`): Tensor Core cuBLAS strided-batched prep_q / prefill FlashAttention / vup_gate
-        let use_fused_sk = m <= 8;
         if use_fused_sk {
             {
                 let (mut pqb, mut pkvb, mut ppos, mut pqa) = (
                     self.d_q_b.as_device_ptr(),
                     l.kv_b.dev_ptr,
-                    self.d_pos.as_device_ptr(),
+                    pos_ptr,
                     self.d_qa.as_device_ptr(),
                 );
                 let (mut m_i, mut nh_i, mut th, mut fr, mut cid) =
-                    (m as i32, l.nh as i32, l.theta, fp16_i, l.kv_b_code);
+                    (sub_m as i32, l.nh as i32, l.theta, fp16_i, l.kv_b_code);
                 unsafe {
                     let mut a: [*mut c_void; 9] = [
                         &mut pqb as *mut _ as *mut c_void,
@@ -2244,12 +2343,8 @@ impl Hy4GpuRuntime {
                     l.kv_cache_ptr,
                     l.sinks_ptr,
                     self.d_ctx.as_device_ptr(),
-                    if l.is_swa {
-                        self.d_swa_rings.as_device_ptr()
-                    } else {
-                        self.d_block_tables.as_device_ptr()
-                    },
-                    self.d_seq_lens.as_device_ptr(),
+                    if l.is_swa { swa_rings_ptr } else { self.d_block_tables.as_device_ptr() },
+                    seq_lens_ptr,
                 );
                 let (mut mb_i, mut bs_i, mut swa_i, mut win_i, mut kq8_i, mut fr, mut nh_i, mut m_i) = (
                     if l.is_swa { 1i32 } else { max_blocks as i32 },
@@ -2259,7 +2354,7 @@ impl Hy4GpuRuntime {
                     kv_q8_i,
                     fp16_i,
                     l.nh as i32,
-                    m as i32,
+                    sub_m as i32,
                 );
                 unsafe {
                     let mut a: [*mut c_void; 14] = [
@@ -2279,7 +2374,7 @@ impl Hy4GpuRuntime {
                         &mut m_i as *mut _ as *mut c_void,
                     ];
                     self.kernels.k_mla_paged_attn.launch(
-                        (l.nh as u32, m as u32, 1),
+                        (l.nh as u32, sub_m as u32, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -2296,7 +2391,7 @@ impl Hy4GpuRuntime {
                     self.d_o_buf.as_device_ptr(),
                 );
                 let (mut nh_i, mut m_i, mut fr, mut cid) =
-                    (l.nh as i32, m as i32, fp16_i, l.kv_b_code);
+                    (l.nh as i32, sub_m as i32, fp16_i, l.kv_b_code);
                 unsafe {
                     let mut a: [*mut c_void; 8] = [
                         &mut pctx as *mut _ as *mut c_void,
@@ -2367,7 +2462,7 @@ impl Hy4GpuRuntime {
             }
 
             {
-                let mut n_qb = (m * l.nh * 256) as i32;
+                let mut n_qb = (sub_m * l.nh * 256) as i32;
                 let (mut pi, mut po) = (self.d_q_b.as_device_ptr(), qb_f16_ptr);
                 unsafe {
                     let mut a: [*mut c_void; 3] = [
@@ -2389,7 +2484,7 @@ impl Hy4GpuRuntime {
                 CUBLAS_OP_N,
                 CUBLAS_OP_N,
                 512,
-                m,
+                sub_m,
                 192,
                 1.0,
                 kv_b_f16_ptr,
@@ -2411,11 +2506,11 @@ impl Hy4GpuRuntime {
                 let (mut pqa, mut pqb, mut ppos, mut pqhm) = (
                     self.d_qa.as_device_ptr(),
                     self.d_q_b.as_device_ptr(),
-                    self.d_pos.as_device_ptr(),
-                    if contig_prefill.is_some() { q_f16_ptr } else { 0u64 },
+                    pos_ptr,
+                    if sub_contig_prefill.is_some() { q_f16_ptr } else { 0u64 },
                 );
                 let (mut m_i, mut nh_i, mut th, mut fr) =
-                    (m as i32, l.nh as i32, l.theta, fp16_i);
+                    (sub_m as i32, l.nh as i32, l.theta, fp16_i);
                 unsafe {
                     let mut a: [*mut c_void; 8] = [
                         &mut pqa as *mut _ as *mut c_void,
@@ -2428,7 +2523,7 @@ impl Hy4GpuRuntime {
                         &mut fr as *mut _ as *mut c_void,
                     ];
                     self.kernels.k_mla_pack_q_rope_f16.launch(
-                        (l.nh as u32, m as u32, 1),
+                        (l.nh as u32, sub_m as u32, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -2438,7 +2533,7 @@ impl Hy4GpuRuntime {
             }
 
             let ctx_f16_ptr = q_f16_ptr; // safe reuse after Q_f16 attention finishes
-            if let Some((p0, swa_ring)) = contig_prefill {
+            if let Some((p0, swa_ring)) = sub_contig_prefill {
                 let k_tile_ptr = ws + pl.k_tile_off as u64;
                 let s_tile_ptr = ws + pl.s_tile_off as u64;
                 let p_tile_ptr = ws + pl.p_tile_off as u64;
@@ -2450,7 +2545,7 @@ impl Hy4GpuRuntime {
                 {
                     let (mut ps, mut pm, mut plst, mut pctx) =
                         (l.sinks_ptr, m_state_ptr, l_state_ptr, self.d_ctx.as_device_ptr());
-                    let (mut nh_i, mut m_i) = (l.nh as i32, m as i32);
+                    let (mut nh_i, mut m_i) = (l.nh as i32, sub_m as i32);
                     unsafe {
                         let mut a: [*mut c_void; 6] = [
                             &mut ps as *mut _ as *mut c_void,
@@ -2461,7 +2556,7 @@ impl Hy4GpuRuntime {
                             &mut m_i as *mut _ as *mut c_void,
                         ];
                         self.kernels.k_mla_init_state.launch(
-                            (l.nh as u32, m as u32, 1),
+                            (l.nh as u32, sub_m as u32, 1),
                             (256, 1, 1),
                             0,
                             &self.stream,
@@ -2470,23 +2565,27 @@ impl Hy4GpuRuntime {
                     }
                 }
 
-                let pos_max = p0 + m as i32 - 1;
+                let pos_max = p0 + sub_m as i32 - 1;
                 let lo_min = if l.is_swa {
                     (p0 + 1 - cfg.window as i32).max(0)
                 } else {
                     0
                 };
                 let is_swa_i = if l.is_swa { 1i32 } else { 0i32 };
+                let stage_opt_ptr = if stage_swa { self.d_swa_stage.as_device_ptr() } else { 0u64 };
+                let stage_p0_i = if stage_swa { p0 } else { i32::MAX };
                 let mut tile_start = lo_min;
                 while tile_start <= pos_max {
                     let k_len = ((pos_max - tile_start + 1) as usize).min(PREFILL_K_BLK);
                     {
-                        let (mut pc, mut pkt, mut pbt) = (
+                        let (mut pc, mut pkt, mut pbt, mut pstg) = (
                             l.kv_cache_ptr,
                             k_tile_ptr,
                             self.d_block_tables.as_device_ptr(),
+                            stage_opt_ptr,
                         );
                         let (
+                            mut stg_p0,
                             mut sr_i,
                             mut mb_i,
                             mut bs_i,
@@ -2496,6 +2595,7 @@ impl Hy4GpuRuntime {
                             mut ts_i,
                             mut kl_i,
                         ) = (
+                            stage_p0_i,
                             swa_ring,
                             max_blocks as i32,
                             KV_BLOCK_SIZE as i32,
@@ -2506,10 +2606,12 @@ impl Hy4GpuRuntime {
                             k_len as i32,
                         );
                         unsafe {
-                            let mut a: [*mut c_void; 11] = [
+                            let mut a: [*mut c_void; 13] = [
                                 &mut pc as *mut _ as *mut c_void,
                                 &mut pkt as *mut _ as *mut c_void,
                                 &mut pbt as *mut _ as *mut c_void,
+                                &mut pstg as *mut _ as *mut c_void,
+                                &mut stg_p0 as *mut _ as *mut c_void,
                                 &mut sr_i as *mut _ as *mut c_void,
                                 &mut mb_i as *mut _ as *mut c_void,
                                 &mut bs_i as *mut _ as *mut c_void,
@@ -2536,20 +2638,20 @@ impl Hy4GpuRuntime {
                             CUBLAS_OP_T,
                             CUBLAS_OP_N,
                             k_len,
-                            m,
+                            sub_m,
                             576,
                             0.0625,
                             k_tile_ptr,
                             576,
                             0,
-                            q_f16_ptr + (h0 * m * 576 * 2) as u64,
+                            q_f16_ptr + (h0 * sub_m * 576 * 2) as u64,
                             576,
-                            (m * 576) as i64,
+                            (sub_m * 576) as i64,
                             0.0,
                             s_tile_ptr,
                             CUDA_R_32F,
                             k_len,
-                            (m * k_len) as i64,
+                            (sub_m * k_len) as i64,
                             hc,
                             &self.stream,
                         )?;
@@ -2574,7 +2676,7 @@ impl Hy4GpuRuntime {
                             ) = (
                                 h0 as i32,
                                 hc as i32,
-                                m as i32,
+                                sub_m as i32,
                                 k_len as i32,
                                 tile_start,
                                 p0,
@@ -2598,7 +2700,7 @@ impl Hy4GpuRuntime {
                                     &mut win_i as *mut _ as *mut c_void,
                                 ];
                                 self.kernels.k_mla_tile_softmax.launch(
-                                    (hc as u32, m as u32, 1),
+                                    (hc as u32, sub_m as u32, 1),
                                     (256, 1, 1),
                                     0,
                                     &self.stream,
@@ -2611,7 +2713,7 @@ impl Hy4GpuRuntime {
                             CUBLAS_OP_N,
                             CUBLAS_OP_N,
                             512,
-                            m,
+                            sub_m,
                             k_len,
                             1.0,
                             k_tile_ptr,
@@ -2619,12 +2721,12 @@ impl Hy4GpuRuntime {
                             0,
                             p_tile_ptr,
                             k_len,
-                            (m * k_len) as i64,
+                            (sub_m * k_len) as i64,
                             0.0,
                             ctx_tile_ptr,
                             CUDA_R_32F,
                             512,
-                            (m * 512) as i64,
+                            (sub_m * 512) as i64,
                             hc,
                             &self.stream,
                         )?;
@@ -2633,7 +2735,7 @@ impl Hy4GpuRuntime {
                             let (mut pctx, mut pct, mut ptc) =
                                 (self.d_ctx.as_device_ptr(), ctx_tile_ptr, tile_corr_ptr);
                             let (mut h0_i, mut hc_i, mut nh_i, mut m_i) =
-                                (h0 as i32, hc as i32, l.nh as i32, m as i32);
+                                (h0 as i32, hc as i32, l.nh as i32, sub_m as i32);
                             unsafe {
                                 let mut a: [*mut c_void; 7] = [
                                     &mut pctx as *mut _ as *mut c_void,
@@ -2645,7 +2747,7 @@ impl Hy4GpuRuntime {
                                     &mut m_i as *mut _ as *mut c_void,
                                 ];
                                 self.kernels.k_mla_accum_ctx_tile.launch(
-                                    (hc as u32, m as u32, 1),
+                                    (hc as u32, sub_m as u32, 1),
                                     (256, 1, 1),
                                     0,
                                     &self.stream,
@@ -2659,10 +2761,35 @@ impl Hy4GpuRuntime {
                     tile_start += PREFILL_K_BLK as i32;
                 }
 
+                if stage_swa {
+                    let (mut pstg, mut pcache, mut pswa) = (
+                        self.d_swa_stage.as_device_ptr(),
+                        l.kv_cache_ptr,
+                        phys_swa_ptr,
+                    );
+                    let (mut sm_i, mut sb_i) = (sub_m as i32, self.swa_slot_bytes as i32);
+                    unsafe {
+                        let mut a: [*mut c_void; 5] = [
+                            &mut pstg as *mut _ as *mut c_void,
+                            &mut pcache as *mut _ as *mut c_void,
+                            &mut pswa as *mut _ as *mut c_void,
+                            &mut sm_i as *mut _ as *mut c_void,
+                            &mut sb_i as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_swa_commit_stage.launch(
+                            (sub_m as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                }
+
                 {
                     let (mut pctx, mut plst, mut pcf) =
                         (self.d_ctx.as_device_ptr(), l_state_ptr, ctx_f16_ptr);
-                    let (mut nh_i, mut m_i, mut fr) = (l.nh as i32, m as i32, fp16_i);
+                    let (mut nh_i, mut m_i, mut fr) = (l.nh as i32, sub_m as i32, fp16_i);
                     unsafe {
                         let mut a: [*mut c_void; 6] = [
                             &mut pctx as *mut _ as *mut c_void,
@@ -2673,7 +2800,7 @@ impl Hy4GpuRuntime {
                             &mut fr as *mut _ as *mut c_void,
                         ];
                         self.kernels.k_mla_finalize_ctx_f16.launch(
-                            (l.nh as u32, m as u32, 1),
+                            (l.nh as u32, sub_m as u32, 1),
                             (256, 1, 1),
                             0,
                             &self.stream,
@@ -2688,12 +2815,8 @@ impl Hy4GpuRuntime {
                         l.kv_cache_ptr,
                         l.sinks_ptr,
                         self.d_ctx.as_device_ptr(),
-                        if l.is_swa {
-                            self.d_swa_rings.as_device_ptr()
-                        } else {
-                            self.d_block_tables.as_device_ptr()
-                        },
-                        self.d_seq_lens.as_device_ptr(),
+                        if l.is_swa { swa_rings_ptr } else { self.d_block_tables.as_device_ptr() },
+                        seq_lens_ptr,
                     );
                     let (mut mb_i, mut bs_i, mut swa_i, mut win_i, mut kq8_i, mut fr, mut nh_i, mut m_i) = (
                         if l.is_swa { 1i32 } else { max_blocks as i32 },
@@ -2703,7 +2826,7 @@ impl Hy4GpuRuntime {
                         kv_q8_i,
                         fp16_i,
                         l.nh as i32,
-                        m as i32,
+                        sub_m as i32,
                     );
                     unsafe {
                         let mut a: [*mut c_void; 14] = [
@@ -2723,7 +2846,7 @@ impl Hy4GpuRuntime {
                             &mut m_i as *mut _ as *mut c_void,
                         ];
                         self.kernels.k_mla_paged_attn.launch(
-                            (l.nh as u32, m as u32, 1),
+                            (l.nh as u32, sub_m as u32, 1),
                             (256, 1, 1),
                             0,
                             &self.stream,
@@ -2731,7 +2854,7 @@ impl Hy4GpuRuntime {
                         )?;
                     }
                 }
-                let mut n_ctx = (m * l.nh * 512) as i32;
+                let mut n_ctx = (sub_m * l.nh * 512) as i32;
                 let (mut pi, mut po) = (self.d_ctx.as_device_ptr(), ctx_f16_ptr);
                 unsafe {
                     let mut a: [*mut c_void; 3] = [
@@ -2754,7 +2877,7 @@ impl Hy4GpuRuntime {
                 CUBLAS_OP_T,
                 CUBLAS_OP_N,
                 256,
-                m,
+                sub_m,
                 512,
                 1.0,
                 wv_ptr,
@@ -2774,7 +2897,7 @@ impl Hy4GpuRuntime {
 
             {
                 let (mut po, mut pg) = (self.d_o_buf.as_device_ptr(), self.d_gate.as_device_ptr());
-                let (mut n_el, mut fr) = ((m * l.nh * 256) as i32, fp16_i);
+                let (mut n_el, mut fr) = ((sub_m * l.nh * 256) as i32, fp16_i);
                 unsafe {
                     let mut a: [*mut c_void; 4] = [
                         &mut po as *mut _ as *mut c_void,
@@ -2819,10 +2942,10 @@ impl Hy4GpuRuntime {
             let (mut pqb, mut pkvb, mut ppos, mut pqa) = (
                 self.d_q_b.as_device_ptr(),
                 self.d_kv_b_f32.as_device_ptr(),
-                self.d_pos.as_device_ptr(),
+                pos_ptr,
                 self.d_qa.as_device_ptr(),
             );
-            let (mut m_i, mut nh_i, mut th, mut fr) = (m as i32, l.nh as i32, l.theta, fp16_i);
+            let (mut m_i, mut nh_i, mut th, mut fr) = (sub_m as i32, l.nh as i32, l.theta, fp16_i);
             unsafe {
                 let mut a: [*mut c_void; 8] = [
                     &mut pqb as *mut _ as *mut c_void,
@@ -2835,7 +2958,7 @@ impl Hy4GpuRuntime {
                     &mut fr as *mut _ as *mut c_void,
                 ];
                 self.kernels.k_mla_prep_q.launch(
-                    (l.nh as u32, m as u32, 1),
+                    (l.nh as u32, sub_m as u32, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
@@ -2848,12 +2971,8 @@ impl Hy4GpuRuntime {
                     l.kv_cache_ptr,
                     l.sinks_ptr,
                     self.d_ctx.as_device_ptr(),
-                    if l.is_swa {
-                        self.d_swa_rings.as_device_ptr()
-                    } else {
-                        self.d_block_tables.as_device_ptr()
-                    },
-                    self.d_seq_lens.as_device_ptr(),
+                    if l.is_swa { swa_rings_ptr } else { self.d_block_tables.as_device_ptr() },
+                    seq_lens_ptr,
                 );
                 let (mut mb_i, mut bs_i, mut swa_i, mut win_i, mut kq8_i, mut fr, mut nh_i, mut m_i) = (
                     if l.is_swa { 1i32 } else { max_blocks as i32 },
@@ -2863,7 +2982,7 @@ impl Hy4GpuRuntime {
                     kv_q8_i,
                     fp16_i,
                     l.nh as i32,
-                    m as i32,
+                    sub_m as i32,
                 );
                 unsafe {
                     let mut a: [*mut c_void; 14] = [
@@ -2883,7 +3002,7 @@ impl Hy4GpuRuntime {
                         &mut m_i as *mut _ as *mut c_void,
                     ];
                     self.kernels.k_mla_paged_attn.launch(
-                        (l.nh as u32, m as u32, 1),
+                        (l.nh as u32, sub_m as u32, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -2897,7 +3016,7 @@ impl Hy4GpuRuntime {
                 self.d_gate.as_device_ptr(),
                 self.d_o_buf.as_device_ptr(),
             );
-            let (mut nh_i, mut m_i, mut fr) = (l.nh as i32, m as i32, fp16_i);
+            let (mut nh_i, mut m_i, mut fr) = (l.nh as i32, sub_m as i32, fp16_i);
             unsafe {
                 let mut a: [*mut c_void; 7] = [
                     &mut pctx as *mut _ as *mut c_void,
@@ -2909,7 +3028,7 @@ impl Hy4GpuRuntime {
                     &mut fr as *mut _ as *mut c_void,
                 ];
                 self.kernels.k_mla_vup_gate.launch(
-                    (l.nh as u32, m as u32, 1),
+                    (l.nh as u32, sub_m as u32, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
@@ -2918,19 +3037,19 @@ impl Hy4GpuRuntime {
             }
         }
 
-        self.trunk_linear_t(&l.o_proj, self.d_o_buf.as_device_ptr(), self.d_o_proj.as_device_ptr(), m, hi)?;
-        self.launch_hc_post_t(self.d_o_proj.as_device_ptr(), 0, l.post_proj_norm_ptr, m)?;
-        self.launch_hc_pre_t(&l.mlp_hc, self.d_x.as_device_ptr(), 8, m)?;
+        self.trunk_linear_t(&l.o_proj, self.d_o_buf.as_device_ptr(), self.d_o_proj.as_device_ptr(), sub_m, hi)?;
+        self.launch_hc_post_slice(self.d_o_proj.as_device_ptr(), 0, l.post_proj_norm_ptr, sub0, sub_m)?;
+        self.launch_hc_pre_slice(&l.mlp_hc, self.d_x.as_device_ptr(), 8, sub0, sub_m)?;
 
         if il == 0 {
             let g_t = l.dense_gate.as_ref().unwrap();
             let u_t = l.dense_up.as_ref().unwrap();
             let d_t = l.dense_down.as_ref().unwrap();
             let inter0 = g_t.n;
-            let prep_mlp = self.prepare_linear_input(self.d_cur.as_device_ptr(), m, g_t.k, hi)?;
-            self.trunk_linear_prepared_t(prep_mlp, g_t, self.d_cur.as_device_ptr(), self.d_mlp_g.as_device_ptr(), m, hi)?;
-            self.trunk_linear_prepared_t(prep_mlp, u_t, self.d_cur.as_device_ptr(), self.d_mlp_u.as_device_ptr(), m, hi)?;
-            let mut n_sw = (m * inter0) as i32;
+            let prep_mlp = self.prepare_linear_input(x_cur, sub_m, g_t.k, hi)?;
+            self.trunk_linear_prepared_t(prep_mlp, g_t, x_cur, self.d_mlp_g.as_device_ptr(), sub_m, hi)?;
+            self.trunk_linear_prepared_t(prep_mlp, u_t, x_cur, self.d_mlp_u.as_device_ptr(), sub_m, hi)?;
+            let mut n_sw = (sub_m * inter0) as i32;
             let (mut pg, mut pu, mut ph) = (
                 self.d_mlp_g.as_device_ptr(),
                 self.d_mlp_u.as_device_ptr(),
@@ -2944,30 +3063,37 @@ impl Hy4GpuRuntime {
                     &mut n_sw as *mut _ as *mut c_void,
                 ];
                 self.kernels.k_swiglu_unclamped.launch(
-                    (((m * inter0 + 255) / 256) as u32, 1, 1),
+                    (((sub_m * inter0 + 255) / 256) as u32, 1, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
                     &mut a,
                 )?;
             }
-            self.trunk_linear_t(d_t, self.d_mlp_h.as_device_ptr(), self.d_f2.as_device_ptr(), m, hi)?;
-            self.launch_hc_post_t(self.d_f2.as_device_ptr(), 0, l.dense_post_norm_ptr, m)?;
+            self.trunk_linear_t(d_t, self.d_mlp_h.as_device_ptr(), self.d_f2.as_device_ptr(), sub_m, hi)?;
+            self.launch_hc_post_slice(self.d_f2.as_device_ptr(), 0, l.dense_post_norm_ptr, sub0, sub_m)?;
         } else {
             let rg_t = l.router_gate.as_ref().unwrap();
             let rd_t = l.routed_down.as_ref().unwrap();
-            let prep_mlp = self.prepare_linear_input(self.d_cur.as_device_ptr(), m, rg_t.k, hi)?;
-            self.trunk_linear_prepared_t(prep_mlp, rg_t, self.d_cur.as_device_ptr(), self.d_router_logits.as_device_ptr(), m, hi)?;
-            self.trunk_linear_prepared_t(prep_mlp, rd_t, self.d_cur.as_device_ptr(), self.d_z_in.as_device_ptr(), m, hi)?;
+            let prep_mlp = self.prepare_linear_input(x_cur, sub_m, rg_t.k, hi)?;
+            self.trunk_linear_prepared_t(prep_mlp, rg_t, x_cur, self.d_router_logits.as_device_ptr(), sub_m, hi)?;
+            self.trunk_linear_prepared_t(
+                prep_mlp,
+                rd_t,
+                x_cur,
+                self.d_z_in.as_device_ptr() + (sub0 * HY4_D * 4) as u64,
+                sub_m,
+                hi,
+            )?;
             {
                 let (mut plg, mut pb, mut pidx, mut pw) = (
                     self.d_router_logits.as_device_ptr(),
                     l.router_bias_ptr,
-                    self.d_eids.as_device_ptr(),
-                    self.d_ew.as_device_ptr(),
+                    self.d_eids.as_device_ptr() + (sub0 * HY4_TOPK * 4) as u64,
+                    self.d_ew.as_device_ptr() + (sub0 * HY4_TOPK * 4) as u64,
                 );
                 let (mut e_i, mut k_i, mut sc, mut m_i) =
-                    (HY4_E as i32, HY4_TOPK as i32, cfg.routed_scale, m as i32);
+                    (HY4_E as i32, HY4_TOPK as i32, cfg.routed_scale, sub_m as i32);
                 unsafe {
                     let mut a: [*mut c_void; 8] = [
                         &mut plg as *mut _ as *mut c_void,
@@ -2980,7 +3106,7 @@ impl Hy4GpuRuntime {
                         &mut m_i as *mut _ as *mut c_void,
                     ];
                     self.kernels.k_router_topk.launch(
-                        (m as u32, 1, 1),
+                        (sub_m as u32, 1, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -2993,15 +3119,27 @@ impl Hy4GpuRuntime {
     }
 
     fn launch_layer_part_b_shared(&self, il: usize, m: usize, hi: bool) -> Result<(), String> {
+        self.launch_layer_part_b_shared_slice(il, 0, m, hi)
+    }
+
+    fn launch_layer_part_b_shared_slice(
+        &self,
+        il: usize,
+        sub0: usize,
+        sub_m: usize,
+        hi: bool,
+    ) -> Result<(), String> {
+        let cfg = self.cfg();
         let l = &self.layers[il];
         let sg = l.sh_gate.as_ref().unwrap();
         let su = l.sh_up.as_ref().unwrap();
         let sd = l.sh_down.as_ref().unwrap();
-        let prep_sh = self.prepare_linear_input(self.d_cur.as_device_ptr(), m, sg.k, hi)?;
-        self.trunk_linear_prepared_t(prep_sh, sg, self.d_cur.as_device_ptr(), self.d_mlp_g.as_device_ptr(), m, hi)?;
-        self.trunk_linear_prepared_t(prep_sh, su, self.d_cur.as_device_ptr(), self.d_mlp_u.as_device_ptr(), m, hi)?;
+        let x_cur = self.d_cur.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64;
+        let prep_sh = self.prepare_linear_input(x_cur, sub_m, sg.k, hi)?;
+        self.trunk_linear_prepared_t(prep_sh, sg, x_cur, self.d_mlp_g.as_device_ptr(), sub_m, hi)?;
+        self.trunk_linear_prepared_t(prep_sh, su, x_cur, self.d_mlp_u.as_device_ptr(), sub_m, hi)?;
         {
-            let mut n_sw = (m * HY4_D) as i32;
+            let mut n_sw = (sub_m * HY4_D) as i32;
             let (mut pg, mut pu, mut ph) = (
                 self.d_mlp_g.as_device_ptr(),
                 self.d_mlp_u.as_device_ptr(),
@@ -3015,7 +3153,7 @@ impl Hy4GpuRuntime {
                     &mut n_sw as *mut _ as *mut c_void,
                 ];
                 self.kernels.k_swiglu_unclamped.launch(
-                    (((m * HY4_D + 255) / 256) as u32, 1, 1),
+                    (((sub_m * HY4_D + 255) / 256) as u32, 1, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
@@ -3023,7 +3161,13 @@ impl Hy4GpuRuntime {
                 )?;
             }
         }
-        self.trunk_linear_t(sd, self.d_mlp_h.as_device_ptr(), self.d_f3m.as_device_ptr(), m, hi)
+        self.trunk_linear_t(
+            sd,
+            self.d_mlp_h.as_device_ptr(),
+            self.d_f3m.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64,
+            sub_m,
+            hi,
+        )
     }
 
     fn launch_head_full(&self, x_dptr: u64, n_rows: usize, hi: bool) -> Result<(), String> {
@@ -3104,6 +3248,7 @@ impl Hy4GpuRuntime {
         dn_code: SkCode,
         mg: usize,
         p_off: usize,
+        y_out_dptr: u64,
         swiglu_limit: f32,
     ) -> Result<(), String> {
         {
@@ -3195,10 +3340,37 @@ impl Hy4GpuRuntime {
             HY4_D,
             HY4_D,
             self.d_mlp_h.as_device_ptr(),
-            self.d_y_pairs.as_device_ptr() + (p_off * HY4_D * 4) as u64,
+            y_out_dptr,
             mg,
             self.moe_hi,
         )
+    }
+
+    fn scatter_add_gpu_expert(&self, mg: usize, p_off: usize) -> Result<(), String> {
+        let (mut py, mut pidx, mut pw, mut pz) = (
+            self.d_y_pairs.as_device_ptr(),
+            self.d_gpu_tok_idx.as_device_ptr() + (p_off * 4) as u64,
+            self.d_gpu_tok_w.as_device_ptr() + (p_off * 4) as u64,
+            self.d_z_out.as_device_ptr(),
+        );
+        let (mut mg_i, mut d_i) = (mg as i32, HY4_D as i32);
+        unsafe {
+            let mut a: [*mut c_void; 6] = [
+                &mut py as *mut _ as *mut c_void,
+                &mut pidx as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut pz as *mut _ as *mut c_void,
+                &mut mg_i as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+            ];
+            self.kernels.k_expert_scatter_add.launch(
+                (mg as u32, ((HY4_D + 255) / 256) as u32, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                &mut a,
+            )
+        }
     }
 
     fn dispatch_vcache_cmd(&mut self, cmd: VcachePromoteCmd) -> Result<(), String> {
@@ -3295,14 +3467,14 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    /// Execute one batched forward pass over `m <= MAX_BATCH` tokens across 42 layers on GPU+CPU.
+    /// Execute one batched forward pass over `m <= self.max_chunk` tokens across 42 layers on GPU+CPU.
     /// Returns `[logit_rows.len(), vocab]` logits (empty when `logit_rows.is_empty()`).
     pub fn step_batch(&mut self, step: &BatchTokenStep<'_>) -> Result<Vec<f32>, String> {
         let m = step.tokens.len();
         if m == 0 {
             return Ok(Vec::new());
         }
-        assert!(m <= MAX_BATCH, "batch size {m} > MAX_BATCH ({MAX_BATCH})");
+        assert!(m <= self.max_chunk, "batch size {m} > max_chunk ({})", self.max_chunk);
         assert!(
             step.logit_rows.len() <= MAX_LOGIT_ROWS,
             "logit_rows len {} > MAX_LOGIT_ROWS ({MAX_LOGIT_ROWS})",
@@ -3321,8 +3493,30 @@ impl Hy4GpuRuntime {
         };
         let mut prof = StepProfile::default();
 
+        let contig_prefill = if m >= 16 && self.cublas.is_some() {
+            let is_contig_pos = step.positions.windows(2).all(|w| w[1] == w[0] + 1);
+            let is_same_seq = step.seq_states.windows(2).all(|w| {
+                core::ptr::eq(w[0], w[1])
+                    || (w[0].swa_ring_id == w[1].swa_ring_id && w[0].block_table == w[1].block_table)
+            });
+            if is_contig_pos && is_same_seq {
+                Some((step.positions[0], step.seq_states[0].swa_ring_id as i32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if contig_prefill.is_none() {
+            assert!(
+                m <= ATTN_SUBCHUNK,
+                "non-contiguous batch size {m} > ATTN_SUBCHUNK ({ATTN_SUBCHUNK})"
+            );
+        }
+
         // Upload step metadata using pinned staging buffers
         let max_blocks = self.kv_pool.max_dsa_blocks.max(1);
+        let bt_rows = if contig_prefill.is_some() { 1 } else { m };
         {
             let ids_s = unsafe { core::slice::from_raw_parts_mut(self.h_ids.as_mut_ptr() as *mut i32, m) };
             let pos_s = unsafe { core::slice::from_raw_parts_mut(self.h_pos.as_mut_ptr() as *mut i32, m) };
@@ -3331,7 +3525,7 @@ impl Hy4GpuRuntime {
             let sr_s = unsafe { core::slice::from_raw_parts_mut(self.h_swa_rings.as_mut_ptr() as *mut i32, m) };
             let sl_s = unsafe { core::slice::from_raw_parts_mut(self.h_seq_lens.as_mut_ptr() as *mut i32, m) };
             let bt_s = unsafe {
-                core::slice::from_raw_parts_mut(self.h_block_tables.as_mut_ptr() as *mut i32, m * max_blocks)
+                core::slice::from_raw_parts_mut(self.h_block_tables.as_mut_ptr() as *mut i32, bt_rows * max_blocks)
             };
             for i in 0..m {
                 ids_s[i] = step.tokens[i];
@@ -3340,6 +3534,8 @@ impl Hy4GpuRuntime {
                 ps_s[i] = step.phys_slots[i].1 as i32;
                 sr_s[i] = step.seq_states[i].swa_ring_id as i32;
                 sl_s[i] = step.positions[i] + 1;
+            }
+            for i in 0..bt_rows {
                 let bt = &step.seq_states[i].block_table;
                 for (bi, &bid) in bt.iter().enumerate() {
                     if bi < max_blocks {
@@ -3355,21 +3551,6 @@ impl Hy4GpuRuntime {
             self.d_seq_lens.upload_async(sl_s, &self.stream)?;
             self.d_block_tables.upload_async(bt_s, &self.stream)?;
         }
-
-        let contig_prefill = if m >= 16 && self.cublas.is_some() {
-            let is_contig_pos = step.positions.windows(2).all(|w| w[1] == w[0] + 1);
-            let is_same_seq = step.seq_states.windows(2).all(|w| {
-                core::ptr::eq(w[0], w[1])
-                    || (w[0].swa_ring_id == w[1].swa_ring_id && w[0].block_table == w[1].block_table)
-            });
-            if is_contig_pos && is_same_seq {
-                Some((step.positions[0], step.seq_states[0].swa_ring_id as i32))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         let is_graph_size = self.use_cuda_graphs && matches!(m, 1 | 2 | 4 | 8);
         let mut capture_set: Option<DecodeGraphSet> = if is_graph_size && !self.decode_graphs.contains_key(&m) {
@@ -3403,50 +3584,58 @@ impl Hy4GpuRuntime {
             if let (Some(ref eng), Some(mo)) = (&self.engram, self.engram_layer_map[il]) {
                 let ecfg = &self.weights.manifest.engram;
                 let t_eng = Instant::now();
-                let raw_dst = self.h_eng_raw.as_mut_slice();
-                let val_dst = self.h_eng_valid.as_mut_slice();
-                for i in 0..m {
-                    let pos = step.positions[i] as usize;
-                    engram_hash(
-                        ecfg,
-                        mo,
-                        step.tok_histories[i],
-                        pos,
-                        pos + 1,
-                        &mut self.scratch_row_ids,
-                        &mut val_dst[i * ENGRAM_COLS..(i + 1) * ENGRAM_COLS],
-                    );
-                    eng.reader.fetch_raw(
-                        &self.scratch_row_ids,
-                        &mut raw_dst[i * ENGRAM_COLS * ENGRAM_ROW_BYTES
-                            ..(i + 1) * ENGRAM_COLS * ENGRAM_ROW_BYTES],
-                    )?;
-                }
-                self.d_eng_raw.upload_async(
-                    &raw_dst[..m * ENGRAM_COLS * ENGRAM_ROW_BYTES],
-                    &self.stream,
-                )?;
-                self.d_eng_valid
-                    .upload_async(&val_dst[..m * ENGRAM_COLS], &self.stream)?;
+                let mut sub0 = 0usize;
+                while sub0 < m {
+                    let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
+                    {
+                        let r_base = sub0 * ENGRAM_COLS * ENGRAM_ROW_BYTES;
+                        let r_end = (sub0 + sub_m) * ENGRAM_COLS * ENGRAM_ROW_BYTES;
+                        let v_base = sub0 * ENGRAM_COLS;
+                        let v_end = (sub0 + sub_m) * ENGRAM_COLS;
+                        let raw_dst = &mut self.h_eng_raw.as_mut_slice()[r_base..r_end];
+                        let val_dst = &mut self.h_eng_valid.as_mut_slice()[v_base..v_end];
+                        for i in 0..sub_m {
+                            let tok_i = sub0 + i;
+                            let pos = step.positions[tok_i] as usize;
+                            engram_hash(
+                                ecfg,
+                                mo,
+                                step.tok_histories[tok_i],
+                                pos,
+                                pos + 1,
+                                &mut self.scratch_row_ids,
+                                &mut val_dst[i * ENGRAM_COLS..(i + 1) * ENGRAM_COLS],
+                            );
+                            eng.reader.fetch_raw(
+                                &self.scratch_row_ids,
+                                &mut raw_dst[i * ENGRAM_COLS * ENGRAM_ROW_BYTES
+                                    ..(i + 1) * ENGRAM_COLS * ENGRAM_ROW_BYTES],
+                            )?;
+                        }
+                        self.d_eng_raw.upload_async(raw_dst, &self.stream)?;
+                        self.d_eng_valid.upload_async(val_dst, &self.stream)?;
+                    }
 
-                if has_graph_ready {
-                    let g = self.decode_graphs[&m].engram[il].as_ref().unwrap();
-                    g.launch(&self.stream)?;
-                } else if let Some(ref mut cs) = capture_set {
-                    self.stream.begin_capture()?;
-                    self.launch_engram_gpu(il, m, hi)?;
-                    let g = self.stream.end_capture_instantiate()?;
-                    g.launch(&self.stream)?;
-                    cs.engram.push(Some(g));
-                } else {
-                    self.launch_engram_gpu(il, m, hi)?;
+                    if has_graph_ready {
+                        let g = self.decode_graphs[&m].engram[il].as_ref().unwrap();
+                        g.launch(&self.stream)?;
+                    } else if let Some(ref mut cs) = capture_set {
+                        self.stream.begin_capture()?;
+                        self.launch_engram_gpu(il, m, hi)?;
+                        let g = self.stream.end_capture_instantiate()?;
+                        g.launch(&self.stream)?;
+                        cs.engram.push(Some(g));
+                    } else {
+                        self.launch_engram_gpu_slice(il, sub0, sub_m, hi)?;
+                    }
+                    sub0 += sub_m;
                 }
                 prof.engram_us += t_eng.elapsed().as_micros() as u64;
             } else if let Some(ref mut cs) = capture_set {
                 cs.engram.push(None);
             }
 
-            // Part A: Attention + Router + routed_down (or L0 Dense MLP)
+            // Part A: Attention + Router + routed_down (or L0 Dense MLP), sub-chunked at ATTN_SUBCHUNK
             let t_ar = Instant::now();
             if has_graph_ready {
                 self.decode_graphs[&m].part_a[il].launch(&self.stream)?;
@@ -3465,15 +3654,23 @@ impl Hy4GpuRuntime {
                 g.launch(&self.stream)?;
                 cs.part_a.push(g);
             } else {
-                self.launch_layer_part_a(
-                    il,
-                    m,
-                    max_blocks,
-                    hi,
-                    fp16_i,
-                    kv_q8_i,
-                    contig_prefill,
-                )?;
+                let mut sub0 = 0usize;
+                while sub0 < m {
+                    let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
+                    let sub_cp = contig_prefill.map(|(p0, ring)| (p0 + sub0 as i32, ring));
+                    self.launch_layer_part_a_slice(
+                        il,
+                        sub0,
+                        sub_m,
+                        m,
+                        max_blocks,
+                        hi,
+                        fp16_i,
+                        kv_q8_i,
+                        sub_cp,
+                    )?;
+                    sub0 += sub_m;
+                }
             }
 
             if il == 0 {
@@ -3510,13 +3707,19 @@ impl Hy4GpuRuntime {
                 g.launch(&self.stream)?;
                 cs.part_b.push(Some(g));
             } else {
-                self.launch_layer_part_b_shared(il, m, hi)?;
+                let mut sub0 = 0usize;
+                while sub0 < m {
+                    let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
+                    self.launch_layer_part_b_shared_slice(il, sub0, sub_m, hi)?;
+                    sub0 += sub_m;
+                }
             }
 
             self.ev_d2h_done.synchronize()?;
             prof.attn_router_us += t_ar.elapsed().as_micros() as u64;
             let t_gpu_moe = Instant::now();
 
+            let is_prefill = m >= 16;
             let ml = il - 1;
             let base_ml = ml * HY4_E;
             let mut has_cpu = false;
@@ -3529,13 +3732,16 @@ impl Hy4GpuRuntime {
                     core::slice::from_raw_parts(self.h_ew.as_ptr() as *const f32, n_pairs)
                 };
                 self.scratch_cpu_eids[..n_pairs].copy_from_slice(eids_host);
-                self.scratch_pos_of[..n_pairs].fill(-1);
+                if !is_prefill {
+                    self.scratch_pos_of[..n_pairs].fill(-1);
+                }
                 self.scratch_gpu_eids.clear();
                 self.scratch_pcie_eids.clear();
                 self.scratch_gpu_q_flat.clear();
                 self.scratch_layer_misses.clear();
 
-                let use_pcie_decode = m < 16 && self.pcie_miss_frac > 0.0;
+                let use_pcie_decode = !is_prefill && self.pcie_miss_frac > 0.0;
+                let use_pcie_prefill = m >= 64 && self.prefill_cpu_frac < 1.0;
                 let record_prof = self.record_profile_path.is_some();
                 for q in 0..n_pairs {
                     let e = eids_host[q] as usize;
@@ -3560,7 +3766,10 @@ impl Hy4GpuRuntime {
                         if self.vcache.n_slots > 0 && e < HY4_E {
                             self.scratch_layer_misses.push((e, ew));
                         }
-                        if use_pcie_decode && e < HY4_E && self.weights.arena.expert(ml, e).is_some() {
+                        if (use_pcie_decode || use_pcie_prefill)
+                            && e < HY4_E
+                            && self.weights.arena.expert(ml, e).is_some()
+                        {
                             if self.scratch_miss_counts[e] == 0 {
                                 self.scratch_pcie_eids.push(e);
                             }
@@ -3570,29 +3779,53 @@ impl Hy4GpuRuntime {
                 }
                 if !self.scratch_pcie_eids.is_empty() {
                     self.scratch_pcie_scores.clear();
-                    for &e in &self.scratch_pcie_eids {
-                        if !self.pcie_auto || self.scratch_miss_counts[e] >= 2 {
-                            let s = (self.scratch_miss_counts[e] as f32) * 100.0 + self.vcache.score(ml, e);
-                            self.scratch_pcie_scores.push((e, s));
-                        } else {
+                    if is_prefill {
+                        for &e in &self.scratch_pcie_eids {
+                            let cnt = self.scratch_miss_counts[e];
+                            if cnt >= 16 {
+                                self.scratch_pcie_scores.push((e, cnt as f32));
+                            } else {
+                                self.scratch_miss_counts[e] = 0;
+                            }
+                        }
+                        self.scratch_pcie_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let n_miss = self.scratch_pcie_eids.len();
+                        let n_cpu = ((n_miss as f32) * self.prefill_cpu_frac).round() as usize;
+                        let n_pcie = n_miss
+                            .saturating_sub(n_cpu)
+                            .min(self.scratch_pcie_scores.len());
+                        self.scratch_pcie_eids.clear();
+                        for &(e, _) in self.scratch_pcie_scores.iter().take(n_pcie) {
+                            self.scratch_pcie_eids.push(e);
+                        }
+                        for &(e, _) in self.scratch_pcie_scores.iter().skip(n_pcie) {
                             self.scratch_miss_counts[e] = 0;
                         }
-                    }
-                    let n_cand = self.scratch_pcie_scores.len();
-                    let raw = ((self.scratch_pcie_eids.len() as f32) * self.pcie_miss_frac).round() as usize;
-                    let n_pcie = if n_cand == 0 {
-                        0
                     } else {
-                        let min_take = if self.pcie_miss_frac >= 0.12 { 1 } else { 0 };
-                        raw.clamp(min_take, n_cand)
-                    };
-                    self.scratch_pcie_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    self.scratch_pcie_eids.clear();
-                    for &(e, _) in self.scratch_pcie_scores.iter().take(n_pcie) {
-                        self.scratch_pcie_eids.push(e);
-                    }
-                    for &(e, _) in self.scratch_pcie_scores.iter().skip(n_pcie) {
-                        self.scratch_miss_counts[e] = 0;
+                        for &e in &self.scratch_pcie_eids {
+                            if !self.pcie_auto || self.scratch_miss_counts[e] >= 2 {
+                                let s = (self.scratch_miss_counts[e] as f32) * 100.0 + self.vcache.score(ml, e);
+                                self.scratch_pcie_scores.push((e, s));
+                            } else {
+                                self.scratch_miss_counts[e] = 0;
+                            }
+                        }
+                        let n_cand = self.scratch_pcie_scores.len();
+                        let raw = ((self.scratch_pcie_eids.len() as f32) * self.pcie_miss_frac).round() as usize;
+                        let n_pcie = if n_cand == 0 {
+                            0
+                        } else {
+                            let min_take = if self.pcie_miss_frac >= 0.12 { 1 } else { 0 };
+                            raw.clamp(min_take, n_cand)
+                        };
+                        self.scratch_pcie_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        self.scratch_pcie_eids.clear();
+                        for &(e, _) in self.scratch_pcie_scores.iter().take(n_pcie) {
+                            self.scratch_pcie_eids.push(e);
+                        }
+                        for &(e, _) in self.scratch_pcie_scores.iter().skip(n_pcie) {
+                            self.scratch_miss_counts[e] = 0;
+                        }
                     }
                     if !self.scratch_pcie_eids.is_empty() {
                         has_cpu = false;
@@ -3611,7 +3844,9 @@ impl Hy4GpuRuntime {
                     }
                 }
                 self.scratch_gpu_tok_idx.clear();
+                self.scratch_gpu_tok_w.clear();
                 if total_gpu_pairs > 0 {
+                    self.scratch_gpu_eids.sort_unstable();
                     let mut off = 0usize;
                     for &e in &self.scratch_gpu_eids {
                         self.scratch_gpu_offsets[e] = off;
@@ -3633,9 +3868,17 @@ impl Hy4GpuRuntime {
                         }
                     }
                     self.scratch_gpu_tok_idx.resize(total_gpu_pairs, 0);
-                    for (p_cur, &q) in self.scratch_gpu_q_flat.iter().enumerate() {
-                        self.scratch_pos_of[q] = p_cur as i32;
-                        self.scratch_gpu_tok_idx[p_cur] = (q / HY4_TOPK) as i32;
+                    if is_prefill {
+                        self.scratch_gpu_tok_w.resize(total_gpu_pairs, 0.0);
+                        for (p_cur, &q) in self.scratch_gpu_q_flat.iter().enumerate() {
+                            self.scratch_gpu_tok_idx[p_cur] = (q / HY4_TOPK) as i32;
+                            self.scratch_gpu_tok_w[p_cur] = ew_host[q];
+                        }
+                    } else {
+                        for (p_cur, &q) in self.scratch_gpu_q_flat.iter().enumerate() {
+                            self.scratch_pos_of[q] = p_cur as i32;
+                            self.scratch_gpu_tok_idx[p_cur] = (q / HY4_TOPK) as i32;
+                        }
                     }
                 }
             }
@@ -3682,6 +3925,31 @@ impl Hy4GpuRuntime {
                 };
                 idx_host.copy_from_slice(&self.scratch_gpu_tok_idx);
                 self.d_gpu_tok_idx.upload_async(idx_host, &self.stream)?;
+                if is_prefill {
+                    let w_host = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.h_gpu_tok_w.as_mut_ptr() as *mut f32,
+                            self.scratch_gpu_tok_w.len(),
+                        )
+                    };
+                    w_host.copy_from_slice(&self.scratch_gpu_tok_w);
+                    self.d_gpu_tok_w.upload_async(w_host, &self.stream)?;
+                    let mut n_z = (m * HY4_D) as i32;
+                    let mut pzo = self.d_z_out.as_device_ptr();
+                    unsafe {
+                        let mut a: [*mut c_void; 2] = [
+                            &mut pzo as *mut _ as *mut c_void,
+                            &mut n_z as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_zero_f32.launch(
+                            (((m * HY4_D + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                }
             }
             if n_pcie > 0 {
                 let first_eid = self.scratch_pcie_eids[0];
@@ -3690,12 +3958,18 @@ impl Hy4GpuRuntime {
             if n_gp > 0 {
                 if let Some(ref vram_buf) = self.d_vram_experts {
                     let base = vram_buf.as_device_ptr();
+                    let y_base = self.d_y_pairs.as_device_ptr();
                     for gi in 0..n_gp {
                         let eid = self.scratch_gpu_eids[gi];
                         let mg = self.scratch_gpu_counts[eid];
                         let p_off = self.scratch_gpu_offsets[eid];
                         self.scratch_gpu_counts[eid] = 0;
                         let ge = self.vram_experts[base_ml + eid].as_ref().unwrap();
+                        let y_out = if is_prefill {
+                            y_base
+                        } else {
+                            y_base + (p_off * HY4_D * 4) as u64
+                        };
                         self.launch_one_gpu_expert(
                             base,
                             ge.dev_offset,
@@ -3704,8 +3978,12 @@ impl Hy4GpuRuntime {
                             ge.dn_code,
                             mg,
                             p_off,
+                            y_out,
                             cfg.swiglu_limit,
                         )?;
+                        if is_prefill {
+                            self.scatter_add_gpu_expert(mg, p_off)?;
+                        }
                     }
                 } else {
                     for &eid in &self.scratch_gpu_eids {
@@ -3715,6 +3993,7 @@ impl Hy4GpuRuntime {
             }
             let mut d2d_swaps = 0usize;
             if n_pcie > 0 {
+                let y_base = self.d_y_pairs.as_device_ptr();
                 for pi in 0..n_pcie {
                     let buf = pi & 1;
                     let eid = self.scratch_pcie_eids[pi];
@@ -3735,6 +4014,11 @@ impl Hy4GpuRuntime {
                     };
                     self.stream.wait_event(&self.ev_pcie_ready[buf])?;
                     let scratch_ptr = self.d_pcie_scratch[buf].as_device_ptr();
+                    let y_out = if is_prefill {
+                        y_base
+                    } else {
+                        y_base + (p_off * HY4_D * 4) as u64
+                    };
                     self.launch_one_gpu_expert(
                         scratch_ptr,
                         0,
@@ -3743,9 +4027,12 @@ impl Hy4GpuRuntime {
                         dn_code,
                         mg,
                         p_off,
+                        y_out,
                         cfg.swiglu_limit,
                     )?;
-                    if self.vcache.n_slots > 0 && d2d_swaps < self.vcache_max_swaps {
+                    if is_prefill {
+                        self.scatter_add_gpu_expert(mg, p_off)?;
+                    } else if self.vcache.n_slots > 0 && d2d_swaps < self.vcache_max_swaps {
                         if let Some(ref vram_buf) = self.d_vram_experts {
                             if let Some(cmd) = self.vcache.try_promote_eid(
                                 ml,
@@ -3773,7 +4060,7 @@ impl Hy4GpuRuntime {
             prof.gpu_moe_us += t_gpu_moe.elapsed().as_micros() as u64;
 
             let rem_swaps = self.vcache_max_swaps.saturating_sub(d2d_swaps);
-            if self.vcache.n_slots > 0 && m < 16 && rem_swaps > 0 && !self.scratch_layer_misses.is_empty() {
+            if self.vcache.n_slots > 0 && !is_prefill && rem_swaps > 0 && !self.scratch_layer_misses.is_empty() {
                 self.schedule_vcache_decode_promotes(ml, rem_swaps)?;
             }
 
@@ -3800,6 +4087,28 @@ impl Hy4GpuRuntime {
                     m * HY4_D * 4,
                     &self.stream,
                 )?;
+            } else if is_prefill {
+                if has_cpu {
+                    let mut n_add = (m * HY4_D) as i32;
+                    let (mut pd, mut ps) = (
+                        self.d_z_out.as_device_ptr(),
+                        self.d_z_cpu.as_device_ptr(),
+                    );
+                    unsafe {
+                        let mut a: [*mut c_void; 3] = [
+                            &mut pd as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                            &mut n_add as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_add_vec.launch(
+                            (((m * HY4_D + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                }
             } else {
                 let pos_of_s = unsafe {
                     core::slice::from_raw_parts_mut(self.h_pos_of.as_mut_ptr() as *mut i32, n_pairs)
@@ -3837,19 +4146,25 @@ impl Hy4GpuRuntime {
 
             let l_routed_up = self.layers[il].routed_up.as_ref().unwrap();
             let l_comb_norm = self.layers[il].combine_norm_ptr;
-            self.trunk_linear_t(
-                l_routed_up,
-                self.d_z_out.as_device_ptr(),
-                self.d_f2.as_device_ptr(),
-                m,
-                hi,
-            )?;
-            self.launch_hc_post_t(
-                self.d_f2.as_device_ptr(),
-                self.d_f3m.as_device_ptr(),
-                l_comb_norm,
-                m,
-            )?;
+            let mut sub0 = 0usize;
+            while sub0 < m {
+                let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
+                self.trunk_linear_t(
+                    l_routed_up,
+                    self.d_z_out.as_device_ptr() + (sub0 * HY4_D * 4) as u64,
+                    self.d_f2.as_device_ptr(),
+                    sub_m,
+                    hi,
+                )?;
+                self.launch_hc_post_slice(
+                    self.d_f2.as_device_ptr(),
+                    self.d_f3m.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64,
+                    l_comb_norm,
+                    sub0,
+                    sub_m,
+                )?;
+                sub0 += sub_m;
+            }
             prof.up_post_us += t_up.elapsed().as_micros() as u64;
         }
 
@@ -3905,7 +4220,7 @@ impl Hy4GpuRuntime {
                 self.launch_head_full(self.d_x.as_device_ptr(), m, hi)?;
             }
         } else {
-            // Gather ONLY the requested sparse logit rows (e.g. [m - 1] on a 256-token prefill chunk)
+            // Gather ONLY the requested sparse logit rows (e.g. [m - 1] on a prefill chunk)
             let row_bytes = cfg.hc_mult * cfg.hidden * 4;
             for (out_i, &r) in step.logit_rows.iter().enumerate() {
                 self.d_x_logits.copy_from_dev_async(
@@ -3956,11 +4271,7 @@ impl Hy4GpuRuntime {
         let mut off = 0usize;
         while off < tokens.len() {
             let p0 = tok_history.len();
-            let win = self.kv_pool.window.max(1);
-            let room_in_win = win - (p0 % win);
-            let chunk = (tokens.len() - off)
-                .min(self.prefill_chunk)
-                .min(room_in_win);
+            let chunk = (tokens.len() - off).min(self.prefill_chunk).max(1);
             let tok_slice = &tokens[off..off + chunk];
             let slots = self.kv_pool.reserve_positions(seq_state, chunk)?;
             let mut positions = Vec::with_capacity(chunk);

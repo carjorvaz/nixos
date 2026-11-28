@@ -60,7 +60,8 @@ fn print_help() {
            --mmap-experts              Stream experts via mmap instead of preloading (default: on)\n\
            --preload-experts           Preload all MoE experts into DDR4\n\
            --threads <N>               Cascade Lake MoE worker threads (default: 12)\n\
-           --prefill-chunk <N>         Max batched prefill chunk size (default: 256)\n\
+           --prefill-chunk <N>         Max batched prefill chunk size 16..=2048 (default: 2048)\n\
+           --prefill-cpu-frac <F32>    Fraction of prefill misses kept on CPU (default: 0.75)\n\
            --no-cuda-graphs            Disable decode CUDA Graph capture\n\
            --vcache-frac <F32>         Fraction of VRAM expert budget used as adaptive vcache (default: 0.35)\n\
            --vcache-decay <F64>        Vcache EMA decay per step (default: 0.992)\n\
@@ -92,6 +93,7 @@ fn main() {
     let mut mmap_experts = true;
     let mut threads: usize = 12;
     let mut prefill_chunk: usize = DEFAULT_PREFILL_CHUNK;
+    let mut prefill_cpu_frac: f32 = 0.75;
     let mut use_cuda_graphs: bool = true;
     let mut vcache_frac: f32 = 0.35;
     let mut vcache_decay: f64 = 0.992;
@@ -178,6 +180,15 @@ fn main() {
                     .expect("--prefill-chunk requires value")
                     .parse()
                     .expect("invalid --prefill-chunk");
+            }
+            "--prefill-cpu-frac" => {
+                i += 1;
+                prefill_cpu_frac = args
+                    .get(i)
+                    .expect("--prefill-cpu-frac requires float")
+                    .parse::<f32>()
+                    .expect("invalid --prefill-cpu-frac")
+                    .clamp(0.0, 1.0);
             }
             "--no-cuda-graphs" => use_cuda_graphs = false,
             "--cuda-graphs" => use_cuda_graphs = true,
@@ -379,6 +390,7 @@ fn main() {
             max_swa_slots: max_slots,
             use_cuda_graphs,
             prefill_chunk,
+            prefill_cpu_frac,
             vcache_frac,
             vcache_decay,
             vcache_max_swaps,

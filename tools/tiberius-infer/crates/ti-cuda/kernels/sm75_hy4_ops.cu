@@ -1085,11 +1085,15 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_init_state_f32(
 }
 
 // 18. Gather & dequantize k_len contiguous KV slots [tile_start..tile_start+k_len] -> K_tile_f16 [k_len, 576].
+// When is_swa && stage_opt != nullptr && kp >= stage_p0, reads staged rows from stage_opt[kp - stage_p0]
+// so prefill chunks >= SWA window (or crossing pos % window == 0) never overwrite live ring history.
 // Grid (k_len), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_kv_gather_f16(
     const uint8_t* __restrict__ cache,
     uint16_t* __restrict__ k_tile_f16,
     const int32_t* __restrict__ block_table,
+    const uint8_t* __restrict__ stage_opt,
+    int stage_p0,
     int swa_ring,
     int max_blocks,
     int block_size,
@@ -1103,13 +1107,20 @@ extern "C" __global__ __launch_bounds__(256) void k_kv_gather_f16(
     int tid = (int)threadIdx.x;
     if (j >= k_len) return;
     int kp = tile_start + j;
-    int slot = is_swa
-        ? (swa_ring * window + (kp % window))
-        : (block_table[kp / block_size] * block_size + (kp % block_size));
+    const uint8_t* row;
+    if (is_swa && stage_opt != nullptr && kp >= stage_p0) {
+        size_t rb = kv_q8 ? 656 : 1152;
+        row = stage_opt + (size_t)(kp - stage_p0) * rb;
+    } else {
+        int slot = is_swa
+            ? (swa_ring * window + (kp % window))
+            : (block_table[kp / block_size] * block_size + (kp % block_size));
+        size_t rb = kv_q8 ? 656 : 1152;
+        row = cache + (size_t)slot * rb;
+    }
 
     uint16_t* dst = k_tile_f16 + (size_t)j * 576;
     if (kv_q8) {
-        const uint8_t* row = cache + (size_t)slot * 656;
         const int8_t* qs = reinterpret_cast<const int8_t*>(row);
         const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(row + 512);
         float sc = fp16_bits_to_f32(sc16[tid >> 5]);
@@ -1121,14 +1132,59 @@ extern "C" __global__ __launch_bounds__(256) void k_kv_gather_f16(
             dst[512 + 2 * tid + 1] = kpe[2 * tid + 1];
         }
     } else {
-        const uint16_t* row = reinterpret_cast<const uint16_t*>(cache + (size_t)slot * 1152);
-        dst[2 * tid] = row[2 * tid];
-        dst[2 * tid + 1] = row[2 * tid + 1];
+        const uint16_t* row16 = reinterpret_cast<const uint16_t*>(row);
+        dst[2 * tid] = row16[2 * tid];
+        dst[2 * tid + 1] = row16[2 * tid + 1];
         if (tid < 32) {
-            dst[512 + 2 * tid] = row[512 + 2 * tid];
-            dst[512 + 2 * tid + 1] = row[512 + 2 * tid + 1];
+            dst[512 + 2 * tid] = row16[512 + 2 * tid];
+            dst[512 + 2 * tid + 1] = row16[512 + 2 * tid + 1];
         }
     }
+}
+
+// 18b. Commit staged SWA KV rows stage[sub_m, slot_bytes] -> swa_kv[phys_swa[r] * slot_bytes].
+// Grid (sub_m), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_swa_commit_stage(
+    const uint8_t* __restrict__ stage,
+    uint8_t* __restrict__ swa_kv,
+    const int32_t* __restrict__ phys_swa,
+    int sub_m,
+    int slot_bytes
+) {
+    int r = (int)blockIdx.x;
+    if (r >= sub_m) return;
+    const uint8_t* src = stage + (size_t)r * slot_bytes;
+    uint8_t* dst = swa_kv + (size_t)phys_swa[r] * slot_bytes;
+    for (int i = (int)threadIdx.x; i < slot_bytes; i += 256) {
+        dst[i] = src[i];
+    }
+}
+
+// 18c. Zero FP32 buffer dst[0..n]. Grid ((n+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_zero_f32(
+    float* __restrict__ dst,
+    int n
+) {
+    int i = (int)(blockIdx.x * 256 + threadIdx.x);
+    if (i < n) dst[i] = 0.0f;
+}
+
+// 18d. Scatter-add one expert's output y_exp[mg, D] into z_out[tok_idx[r], :] with weight tok_w[r].
+// Safe without atomics because Hy4 top-16 router selects distinct experts per token (no duplicate tok_idx[r] within one expert).
+// Grid (mg, (D+255)/256), Block (256).
+extern "C" __global__ __launch_bounds__(256) void k_expert_scatter_add_f32(
+    const float* __restrict__ y_exp,
+    const int32_t* __restrict__ tok_idx,
+    const float* __restrict__ tok_w,
+    float* __restrict__ z_out,
+    int mg,
+    int D
+) {
+    int r = (int)blockIdx.x;
+    int d = (int)blockIdx.y * 256 + (int)threadIdx.x;
+    if (r >= mg || d >= D) return;
+    int tok = tok_idx[r];
+    z_out[(size_t)tok * D + d] += tok_w[r] * y_exp[(size_t)r * D + d];
 }
 
 // 19. Tile causal+SWA mask + online softmax over S_tile[hc, M, k_len] -> P_tile[hc, M, k_len] (F16).

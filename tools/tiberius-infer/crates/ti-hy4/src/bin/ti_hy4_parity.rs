@@ -55,6 +55,7 @@ fn main() {
     let mut use_gpu = false;
     let mut use_cuda_graphs = true;
     let mut prefill_chunk = DEFAULT_PREFILL_CHUNK;
+    let mut prefill_cpu_frac = 0.75f32;
     let mut vcache_frac = 0.35f32;
     let mut vcache_decay = 0.992f64;
     let mut vcache_max_swaps = 4usize;
@@ -69,6 +70,7 @@ fn main() {
     let mut max_kv_tokens = 8192usize;
     let mut gen_steps = 8usize;
     let mut threads = 12usize;
+    let mut swa_wrap_check = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -94,6 +96,10 @@ fn main() {
             "--prefill-chunk" => {
                 i += 1;
                 prefill_chunk = args[i].parse().expect("valid --prefill-chunk");
+            }
+            "--prefill-cpu-frac" => {
+                i += 1;
+                prefill_cpu_frac = args[i].parse::<f32>().expect("valid --prefill-cpu-frac").clamp(0.0, 1.0);
             }
             "--vcache-frac" => {
                 i += 1;
@@ -158,9 +164,10 @@ fn main() {
                 i += 1;
                 threads = args[i].parse().expect("valid --threads");
             }
+            "--swa-wrap-check" => swa_wrap_check = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
+                    "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--prefill-cpu-frac 0.70] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
                 return;
             }
@@ -194,6 +201,7 @@ fn main() {
                 max_swa_slots: 2,
                 use_cuda_graphs,
                 prefill_chunk,
+                prefill_cpu_frac,
                 vcache_frac,
                 vcache_decay,
                 vcache_max_swaps,
@@ -208,6 +216,52 @@ fn main() {
         )
         .expect("load Hy4GpuRuntime");
         gpu.set_precision(AttnPrecision { kv_q8, fp16_act });
+        if swa_wrap_check {
+            let synth: Vec<i32> = (0..600)
+                .map(|idx| prompt_ids[idx % prompt_ids.len()])
+                .collect();
+            let vocab = gpu.cfg().vocab;
+            let orig_chunk = gpu.prefill_chunk;
+
+            // Compare chunk >= 600 (crosses pos=512 inside 1 step) vs chunk = 128 (never crosses pos=512, same cuBLAS path)
+            gpu.prefill_chunk = 256;
+            let (mut s_256, _) = gpu.kv_pool.allocate_seq(&[]).expect("alloc ref256 seq");
+            let mut h_256 = Vec::new();
+            let log_256 = gpu
+                .forward_sequence_parity(&synth, &mut s_256, &mut h_256)
+                .expect("swa wrap chunk=256 ref");
+            gpu.kv_pool.free_seq(s_256);
+
+            gpu.prefill_chunk = orig_chunk.max(600).min(gpu.max_chunk);
+            let (mut s_test, _) = gpu.kv_pool.allocate_seq(&[]).expect("alloc test seq");
+            let mut h_test = Vec::new();
+            let t_w = Instant::now();
+            let log_test = gpu
+                .forward_sequence_parity(&synth, &mut s_test, &mut h_test)
+                .expect("swa wrap chunked test");
+            let dt = t_w.elapsed().as_secs_f64();
+            gpu.kv_pool.free_seq(s_test);
+
+            let ref_last = &log_256[log_256.len() - vocab..];
+            let test_last = &log_test[log_test.len() - vocab..];
+            let st = compare_f32(test_last, ref_last);
+            let (g1, gv1) = argmax_f32(test_last);
+            let (r1, rv1) = argmax_f32(ref_last);
+            println!(
+                "SWA wrap parity (len=600, chunk={} vs 256, {dt:.2}s): rel_l2={:.3e} cos={:.6} top1: got={g1} ({gv1:.4}) vs ref={r1} ({rv1:.4})",
+                gpu.prefill_chunk, st.rel_l2, st.cosine
+            );
+            let min_cos = if vram_experts_mib == 0 && prefill_cpu_frac >= 1.0 {
+                0.999
+            } else {
+                0.99
+            };
+            if st.cosine < min_cos || g1 != r1 {
+                eprintln!("FAILED SWA wrap parity check (cos {:.6} < {min_cos:.3} or top1 mismatch)!", st.cosine);
+                std::process::exit(1);
+            }
+            return;
+        }
         let (free_b, total_b) = gpu.ctx.mem_info().unwrap_or((0, 0));
         let used_mib = (total_b.saturating_sub(free_b)) as f64 / (1024.0 * 1024.0);
         println!(
