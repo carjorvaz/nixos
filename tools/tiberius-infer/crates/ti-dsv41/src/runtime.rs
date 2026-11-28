@@ -819,7 +819,7 @@ impl Dsv41Runtime {
         let prefill_pcie_frac = std::env::var("TI_DSV41_PREFILL_PCIE_FRAC")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.47)
+            .unwrap_or(0.40)
             .clamp(0.0, 1.0);
 
         let exp_pairs = (0..cfg.n_expert).map(|_| Vec::with_capacity(64)).collect();

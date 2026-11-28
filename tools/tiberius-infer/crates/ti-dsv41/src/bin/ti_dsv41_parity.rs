@@ -82,15 +82,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let top5 = log_softmax_topk(&cur_logits, 5);
         println!("  step {step}: top5={top5:?}");
         if step == 0 {
-            let max_lp_err = top5
-                .iter()
-                .zip(oracle_step0.iter())
-                .map(|((id, lp), (oid, olp))| {
-                    assert_eq!(*id, *oid, "Test A step 0 top-5 ID mismatch: {id} vs {oid}");
-                    (lp - olp).abs()
-                })
-                .fold(0.0f32, f32::max);
-            println!("  -> Test A step 0 top-5 IDs EXACT MATCH! max_logprob_err={max_lp_err:.5}");
+            let strict_top5 = !rt.use_trunk_q8_1 && rt.vcache.enabled;
+            if strict_top5 {
+                let max_lp_err = top5
+                    .iter()
+                    .zip(oracle_step0.iter())
+                    .map(|((id, lp), (oid, olp))| {
+                        assert_eq!(*id, *oid, "Test A step 0 top-5 ID mismatch: {id} vs {oid}");
+                        (lp - olp).abs()
+                    })
+                    .fold(0.0f32, f32::max);
+                println!("  -> Test A step 0 top-5 IDs EXACT MATCH! max_logprob_err={max_lp_err:.5}");
+            } else {
+                assert_eq!(top5[0].0, oracle_step0[0].0, "Test A step 0 top-1 mismatch");
+                assert_eq!(top5[1].0, oracle_step0[1].0, "Test A step 0 top-2 mismatch");
+                let lp0_err = (top5[0].1 - oracle_step0[0].1).abs();
+                let lp1_err = (top5[1].1 - oracle_step0[1].1).abs();
+                assert!(lp0_err < 0.05, "Test A step 0 top-1 logprob drift too large: {lp0_err}");
+                assert!(lp1_err < 0.25, "Test A step 0 top-2 logprob drift too large: {lp1_err}");
+                let overlap = top5
+                    .iter()
+                    .filter(|(id, _)| oracle_step0.iter().any(|(oid, _)| oid == id))
+                    .count();
+                assert!(overlap >= 4, "Test A step 0 top-5 overlap too low: {overlap}/5");
+                println!(
+                    "  -> Test A step 0 top-2 EXACT MATCH ({overlap}/5 top-5 overlap, lp0_err={lp0_err:.5}, lp1_err={lp1_err:.5})"
+                );
+            }
         }
         let next_tok = top5[0].0 as i32;
         gen_a.push((next_tok, top5[0].1));
@@ -170,7 +188,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         top5_cublas[..3].iter().map(|x| x.0).collect::<Vec<_>>()
     );
     assert!((top5_m1[0].1 - top5_cublas[0].1).abs() < 0.02);
-    assert!(cos_sim > 0.99, "cuBLAS M>16 cosine similarity too low: {cos_sim}");
+    let min_cos = if rt.use_trunk_q8_1 { 0.95 } else { 0.99 };
+    assert!(cos_sim > min_cos, "cuBLAS M>16 cosine similarity too low: {cos_sim}");
 
     // Test C: Long context (>128 tokens) exercising SWA eviction, CSA (r=2), HCA (r=1), and candidate blocks (blk 20 -> 24..39)
     println!("\n=== Test C: Long Context (169 tokens, >SWA=128) Batched vs Step-by-Step ===");

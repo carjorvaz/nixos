@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_dsv41::config::Dsv41Config;
-use ti_dsv41::cpu_iq::{active_isa_label, matmul_rows_mt, matmul_rows_mt_ptr, Dsv41CpuPool};
+use ti_dsv41::cpu_iq::{active_isa_label, matmul_rows_mt, matmul_rows_mt_ptr, matmul_rows_packed_ptr, Dsv41CpuPool};
 use ti_dsv41::engram::{engram_hash_sequence, gather_engram_rows_f32};
 use ti_dsv41::quants::{
     dequantize_row_iq1_m, dequantize_row_iq2_xs, dequantize_row_iq2_xxs, dequantize_row_iq4_nl,
@@ -71,8 +71,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n_ff = cfg.n_ff_exp;
     let nb = n_embd / QK_K;
 
-    let mut q_toks = vec![vec![BlockQ8K::default(); nb]; 8];
-    for t in 0..8 {
+    let mut q_toks = vec![vec![BlockQ8K::default(); nb]; 16];
+    for t in 0..16 {
         let mut x = vec![0.0f32; n_embd];
         for (i, v) in x.iter_mut().enumerate() {
             *v = (((i * 13 + t * 7) as f32) * 0.031).sin() * 1.1;
@@ -179,8 +179,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let slab = exp_bytes[..n_exps * mat_len].to_vec();
         const RB: usize = 64;
         let n_chunks = (n_ff + RB - 1) / RB;
-        for m_tok in [1usize, 4usize] {
-            let ys: Vec<&[BlockQ8K]> = q_toks[..m_tok].iter().map(|v| v.as_slice()).collect();
+        for m_tok in [1usize, 4usize, 16usize] {
+            let mut packed = vec![BlockQ8K::default(); nb * m_tok];
+            for i in 0..nb {
+                for t in 0..m_tok {
+                    packed[i * m_tok + t] = q_toks[t][i];
+                }
+            }
             let mut out = vec![0.0f32; m_tok * n_ff];
             // Warmup once across slab
             struct ColdCtx<'a> {
@@ -188,7 +193,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mat: &'a [u8],
                 rb: usize,
                 n_ff: usize,
-                ys: &'a [&'a [BlockQ8K]],
+                packed_ptr: usize,
+                nb: usize,
+                m_tok: usize,
                 out_ptr: usize,
             }
             for e in 0..n_exps {
@@ -197,14 +204,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mat: &slab[e * mat_len..(e + 1) * mat_len],
                     rb,
                     n_ff,
-                    ys: &ys,
+                    packed_ptr: packed.as_ptr() as usize,
+                    nb,
+                    m_tok,
                     out_ptr: out.as_mut_ptr() as usize,
                 };
                 pool.parallel_for(n_chunks, &ctx, |c, ci| {
                     let r0 = ci * RB;
                     let r1 = (r0 + RB).min(c.n_ff);
                     unsafe {
-                        matmul_rows_mt_ptr(c.ty, c.mat, c.rb, r0, r1, c.ys, c.out_ptr as *mut f32, c.n_ff);
+                        matmul_rows_packed_ptr(c.ty, c.mat, c.rb, r0, r1, c.packed_ptr as *const BlockQ8K, c.nb, c.m_tok, c.out_ptr as *mut f32, c.n_ff);
                     }
                 });
             }
@@ -215,14 +224,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mat: &slab[e * mat_len..(e + 1) * mat_len],
                     rb,
                     n_ff,
-                    ys: &ys,
+                    packed_ptr: packed.as_ptr() as usize,
+                    nb,
+                    m_tok,
                     out_ptr: out.as_mut_ptr() as usize,
                 };
                 pool.parallel_for(n_chunks, &ctx, |c, ci| {
                     let r0 = ci * RB;
                     let r1 = (r0 + RB).min(c.n_ff);
                     unsafe {
-                        matmul_rows_mt_ptr(c.ty, c.mat, c.rb, r0, r1, c.ys, c.out_ptr as *mut f32, c.n_ff);
+                        matmul_rows_packed_ptr(c.ty, c.mat, c.rb, r0, r1, c.packed_ptr as *const BlockQ8K, c.nb, c.m_tok, c.out_ptr as *mut f32, c.n_ff);
                     }
                 });
             }
@@ -230,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let us_per_mat = (dt * 1e6) / (n_exps as f64);
             let gbps = ((mat_len * n_exps) as f64) / dt / 1e9;
             println!(
-                "ddr4-cold ({} MiB) {ty:?} M={m_tok}: mat_us={us_per_mat:6.1} bw={gbps:5.2} GB/s est_full_exp={:6.1} us",
+                "ddr4-cold-packed ({} MiB) {ty:?} M={m_tok:2}: mat_us={us_per_mat:6.1} bw={gbps:5.2} GB/s est_full_exp={:6.1} us",
                 (mat_len * n_exps) >> 20,
                 us_per_mat * 3.16
             );
