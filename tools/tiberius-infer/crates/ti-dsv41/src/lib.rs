@@ -1,5 +1,9 @@
 pub mod config;
 pub mod cpu_iq;
 pub mod engram;
+pub mod kv;
+pub mod moe;
+pub mod ptx;
 pub mod quants;
+pub mod runtime;
 pub mod tables;
