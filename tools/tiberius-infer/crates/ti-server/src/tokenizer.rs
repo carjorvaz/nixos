@@ -815,7 +815,9 @@ pub fn format_hy4_prompt(
                         out.push_str(TOK_TOOL_CALL_OPEN);
                         out.push_str(&tc.name);
                         if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true) {
-                            for (k, v) in args {
+                            let mut sorted_args: Vec<(String, JVal)> = args.into_iter().collect();
+                            sorted_args.sort_by(|a, b| a.0.cmp(&b.0));
+                            for (k, v) in sorted_args {
                                 out.push_str(TOK_ARG_KEY_OPEN);
                                 out.push_str(&k);
                                 out.push_str(TOK_ARG_KEY_CLOSE);
@@ -1016,6 +1018,19 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+fn json_schema_key_rank(k: &str) -> u8 {
+    match k {
+        "type" => 0,
+        "name" => 1,
+        "description" => 2,
+        "properties" => 3,
+        "items" => 4,
+        "enum" => 5,
+        "required" => 6,
+        _ => 7,
+    }
+}
+
 pub fn jval_to_json(v: &JVal) -> String {
     match v {
         JVal::Null => "null".to_string(),
@@ -1028,8 +1043,14 @@ pub fn jval_to_json(v: &JVal) -> String {
             format!("[{}]", items.join(","))
         }
         JVal::Obj(map) => {
-            let items: Vec<String> = map
-                .iter()
+            let mut entries: Vec<(&String, &JVal)> = map.iter().collect();
+            entries.sort_by(|(ka, _), (kb, _)| {
+                json_schema_key_rank(ka)
+                    .cmp(&json_schema_key_rank(kb))
+                    .then_with(|| ka.cmp(kb))
+            });
+            let items: Vec<String> = entries
+                .into_iter()
                 .map(|(k, val)| format!("{}:{}", json_escape(k), jval_to_json(val)))
                 .collect();
             format!("{{{}}}", items.join(","))
@@ -1109,5 +1130,15 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].name, "lookup_secret");
         assert_eq!(parsed.tool_calls[0].arguments_json, r#"{"key":"alpha"}"#);
+    }
+
+    #[test]
+    fn jval_to_json_is_deterministic_canonical_schema_order() {
+        let input = br#"{"required":["key"],"properties":{"key":{"type":"string"}},"type":"object"}"#;
+        let expected = r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}"#;
+        for _ in 0..50 {
+            let val = parse_json(input, true).unwrap();
+            assert_eq!(jval_to_json(&val), expected);
+        }
     }
 }

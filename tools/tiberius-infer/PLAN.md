@@ -49,3 +49,31 @@
   - Verified lossless (`8/8` parity + `greedy_equivalence = 1.0`, `34.81%` acceptance `559/1,606`, safe SWA snapshot/restore + `ti_kv::rollback_seq`, auto-bypassed at `running.len() > 1` so `c=8 = 18.18 tok/s`).
   - On single-GPU + DDR4/Optane sparse MoE (`HY4`), wider verify-batch expert union (`cpu_moe = 164.17 vs 146.65 s`) plus `102` displaced hot VRAM experts (`55.84%` vs `69.99%`) leaves `c=1 = 11.13` vs `--draft off` `11.27 tok/s` (`-1.2%`), making **`--draft off`** the recommended default (with `--draft dfly2` available opt-in).
 - **Remaining Primary Bottleneck (`B2 /metrics`)**: `cpu_moe = 146.65 s` (~`66%` of active compute time) vs `attn_router = 57.71 s`, `gpu_moe = 12.66 s`, `head = 1.75 s`, `up_post = 1.56 s`, `engram = 0.33 s`. Next gains target lowering cold MoE miss rate & DDR4 miss-expert bandwidth (`~70.70 GB/s` 5-ch ceiling).
+
+
+---
+
+## Phases 10–12: `L9a–L9d`, Rejected `L10`, `SQ-128` & `SQ-96` Squeeze, and Clean NixOS Qualification
+
+### Experiment Log (`tiberius`, closed-case `fanQuiet`, `reps=6`, `4K+32K` prefill & needles)
+
+| Commit / Run | Milestone | `c1` (med) | `c4` agg | `c8` agg | `4K` / `32K` prefill | Key Notes / Verdict |
+|---|---|---:|---:|---:|---|---|
+| `808d228`..`21e2686` | `L9a–L9d` (`off`) | `14.34` | `20.60` | `25.29` | `517.8` / `452.3` | `ATTN_SUBCHUNK=256`, `MAX_PREFILL_CHUNK=2048`, `--prefill-cpu-frac 0.75`, `d_swa_stage`, Phase B packing (**PASS**) |
+| `21e2686` | `L9d` (`dfly2`) | `14.29` | `20.42` | `25.00` | `516.9` / `450.7` | Interleaved A/B vs `L9c` passed (`+5.00%` `c1`, `+122.85%/+84.18%` prefill, `32K 3/3` needles) (**PASS**) |
+| `1809ac7` | `L10` CUDA decode+DFly2 graphs | `14.33` / `14.31` | `20.89` / `20.45` | `24.54` / `24.89` | `~519` / `~451` | Neutral/negative (`-0.42%/-2.64%` `off`, `0.00%/+0.87%` `dfly2`) -> logged & **REVERTED** |
+| `ee2fd96` | `best-sq128-off` (A/B vs `L9d`) | `14.27` | `21.08` | **`25.21`** | `517.5` / `450.3` | `--vram-experts-mib 13312 --vcache-frac 0.40 --vcache-max-swaps 1 --prefill-chunk 2048 --prefill-cpu-frac 0.75` (**PASS**, `regs=[]`) |
+| `ee2fd96` | `best-sq128-dfly2` (A/B vs `L9d`) | **`14.68`** | **`20.95`** | **`25.11`** | `514.4` / `446.3` | `--vram-experts-mib 12800 --vcache-frac 0.45 --vcache-max-swaps 1 --dfly-max-k 4 --dfly-conf 0.40` (`+2.69%/+3.05%/+0.80%`, **PASS**) |
+| `b37a34e` | `sq96-c0-off` / `dfly2` | `16.18` / `16.54` | `25.05` / `24.94` | `29.86` / `29.46` | `518.0/425.0` · `515.8/423.3` | Initial `SQ-96` baselines w/ `/optane-pool/hy4-sq96-expert-profile.bin` (`20,574 / 20,484 MiB` VRAM, **PASS**) |
+| `b37a34e` | `best-sq96-off` (A/B vs `c0`) | `16.08` | **`26.00`** | **`30.06`** | `~520` / `~456` | `--vram-experts-mib 14336 --vcache-frac 0.45 --vcache-max-swaps 2 --prefill-cpu-frac 0.65` (`+4.08%` `c4`, `+1.14%` `c8`, **PASS**) |
+| `b37a34e` | `best-sq96-dfly2` (A/B vs `c0`) | **`17.26`** | **`25.20`** | **`29.86`** | `518.9` / **`455.1`** | `--vram-experts-mib 14336 --vcache-frac 0.45 --vcache-max-swaps 2 --prefill-cpu-frac 0.65 --dfly-max-k 2 --dfly-conf 0.30` (`63.17%` acc, **PASS**) |
+
+### Final Clean-Build NixOS Qualification (`pkgs.tiberius-infer`, zero runtime `nvcc`)
+
+- **Precompiled PTX + Packaging**: `gpu_runtime.rs` loads audited PTX from `TI_PTX_DIR` or `../share/tiberius-infer/ptx/` before falling back to `nvcc`; `pkgs/tiberius-infer/default.nix` compiles Cascade Lake (`0` VBMI) + `sm_75` PTX (`0` `sm_80+`), runs `43/43` workspace unit tests (including deterministic `jval_to_json` canonical schema order), and wraps binaries with `zstd` + `TI_PTX_DIR`. `profiles/nixos/tiberius-infer.nix` exposes switchable `services.tiberius-infer` presets (default disabled).
+- **`nvcc`-free Parity (`env -i PATH=/usr/bin:/bin`, `SQ-128`, `/optane-pool/hy4-oracle`)**: **`8/8`** exact greedy match `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]`.
+- **Clean Nix 6-Gate Qualification (`sustained_30s: true`, `1024` tokens, `32K 3/3` needles, `ok=True, flags=[]` on all 4)**:
+  - `qual-nix-sq128-off`: `c1=14.41`, `sust=14.63`, `c4=21.08`, `c8=25.04`, `4K=518.9`, `32K=451.3`, `21,152 MiB` VRAM, `139.22 GiB` SysRAM, Optane `71.0 °C` (`5/5 ok`).
+  - `qual-nix-sq128-dfly2`: `c1=14.65`, `sust=13.09`, `c4=20.17`, `c8=24.80`, `4K=512.4`, `32K=444.5`, `52.22%` accept, `21,164 MiB` VRAM, `134.18 GiB` SysRAM, Optane `74.0 °C` (`5/5 ok`).
+  - `qual-nix-sq96-off`: `c1=16.04`, `sust=15.98`, `c4=25.71`, `c8=30.15`, `4K=520.2`, `32K=456.3`, `21,110 MiB` VRAM, `108.89 GiB` SysRAM, Optane `74.0 °C` (`5/5 ok`).
+  - `qual-nix-sq96-dfly2`: `c1=17.19`, `sust=15.05`, `c4=24.80`, `c8=29.53`, `4K=519.9`, `32K=455.4`, `54.67%` accept, `21,124 MiB` VRAM, `102.22 GiB` SysRAM, Optane `74.0 °C` (`5/5 ok`).

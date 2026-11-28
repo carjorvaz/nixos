@@ -208,6 +208,7 @@ in
     # Strata (UD-IQ2_XS) on the Optane PMEM + parked Qwen3.8-27B vLLM fallback.
     "${self}/profiles/nixos/strata.nix"
     "${self}/profiles/nixos/strata-telemetry.nix"
+    "${self}/profiles/nixos/tiberius-infer.nix"
     "${self}/profiles/nixos/tiberius-qwen38.nix"
     # Volatile TU102 full-rate tensor-core unlock at boot. Its firmware is built
     # from NVIDIA's own 610.43.03 installer since 2026-11-23 (the CachyOS package
@@ -472,7 +473,10 @@ in
   # Override zramSwap.nix's 150% default (~235 GiB on 156 GiB RAM -> ~23 GiB).
   zramSwap.memoryPercent = lib.mkForce 15;
 
-  environment.systemPackages = [ pkgs.strata-hy4 ];
+  environment.systemPackages = [
+    pkgs.strata-hy4
+    pkgs.tiberius-infer
+  ];
 
   # 4-way 2 MiB-striped LVM2 pool across Optane pmem1..4 (/dev/vg-optane/pool).
   fileSystems."/optane-pool" = {

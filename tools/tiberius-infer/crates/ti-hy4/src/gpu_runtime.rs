@@ -309,6 +309,16 @@ struct Kernels {
     k_dfly_cand_score: CudaFunction,
 }
 
+pub(crate) fn audit_ptx(stem: &str, ptx: &[u8]) -> Result<(), String> {
+    let txt = String::from_utf8_lossy(ptx);
+    for forbidden in ["m16n8k16", "cp.async", ".bf16"] {
+        if txt.contains(forbidden) {
+            return Err(format!("forbidden sm_80+ PTX opcode '{forbidden}' in {stem}"));
+        }
+    }
+    Ok(())
+}
+
 fn compile_and_audit_ptx(cu_path: &Path) -> Result<Vec<u8>, String> {
     let stem = cu_path
         .file_stem()
@@ -327,13 +337,30 @@ fn compile_and_audit_ptx(cu_path: &Path) -> Result<Vec<u8>, String> {
     }
     let ptx = std::fs::read(&out_ptx).map_err(|e| format!("read PTX {}: {e}", out_ptx.display()))?;
     let _ = std::fs::remove_file(&out_ptx);
-    let txt = String::from_utf8_lossy(&ptx);
-    for forbidden in ["m16n8k16", "cp.async", ".bf16"] {
-        if txt.contains(forbidden) {
-            return Err(format!("forbidden sm_80+ PTX opcode '{forbidden}' in {stem}"));
+    audit_ptx(stem, &ptx)?;
+    Ok(ptx)
+}
+
+fn load_or_compile_ptx(stem: &str) -> Result<Vec<u8>, String> {
+    if let Some(dir) = std::env::var_os("TI_PTX_DIR") {
+        let cand = PathBuf::from(dir).join(format!("{stem}.ptx"));
+        if cand.is_file() {
+            let ptx = std::fs::read(&cand).map_err(|e| format!("read PTX {}: {e}", cand.display()))?;
+            audit_ptx(stem, &ptx)?;
+            return Ok(ptx);
         }
     }
-    Ok(ptx)
+    if let Some(cand) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|b| b.join("../share/tiberius-infer/ptx").join(format!("{stem}.ptx"))))
+    {
+        if cand.is_file() {
+            let ptx = std::fs::read(&cand).map_err(|e| format!("read PTX {}: {e}", cand.display()))?;
+            audit_ptx(stem, &ptx)?;
+            return Ok(ptx);
+        }
+    }
+    compile_and_audit_ptx(&cuda_kernels_dir().join(format!("{stem}.cu")))
 }
 
 fn cuda_kernels_dir() -> PathBuf {
@@ -586,10 +613,9 @@ impl Hy4GpuRuntime {
         let cublas = CublasHandle::new().ok();
         let has_cublas = cublas.is_some();
 
-        let kdir = cuda_kernels_dir();
-        let ptx_sk = compile_and_audit_ptx(&kdir.join("sm75_sk_gemv.cu"))?;
-        let ptx_mhc = compile_and_audit_ptx(&kdir.join("sm75_mhc_attn.cu"))?;
-        let ptx_ops = compile_and_audit_ptx(&kdir.join("sm75_hy4_ops.cu"))?;
+        let ptx_sk = load_or_compile_ptx("sm75_sk_gemv")?;
+        let ptx_mhc = load_or_compile_ptx("sm75_mhc_attn")?;
+        let ptx_ops = load_or_compile_ptx("sm75_hy4_ops")?;
 
         let mod_sk = ctx.load_ptx(&ptx_sk)?;
         let mod_mhc = ctx.load_ptx(&ptx_mhc)?;
@@ -5405,4 +5431,47 @@ fn sk_code_to_weight_fmt(c: SkCode) -> Result<WeightFormat, String> {
 /// CPU-only helper check keeping `ExpertMeta` cleanly imported.
 pub fn _expert_meta_size() -> usize {
     core::mem::size_of::<ExpertMeta>()
+}
+
+#[cfg(test)]
+mod ptx_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn audit_ptx_accepts_sm75_and_rejects_sm80_opcodes() {
+        assert!(audit_ptx("clean", b".version 7.0\n.target sm_75\nfma.rn.f32 %f0, %f1, %f2, %f3;\n").is_ok());
+        for bad in ["m16n8k16", "cp.async", ".bf16"] {
+            let src = format!(".version 7.5\n.target sm_80\n// {bad}\n");
+            let err = audit_ptx("bad", src.as_bytes()).unwrap_err();
+            assert!(err.contains(bad), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn load_or_compile_ptx_prefers_and_audits_env_dir() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("ti_ptx_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "ti_unit_test_kernel";
+        let ptx_path = dir.join(format!("{stem}.ptx"));
+        let prev = std::env::var_os("TI_PTX_DIR");
+
+        std::fs::write(&ptx_path, b".version 7.0\n.target sm_75\nret;\n").unwrap();
+        std::env::set_var("TI_PTX_DIR", &dir);
+        let loaded = load_or_compile_ptx(stem).expect("should load clean precompiled PTX without nvcc");
+        assert!(String::from_utf8_lossy(&loaded).contains("sm_75"));
+
+        std::fs::write(&ptx_path, b".version 7.5\ncp.async.ca.shared.global [%r0], [%r1], 16;\n").unwrap();
+        let err = load_or_compile_ptx(stem).expect_err("should reject forbidden opcode in precompiled PTX");
+        assert!(err.contains("cp.async"));
+
+        match prev {
+            Some(v) => std::env::set_var("TI_PTX_DIR", v),
+            None => std::env::remove_var("TI_PTX_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

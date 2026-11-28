@@ -1,0 +1,213 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+# tiberius-infer (Hy4-Flash-SQ-128 / SQ-96 + Engram-Q8) systemd service module.
+# Disabled by default; intended for explicit operator switchover on tiberius
+# (conflicts with tiberius-strata and fallback engines so only one holds GPU VRAM).
+let
+  cfg = config.services.tiberius-infer;
+
+  modelSpecs = {
+    sq128 = {
+      strataPath = "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata";
+      profilePath = "/optane-pool/hy4-expert-profile.bin";
+      prefillCpuFrac = "0.75";
+      draftPresets = {
+        off = {
+          vramExpertsMib = "13312";
+          vcacheFrac = "0.40";
+          vcacheMaxSwaps = "1";
+          extraDraftArgs = [
+            "--draft"
+            "off"
+          ];
+        };
+        dfly2 = {
+          vramExpertsMib = "12800";
+          vcacheFrac = "0.45";
+          vcacheMaxSwaps = "1";
+          extraDraftArgs = [
+            "--draft"
+            "dfly2"
+            "--dfly-max-k"
+            "4"
+            "--dfly-conf"
+            "0.40"
+          ];
+        };
+      };
+    };
+    sq96 = {
+      strataPath = "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-96.strata";
+      profilePath = "/optane-pool/hy4-sq96-expert-profile.bin";
+      prefillCpuFrac = "0.65";
+      draftPresets = {
+        off = {
+          vramExpertsMib = "14336";
+          vcacheFrac = "0.45";
+          vcacheMaxSwaps = "2";
+          extraDraftArgs = [
+            "--draft"
+            "off"
+          ];
+        };
+        dfly2 = {
+          vramExpertsMib = "14336";
+          vcacheFrac = "0.45";
+          vcacheMaxSwaps = "2";
+          extraDraftArgs = [
+            "--draft"
+            "dfly2"
+            "--dfly-max-k"
+            "2"
+            "--dfly-conf"
+            "0.30"
+          ];
+        };
+      };
+    };
+  };
+
+  selectedModel = modelSpecs.${cfg.model};
+  selectedDraft = selectedModel.draftPresets.${cfg.draftMode};
+in
+{
+  options.services.tiberius-infer = {
+    enable = lib.mkEnableOption "tiberius-infer Hy4-Flash inference service";
+
+    package = lib.mkPackageOption pkgs "tiberius-infer" { };
+
+    model = lib.mkOption {
+      type = lib.types.enum [
+        "sq128"
+        "sq96"
+      ];
+      default = "sq128";
+      description = "Quantization preset for Hy4-Flash (.strata).";
+    };
+
+    draftMode = lib.mkOption {
+      type = lib.types.enum [
+        "off"
+        "dfly2"
+      ];
+      default = "dfly2";
+      description = "Speculative decoding mode (`off` or `dfly2`).";
+    };
+
+    host = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1";
+      description = "Listen address for ti-server.";
+    };
+
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8080;
+      description = "Listen port for ti-server.";
+    };
+
+    threads = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 12;
+      description = "CPU MoE worker thread count.";
+    };
+
+    maxKvTokens = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 36864;
+      description = "Maximum Q8 KV pool tokens.";
+    };
+
+    engramPath = lib.mkOption {
+      type = lib.types.str;
+      default = "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata";
+      description = "Path to the Hy4-Flash Engram shard.";
+    };
+
+    extraArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Extra CLI arguments appended to ti-server.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    systemd.services.tiberius-infer = {
+      description = "tiberius-infer (${cfg.model}, draft=${cfg.draftMode}) on RTX 2080 Ti / Optane";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "network-online.target"
+        "nvidia-persistenced.service"
+        "tiberius-strata.service"
+        "tiberius-qwen38.service"
+        "tiberius-qwen38-uncensored.service"
+        "tiberius-ninfer.service"
+      ];
+      conflicts = [
+        "tiberius-strata.service"
+        "tiberius-qwen38.service"
+        "tiberius-qwen38-uncensored.service"
+        "tiberius-ninfer.service"
+      ];
+      unitConfig.WantsMountsFor = [ "/optane-pool" ];
+      environment = {
+        LD_LIBRARY_PATH = "${config.hardware.nvidia.package}/lib";
+        TI_CPU_SPIN_US = "2500";
+      };
+      serviceConfig = {
+        Type = "exec";
+        LimitMEMLOCK = "infinity";
+        CapabilityBoundingSet = [ "CAP_SYS_ADMIN" ];
+        AmbientCapabilities = [ "CAP_SYS_ADMIN" ];
+        Restart = "on-failure";
+        RestartSec = "10s";
+        ExecStartPre = [
+          "${pkgs.coreutils}/bin/test -f ${selectedModel.strataPath}"
+          "${pkgs.coreutils}/bin/test -f ${cfg.engramPath}"
+          "${pkgs.coreutils}/bin/test -f ${selectedModel.profilePath}"
+        ];
+        ExecStart = lib.escapeShellArgs (
+          [
+            "${cfg.package}/bin/ti-server"
+            "--strata"
+            selectedModel.strataPath
+            "--engram"
+            cfg.engramPath
+            "--expert-profile"
+            selectedModel.profilePath
+            "--preload-experts"
+            "--threads"
+            (toString cfg.threads)
+            "--vram-experts-mib"
+            selectedDraft.vramExpertsMib
+            "--vcache-frac"
+            selectedDraft.vcacheFrac
+            "--vcache-max-swaps"
+            selectedDraft.vcacheMaxSwaps
+            "--moe-act"
+            "hi"
+            "--max-kv-tokens"
+            (toString cfg.maxKvTokens)
+            "--prefill-chunk"
+            "2048"
+            "--prefill-cpu-frac"
+            selectedModel.prefillCpuFrac
+          ]
+          ++ selectedDraft.extraDraftArgs
+          ++ [
+            "--host"
+            cfg.host
+            "--port"
+            (toString cfg.port)
+          ]
+          ++ cfg.extraArgs
+        );
+      };
+    };
+  };
+}

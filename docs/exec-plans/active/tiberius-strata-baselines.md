@@ -126,3 +126,14 @@ All four `strata`/`strata-hy4` runs flagged `GATE_GREEDY_DIVERGED` on repeat `te
 1. **Completed (`22e7b9c`)**: `Qwen3.8-Flash-Next GSQ-RCO IQ3_S` + `DFlash2` (`--spec 6 --draft-conf 0.8`) is now the `tiberius` daily driver (`72.66 tok/s` `c=1`, `2,025.3 tok/s` `32K` prefill, `3/3` needles to `61K`).
 2. **For `parallel=4` on 22 GiB VRAM**: reduce per-slot `--max-context` from `262144` to `65536` or `131072` so all 4 slots fit without clamping to 3 slots and more VRAM remains for hot experts.
 3. **For `Hy4-Flash` (`tools/tiberius-infer`)**: Phase 3d (`L6+L7+L8`) achieves **`13.36 tok/s` `c=1`** (`DFly2` SpecInfer `55.24%` accept, **+43.0%** vs `strata-hy4` `DFly2`), **`19.33 tok/s` `c=8`** (**2.07×** `strata-hy4` `DFly2`), and **`222.5 tok/s` `32K` prefill**; next wins are overlapping CPU `attn_router` (`~41–81 s`) with `cpu_moe` (`~141 s`) across split micro-batches and fusing multi-slot `DFly2` speculative verification (`c=4`).
+
+### 2.10 `tools/tiberius-infer` Phase 3e: `L9a–L9d`, `SQ-128` & `SQ-96` Squeeze, and Clean Nix Qualification `[M]`
+- **`L9a–L9d` (`21e2686`) + Rejected `L10` (`1809ac7`)**: `ATTN_SUBCHUNK=256`, `MAX_PREFILL_CHUNK=2048`, `--prefill-cpu-frac 0.75`, `d_swa_stage`, and Phase B continuous prefill packing more than doubled `4K`/`32K` prefill to **`517.8` / `452.3 tok/s` (`off`)** and lifted `c8` to **`25.29 tok/s`**; `L10` CUDA decode/DFly2 graphs measured neutral/negative in interleaved A/B (`-0.42%/-2.64%` `off`, `0.00%/+0.87%` `dfly2`) and were reverted.
+- **Confirmed `SQ-128` A/B Bests (`ee2fd96`, vs `L9d`)**: `best-sq128-off` (`14.27 / 21.08 / 25.21`, `+0.52%` `c8`, `0` regressions) and `best-sq128-dfly2` (`14.68 / 20.95 / 25.11`, `+2.69%` `c1`, `+3.05%` `c4`, `+0.80%` `c8`, `0` regressions).
+- **Confirmed `SQ-96` A/B Bests (`b37a34e`, `/optane-pool/hy4-sq96-expert-profile.bin`)**: `best-sq96-off` (`16.08 / 26.00 / 30.06`, `+4.08%` `c4`, `+1.14%` `c8`, `32K 456.4 tok/s`) and `best-sq96-dfly2` (`17.26 / 25.20 / 29.86`, `+4.54%` `c1`, `+1.37%` `c4`, `+1.93%` `c8`, `63.17%` accept).
+- **Clean Nix Build Qualification (`pkgs.tiberius-infer`, zero runtime `nvcc`, `sustained_30s: true`, `1024` tokens, `32K 3/3` needles, `ok=True, flags=[]`)**:
+  - `nvcc`-free `ti-hy4-parity` on `SQ-128`: **`8/8`** greedy match.
+  - `qual-nix-sq128-off`: `14.41` (`sust 14.63`) / `21.08` / `25.04`, `4K 518.9` / `32K 451.3`, `21,152 MiB` VRAM, `139.22 GiB` SysRAM, Optane `71.0 °C` (`ok`).
+  - `qual-nix-sq128-dfly2`: `14.65` (`sust 13.09`) / `20.17` / `24.80`, `4K 512.4` / `32K 444.5`, `52.22%` acc, `21,164 MiB` VRAM, `134.18 GiB` SysRAM, Optane `74.0 °C` (`ok`).
+  - `qual-nix-sq96-off`: `16.04` (`sust 15.98`) / `25.71` / **`30.15`**, `4K 520.2` / `32K 456.3`, `21,110 MiB` VRAM, `108.89 GiB` SysRAM, Optane `74.0 °C` (`ok`).
+  - `qual-nix-sq96-dfly2`: **`17.19`** (`sust 15.05`) / `24.80` / `29.53`, `4K 519.9` / `32K 455.4`, `54.67%` acc, `21,124 MiB` VRAM, `102.22 GiB` SysRAM, Optane `74.0 °C` (`ok`).

@@ -301,3 +301,15 @@ Using `Decode_max = Effective_BW / Bytes_per_token` (with union `U(c) = N*(1 - (
 2. **`/optane-pool` (`17.53 GB/s` seq, `427.5 ns` / `23.3M IOPS` 64 B random) eliminates the Engram & spill bottleneck:** 64 real-shard Engram lookups + Q8 dequant per Hy4-Flash token measure **`11.40 µs/tok`** (`c=1`) and **`7.05 µs/tok`** (batched) on `dax=always` `MAP_SHARED` (`ti-engram-bench` `[M]`), and any `IQ2_XXS` spill streams 2.6× faster than single-DIMM `/optane`.
 3. **2M THP is verified active-beneficial (`+1.5–2.9%` DDR4 BW):** `70.70 GB/s` vs `69.68 GB/s` at 24T (`67.79` vs `66.24 GB/s` at 12C).
 4. **`turing-unlock` + Cascade Lake VNNI confirm substantial headroom:** `105.71–106.09 TFLOPS` `cuBLAS` FP16→FP32 (`128.6 TFLOPS` raw `m16n8k8`) and `585.75 GB/s` VRAM read eliminate GPU Tensor Core bottlenecks during prefill, while `ti-roofline`'s zero-VBMI `vpdpbusd` kernel (`22.43–26.51 GB/s` on 1 core) proves 4–6 Cascade Lake cores can saturate the `70.70 GB/s` DDR4 bus once integrated into `tiberius-infer`.
+
+### 2.13 Phase 3e Clean NixOS Qualification (`L9d`, `SQ-128` & `SQ-96` Tuned Plateau, `2026-11-28`) `[M]`
+
+- **Key Changes (`L9a–L9d` & Packaging)**: `ATTN_SUBCHUNK=256` + `MAX_PREFILL_CHUNK=2048` + `d_swa_stage` SWA wrap + Phase B concurrent short-prefill packing (`21e2686`); `L10` decode/DFly2 CUDA graphs evaluated and reverted as neutral (`1809ac7`); deterministic `jval_to_json` tool-schema key ordering in `ti-server/src/tokenizer.rs`; precompiled `sm_75` PTX loader (`TI_PTX_DIR`) + `pkgs/tiberius-infer/default.nix` + `profiles/nixos/tiberius-infer.nix` (`services.tiberius-infer`, default disabled).
+- **Clean-Build 6-Gate Qualification (`pkgs.tiberius-infer`, zero runtime `nvcc`, `sustained_30s: true`, `1024` tokens, `32K 3/3` needles, `ok=True, flags=[]`)**:
+
+| Config (`env -i PATH=/usr/bin:/bin`) | `c1` | Sustained `c1` | `c4` agg | `c8` agg | `4K` / `32K` prefill | `DFly2` accept | Peak VRAM / SysRAM / Optane |
+|---|---:|---:|---:|---:|---|---:|---|
+| `qual-nix-sq128-off` (`vf=0.40, sw=1, cpu=0.75`) | `14.41` | `14.63` | `21.08` | `25.04` | `518.9` / `451.3 tok/s` | — | `21,152 MiB` / `139.22 GiB` / `71.0 °C` (`ok`) |
+| `qual-nix-sq128-dfly2` (`vf=0.45, sw=1, k=4, c=0.40`) | `14.65` | `13.09` | `20.17` | `24.80` | `512.4` / `444.5 tok/s` | `52.22%` | `21,164 MiB` / `134.18 GiB` / `74.0 °C` (`ok`) |
+| `qual-nix-sq96-off` (`ve=14336, vf=0.45, sw=2, cpu=0.65`) | `16.04` | `15.98` | `25.71` | **`30.15`** | **`520.2` / `456.3 tok/s`** | — | `21,110 MiB` / `108.89 GiB` / `74.0 °C` (`ok`) |
+| `qual-nix-sq96-dfly2` (`ve=14336, vf=0.45, sw=2, cpu=0.65, k=2, c=0.30`) | **`17.19`** | `15.05` | `24.80` | `29.53` | `519.9` / `455.4 tok/s` | `54.67%` | `21,124 MiB` / `102.22 GiB` / `74.0 °C` (`ok`) |
