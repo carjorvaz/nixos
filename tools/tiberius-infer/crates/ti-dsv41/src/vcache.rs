@@ -117,12 +117,12 @@ impl Dsv41Vcache {
         };
 
         let n_layers = moe.layers.len();
-        let max_slot_bytes = moe
+        let slot_strides: Vec<usize> = moe
             .layers
             .iter()
             .map(|l| align256(l.gate_mat_bytes) + align256(l.up_mat_bytes) + align256(l.down_mat_bytes))
-            .max()
-            .unwrap_or(16 * 1024 * 1024);
+            .collect();
+        let max_slot_bytes = slot_strides.iter().copied().max().unwrap_or(16 * 1024 * 1024);
 
         if target_bytes < max_slot_bytes * n_layers {
             return Ok(Self {
@@ -140,6 +140,11 @@ impl Dsv41Vcache {
         }
 
         let per_layer_budget = target_bytes / n_layers;
+        let per_layer_slots: Vec<usize> = slot_strides
+            .iter()
+            .map(|&st| (per_layer_budget / st).min(n_expert))
+            .collect();
+
         let mut layers = Vec::with_capacity(n_layers);
         let mut resident_experts = 0usize;
         let mut total_vram_bytes = 0usize;
@@ -149,7 +154,7 @@ impl Dsv41Vcache {
             let up_off = align256(lr.gate_mat_bytes);
             let down_off = up_off + align256(lr.up_mat_bytes);
             let slot_stride = down_off + align256(lr.down_mat_bytes);
-            let n_slots = (per_layer_budget / slot_stride).min(n_expert);
+            let n_slots = per_layer_slots[il];
             let slab = ctx.alloc_bytes(n_slots * slot_stride)?;
             total_vram_bytes += slab.bytes();
 
@@ -329,6 +334,19 @@ impl Dsv41Vcache {
             }
         }
         Ok(())
+    }
+
+    /// Return up to `k` currently resident expert IDs in layer `il` (for profiling/diagnostics).
+    pub fn first_resident_eids(&self, il: usize, k: usize) -> Vec<usize> {
+        if !self.enabled || il >= self.layers.len() {
+            return Vec::new();
+        }
+        self.layers[il]
+            .slot_to_exp
+            .iter()
+            .take(k)
+            .map(|&e| e as usize)
+            .collect()
     }
 
     #[inline]

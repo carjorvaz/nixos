@@ -540,17 +540,18 @@ in
   # power cycle re-locks, and a refused unlock logs and continues locked.
   hardware.turingUnlock.enable = true;
 
-  # Boot-time HFT/bare-metal inference A/B specialisation (default boot entry
-  # remains untouched; test via one-shot `systemctl reboot --boot-loader-entry=...`).
-  # Combines the factor-isolated Track A winners (perf gov + EPP=performance,
+  # Boot-time low-latency inference specialisation (default boot entry remains
+  # untouched; test via one-shot `systemctl reboot --boot-loader-entry=...`).
+  # Combines the factor-isolated runtime winners (perf gov + EPP=performance,
   # 2.4 GHz uncore floor, RTX 2080 Ti SM boost floor, GPU IRQ->cpu0) with
   # boot-only levers: `mitigations=off` (unthrottles Cascade Lake AVX-512
-  # vpgatherqq / removes VERW/eIBRS overhead), `pci=pcie_bus_perf` (unlocks
+  # vpgatherqq / removes VERW/eIBRS overhead), `preempt=none` (eliminates
+  # kernel preemption overhead), `pci=pcie_bus_perf` + `pcie_aspm=off` (unlocks
   # 256 B MPS + 4096 B MRRS on the RTX 2080 Ti + root port), and tickless
   # isolation on physical worker cores 1-11 while keeping C6 enabled for idle
   # DIMM/Optane thermal headroom.
-  specialisation.infer-hft.configuration = {
-    system.nixos.tags = [ "infer-hft" ];
+  specialisation.infer-tuned.configuration = {
+    system.nixos.tags = [ "infer-tuned" ];
 
     powerManagement.cpuFreqGovernor = lib.mkForce "performance";
 
@@ -558,7 +559,9 @@ in
       kernelModules = [ "msr" ];
       kernelParams = [
         "mitigations=off"
+        "preempt=none"
         "pci=pcie_bus_perf"
+        "pcie_aspm=off"
         "isolcpus=managed_irq,1-11"
         "nohz_full=1-11"
         "rcu_nocbs=1-11"
@@ -587,8 +590,8 @@ in
       services = {
         irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-11,13-23";
 
-        tiberius-infer-hft-tune = {
-          description = "Apply runtime CPU/uncore/PCIe/GPU HFT inference tuning";
+        tiberius-infer-tune = {
+          description = "Apply runtime CPU/uncore/PCIe/GPU inference tuning";
           wantedBy = [ "multi-user.target" ];
           after = [
             "nvidia-persistenced.service"
@@ -599,7 +602,7 @@ in
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
-            ExecStart = pkgs.writeShellScript "tiberius-infer-hft-tune" ''
+            ExecStart = pkgs.writeShellScript "tiberius-infer-tune" ''
               set -u
               for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
                 [ -w "$f" ] && echo performance > "$f" || true

@@ -11,7 +11,7 @@ use crate::quants::{
     dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, BlockQ8K, IQ1M_DELTA,
     QK_K,
 };
-use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
 
 /// Compile-time **16 KiB** pre-scaled grid (`8 × u8` of `(grid[j] + 1) * 8`), allowing direct
 /// `vpgatherqq` loads into ZMM without scalar `pdep` or GPR-to-XMM Port-5 transfers.
@@ -205,11 +205,11 @@ pub unsafe fn matmul_rows_mt_ptr(
         let g = use_vpgather();
         match (ty, g) {
             (GgmlType::IQ1_M, true) if m == 1 => {
-                avx512::matmul_iq1_m_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr);
+                avx512::matmul_iq1_m_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ1_M, false) if m == 1 => {
-                avx512::matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr);
+                avx512::matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ1_M, _) => {
@@ -217,11 +217,11 @@ pub unsafe fn matmul_rows_mt_ptr(
                 return;
             }
             (GgmlType::IQ2_XXS, true) if m == 1 => {
-                avx512::matmul_iq2_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr);
+                avx512::matmul_iq2_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XXS, false) if m == 1 => {
-                avx512::matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr);
+                avx512::matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XXS, _) => {
@@ -229,11 +229,11 @@ pub unsafe fn matmul_rows_mt_ptr(
                 return;
             }
             (GgmlType::IQ2_XS, true) if m == 1 => {
-                avx512::matmul_iq2_xs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr);
+                avx512::matmul_iq2_xs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XS, false) if m == 1 => {
-                avx512::matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr);
+                avx512::matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XS, _) => {
@@ -280,12 +280,12 @@ pub unsafe fn matmul_rows_packed_ptr(
         match (ty, g) {
             (GgmlType::IQ1_M, true) if m == 1 => {
                 let y0 = core::slice::from_raw_parts(packed, nb);
-                avx512::matmul_iq1_m_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                avx512::matmul_iq1_m_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ1_M, false) if m == 1 => {
                 let y0 = core::slice::from_raw_parts(packed, nb);
-                avx512::matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                avx512::matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ1_M, true) => {
@@ -298,12 +298,12 @@ pub unsafe fn matmul_rows_packed_ptr(
             }
             (GgmlType::IQ2_XXS, true) if m == 1 => {
                 let y0 = core::slice::from_raw_parts(packed, nb);
-                avx512::matmul_iq2_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                avx512::matmul_iq2_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XXS, false) if m == 1 => {
                 let y0 = core::slice::from_raw_parts(packed, nb);
-                avx512::matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                avx512::matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XXS, true) => {
@@ -316,12 +316,12 @@ pub unsafe fn matmul_rows_packed_ptr(
             }
             (GgmlType::IQ2_XS, true) if m == 1 => {
                 let y0 = core::slice::from_raw_parts(packed, nb);
-                avx512::matmul_iq2_xs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                avx512::matmul_iq2_xs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XS, false) if m == 1 => {
                 let y0 = core::slice::from_raw_parts(packed, nb);
-                avx512::matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                avx512::matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start));
                 return;
             }
             (GgmlType::IQ2_XS, true) => {
@@ -351,6 +351,61 @@ pub unsafe fn matmul_rows_packed_ptr(
         for tok in 0..m {
             *out_ptr.add(tok * out_stride + r) = tmp[tok];
         }
+    }
+}
+
+/// Evaluate single-token (`M == 1`) rows `row_start..row_end` writing sequentially into
+/// `out[0..(row_end - row_start)]` (used by the fused `M == 1` CPU MoE path with stack tiles).
+#[inline]
+pub fn matmul_rows_m1_slice(
+    ty: GgmlType,
+    mat_bytes: &[u8],
+    row_bytes: usize,
+    row_start: usize,
+    row_end: usize,
+    y: &[BlockQ8K],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(out.len(), row_end - row_start);
+    #[cfg(target_arch = "x86_64")]
+    if has_cascadelake_vnni() {
+        let g = use_vpgather();
+        unsafe {
+            match (ty, g) {
+                (GgmlType::IQ1_M, true) => {
+                    avx512::matmul_iq1_m_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ1_M, false) => {
+                    avx512::matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ2_XXS, true) => {
+                    avx512::matmul_iq2_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ2_XXS, false) => {
+                    avx512::matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ2_XS, true) => {
+                    avx512::matmul_iq2_xs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ2_XS, false) => {
+                    avx512::matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    let y_rows = [y];
+    let mut tmp = [0.0f32; 1];
+    for (k, r) in (row_start..row_end).enumerate() {
+        let raw_row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
+        dot_row_mt(ty, raw_row, &y_rows, &mut tmp);
+        out[k] = tmp[0];
     }
 }
 
@@ -457,6 +512,16 @@ mod avx512 {
         _mm_cvtsi128_si32(s32)
     }
 
+    /// Compute 8-byte even-parity sign masks (`KSIGNS_IQ2XS[x] == x | ((popcnt(x) & 1) << 7)`)
+    /// in parallel across all 8 bytes of a `u64` whose byte MSBs are 0 — zero L1D LUT loads.
+    #[inline(always)]
+    pub(super) fn parity_signs_u64(lo7: u64) -> u64 {
+        let mut p = lo7 ^ (lo7 >> 4);
+        p ^= p >> 2;
+        p ^= p >> 1;
+        lo7 | ((p & 0x0101_0101_0101_0101_u64) << 7)
+    }
+
     #[inline(always)]
     unsafe fn decode_iq2_xxs_pair<const GATHER: bool>(ptr: *const u8) -> (__m512i, u64, __m512i) {
         let aux0_a = (ptr as *const u32).read_unaligned();
@@ -481,23 +546,15 @@ mod avx512 {
                 *IQ2XXS_GRID.get_unchecked(a8[0] as usize) as i64,
             )
         };
-        let mask64 = u64::from_le_bytes([
-            *KSIGNS_IQ2XS.get_unchecked((aux1_a & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked(((aux1_a >> 7) & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked(((aux1_a >> 14) & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked(((aux1_a >> 21) & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((aux1_b & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked(((aux1_b >> 7) & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked(((aux1_b >> 14) & 127) as usize),
-            *KSIGNS_IQ2XS.get_unchecked(((aux1_b >> 21) & 127) as usize),
-        ]);
+        let packed56 = ((aux1_a & 0x0fff_ffff) as u64) | (((aux1_b & 0x0fff_ffff) as u64) << 28);
+        let mask64 = parity_signs_u64(_pdep_u64(packed56, 0x7f7f_7f7f_7f7f_7f7f_u64));
         let ls_a = (2 * (aux1_a >> 28) + 1) as i32;
         let ls_b = (2 * (aux1_b >> 28) + 1) as i32;
         let sc = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls_a), 0xff00, ls_b);
         (g, mask64, sc)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn dot_iq2_xxs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 66);
@@ -526,7 +583,7 @@ mod avx512 {
         sumf
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -571,18 +628,18 @@ mod avx512 {
                 sum0 += d0 * (hsum_epi32(acc0) as f32);
                 sum1 += d1 * (hsum_epi32(acc1) as f32);
             }
-            *out.add(r) = sum0;
-            *out.add(r + 1) = sum1;
+            *out.add(r - row_start) = sum0;
+            *out.add(r - row_start + 1) = sum1;
             r += 2;
         }
         while r < row_end {
             let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
-            *out.add(r) = dot_iq2_xxs_m1(row, y);
+            *out.add(r - row_start) = dot_iq2_xxs_m1(row, y);
             r += 1;
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn dot_iq2_xxs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -622,13 +679,13 @@ mod avx512 {
 
     #[inline(always)]
     unsafe fn decode_iq2_xs_pair<const GATHER: bool>(q_ptr: *const u16, sc_pair: u16) -> (__m512i, u64, __m512i) {
-        let mut qs = [0u16; 8];
-        core::ptr::copy_nonoverlapping(q_ptr, qs.as_mut_ptr(), 8);
+        let q128 = _mm_loadu_si128(q_ptr as *const __m128i);
         let g = if GATHER {
-            let q128 = _mm_loadu_si128(q_ptr as *const __m128i);
             let idx8 = _mm256_and_si256(_mm256_cvtepu16_epi32(q128), _mm256_set1_epi32(511));
             _mm512_i32gather_epi64::<8>(idx8, IQ2XS_GRID.as_ptr() as *const i64)
         } else {
+            let mut qs = [0u16; 8];
+            core::ptr::copy_nonoverlapping(q_ptr, qs.as_mut_ptr(), 8);
             _mm512_set_epi64(
                 *IQ2XS_GRID.get_unchecked((qs[7] & 511) as usize) as i64,
                 *IQ2XS_GRID.get_unchecked((qs[6] & 511) as usize) as i64,
@@ -640,23 +697,16 @@ mod avx512 {
                 *IQ2XS_GRID.get_unchecked((qs[0] & 511) as usize) as i64,
             )
         };
-        let mask64 = u64::from_le_bytes([
-            *KSIGNS_IQ2XS.get_unchecked((qs[0] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[1] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[2] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[3] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[4] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[5] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[6] >> 9) as usize),
-            *KSIGNS_IQ2XS.get_unchecked((qs[7] >> 9) as usize),
-        ]);
+        let s16 = _mm_srli_epi16(q128, 9);
+        let lo7 = _mm_cvtsi128_si64(_mm_packus_epi16(s16, s16)) as u64;
+        let mask64 = parity_signs_u64(lo7);
         let sc_lo = _mm256_load_si256(IQ2XS_SC8_LUT.get_unchecked((sc_pair & 0xff) as usize).0.as_ptr() as *const __m256i);
         let sc_hi = _mm256_load_si256(IQ2XS_SC8_LUT.get_unchecked((sc_pair >> 8) as usize).0.as_ptr() as *const __m256i);
         let sc = _mm512_inserti64x4(_mm512_castsi256_si512(sc_lo), sc_hi, 1);
         (g, mask64, sc)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn dot_iq2_xs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 74);
@@ -686,7 +736,7 @@ mod avx512 {
         sumf
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -733,18 +783,18 @@ mod avx512 {
                 sum0 += d0 * (hsum_epi32(acc0) as f32);
                 sum1 += d1 * (hsum_epi32(acc1) as f32);
             }
-            *out.add(r) = sum0;
-            *out.add(r + 1) = sum1;
+            *out.add(r - row_start) = sum0;
+            *out.add(r - row_start + 1) = sum1;
             r += 2;
         }
         while r < row_end {
             let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
-            *out.add(r) = dot_iq2_xs_m1(row, y);
+            *out.add(r - row_start) = dot_iq2_xs_m1(row, y);
             r += 1;
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn dot_iq2_xs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -797,8 +847,8 @@ mod avx512 {
                     2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1,
                 ),
             );
-            let h_sh = _mm256_srlv_epi32(h_dup, _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4));
-            let idx8 = _mm256_or_si256(q_lo, _mm256_slli_epi32(_mm256_and_si256(h_sh, _mm256_set1_epi32(7)), 8));
+            let h_sh = _mm256_sllv_epi32(h_dup, _mm256_setr_epi32(8, 4, 8, 4, 8, 4, 8, 4));
+            let idx8 = _mm256_or_si256(q_lo, _mm256_and_si256(h_sh, _mm256_set1_epi32(0x700)));
             _mm512_i32gather_epi64::<8>(idx8, IQ1S_GRID_8X8.as_ptr() as *const i64)
         } else {
             let q = (qs.add(p * 8) as *const u64).read_unaligned() as usize;
@@ -1010,13 +1060,13 @@ mod avx512 {
                 sum0 += d0 * (tot0 as f32);
                 sum1 += d1 * (tot1 as f32);
             }
-            *out.add(r) = sum0;
-            *out.add(r + 1) = sum1;
+            *out.add(r - row_start) = sum0;
+            *out.add(r - row_start + 1) = sum1;
             r += 2;
         }
         while r < row_end {
             let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
-            *out.add(r) = dot_iq1_m_m1(row, y);
+            *out.add(r - row_start) = dot_iq1_m_m1(row, y);
             r += 1;
         }
     }
@@ -1066,7 +1116,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1078,7 +1128,7 @@ mod avx512 {
     ) {
         let m = y_rows.len();
         if m == 1 {
-            matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr);
+            matmul_iq2_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr.add(row_start));
             return;
         }
         let mut tmp = [0.0f32; 32];
@@ -1091,7 +1141,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1103,7 +1153,7 @@ mod avx512 {
     ) {
         let m = y_rows.len();
         if m == 1 {
-            matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr);
+            matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr.add(row_start));
             return;
         }
         let mut tmp = [0.0f32; 32];
@@ -1129,7 +1179,7 @@ mod avx512 {
     ) {
         let m = y_rows.len();
         if m == 1 {
-            matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr);
+            matmul_iq1_m_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr.add(row_start));
             return;
         }
         let mut tmp = [0.0f32; 32];
@@ -1143,7 +1193,7 @@ mod avx512 {
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_packed<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1235,7 +1285,7 @@ mod avx512 {
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_packed<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -2054,6 +2104,22 @@ mod tests {
         });
         for (i, &v) in out.iter().enumerate() {
             assert_eq!(v, i * 3 + 8);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn swar_parity_signs_matches_ksigns_table() {
+        use crate::tables::KSIGNS_IQ2XS;
+        for base in (0..128usize).step_by(8) {
+            let mut lo7 = 0u64;
+            for j in 0..8 {
+                lo7 |= ((base + j) as u64) << (j * 8);
+            }
+            let got = avx512::parity_signs_u64(lo7).to_le_bytes();
+            for j in 0..8 {
+                assert_eq!(got[j], KSIGNS_IQ2XS[base + j], "mismatch at idx={}", base + j);
+            }
         }
     }
 }

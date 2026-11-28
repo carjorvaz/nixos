@@ -2,12 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::OnceLock;
 
 use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::Dsv41Config;
-use crate::cpu_iq::{matmul_rows_mt_ptr, matmul_rows_packed_ptr, Dsv41CpuPool, PoolRef};
+use crate::cpu_iq::{
+    matmul_rows_m1_slice, matmul_rows_mt_ptr, matmul_rows_packed_ptr, Dsv41CpuPool, PoolRef,
+};
 use crate::quants::{quantize_row_q8_k, BlockQ8K, QK_K};
+
+fn use_fused_cpu_m1() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TI_DSV41_FUSED_CPU_M1").ok().as_deref() != Some("0"))
+}
 
 #[derive(Clone, Copy)]
 struct SubBatch {
@@ -260,11 +268,22 @@ impl CpuMoeExperts {
         let ff = self.n_ff_exp;
         debug_assert_eq!(cur_f32.len(), nt * d);
         debug_assert_eq!(out_f32.len(), nt * d);
-        out_f32.fill(0.0);
 
         if cpu_jobs.is_empty() {
+            out_f32.fill(0.0);
             return;
         }
+
+        if nt == 1
+            && use_fused_cpu_m1()
+            && cpu_jobs.len() <= 16
+            && cpu_jobs.iter().all(|(_, p)| p.len() == 1 && p[0].0 == 0)
+        {
+            self.eval_cpu_jobs_m1_fused(il, cur_f32, cpu_jobs, clamp, out_f32, exec_pool);
+            return;
+        }
+
+        out_f32.fill(0.0);
 
         let nb_x = d / QK_K;
         let nb_ff = ff / QK_K;
@@ -622,6 +641,301 @@ impl CpuMoeExperts {
                 for i in 0..d {
                     dst[i] += w * src[i];
                 }
+            }
+        }
+    }
+
+    /// Fused `M == 1` CPU MoE path:
+    /// - Barrier 1: fused `Gate + Up + SwiGLU` (sharing L1-hot `q8_x`, zero `up_buf`, parallel `expf`,
+    ///   plus inline `quantize_row_q8_k` on 256-row blocks when `n_cpu >= 4`).
+    /// - Barrier 2: fused `Down + Weighted Accum` writing directly into `out_f32` (zero `out_f32.fill`,
+    ///   zero `down_buf` traffic, zero post-barrier scatter).
+    fn eval_cpu_jobs_m1_fused(
+        &mut self,
+        il: usize,
+        cur_f32: &[f32],
+        cpu_jobs: &[(usize, Vec<(usize, f32)>)],
+        clamp: f32,
+        out_f32: &mut [f32],
+        exec_pool: ExecPool<'_>,
+    ) {
+        let d = self.n_embd;
+        let ff = self.n_ff_exp;
+        let nb_x = d / QK_K;
+        let nb_ff = ff / QK_K;
+        let n_cpu = cpu_jobs.len();
+
+        if self.q8_x.len() < nb_x {
+            self.q8_x.resize(nb_x, BlockQ8K::default());
+        }
+        quantize_row_q8_k(cur_f32, &mut self.q8_x[..nb_x]);
+
+        if n_cpu * nb_ff > self.q8_mid.len() {
+            self.q8_mid.resize(n_cpu * nb_ff, BlockQ8K::default());
+        }
+        if n_cpu < 4 && n_cpu * ff > self.gate_buf.len() {
+            self.gate_buf.resize(n_cpu * ff, 0.0);
+        }
+
+        let mut exp_list = [(0usize, 0.0f32); 16];
+        for (j, (eid, pairs)) in cpu_jobs.iter().enumerate() {
+            exp_list[j] = (*eid, pairs[0].1);
+        }
+
+        let lr = &self.layers[il];
+        let rb_gate = lr.gate_ty.nbytes(d).unwrap();
+        let rb_up = lr.up_ty.nbytes(d).unwrap();
+        let rb_down = lr.down_ty.nbytes(ff).unwrap();
+
+        if n_cpu >= 4 && ff % QK_K == 0 && (n_cpu * nb_ff) % 12 == 0 {
+            struct FusedGuQ8Ctx<'a> {
+                lr: &'a LayerMoERef,
+                rb_gate: usize,
+                rb_up: usize,
+                nb_ff: usize,
+                clamp: f32,
+                exp_list: [(usize, f32); 16],
+                q8_x: &'a [BlockQ8K],
+                q8_mid_ptr: usize,
+            }
+            let ctx = FusedGuQ8Ctx {
+                lr,
+                rb_gate,
+                rb_up,
+                nb_ff,
+                clamp,
+                exp_list,
+                q8_x: &self.q8_x[..nb_x],
+                q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
+            };
+            exec_pool.parallel_for(n_cpu * nb_ff, &ctx, |c, item| unsafe {
+                let j = item / c.nb_ff;
+                let blk = item % c.nb_ff;
+                let eid = c.exp_list[j].0;
+                let r0 = blk * QK_K;
+                let r1 = r0 + QK_K;
+                let g_mat = core::slice::from_raw_parts(
+                    c.lr.gate_ptr.add(eid * c.lr.gate_mat_bytes),
+                    c.lr.gate_mat_bytes,
+                );
+                let u_mat = core::slice::from_raw_parts(
+                    c.lr.up_ptr.add(eid * c.lr.up_mat_bytes),
+                    c.lr.up_mat_bytes,
+                );
+                let mut g_tmp = [0.0f32; QK_K];
+                let mut u_tmp = [0.0f32; QK_K];
+                matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, c.q8_x, &mut g_tmp);
+                matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, c.q8_x, &mut u_tmp);
+                for k in 0..QK_K {
+                    let g = g_tmp[k];
+                    let silu = (g / (1.0f32 + (-g).exp())).min(c.clamp);
+                    let u = u_tmp[k].clamp(-c.clamp, c.clamp);
+                    g_tmp[k] = silu * u;
+                }
+                let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(j * c.nb_ff + blk);
+                quantize_row_q8_k(&g_tmp, core::slice::from_mut(q_dst));
+            });
+        } else {
+            const CHUNK_GU: usize = 64;
+            let chunks_per_exp = (ff + CHUNK_GU - 1) / CHUNK_GU;
+            struct FusedGuCtx<'a> {
+                lr: &'a LayerMoERef,
+                rb_gate: usize,
+                rb_up: usize,
+                ff: usize,
+                chunks_per_exp: usize,
+                clamp: f32,
+                exp_list: [(usize, f32); 16],
+                q8_x: &'a [BlockQ8K],
+                gate_ptr: usize,
+            }
+            let ctx = FusedGuCtx {
+                lr,
+                rb_gate,
+                rb_up,
+                ff,
+                chunks_per_exp,
+                clamp,
+                exp_list,
+                q8_x: &self.q8_x[..nb_x],
+                gate_ptr: self.gate_buf.as_mut_ptr() as usize,
+            };
+            exec_pool.parallel_for(n_cpu * chunks_per_exp, &ctx, |c, item| unsafe {
+                let j = item / c.chunks_per_exp;
+                let ci = item % c.chunks_per_exp;
+                let eid = c.exp_list[j].0;
+                let r0 = ci * CHUNK_GU;
+                let r1 = (r0 + CHUNK_GU).min(c.ff);
+                let len = r1 - r0;
+                let g_mat = core::slice::from_raw_parts(
+                    c.lr.gate_ptr.add(eid * c.lr.gate_mat_bytes),
+                    c.lr.gate_mat_bytes,
+                );
+                let u_mat = core::slice::from_raw_parts(
+                    c.lr.up_ptr.add(eid * c.lr.up_mat_bytes),
+                    c.lr.up_mat_bytes,
+                );
+                let mut g_tmp = [0.0f32; CHUNK_GU];
+                let mut u_tmp = [0.0f32; CHUNK_GU];
+                matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, c.q8_x, &mut g_tmp[..len]);
+                matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, c.q8_x, &mut u_tmp[..len]);
+                let dst = (c.gate_ptr as *mut f32).add(j * c.ff + r0);
+                for k in 0..len {
+                    let g = g_tmp[k];
+                    let silu = (g / (1.0f32 + (-g).exp())).min(c.clamp);
+                    let u = u_tmp[k].clamp(-c.clamp, c.clamp);
+                    *dst.add(k) = silu * u;
+                }
+            });
+            for j in 0..n_cpu {
+                quantize_row_q8_k(
+                    &self.gate_buf[j * ff..(j + 1) * ff],
+                    &mut self.q8_mid[j * nb_ff..(j + 1) * nb_ff],
+                );
+            }
+        }
+
+        let chunk_d = 32usize;
+        let n_d_chunks = (d + chunk_d - 1) / chunk_d;
+        struct FusedDownCtx<'a> {
+            lr: &'a LayerMoERef,
+            rb_down: usize,
+            d: usize,
+            nb_ff: usize,
+            chunk_d: usize,
+            n_cpu: usize,
+            exp_list: [(usize, f32); 16],
+            q8_mid_ptr: usize,
+            out_ptr: usize,
+        }
+        let dctx = FusedDownCtx {
+            lr,
+            rb_down,
+            d,
+            nb_ff,
+            chunk_d,
+            n_cpu,
+            exp_list,
+            q8_mid_ptr: self.q8_mid.as_ptr() as usize,
+            out_ptr: out_f32.as_mut_ptr() as usize,
+        };
+        exec_pool.parallel_for(n_d_chunks, &dctx, |c, ci| unsafe {
+            let r0 = ci * c.chunk_d;
+            let r1 = (r0 + c.chunk_d).min(c.d);
+            let len = r1 - r0;
+            let mut acc = [0.0f32; 64];
+            let mut tmp = [0.0f32; 64];
+            for j in 0..c.n_cpu {
+                let (eid, w) = c.exp_list[j];
+                let d_mat = core::slice::from_raw_parts(
+                    c.lr.down_ptr.add(eid * c.lr.down_mat_bytes),
+                    c.lr.down_mat_bytes,
+                );
+                let y_mid = core::slice::from_raw_parts(
+                    (c.q8_mid_ptr as *const BlockQ8K).add(j * c.nb_ff),
+                    c.nb_ff,
+                );
+                matmul_rows_m1_slice(c.lr.down_ty, d_mat, c.rb_down, r0, r1, y_mid, &mut tmp[..len]);
+                if j == 0 {
+                    for k in 0..len {
+                        acc[k] = w * tmp[k];
+                    }
+                } else {
+                    for k in 0..len {
+                        acc[k] += w * tmp[k];
+                    }
+                }
+            }
+            let dst = (c.out_ptr as *mut f32).add(r0);
+            core::ptr::copy_nonoverlapping(acc.as_ptr(), dst, len);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fused_m1_matches_general_path() {
+        let d = 512usize;
+        let ff = 512usize;
+        let n_exp = 6usize;
+        let gate_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+        let up_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+        let down_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+        let mut g_all = vec![0u8; n_exp * ff * gate_rb];
+        let mut u_all = vec![0u8; n_exp * ff * up_rb];
+        let mut d_all = vec![0u8; n_exp * d * down_rb];
+        for (i, b) in g_all.iter_mut().enumerate() {
+            *b = if i % 66 < 2 { [0x00, 0x3a][i % 66] } else { ((i * 37 + 13) & 0xff) as u8 };
+        }
+        for (i, b) in u_all.iter_mut().enumerate() {
+            *b = if i % 74 < 2 { [0x00, 0x3b][i % 74] } else { ((i * 53 + 7) & 0xff) as u8 };
+        }
+        for (i, b) in d_all.iter_mut().enumerate() {
+            let rem = i % 56;
+            *b = if rem >= 48 && (rem & 1) == 1 { 0x3c } else { ((i * 29 + 5) & 0xff) as u8 };
+        }
+        let make_moe = || CpuMoeExperts {
+            layers: vec![LayerMoERef {
+                gate_ptr: g_all.as_ptr(),
+                gate_ty: GgmlType::IQ2_XXS,
+                gate_mat_bytes: ff * gate_rb,
+                up_ptr: u_all.as_ptr(),
+                up_ty: GgmlType::IQ2_XS,
+                up_mat_bytes: ff * up_rb,
+                down_ptr: d_all.as_ptr(),
+                down_ty: GgmlType::IQ1_M,
+                down_mat_bytes: d * down_rb,
+            }],
+            n_embd: d,
+            n_ff_exp: ff,
+            top_k: 6,
+            q8_x: vec![BlockQ8K::default(); d / QK_K],
+            q8_x_packed: Vec::new(),
+            q8_mid: vec![BlockQ8K::default(); 6 * (ff / QK_K)],
+            gate_buf: vec![0.0; 6 * ff],
+            up_buf: vec![0.0; 6 * ff],
+            down_buf: vec![0.0; 6 * d],
+            flat_pairs: Vec::new(),
+            sub_batches: Vec::new(),
+            slot_meta: Vec::new(),
+            ys_addrs: Vec::new(),
+            bg_args: Box::new(BgMoeArgs {
+                moe_ptr: 0,
+                il: 0,
+                cur_ptr: 0,
+                cur_len: 0,
+                nt: 0,
+                jobs_ptr: 0,
+                jobs_len: 0,
+                clamp: 0.0,
+                out_ptr: 0,
+                out_len: 0,
+            }),
+            bg_in_flight: false,
+        };
+        let cur: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.071).sin() * 1.4).collect();
+        let pool = Dsv41CpuPool::new(4);
+        let mut moe = make_moe();
+        for n_cpu in [1usize, 2, 4, 6] {
+            let jobs: Vec<(usize, Vec<(usize, f32)>)> = (0..n_cpu)
+                .map(|j| (j, vec![(0usize, 0.1 + 0.07 * (j as f32))]))
+                .collect();
+            let mut out_fused = vec![999.0f32; d];
+            moe.eval_cpu_jobs_m1_fused(0, &cur, &jobs, 7.0, &mut out_fused, ExecPool::Fg(&pool));
+
+            // Compare against general path by evaluating nt=2 where tok0 has jobs and tok1 is unused
+            let mut cur2 = Vec::with_capacity(2 * d);
+            cur2.extend_from_slice(&cur);
+            cur2.extend_from_slice(&cur);
+            let mut out_gen = vec![0.0f32; 2 * d];
+            moe.eval_cpu_jobs(0, &cur2, 2, &jobs, 7.0, &mut out_gen, &pool);
+
+            for i in 0..d {
+                let diff = (out_fused[i] - out_gen[i]).abs();
+                assert!(diff < 1e-4, "n_cpu={n_cpu} idx={i}: fused={} vs gen={}", out_fused[i], out_gen[i]);
             }
         }
     }
