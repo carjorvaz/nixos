@@ -13,6 +13,10 @@ path = "src/bin/ti_dsv41_cpubench.rs"
 name = "ti-dsv41-parity"
 path = "src/bin/ti_dsv41_parity.rs"
 
+[[bin]]
+name = "ti-dsv41-bench"
+path = "src/bin/ti_dsv41_bench.rs"
+
 [dependencies]
 ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }

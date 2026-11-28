@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  shard[{i}] {} size={:.4} GiB tensors={} data_start={}",
             s.path.display(),
-            s.mmap.len() as f64 / (1024.0 * 1024.0 * 1024.0),
+            s.file_len as f64 / (1024.0 * 1024.0 * 1024.0),
             s.tensor_count,
             s.data_start
         );

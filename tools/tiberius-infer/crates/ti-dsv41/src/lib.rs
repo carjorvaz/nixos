@@ -7,3 +7,4 @@ pub mod ptx;
 pub mod quants;
 pub mod runtime;
 pub mod tables;
+pub mod vcache;

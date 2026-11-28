@@ -5,7 +5,8 @@
 //! against its shard bounds and `general.alignment`.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::MmapFile;
@@ -274,7 +275,9 @@ impl GgufTensorInfo {
 
 pub struct GgufShard {
     pub path: PathBuf,
-    pub mmap: MmapFile,
+    pub file: File,
+    pub file_len: usize,
+    pub mmap: Option<MmapFile>,
     pub alignment: usize,
     pub data_start: usize,
     pub kv_count: u64,
@@ -487,8 +490,106 @@ fn align_up(pos: usize, align: usize) -> usize {
     }
 }
 
+fn default_no_mmap_limit_bytes() -> usize {
+    const DEFAULT_LIMIT: usize = 64usize << 30;
+    std::env::var("TI_GGUF_NO_MMAP_GIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|gib| gib.saturating_mul(1usize << 30))
+        .unwrap_or(DEFAULT_LIMIT)
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_shard_header(
+    buf: &[u8],
+    spath: &Path,
+    shard_idx: usize,
+    file_len: usize,
+) -> io::Result<(
+    HashMap<String, GgufValue>,
+    usize,
+    usize,
+    u64,
+    u64,
+    Vec<(String, Vec<u64>, GgmlType, usize, usize)>,
+)> {
+    let mut cur = Cursor::new(buf);
+    if cur.take(4)? != GGUF_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: invalid GGUF magic", spath.display()),
+        ));
+    }
+    let version = cur.u32()?;
+    if version != GGUF_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: unsupported GGUF version {version}", spath.display()),
+        ));
+    }
+    let tensor_count = cur.u64()?;
+    let kv_count = cur.u64()?;
+
+    let mut local_meta = HashMap::new();
+    let mut alignment = GGUF_DEFAULT_ALIGNMENT;
+    for _ in 0..kv_count {
+        let key = cur.str()?;
+        let vty = cur.u32()?;
+        let keep_full = shard_idx == 0 || key == "general.alignment";
+        let val = cur.value(vty, keep_full)?;
+        if key == "general.alignment" {
+            if let Some(a) = val.as_u64() {
+                alignment = usize::try_from(a).unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+            }
+        }
+        if shard_idx == 0 {
+            local_meta.insert(key, val);
+        }
+    }
+
+    let mut raw_tensors = Vec::with_capacity(tensor_count as usize);
+    for _ in 0..tensor_count {
+        let name = cur.str()?;
+        let n_dims = cur.u32()? as usize;
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(cur.u64()?);
+        }
+        let ggml_type = GgmlType::from_u32(cur.u32()?)?;
+        let rel_off = usize::try_from(cur.u64()?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "tensor offset overflow")
+        })?;
+        let nelems = dims.iter().fold(1usize, |acc, &d| acc * (d as usize));
+        let nbytes = ggml_type.nbytes(nelems)?;
+        raw_tensors.push((name, dims, ggml_type, rel_off, nbytes));
+    }
+
+    let data_start = align_up(cur.pos, alignment);
+    if data_start > file_len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "{}: header end {data_start} exceeds file len {file_len}",
+                spath.display()
+            ),
+        ));
+    }
+    Ok((
+        local_meta,
+        alignment,
+        data_start,
+        kv_count,
+        tensor_count,
+        raw_tensors,
+    ))
+}
+
 impl GgufModel {
     pub fn open(first_shard_path: &Path) -> io::Result<Self> {
+        Self::open_with_mmap_limit(first_shard_path, default_no_mmap_limit_bytes())
+    }
+
+    pub fn open_with_mmap_limit(first_shard_path: &Path, max_mmap_bytes: usize) -> io::Result<Self> {
         let shard_paths = resolve_split_shards(first_shard_path)?;
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut metadata = HashMap::new();
@@ -496,58 +597,55 @@ impl GgufModel {
         let mut tensor_order = Vec::new();
 
         for (shard_idx, spath) in shard_paths.into_iter().enumerate() {
-            let mmap = MmapFile::open(&spath)?;
-            let mut cur = Cursor::new(mmap.as_bytes());
-            if cur.take(4)? != GGUF_MAGIC {
+            let mut file = File::open(&spath)?;
+            let len_u64 = file.metadata()?.len();
+            let file_len = usize::try_from(len_u64).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "GGUF shard exceeds addressable usize range",
+                )
+            })?;
+            if file_len == 0 {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: invalid GGUF magic", spath.display()),
+                    io::ErrorKind::UnexpectedEof,
+                    format!("{}: empty GGUF file", spath.display()),
                 ));
             }
-            let version = cur.u32()?;
-            if version != GGUF_VERSION {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: unsupported GGUF version {version}", spath.display()),
-                ));
-            }
-            let tensor_count = cur.u64()?;
-            let kv_count = cur.u64()?;
 
-            let mut alignment = GGUF_DEFAULT_ALIGNMENT;
-            for _ in 0..kv_count {
-                let key = cur.str()?;
-                let vty = cur.u32()?;
-                let keep_full = shard_idx == 0 || key == "general.alignment";
-                let val = cur.value(vty, keep_full)?;
-                if key == "general.alignment" {
-                    if let Some(a) = val.as_u64() {
-                        alignment = usize::try_from(a).unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+            let (mmap, parsed) = if file_len <= max_mmap_bytes {
+                let mmap = MmapFile::open(&spath)?;
+                let parsed = parse_shard_header(mmap.as_bytes(), &spath, shard_idx, file_len)?;
+                (Some(mmap), parsed)
+            } else {
+                const MIN_HDR_CAP: usize = 4usize << 20;
+                const MAX_HDR_CAP: usize = 64usize << 20;
+                let mut cap = MIN_HDR_CAP;
+                let mut hdr_buf = Vec::new();
+                let parsed = loop {
+                    let read_len = file_len.min(cap);
+                    hdr_buf.resize(read_len, 0);
+                    file.seek(SeekFrom::Start(0))?;
+                    file.read_exact(&mut hdr_buf)?;
+                    match parse_shard_header(&hdr_buf, &spath, shard_idx, file_len) {
+                        Ok(ok) => break ok,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::UnexpectedEof
+                                && cap < MAX_HDR_CAP
+                                && read_len < file_len =>
+                        {
+                            cap = (cap * 2).min(MAX_HDR_CAP);
+                        }
+                        Err(e) => return Err(e),
                     }
-                }
-                if shard_idx == 0 {
-                    metadata.insert(key, val);
-                }
+                };
+                (None, parsed)
+            };
+
+            let (local_meta, alignment, data_start, kv_count, tensor_count, raw_tensors) = parsed;
+            if shard_idx == 0 {
+                metadata.extend(local_meta);
             }
 
-            let mut raw_tensors = Vec::with_capacity(tensor_count as usize);
-            for _ in 0..tensor_count {
-                let name = cur.str()?;
-                let n_dims = cur.u32()? as usize;
-                let mut dims = Vec::with_capacity(n_dims);
-                for _ in 0..n_dims {
-                    dims.push(cur.u64()?);
-                }
-                let ggml_type = GgmlType::from_u32(cur.u32()?)?;
-                let rel_off = usize::try_from(cur.u64()?).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "tensor offset overflow")
-                })?;
-                let nelems = dims.iter().fold(1usize, |acc, &d| acc * (d as usize));
-                let nbytes = ggml_type.nbytes(nelems)?;
-                raw_tensors.push((name, dims, ggml_type, rel_off, nbytes));
-            }
-
-            let data_start = align_up(cur.pos, alignment);
             for (name, dims, ggml_type, rel_off, nbytes) in raw_tensors {
                 let file_offset = data_start.checked_add(rel_off).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "tensor file_offset overflow")
@@ -555,13 +653,12 @@ impl GgufModel {
                 let end = file_offset.checked_add(nbytes).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "tensor end overflow")
                 })?;
-                if end > mmap.len() {
+                if end > file_len {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "{}: tensor {name} [{file_offset}..{end}] exceeds shard len {}",
+                            "{}: tensor {name} [{file_offset}..{end}] exceeds shard len {file_len}",
                             spath.display(),
-                            mmap.len()
                         ),
                     ));
                 }
@@ -584,6 +681,8 @@ impl GgufModel {
 
             shards.push(GgufShard {
                 path: spath,
+                file,
+                file_len,
                 mmap,
                 alignment,
                 data_start,
@@ -634,7 +733,15 @@ impl GgufModel {
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
         let info = self.tensors.get(name)?;
         let shard = &self.shards[info.shard_idx];
-        Some(&shard.mmap.as_bytes()[info.file_offset..info.file_offset + info.nbytes])
+        let mmap = shard.mmap.as_ref()?;
+        Some(&mmap.as_bytes()[info.file_offset..info.file_offset + info.nbytes])
+    }
+
+    #[inline]
+    pub fn tensor_file_loc(&self, name: &str) -> Option<(&File, u64, usize)> {
+        let info = self.tensors.get(name)?;
+        let shard = &self.shards[info.shard_idx];
+        Some((&shard.file, info.file_offset as u64, info.nbytes))
     }
 }
 
@@ -722,5 +829,58 @@ mod tests {
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(got, vec![1.5, -2.0, 3.25, 4.5]);
+    }
+
+    #[test]
+    fn non_mmap_header_and_tensor_file_loc() {
+        use std::os::unix::fs::FileExt;
+        let path = temp_path("nommap");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+
+        let k0 = b"general.architecture";
+        let v0 = b"deepseek41";
+        buf.extend_from_slice(&(k0.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k0);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(v0.len() as u64).to_le_bytes());
+        buf.extend_from_slice(v0);
+
+        let tn = b"blk.0.engram";
+        buf.extend_from_slice(&(tn.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tn);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        let expected = [2.25f32, -0.5, 4.0, -8.75];
+        for val in expected {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&buf).unwrap();
+        drop(f);
+
+        let model = GgufModel::open_with_mmap_limit(&path, 0).unwrap();
+        assert!(model.tensor_bytes("blk.0.engram").is_none());
+        let (file, off, nbytes) = model.tensor_file_loc("blk.0.engram").unwrap();
+        assert_eq!(nbytes, 16);
+        let mut raw = [0u8; 16];
+        file.read_exact_at(&mut raw, off).unwrap();
+        let got: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got, expected);
+        drop(model);
+        let _ = std::fs::remove_file(&path);
     }
 }

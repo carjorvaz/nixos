@@ -60,8 +60,8 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// Bit-exact replica of `quantize_row_q8_K_ref` (`ggml-quants.c:2769-2807`).
-pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
+/// Scalar bit-exact replica of `quantize_row_q8_K_ref` (`ggml-quants.c:2769-2807`).
+pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
     assert_eq!(x.len() % QK_K, 0);
     let nb = x.len() / QK_K;
     assert_eq!(out.len(), nb);
@@ -97,6 +97,106 @@ pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
         }
         blk.d = 1.0 / iscale;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn hmax_ps(v: __m512) -> f32 {
+        let lo = _mm512_castps512_ps256(v);
+        let hi = _mm512_extractf32x8_ps(v, 1);
+        let m256 = _mm256_max_ps(lo, hi);
+        let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+        _mm_cvtss_f32(m32)
+    }
+
+    #[inline(always)]
+    unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
+        let lo = _mm512_castsi512_si256(v);
+        let hi = _mm512_extracti64x4_epi64(v, 1);
+        let s256 = _mm256_add_epi32(lo, hi);
+        let s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+        let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+        let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+        _mm_cvtsi128_si32(s32)
+    }
+
+    let nb = x.len() / QK_K;
+    let sign_mask = _mm512_set1_ps(-0.0f32);
+    let v_neg127 = _mm512_set1_epi32(-127);
+    let v_pos127 = _mm512_set1_epi32(127);
+
+    for blk_idx in 0..nb {
+        let src_ptr = x.as_ptr().add(blk_idx * QK_K);
+        let blk = out.get_unchecked_mut(blk_idx);
+
+        let mut amax_v0 = _mm512_setzero_ps();
+        let mut amax_v1 = _mm512_setzero_ps();
+        let mut c = 0usize;
+        while c < 16 {
+            let a0 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add(c * 16)));
+            let a1 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add((c + 1) * 16)));
+            amax_v0 = _mm512_max_ps(amax_v0, a0);
+            amax_v1 = _mm512_max_ps(amax_v1, a1);
+            c += 2;
+        }
+        let amax = hmax_ps(_mm512_max_ps(amax_v0, amax_v1));
+        if amax == 0.0 {
+            blk.d = 0.0;
+            blk.qs.fill(0);
+            blk.bsums.fill(0);
+            continue;
+        }
+
+        let v_amax = _mm512_set1_ps(amax);
+        let mut max_val = amax;
+        for c in 0..16 {
+            let v = _mm512_loadu_ps(src_ptr.add(c * 16));
+            let av = _mm512_andnot_ps(sign_mask, v);
+            let m = _mm512_cmp_ps_mask(av, v_amax, _CMP_EQ_OQ);
+            if m != 0 {
+                max_val = *src_ptr.add(c * 16 + m.trailing_zeros() as usize);
+                break;
+            }
+        }
+
+        let iscale = -127.0f32 / max_val;
+        let v_iscale = _mm512_set1_ps(iscale);
+        let qs_ptr = blk.qs.as_mut_ptr();
+        for c in 0..16 {
+            let v = _mm512_loadu_ps(src_ptr.add(c * 16));
+            let q_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v, v_iscale));
+            let q_cl = _mm512_min_epi32(_mm512_max_epi32(q_i32, v_neg127), v_pos127);
+            let q_i8 = _mm512_cvtepi32_epi8(q_cl);
+            _mm_storeu_si128(qs_ptr.add(c * 16) as *mut __m128i, q_i8);
+            *blk.bsums.get_unchecked_mut(c) = hsum_epi32_512(q_cl) as i16;
+        }
+        blk.d = 1.0 / iscale;
+    }
+}
+
+/// Bit-exact replica of `quantize_row_q8_K_ref` (`ggml-quants.c:2769-2807`), AVX-512 accelerated on x86_64.
+pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
+    assert_eq!(x.len() % QK_K, 0);
+    let nb = x.len() / QK_K;
+    assert_eq!(out.len(), nb);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512dq")
+    {
+        unsafe { quantize_row_q8_k_avx512(x, out) };
+        return;
+    }
+
+    quantize_row_q8_k_scalar(x, out);
 }
 
 pub fn dequantize_row_iq4_nl(raw: &[u8], out: &mut [f32]) {
@@ -500,5 +600,31 @@ mod tests {
         dequantize_row_iq4_nl(&raw_iq4nl, &mut f_iq4nl);
         assert!((f_iq4nl[0] - 0.5 * -127.0).abs() < 1e-5);
         assert!((f_iq4nl[16] - 0.5 * 113.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn quantize_row_q8_k_bit_exact() {
+        let mut x = vec![0.0f32; QK_K * 4];
+        for i in 0..QK_K {
+            x[i] = ((i as f32) * 0.137).sin() * 2.3;
+        }
+        // Block 1: all zeros
+        // Block 2: negative max tie
+        for i in 0..QK_K {
+            x[2 * QK_K + i] = if i == 17 { -3.5 } else if i == 99 { 3.5 } else { ((i as f32) * 0.05).cos() };
+        }
+        // Block 3: half-way rounding values
+        for i in 0..QK_K {
+            x[3 * QK_K + i] = ((i as i32) - 128) as f32 * 0.0125;
+        }
+        let mut ref_q = vec![BlockQ8K::default(); 4];
+        let mut fast_q = vec![BlockQ8K::default(); 4];
+        quantize_row_q8_k_scalar(&x, &mut ref_q);
+        quantize_row_q8_k(&x, &mut fast_q);
+        for b in 0..4 {
+            assert_eq!(ref_q[b].d.to_bits(), fast_q[b].d.to_bits(), "d mismatch block {b}");
+            assert_eq!(ref_q[b].qs, fast_q[b].qs, "qs mismatch block {b}");
+            assert_eq!(ref_q[b].bsums, fast_q[b].bsums, "bsums mismatch block {b}");
+        }
     }
 }

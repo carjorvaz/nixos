@@ -4,7 +4,14 @@
 //! `24 × 144`-byte `IQ4_NL` (`256`-dim) rows directly from `per_layer_token_embd.weight`
 //! mapped over `/optane-pool` with 3-cacheline hardware prefetching (`_mm_prefetch`).
 
+use std::fs::File;
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::config::Dsv41Config;
+use crate::cpu_iq::Dsv41CpuPool;
 use crate::quants::dequantize_row_iq4_nl;
 
 const ENGRAM_DEAD: i64 = -1;
@@ -115,6 +122,97 @@ pub fn gather_engram_rows_f32(table_bytes: &[u8], head_dim: usize, row_ids: &[u3
     }
 }
 
+/// Gather `row_ids.len()` `IQ4_NL` rows (`144 B` each) via `pread` (`FileExt::read_exact_at`)
+/// so DAX Optane shard pages never enter `VmRSS`.
+pub fn gather_engram_rows_pread(
+    file: &File,
+    base_off: u64,
+    head_dim: usize,
+    row_ids: &[u32],
+    out_f32: &mut [f32],
+    pool: Option<&Dsv41CpuPool>,
+) -> io::Result<()> {
+    assert_eq!(head_dim, 256);
+    const ROW_BYTES: usize = 144; // (256 / 32) * 18
+    assert_eq!(out_f32.len(), row_ids.len() * head_dim);
+
+    if row_ids.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(p) = pool.filter(|_| row_ids.len() >= 128) {
+        const CHUNK: usize = 32;
+        let n_chunks = (row_ids.len() + CHUNK - 1) / CHUNK;
+        let had_err = AtomicBool::new(false);
+        struct PreadCtx<'a> {
+            file: &'a File,
+            base_off: u64,
+            head_dim: usize,
+            row_ids: &'a [u32],
+            out_ptr: usize,
+            had_err: &'a AtomicBool,
+        }
+        let ctx = PreadCtx {
+            file,
+            base_off,
+            head_dim,
+            row_ids,
+            out_ptr: out_f32.as_mut_ptr() as usize,
+            had_err: &had_err,
+        };
+        p.parallel_for(n_chunks, &ctx, |c, ci| {
+            let start = ci * CHUNK;
+            let end = (start + CHUNK).min(c.row_ids.len());
+            let mut raw = [0u8; ROW_BYTES];
+            for idx in start..end {
+                if c.had_err.load(Ordering::Relaxed) {
+                    return;
+                }
+                let off = c.base_off + (c.row_ids[idx] as u64) * (ROW_BYTES as u64);
+                #[cfg(unix)]
+                let res = c.file.read_exact_at(&mut raw, off);
+                #[cfg(not(unix))]
+                let res: io::Result<()> = Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "pread requires unix",
+                ));
+                if res.is_err() {
+                    c.had_err.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (c.out_ptr as *mut f32).add(idx * c.head_dim),
+                        c.head_dim,
+                    )
+                };
+                dequantize_row_iq4_nl(&raw, dst);
+            }
+        });
+        if had_err.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "parallel engram read_exact_at failed",
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut raw = [0u8; ROW_BYTES];
+    for (i, &rid) in row_ids.iter().enumerate() {
+        let off = base_off + (rid as u64) * (ROW_BYTES as u64);
+        #[cfg(unix)]
+        file.read_exact_at(&mut raw, off)?;
+        #[cfg(not(unix))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pread requires unix",
+        ));
+        dequantize_row_iq4_nl(&raw, &mut out_f32[i * head_dim..(i + 1) * head_dim]);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +306,40 @@ mod tests {
         assert_eq!(out[0], crate::tables::KVALUES_IQ4NL[0] as f32);
         assert_eq!(out[16], crate::tables::KVALUES_IQ4NL[15] as f32);
         let _ = KVALUES_IQ4NL;
+    }
+
+    #[test]
+    fn engram_gather_pread_matches_mmap() {
+        use std::io::Write;
+        let mut tbl = vec![0u8; 8 * 144];
+        for row in 0..8usize {
+            let r = &mut tbl[row * 144..(row + 1) * 144];
+            for b in 0..8usize {
+                let blk = &mut r[b * 18..(b + 1) * 18];
+                blk[0..2].copy_from_slice(&((0x3800u16 + (row as u16) * 16 + b as u16).to_le_bytes()));
+                for k in 2..18 {
+                    blk[k] = ((row * 17 + b * 11 + k * 7) & 0xff) as u8;
+                }
+            }
+        }
+        let mut header_pad = vec![0xA5u8; 64];
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("ti_dsv41_eng_pread_{pid}.bin"));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&header_pad).unwrap();
+            f.write_all(&tbl).unwrap();
+        }
+        let ids: Vec<u32> = (0..160).map(|i| ((i * 5 + 3) % 8) as u32).collect();
+        let mut ref_out = vec![0.0f32; ids.len() * 256];
+        gather_engram_rows_f32(&tbl, 256, &ids, &mut ref_out);
+
+        let f = std::fs::File::open(&path).unwrap();
+        let pool = Dsv41CpuPool::new(2);
+        let mut pread_out = vec![0.0f32; ids.len() * 256];
+        gather_engram_rows_pread(&f, 64, 256, &ids, &mut pread_out, Some(&pool)).unwrap();
+        assert_eq!(ref_out, pread_out);
+        let _ = std::fs::remove_file(&path);
+        let _ = &mut header_pad;
     }
 }

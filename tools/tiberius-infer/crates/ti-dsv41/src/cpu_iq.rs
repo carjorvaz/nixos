@@ -2,7 +2,7 @@
 //! `IQ2_XS` single-token (`M=1`) and multi-token (`M=2..8`) kernels plus 12-core worker pool.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use ti_format::gguf::GgmlType;
@@ -14,7 +14,7 @@ use crate::quants::{
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 
 /// Compile-time **16 KiB** pre-scaled grid (`8 × u8` of `(grid[j] + 1) * 8`), allowing direct
-/// `vmovq (mem), %xmm` loads into ZMM without scalar `pdep` or GPR-to-XMM transfers.
+/// `vpgatherqq` loads into ZMM without scalar `pdep` or GPR-to-XMM Port-5 transfers.
 const IQ1S_GRID_8X8: [u64; 2048] = {
     let mut t = [0u64; 2048];
     let mut i = 0usize;
@@ -28,6 +28,51 @@ const IQ1S_GRID_8X8: [u64; 2048] = {
         }
         t[i] = u64::from_le_bytes(out);
         i += 1;
+    }
+    t
+};
+
+/// Compile-time **2 KiB** scale-pair LUT (`[l0,l0,l0,l0, l1,l1,l1,l1]` for 6-bit `(s0, s1)`)
+/// eliminating Port-5 `_mm512_set_epi32` packing in `IQ1_M`.
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+struct Align32I32x8([i32; 8]);
+
+const IQ1M_SC8_LUT: [Align32I32x8; 64] = {
+    let mut t = [Align32I32x8([0; 8]); 64];
+    let mut k = 0usize;
+    while k < 64 {
+        let l0 = (2 * (k & 7) + 1) as i32;
+        let l1 = (2 * ((k >> 3) & 7) + 1) as i32;
+        t[k] = Align32I32x8([l0, l0, l0, l0, l1, l1, l1, l1]);
+        k += 1;
+    }
+    t
+};
+
+/// Compile-time **256 B** packed `(l0: i16, l1: i16)` LUT for SIMD `_mm256_madd_epi16` `IQ1_M` bias sum.
+const IQ1M_SC2_I16_LUT: [i32; 64] = {
+    let mut t = [0i32; 64];
+    let mut k = 0usize;
+    while k < 64 {
+        let l0 = (2 * (k & 7) + 1) as u32;
+        let l1 = (2 * ((k >> 3) & 7) + 1) as u32;
+        t[k] = (l0 | (l1 << 16)) as i32;
+        k += 1;
+    }
+    t
+};
+
+/// Compile-time **8 KiB** scale-pair LUT (`[l0,l0,l0,l0, l1,l1,l1,l1]` for 8-bit `(s0, s1)`)
+/// eliminating Port-5 `_mm512_set_epi32` packing in `IQ2_XS`.
+const IQ2XS_SC8_LUT: [Align32I32x8; 256] = {
+    let mut t = [Align32I32x8([0; 8]); 256];
+    let mut k = 0usize;
+    while k < 256 {
+        let l0 = (2 * (k & 15) + 1) as i32;
+        let l1 = (2 * ((k >> 4) & 15) + 1) as i32;
+        t[k] = Align32I32x8([l0, l0, l0, l0, l1, l1, l1, l1]);
+        k += 1;
     }
     t
 };
@@ -112,7 +157,7 @@ pub fn dot_row_mt(
     }
 }
 
-/// Evaluate a slice of rows `row_start..row_end` for `M` tokens (`1..=8`) writing column-major
+/// Evaluate a slice of rows `row_start..row_end` for `M` tokens (`1..=32`) writing column-major
 /// into `out_ptr[m * out_stride + row]` across disjoint row slices without aliasing `&mut`.
 ///
 /// # Safety
@@ -129,7 +174,7 @@ pub unsafe fn matmul_rows_mt_ptr(
     out_stride: usize,
 ) {
     let m = y_rows.len();
-    assert!(m >= 1 && m <= 8);
+    assert!(m >= 1 && m <= 32);
     #[cfg(target_arch = "x86_64")]
     if has_cascadelake_vnni() {
         match ty {
@@ -161,10 +206,82 @@ pub unsafe fn matmul_rows_mt_ptr(
         }
     }
 
-    let mut tmp = [0.0f32; 8];
+    let mut tmp = [0.0f32; 32];
     for r in row_start..row_end {
         let raw_row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
         dot_row_mt(ty, raw_row, y_rows, &mut tmp[..m]);
+        for tok in 0..m {
+            *out_ptr.add(tok * out_stride + r) = tmp[tok];
+        }
+    }
+}
+
+/// Evaluate rows `row_start..row_end` for `m` tokens (`1..=32`) using block-major L1-contiguous
+/// `packed` blocks of layout `packed[i * m + t]` (`i in 0..nb, t in 0..m`), writing column-major
+/// into `out_ptr[t * out_stride + r]`.
+///
+/// # Safety
+/// Caller guarantees `packed` points to `nb * m` valid `BlockQ8K` blocks, `out_ptr` is valid for
+/// writes at `[t * out_stride + r]` for `t in 0..m`, `r in row_start..row_end`, without aliasing.
+pub unsafe fn matmul_rows_packed_ptr(
+    ty: GgmlType,
+    mat_bytes: &[u8],
+    row_bytes: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    nb: usize,
+    m: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    assert!(m >= 1 && m <= 32);
+    #[cfg(target_arch = "x86_64")]
+    if has_cascadelake_vnni() {
+        match ty {
+            GgmlType::IQ1_M if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq1_m_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                return;
+            }
+            GgmlType::IQ1_M => {
+                avx512::matmul_iq1_m_packed(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride);
+                return;
+            }
+            GgmlType::IQ2_XXS if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq2_xxs_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                return;
+            }
+            GgmlType::IQ2_XXS => {
+                avx512::matmul_iq2_xxs_packed(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride);
+                return;
+            }
+            GgmlType::IQ2_XS if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq2_xs_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr);
+                return;
+            }
+            GgmlType::IQ2_XS => {
+                avx512::matmul_iq2_xs_packed(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Portable fallback: unpack token-major once per tile
+    let mut unpacked = vec![BlockQ8K::default(); m * nb];
+    for t in 0..m {
+        for i in 0..nb {
+            unpacked[t * nb + i] = *packed.add(i * m + t);
+        }
+    }
+    let y_refs: Vec<&[BlockQ8K]> = (0..m).map(|t| &unpacked[t * nb..(t + 1) * nb]).collect();
+    let mut tmp = [0.0f32; 32];
+    for r in row_start..row_end {
+        let raw_row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
+        dot_row_mt(ty, raw_row, &y_refs, &mut tmp[..m]);
         for tok in 0..m {
             *out_ptr.add(tok * out_stride + r) = tmp[tok];
         }
@@ -266,6 +383,9 @@ mod avx512 {
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 66);
+            if i + 6 < nb {
+                _mm_prefetch(w_ptr.add((i + 6) * 66) as *const i8, _MM_HINT_T0);
+            }
             let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * y.get_unchecked(i).d * 0.125f32;
             let q8_ptr = y.get_unchecked(i).qs.as_ptr();
             let mut acc_i32 = zero;
@@ -302,9 +422,9 @@ mod avx512 {
             for i in 0..nb {
                 let b0 = r0.add(i * 66);
                 let b1 = r1.add(i * 66);
-                if i + 2 < nb {
-                    _mm_prefetch(r0.add((i + 2) * 66) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r1.add((i + 2) * 66) as *const i8, _MM_HINT_T0);
+                if i + 6 < nb {
+                    _mm_prefetch(r0.add((i + 6) * 66) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(r1.add((i + 6) * 66) as *const i8, _MM_HINT_T0);
                 }
                 let yd = y.get_unchecked(i).d * 0.125f32;
                 let d0 = f16_to_f32_hw((b0 as *const u16).read_unaligned()) * yd;
@@ -344,7 +464,7 @@ mod avx512 {
         let nb = y_rows[0].len();
         let zero = _mm512_setzero_si512();
         let w_ptr = raw_w.as_ptr();
-        let mut sumf = [0.0f32; 8];
+        let mut sumf = [0.0f32; 32];
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 66);
@@ -400,13 +520,9 @@ mod avx512 {
             *KSIGNS_IQ2XS.get_unchecked((qs[6] >> 9) as usize),
             *KSIGNS_IQ2XS.get_unchecked((qs[7] >> 9) as usize),
         ]);
-        let ls0 = (2 * (sc_pair & 0x0f) + 1) as i32;
-        let ls1 = (2 * ((sc_pair >> 4) & 0x0f) + 1) as i32;
-        let ls2 = (2 * ((sc_pair >> 8) & 0x0f) + 1) as i32;
-        let ls3 = (2 * ((sc_pair >> 12) & 0x0f) + 1) as i32;
-        let sc = _mm512_set_epi32(
-            ls3, ls3, ls3, ls3, ls2, ls2, ls2, ls2, ls1, ls1, ls1, ls1, ls0, ls0, ls0, ls0,
-        );
+        let sc_lo = _mm256_load_si256(IQ2XS_SC8_LUT.get_unchecked((sc_pair & 0xff) as usize).0.as_ptr() as *const __m256i);
+        let sc_hi = _mm256_load_si256(IQ2XS_SC8_LUT.get_unchecked((sc_pair >> 8) as usize).0.as_ptr() as *const __m256i);
+        let sc = _mm512_inserti64x4(_mm512_castsi256_si512(sc_lo), sc_hi, 1);
         (g, mask64, sc)
     }
 
@@ -420,6 +536,9 @@ mod avx512 {
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 74);
+            if i + 6 < nb {
+                _mm_prefetch(w_ptr.add((i + 6) * 74) as *const i8, _MM_HINT_T0);
+            }
             let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * y.get_unchecked(i).d * 0.125f32;
             let q8_ptr = y.get_unchecked(i).qs.as_ptr();
             let mut acc_i32 = zero;
@@ -457,9 +576,9 @@ mod avx512 {
             for i in 0..nb {
                 let b0 = r0.add(i * 74);
                 let b1 = r1.add(i * 74);
-                if i + 2 < nb {
-                    _mm_prefetch(r0.add((i + 2) * 74) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r1.add((i + 2) * 74) as *const i8, _MM_HINT_T0);
+                if i + 6 < nb {
+                    _mm_prefetch(r0.add((i + 6) * 74) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(r1.add((i + 6) * 74) as *const i8, _MM_HINT_T0);
                 }
                 let yd = y.get_unchecked(i).d * 0.125f32;
                 let d0 = f16_to_f32_hw((b0 as *const u16).read_unaligned()) * yd;
@@ -501,7 +620,7 @@ mod avx512 {
         let nb = y_rows[0].len();
         let zero = _mm512_setzero_si512();
         let w_ptr = raw_w.as_ptr();
-        let mut sumf = [0.0f32; 8];
+        let mut sumf = [0.0f32; 32];
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 74);
@@ -559,34 +678,39 @@ mod avx512 {
         let delta_bits = _pext_u32(qh32, 0x8888_8888) as u8;
         let w = _mm512_mask_or_epi64(w0, !delta_bits, w0, _mm512_set1_epi64(ADD_POS_DELTA));
 
-        let l0 = (2 * (sc16 & 0x7) + 1) as i32;
-        let l1 = (2 * ((sc16 >> 3) & 0x7) + 1) as i32;
-        let l2 = (2 * ((sc16 >> 6) & 0x7) + 1) as i32;
-        let l3 = (2 * ((sc16 >> 9) & 0x7) + 1) as i32;
-        let sc = _mm512_set_epi32(
-            l3, l3, l3, l3, l2, l2, l2, l2, l1, l1, l1, l1, l0, l0, l0, l0,
-        );
+        let sc_lo = _mm256_load_si256(IQ1M_SC8_LUT.get_unchecked((sc16 & 63) as usize).0.as_ptr() as *const __m256i);
+        let sc_hi = _mm256_load_si256(IQ1M_SC8_LUT.get_unchecked(((sc16 >> 6) & 63) as usize).0.as_ptr() as *const __m256i);
+        let sc = _mm512_inserti64x4(_mm512_castsi256_si512(sc_lo), sc_hi, 1);
         (w, sc)
     }
 
     #[inline(always)]
-    unsafe fn iq1m_bias_p(v: u16, base: usize, bsums: &[i16; 16]) -> i32 {
-        let l0 = (2 * (v & 0x7) + 1) as i32;
-        let l1 = (2 * ((v >> 3) & 0x7) + 1) as i32;
-        let l2 = (2 * ((v >> 6) & 0x7) + 1) as i32;
-        let l3 = (2 * ((v >> 9) & 0x7) + 1) as i32;
-        l0 * (*bsums.get_unchecked(base) as i32)
-            + l1 * (*bsums.get_unchecked(base + 1) as i32)
-            + l2 * (*bsums.get_unchecked(base + 2) as i32)
-            + l3 * (*bsums.get_unchecked(base + 3) as i32)
+    unsafe fn iq1m_bias_sc_vec(sc0: u16, sc1: u16, sc2: u16, sc3: u16) -> __m256i {
+        _mm256_set_epi32(
+            *IQ1M_SC2_I16_LUT.get_unchecked(((sc3 >> 6) & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked((sc3 & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked(((sc2 >> 6) & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked((sc2 & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked(((sc1 >> 6) & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked((sc1 & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked(((sc0 >> 6) & 63) as usize),
+            *IQ1M_SC2_I16_LUT.get_unchecked((sc0 & 63) as usize),
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn iq1m_bias_sum_pre(sc_v: __m256i, bsums: &[i16; 16]) -> i32 {
+        let bs_v = _mm256_loadu_si256(bsums.as_ptr() as *const __m256i);
+        let prod = _mm256_madd_epi16(sc_v, bs_v);
+        let s128 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+        let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+        9 * _mm_cvtsi128_si32(s32)
     }
 
     #[inline(always)]
     unsafe fn iq1m_bias_sum(sc0: u16, sc1: u16, sc2: u16, sc3: u16, bsums: &[i16; 16]) -> i32 {
-        9 * (iq1m_bias_p(sc0, 0, bsums)
-            + iq1m_bias_p(sc1, 4, bsums)
-            + iq1m_bias_p(sc2, 8, bsums)
-            + iq1m_bias_p(sc3, 12, bsums))
+        iq1m_bias_sum_pre(iq1m_bias_sc_vec(sc0, sc1, sc2, sc3), bsums)
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
@@ -599,8 +723,8 @@ mod avx512 {
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 56);
-            if i + 2 < nb {
-                _mm_prefetch(w_ptr.add((i + 2) * 56) as *const i8, _MM_HINT_T0);
+            if i + 6 < nb {
+                _mm_prefetch(w_ptr.add((i + 6) * 56) as *const i8, _MM_HINT_T0);
             }
             let sc_ptr = blk.add(48) as *const u16;
             let sc0 = sc_ptr.read_unaligned();
@@ -657,57 +781,60 @@ mod avx512 {
             for i in 0..nb {
                 let b0 = r0.add(i * 56);
                 let b1 = r1.add(i * 56);
-                if i + 2 < nb {
-                    _mm_prefetch(r0.add((i + 2) * 56) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r1.add((i + 2) * 56) as *const i8, _MM_HINT_T1);
+                if i + 6 < nb {
+                    _mm_prefetch(r0.add((i + 6) * 56) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(r1.add((i + 6) * 56) as *const i8, _MM_HINT_T0);
                 }
                 let yb = y.get_unchecked(i);
                 let yd = yb.d * IQ1M_DELTA;
                 let q8_ptr = yb.qs.as_ptr();
-                let q8_0 = _mm512_loadu_si512(q8_ptr as *const __m512i);
-                let q8_1 = _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i);
-                let q8_2 = _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i);
-                let q8_3 = _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i);
 
-                // Row 0
                 let s0p = b0.add(48) as *const u16;
-                let (s00, s01, s02, s03) = (
+                let s0 = [
                     s0p.read_unaligned(),
                     s0p.add(1).read_unaligned(),
                     s0p.add(2).read_unaligned(),
                     s0p.add(3).read_unaligned(),
-                );
-                let su0 = (s00 >> 12) | ((s01 >> 8) & 0x00f0) | ((s02 >> 4) & 0x0f00) | (s03 & 0xf000);
+                ];
+                let su0 = (s0[0] >> 12) | ((s0[1] >> 8) & 0x00f0) | ((s0[2] >> 4) & 0x0f00) | (s0[3] & 0xf000);
                 let d0 = f16_to_f32_hw(su0) * yd;
-                let (w00, sv00) = iq1m_decode_pair(b0, b0.add(32), s00, 0);
-                let a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w00, q8_0), sv00);
-                let (w01, sv01) = iq1m_decode_pair(b0, b0.add(32), s01, 1);
-                let a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w01, q8_1), sv01));
-                let (w02, sv02) = iq1m_decode_pair(b0, b0.add(32), s02, 2);
-                let a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w02, q8_2), sv02));
-                let (w03, sv03) = iq1m_decode_pair(b0, b0.add(32), s03, 3);
-                let a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w03, q8_3), sv03));
-                sum0 += d0 * ((hsum_epi32(a0) - iq1m_bias_sum(s00, s01, s02, s03, &yb.bsums)) as f32);
 
-                // Row 1 (reuses q8_0..q8_3 in ZMM registers, no simultaneous GPR live-range explosion)
                 let s1p = b1.add(48) as *const u16;
-                let (s10, s11, s12, s13) = (
+                let s1 = [
                     s1p.read_unaligned(),
                     s1p.add(1).read_unaligned(),
                     s1p.add(2).read_unaligned(),
                     s1p.add(3).read_unaligned(),
-                );
-                let su1 = (s10 >> 12) | ((s11 >> 8) & 0x00f0) | ((s12 >> 4) & 0x0f00) | (s13 & 0xf000);
+                ];
+                let su1 = (s1[0] >> 12) | ((s1[1] >> 8) & 0x00f0) | ((s1[2] >> 4) & 0x0f00) | (s1[3] & 0xf000);
                 let d1 = f16_to_f32_hw(su1) * yd;
-                let (w10, sv10) = iq1m_decode_pair(b1, b1.add(32), s10, 0);
-                let a1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w10, q8_0), sv10);
-                let (w11, sv11) = iq1m_decode_pair(b1, b1.add(32), s11, 1);
-                let a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w11, q8_1), sv11));
-                let (w12, sv12) = iq1m_decode_pair(b1, b1.add(32), s12, 2);
-                let a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w12, q8_2), sv12));
-                let (w13, sv13) = iq1m_decode_pair(b1, b1.add(32), s13, 3);
-                let a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w13, q8_3), sv13));
-                sum1 += d1 * ((hsum_epi32(a1) - iq1m_bias_sum(s10, s11, s12, s13, &yb.bsums)) as f32);
+
+                // Fully unrolled p=0..3 streaming 1 ZMM (64 i8) at a time for both rows -> zero ZMM spills.
+                let q8_0 = _mm512_loadu_si512(q8_ptr as *const __m512i);
+                let (w00, sv00) = iq1m_decode_pair(b0, b0.add(32), s0[0], 0);
+                let (w10, sv10) = iq1m_decode_pair(b1, b1.add(32), s1[0], 0);
+                let mut acc0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w00, q8_0), sv00);
+                let mut acc1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w10, q8_0), sv10);
+
+                let q8_1 = _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i);
+                let (w01, sv01) = iq1m_decode_pair(b0, b0.add(32), s0[1], 1);
+                let (w11, sv11) = iq1m_decode_pair(b1, b1.add(32), s1[1], 1);
+                acc0 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w01, q8_1), sv01));
+                acc1 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w11, q8_1), sv11));
+
+                let q8_2 = _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i);
+                let (w02, sv02) = iq1m_decode_pair(b0, b0.add(32), s0[2], 2);
+                let (w12, sv12) = iq1m_decode_pair(b1, b1.add(32), s1[2], 2);
+                acc0 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w02, q8_2), sv02));
+                acc1 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w12, q8_2), sv12));
+
+                let q8_3 = _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i);
+                let (w03, sv03) = iq1m_decode_pair(b0, b0.add(32), s0[3], 3);
+                let (w13, sv13) = iq1m_decode_pair(b1, b1.add(32), s1[3], 3);
+                acc0 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w03, q8_3), sv03));
+                acc1 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w13, q8_3), sv13));
+                sum0 += d0 * ((hsum_epi32(acc0) - iq1m_bias_sum(s0[0], s0[1], s0[2], s0[3], &yb.bsums)) as f32);
+                sum1 += d1 * ((hsum_epi32(acc1) - iq1m_bias_sum(s1[0], s1[1], s1[2], s1[3], &yb.bsums)) as f32);
             }
             *out.add(r) = sum0;
             *out.add(r + 1) = sum1;
@@ -726,7 +853,7 @@ mod avx512 {
         let nb = y_rows[0].len();
         let zero = _mm512_setzero_si512();
         let w_ptr = raw_w.as_ptr();
-        let mut sumf = [0.0f32; 8];
+        let mut sumf = [0.0f32; 32];
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 56);
@@ -776,7 +903,11 @@ mod avx512 {
         out_stride: usize,
     ) {
         let m = y_rows.len();
-        let mut tmp = [0.0f32; 8];
+        if m == 1 {
+            matmul_iq2_xxs_m1_2rows(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr);
+            return;
+        }
+        let mut tmp = [0.0f32; 32];
         for r in row_start..row_end {
             let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
             dot_iq2_xxs_mt(row, y_rows, &mut tmp[..m]);
@@ -797,7 +928,11 @@ mod avx512 {
         out_stride: usize,
     ) {
         let m = y_rows.len();
-        let mut tmp = [0.0f32; 8];
+        if m == 1 {
+            matmul_iq2_xs_m1_2rows(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr);
+            return;
+        }
+        let mut tmp = [0.0f32; 32];
         for r in row_start..row_end {
             let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
             dot_iq2_xs_mt(row, y_rows, &mut tmp[..m]);
@@ -819,7 +954,11 @@ mod avx512 {
         out_stride: usize,
     ) {
         let m = y_rows.len();
-        let mut tmp = [0.0f32; 8];
+        if m == 1 {
+            matmul_iq1_m_m1_2rows(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr);
+            return;
+        }
+        let mut tmp = [0.0f32; 32];
         for r in row_start..row_end {
             let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
             dot_iq1_m_mt(row, y_rows, &mut tmp[..m]);
@@ -828,9 +967,317 @@ mod avx512 {
             }
         }
     }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    pub unsafe fn matmul_iq2_xxs_packed(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let mut sumf = [0.0f32; 32];
+        for r in row_start..row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            for t in 0..m_tok {
+                *sumf.get_unchecked_mut(t) = 0.0f32;
+            }
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 66);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
+                }
+                let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
+                let (w0, m0, s0) = decode_iq2_xxs_pair(blk.add(2));
+                let (w1, m1, s1) = decode_iq2_xxs_pair(blk.add(18));
+                let (w2, m2, s2) = decode_iq2_xxs_pair(blk.add(34));
+                let (w3, m3, s3) = decode_iq2_xxs_pair(blk.add(50));
+
+                let y_blk = packed.add(i * m_tok);
+                let mut t = 0usize;
+                while t + 3 < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let p0 = y0.qs.as_ptr();
+                    let p1 = y1.qs.as_ptr();
+                    let p2 = y2.qs.as_ptr();
+                    let p3 = y3.qs.as_ptr();
+
+                    let q00 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q10 = _mm512_loadu_si512(p1 as *const __m512i);
+                    let q20 = _mm512_loadu_si512(p2 as *const __m512i);
+                    let q30 = _mm512_loadu_si512(p3 as *const __m512i);
+                    let mut a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q00, m0, zero, q00)), s0);
+                    let mut a1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q10, m0, zero, q10)), s0);
+                    let mut a2 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q20, m0, zero, q20)), s0);
+                    let mut a3 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q30, m0, zero, q30)), s0);
+
+                    let q01 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q11 = _mm512_loadu_si512(p1.add(64) as *const __m512i);
+                    let q21 = _mm512_loadu_si512(p2.add(64) as *const __m512i);
+                    let q31 = _mm512_loadu_si512(p3.add(64) as *const __m512i);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q01, m1, zero, q01)), s1));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q11, m1, zero, q11)), s1));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q21, m1, zero, q21)), s1));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q31, m1, zero, q31)), s1));
+
+                    let q02 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q12 = _mm512_loadu_si512(p1.add(128) as *const __m512i);
+                    let q22 = _mm512_loadu_si512(p2.add(128) as *const __m512i);
+                    let q32 = _mm512_loadu_si512(p3.add(128) as *const __m512i);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q02, m2, zero, q02)), s2));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q12, m2, zero, q12)), s2));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q22, m2, zero, q22)), s2));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q32, m2, zero, q32)), s2));
+
+                    let q03 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let q13 = _mm512_loadu_si512(p1.add(192) as *const __m512i);
+                    let q23 = _mm512_loadu_si512(p2.add(192) as *const __m512i);
+                    let q33 = _mm512_loadu_si512(p3.add(192) as *const __m512i);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q03, m3, zero, q03)), s3));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q13, m3, zero, q13)), s3));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q23, m3, zero, q23)), s3));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q33, m3, zero, q33)), s3));
+
+                    *sumf.get_unchecked_mut(t)     += wd * y0.d * (hsum_epi32(a0) as f32);
+                    *sumf.get_unchecked_mut(t + 1) += wd * y1.d * (hsum_epi32(a1) as f32);
+                    *sumf.get_unchecked_mut(t + 2) += wd * y2.d * (hsum_epi32(a2) as f32);
+                    *sumf.get_unchecked_mut(t + 3) += wd * y3.d * (hsum_epi32(a3) as f32);
+                    t += 4;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let p0 = y0.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let mut a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0)), s0);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)), s1));
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2)), s2));
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)), s3));
+                    *sumf.get_unchecked_mut(t) += wd * y0.d * (hsum_epi32(a0) as f32);
+                    t += 1;
+                }
+            }
+            for t in 0..m_tok {
+                *out_ptr.add(t * out_stride + r) = *sumf.get_unchecked(t);
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c")]
+    pub unsafe fn matmul_iq2_xs_packed(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let mut sumf = [0.0f32; 32];
+        for r in row_start..row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            for t in 0..m_tok {
+                *sumf.get_unchecked_mut(t) = 0.0f32;
+            }
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 74);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
+                }
+                let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
+                let (w0, m0, s0) = decode_iq2_xs_pair(blk.add(2) as *const u16, (blk.add(66) as *const u16).read_unaligned());
+                let (w1, m1, s1) = decode_iq2_xs_pair(blk.add(18) as *const u16, (blk.add(68) as *const u16).read_unaligned());
+                let (w2, m2, s2) = decode_iq2_xs_pair(blk.add(34) as *const u16, (blk.add(70) as *const u16).read_unaligned());
+                let (w3, m3, s3) = decode_iq2_xs_pair(blk.add(50) as *const u16, (blk.add(72) as *const u16).read_unaligned());
+
+                let y_blk = packed.add(i * m_tok);
+                let mut t = 0usize;
+                while t + 3 < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let p0 = y0.qs.as_ptr();
+                    let p1 = y1.qs.as_ptr();
+                    let p2 = y2.qs.as_ptr();
+                    let p3 = y3.qs.as_ptr();
+
+                    let q00 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q10 = _mm512_loadu_si512(p1 as *const __m512i);
+                    let q20 = _mm512_loadu_si512(p2 as *const __m512i);
+                    let q30 = _mm512_loadu_si512(p3 as *const __m512i);
+                    let mut a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q00, m0, zero, q00)), s0);
+                    let mut a1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q10, m0, zero, q10)), s0);
+                    let mut a2 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q20, m0, zero, q20)), s0);
+                    let mut a3 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q30, m0, zero, q30)), s0);
+
+                    let q01 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q11 = _mm512_loadu_si512(p1.add(64) as *const __m512i);
+                    let q21 = _mm512_loadu_si512(p2.add(64) as *const __m512i);
+                    let q31 = _mm512_loadu_si512(p3.add(64) as *const __m512i);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q01, m1, zero, q01)), s1));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q11, m1, zero, q11)), s1));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q21, m1, zero, q21)), s1));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q31, m1, zero, q31)), s1));
+
+                    let q02 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q12 = _mm512_loadu_si512(p1.add(128) as *const __m512i);
+                    let q22 = _mm512_loadu_si512(p2.add(128) as *const __m512i);
+                    let q32 = _mm512_loadu_si512(p3.add(128) as *const __m512i);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q02, m2, zero, q02)), s2));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q12, m2, zero, q12)), s2));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q22, m2, zero, q22)), s2));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q32, m2, zero, q32)), s2));
+
+                    let q03 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let q13 = _mm512_loadu_si512(p1.add(192) as *const __m512i);
+                    let q23 = _mm512_loadu_si512(p2.add(192) as *const __m512i);
+                    let q33 = _mm512_loadu_si512(p3.add(192) as *const __m512i);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q03, m3, zero, q03)), s3));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q13, m3, zero, q13)), s3));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q23, m3, zero, q23)), s3));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q33, m3, zero, q33)), s3));
+
+                    *sumf.get_unchecked_mut(t)     += wd * y0.d * (hsum_epi32(a0) as f32);
+                    *sumf.get_unchecked_mut(t + 1) += wd * y1.d * (hsum_epi32(a1) as f32);
+                    *sumf.get_unchecked_mut(t + 2) += wd * y2.d * (hsum_epi32(a2) as f32);
+                    *sumf.get_unchecked_mut(t + 3) += wd * y3.d * (hsum_epi32(a3) as f32);
+                    t += 4;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let p0 = y0.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let mut a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0)), s0);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)), s1));
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2)), s2));
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)), s3));
+                    *sumf.get_unchecked_mut(t) += wd * y0.d * (hsum_epi32(a0) as f32);
+                    t += 1;
+                }
+            }
+            for t in 0..m_tok {
+                *out_ptr.add(t * out_stride + r) = *sumf.get_unchecked(t);
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    pub unsafe fn matmul_iq1_m_packed(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let mut sumf = [0.0f32; 32];
+        for r in row_start..row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            for t in 0..m_tok {
+                *sumf.get_unchecked_mut(t) = 0.0f32;
+            }
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 56);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T0);
+                }
+                let sc_ptr = blk.add(48) as *const u16;
+                let sc0 = sc_ptr.read_unaligned();
+                let sc1 = sc_ptr.add(1).read_unaligned();
+                let sc2 = sc_ptr.add(2).read_unaligned();
+                let sc3 = sc_ptr.add(3).read_unaligned();
+                let scale_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
+                let wd = f16_to_f32_hw(scale_u16) * IQ1M_DELTA;
+                let qs = blk;
+                let qh = blk.add(32);
+
+                let (w0, s0) = iq1m_decode_pair(qs, qh, sc0, 0);
+                let (w1, s1) = iq1m_decode_pair(qs, qh, sc1, 1);
+                let (w2, s2) = iq1m_decode_pair(qs, qh, sc2, 2);
+                let (w3, s3) = iq1m_decode_pair(qs, qh, sc3, 3);
+                let sc_v = iq1m_bias_sc_vec(sc0, sc1, sc2, sc3);
+
+                let y_blk = packed.add(i * m_tok);
+                let mut t = 0usize;
+                while t + 3 < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let p0 = y0.qs.as_ptr();
+                    let p1 = y1.qs.as_ptr();
+                    let p2 = y2.qs.as_ptr();
+                    let p3 = y3.qs.as_ptr();
+
+                    let mut a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(p0 as *const __m512i)), s0);
+                    let mut a1 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(p1 as *const __m512i)), s0);
+                    let mut a2 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(p2 as *const __m512i)), s0);
+                    let mut a3 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(p3 as *const __m512i)), s0);
+
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(p0.add(64) as *const __m512i)), s1));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(p1.add(64) as *const __m512i)), s1));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(p2.add(64) as *const __m512i)), s1));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(p3.add(64) as *const __m512i)), s1));
+
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(p0.add(128) as *const __m512i)), s2));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(p1.add(128) as *const __m512i)), s2));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(p2.add(128) as *const __m512i)), s2));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(p3.add(128) as *const __m512i)), s2));
+
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(p0.add(192) as *const __m512i)), s3));
+                    a1 = _mm512_add_epi32(a1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(p1.add(192) as *const __m512i)), s3));
+                    a2 = _mm512_add_epi32(a2, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(p2.add(192) as *const __m512i)), s3));
+                    a3 = _mm512_add_epi32(a3, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(p3.add(192) as *const __m512i)), s3));
+
+                    *sumf.get_unchecked_mut(t)     += wd * y0.d * ((hsum_epi32(a0) - iq1m_bias_sum_pre(sc_v, &y0.bsums)) as f32);
+                    *sumf.get_unchecked_mut(t + 1) += wd * y1.d * ((hsum_epi32(a1) - iq1m_bias_sum_pre(sc_v, &y1.bsums)) as f32);
+                    *sumf.get_unchecked_mut(t + 2) += wd * y2.d * ((hsum_epi32(a2) - iq1m_bias_sum_pre(sc_v, &y2.bsums)) as f32);
+                    *sumf.get_unchecked_mut(t + 3) += wd * y3.d * ((hsum_epi32(a3) - iq1m_bias_sum_pre(sc_v, &y3.bsums)) as f32);
+                    t += 4;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let p0 = y0.qs.as_ptr();
+                    let mut a0 = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(p0 as *const __m512i)), s0);
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(p0.add(64) as *const __m512i)), s1));
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(p0.add(128) as *const __m512i)), s2));
+                    a0 = _mm512_add_epi32(a0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(p0.add(192) as *const __m512i)), s3));
+                    *sumf.get_unchecked_mut(t) += wd * y0.d * ((hsum_epi32(a0) - iq1m_bias_sum_pre(sc_v, &y0.bsums)) as f32);
+                    t += 1;
+                }
+            }
+            for t in 0..m_tok {
+                *out_ptr.add(t * out_stride + r) = *sumf.get_unchecked(t);
+            }
+        }
+    }
 }
 
-/// Lock-free generation-counter worker pool for parallel MoE CPU execution across `N` physical cores.
+/// Lock-free generation-counter worker pool with hybrid spin-then-park and background leader support.
 #[cfg(target_os = "linux")]
 unsafe fn pin_to_core(core_id: usize) {
     let mut set: [u64; 16] = [0; 16];
@@ -848,15 +1295,70 @@ unsafe fn pin_to_core(core_id: usize) {
 #[cfg(not(target_os = "linux"))]
 unsafe fn pin_to_core(_core_id: usize) {}
 
-pub struct Dsv41CpuPool {
+struct PoolShared {
     n_threads: usize,
-    stop: Arc<AtomicBool>,
-    gen: Arc<AtomicU64>,
-    done: Arc<AtomicUsize>,
-    next_item: Arc<AtomicUsize>,
-    total_items: Arc<AtomicUsize>,
-    task_fn: Arc<AtomicUsize>,
-    task_ctx: Arc<AtomicUsize>,
+    stop: AtomicBool,
+    gen: AtomicU64,
+    skip_leader: AtomicBool,
+    done: AtomicUsize,
+    next_item: AtomicUsize,
+    total_items: AtomicUsize,
+    task_fn: AtomicUsize,
+    task_ctx: AtomicUsize,
+    parked_workers: AtomicUsize,
+    mu: Mutex<()>,
+    cv_work: Condvar,
+
+    bg_gen: AtomicU64,
+    bg_done: AtomicBool,
+    bg_fn: AtomicUsize,
+    bg_ctx: AtomicUsize,
+    bg_mu: Mutex<()>,
+    bg_cv: Condvar,
+}
+
+impl PoolShared {
+    fn wake_workers_if_parked(&self) {
+        if self.parked_workers.load(Ordering::SeqCst) > 0 {
+            let _lk = self.mu.lock().unwrap();
+            self.cv_work.notify_all();
+        }
+    }
+
+    fn dispatch_range(&self, items: usize, ctx_addr: usize, invoke_addr: usize, workers_only: bool) {
+        let workers = self.n_threads.saturating_sub(1);
+        let expected_done = if workers_only {
+            workers.saturating_sub(1)
+        } else {
+            workers
+        };
+        self.skip_leader.store(workers_only, Ordering::Release);
+        self.done.store(0, Ordering::Relaxed);
+        self.next_item.store(0, Ordering::Relaxed);
+        self.total_items.store(items, Ordering::Relaxed);
+        self.task_fn.store(invoke_addr, Ordering::Relaxed);
+        self.task_ctx.store(ctx_addr, Ordering::Relaxed);
+        if expected_done > 0 {
+            self.gen.fetch_add(1, Ordering::SeqCst);
+            self.wake_workers_if_parked();
+        }
+
+        let exec: fn(usize, usize) = unsafe { core::mem::transmute(invoke_addr) };
+        loop {
+            let idx = self.next_item.fetch_add(1, Ordering::Relaxed);
+            if idx >= items {
+                break;
+            }
+            exec(ctx_addr, idx);
+        }
+        while self.done.load(Ordering::Acquire) < expected_done {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+pub struct Dsv41CpuPool {
+    sh: Arc<PoolShared>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -867,83 +1369,119 @@ impl Dsv41CpuPool {
     }
 
     pub fn new(n_threads: usize) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let gen = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicUsize::new(0));
-        let next_item = Arc::new(AtomicUsize::new(0));
-        let total_items = Arc::new(AtomicUsize::new(0));
-        let task_fn = Arc::new(AtomicUsize::new(0));
-        let task_ctx = Arc::new(AtomicUsize::new(0));
+        let n_threads = n_threads.max(1);
+        let sh = Arc::new(PoolShared {
+            n_threads,
+            stop: AtomicBool::new(false),
+            gen: AtomicU64::new(0),
+            skip_leader: AtomicBool::new(false),
+            done: AtomicUsize::new(0),
+            next_item: AtomicUsize::new(0),
+            total_items: AtomicUsize::new(0),
+            task_fn: AtomicUsize::new(0),
+            task_ctx: AtomicUsize::new(0),
+            parked_workers: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv_work: Condvar::new(),
+            bg_gen: AtomicU64::new(0),
+            bg_done: AtomicBool::new(true),
+            bg_fn: AtomicUsize::new(0),
+            bg_ctx: AtomicUsize::new(0),
+            bg_mu: Mutex::new(()),
+            bg_cv: Condvar::new(),
+        });
         let workers = n_threads.saturating_sub(1);
+        let leader_tid = workers;
         let mut handles = Vec::with_capacity(workers);
 
         for tid in 1..=workers {
-            let stop_c = Arc::clone(&stop);
-            let gen_c = Arc::clone(&gen);
-            let done_c = Arc::clone(&done);
-            let next_c = Arc::clone(&next_item);
-            let tot_c = Arc::clone(&total_items);
-            let fn_c = Arc::clone(&task_fn);
-            let ctx_c = Arc::clone(&task_ctx);
+            let s = Arc::clone(&sh);
+            let worker_pool = PoolRef { sh: Arc::clone(&sh) };
             handles.push(thread::spawn(move || {
                 unsafe { pin_to_core(tid) };
-                let mut seen = 0u64;
+                let mut seen_g = 0u64;
+                let mut seen_bg = 0u64;
+                let mut spins = 0u32;
                 loop {
-                    while gen_c.load(Ordering::Acquire) == seen {
-                        if stop_c.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        core::hint::spin_loop();
+                    if s.stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                    seen = gen_c.load(Ordering::Acquire);
-                    let f_addr = fn_c.load(Ordering::Relaxed);
-                    let c_addr = ctx_c.load(Ordering::Relaxed);
-                    let f: fn(usize, usize) = unsafe { core::mem::transmute(f_addr) };
-                    let tot = tot_c.load(Ordering::Relaxed);
-                    loop {
-                        let idx = next_c.fetch_add(1, Ordering::Relaxed);
-                        if idx >= tot {
-                            break;
+                    let g_ready = s.gen.load(Ordering::Acquire) != seen_g;
+                    let bg_ready = tid == leader_tid && s.bg_gen.load(Ordering::Acquire) != seen_bg;
+                    if !g_ready && !bg_ready {
+                        if spins < 262_144 {
+                            spins += 1;
+                            core::hint::spin_loop();
+                            continue;
                         }
-                        f(c_addr, idx);
+                        s.parked_workers.fetch_add(1, Ordering::SeqCst);
+                        let mut lk = s.mu.lock().unwrap();
+                        while !s.stop.load(Ordering::Acquire)
+                            && s.gen.load(Ordering::Acquire) == seen_g
+                            && (tid != leader_tid || s.bg_gen.load(Ordering::Acquire) == seen_bg)
+                        {
+                            lk = s.cv_work.wait(lk).unwrap();
+                        }
+                        drop(lk);
+                        s.parked_workers.fetch_sub(1, Ordering::SeqCst);
+                        spins = 0;
+                        continue;
                     }
-                    done_c.fetch_add(1, Ordering::Release);
+                    spins = 0;
+
+                    if tid == leader_tid {
+                        let bg_now = s.bg_gen.load(Ordering::Acquire);
+                        if bg_now != seen_bg {
+                            seen_bg = bg_now;
+                            let bf_addr = s.bg_fn.load(Ordering::Relaxed);
+                            let bc_addr = s.bg_ctx.load(Ordering::Relaxed);
+                            let bf: fn(&PoolRef, usize) = unsafe { core::mem::transmute(bf_addr) };
+                            bf(&worker_pool, bc_addr);
+                            seen_g = s.gen.load(Ordering::Acquire);
+                            s.bg_done.store(true, Ordering::SeqCst);
+                            {
+                                let _lk = s.bg_mu.lock().unwrap();
+                                s.bg_cv.notify_all();
+                            }
+                            continue;
+                        }
+                    }
+
+                    let g_now = s.gen.load(Ordering::Acquire);
+                    if g_now != seen_g {
+                        seen_g = g_now;
+                        if !(tid == leader_tid && s.skip_leader.load(Ordering::Acquire)) {
+                            let f_addr = s.task_fn.load(Ordering::Relaxed);
+                            let c_addr = s.task_ctx.load(Ordering::Relaxed);
+                            let f: fn(usize, usize) = unsafe { core::mem::transmute(f_addr) };
+                            let tot = s.total_items.load(Ordering::Relaxed);
+                            loop {
+                                let idx = s.next_item.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tot {
+                                    break;
+                                }
+                                f(c_addr, idx);
+                            }
+                            s.done.fetch_add(1, Ordering::Release);
+                        }
+                    }
                 }
             }));
         }
         unsafe { pin_to_core(0) };
-        Self {
-            n_threads,
-            stop,
-            gen,
-            done,
-            next_item,
-            total_items,
-            task_fn,
-            task_ctx,
-            handles,
-        }
+        Self { sh, handles }
     }
 
     pub fn parallel_for<C: Sync>(&self, items: usize, ctx: &C, func: fn(&C, usize)) {
         if items == 0 {
             return;
         }
-        if self.n_threads <= 1 {
+        if self.sh.n_threads <= 1 {
             for i in 0..items {
                 func(ctx, i);
             }
             return;
         }
-        let f_addr = func as usize;
-        let c_addr = (ctx as *const C) as usize;
-        let shim: fn(usize, usize) = |ca, idx| {
-            let c = unsafe { &*(ca as *const C) };
-            // Transmuted per-call via outer closure isn't needed; capture func in ctx instead.
-            let _ = (c, idx);
-        };
-        let _ = (f_addr, c_addr, shim);
-
         struct Call<'a, C> {
             ctx: &'a C,
             func: fn(&C, usize),
@@ -953,36 +1491,108 @@ impl Dsv41CpuPool {
             (call.func)(call.ctx, idx);
         }
         let call = Call { ctx, func };
-        self.done.store(0, Ordering::Relaxed);
-        self.next_item.store(0, Ordering::Relaxed);
-        self.total_items.store(items, Ordering::Relaxed);
-        self.task_fn.store(invoke::<C> as *const () as usize, Ordering::Relaxed);
-        self.task_ctx.store((&call as *const Call<'_, C>) as usize, Ordering::Relaxed);
-        self.gen.fetch_add(1, Ordering::Release);
+        self.sh.dispatch_range(
+            items,
+            (&call as *const Call<'_, C>) as usize,
+            invoke::<C> as *const () as usize,
+            false,
+        );
+    }
 
-        loop {
-            let idx = self.next_item.fetch_add(1, Ordering::Relaxed);
-            if idx >= items {
+    /// Execute `func(PoolRef, ctx_addr)` asynchronously on worker cores (`1..n_threads-1`)
+    /// so core `0` stays free to drive PCIe + GPU work. Caller must invoke [`wait_bg`] before
+    /// reading outputs or scheduling another `parallel_for` / `spawn_bg`.
+    ///
+    /// # Safety
+    /// `ctx_addr` must remain valid until [`wait_bg`] completes.
+    pub unsafe fn spawn_bg(&self, func: fn(&PoolRef, usize), ctx_addr: usize) {
+        if self.sh.n_threads <= 1 {
+            let r = PoolRef {
+                sh: Arc::clone(&self.sh),
+            };
+            self.sh.bg_done.store(false, Ordering::SeqCst);
+            func(&r, ctx_addr);
+            self.sh.bg_done.store(true, Ordering::SeqCst);
+            return;
+        }
+        debug_assert!(self.sh.bg_done.load(Ordering::Acquire), "overlapping bg job");
+        self.sh.bg_done.store(false, Ordering::SeqCst);
+        self.sh.bg_fn.store(func as *const () as usize, Ordering::Relaxed);
+        self.sh.bg_ctx.store(ctx_addr, Ordering::Relaxed);
+        self.sh.bg_gen.fetch_add(1, Ordering::SeqCst);
+        self.sh.wake_workers_if_parked();
+    }
+
+    pub fn wait_bg(&self) {
+        let mut spins = 0u32;
+        while !self.sh.bg_done.load(Ordering::Acquire) {
+            if spins < 131_072 {
+                spins += 1;
+                core::hint::spin_loop();
+            } else {
+                let mut lk = self.sh.bg_mu.lock().unwrap();
+                while !self.sh.bg_done.load(Ordering::Acquire) {
+                    lk = self.sh.bg_cv.wait(lk).unwrap();
+                }
                 break;
             }
-            func(ctx, idx);
-        }
-        let workers = self.n_threads - 1;
-        while self.done.load(Ordering::Acquire) < workers {
-            core::hint::spin_loop();
         }
     }
 
     #[inline]
     pub fn n_threads(&self) -> usize {
-        self.n_threads
+        self.sh.n_threads
+    }
+}
+
+#[derive(Clone)]
+pub struct PoolRef {
+    sh: Arc<PoolShared>,
+}
+
+impl PoolRef {
+    #[inline]
+    pub fn n_threads(&self) -> usize {
+        self.sh.n_threads
+    }
+
+    /// Execute `items` across worker cores (`1..=workers`, leaving core `0` untouched).
+    pub fn parallel_for_workers<C: Sync>(&self, items: usize, ctx: &C, func: fn(&C, usize)) {
+        if items == 0 {
+            return;
+        }
+        if self.sh.n_threads <= 2 {
+            for i in 0..items {
+                func(ctx, i);
+            }
+            return;
+        }
+        struct Call<'a, C> {
+            ctx: &'a C,
+            func: fn(&C, usize),
+        }
+        fn invoke<C>(ca: usize, idx: usize) {
+            let call = unsafe { &*(ca as *const Call<'_, C>) };
+            (call.func)(call.ctx, idx);
+        }
+        let call = Call { ctx, func };
+        self.sh.dispatch_range(
+            items,
+            (&call as *const Call<'_, C>) as usize,
+            invoke::<C> as *const () as usize,
+            true,
+        );
     }
 }
 
 impl Drop for Dsv41CpuPool {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.gen.fetch_add(1, Ordering::Release);
+        self.wait_bg();
+        self.sh.stop.store(true, Ordering::SeqCst);
+        {
+            let _lk = self.sh.mu.lock().unwrap();
+            self.sh.cv_work.notify_all();
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -1195,6 +1805,79 @@ mod tests {
         for t in 0..4 {
             let sc = dot_iq1_m_q8_k_scalar(&w_iq1, y_refs[t]);
             assert!((mt_out[t] - sc).abs() < 1e-3, "iq1_m tok {t}: {} vs {sc}", mt_out[t]);
+        }
+
+        // Verify block-major packed matmul across m=7 (exercises 4-token unrolled + 3-token tail)
+        let m_pack = 7usize;
+        let mut y_pvecs = Vec::new();
+        for t in 0..m_pack {
+            let mut x = vec![0.0f32; n];
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = (((i + t * 23) as f32) * 0.061).cos() * 1.4;
+            }
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_pvecs.push(q);
+        }
+        let mut packed = vec![BlockQ8K::default(); nb * m_pack];
+        for i in 0..nb {
+            for t in 0..m_pack {
+                packed[i * m_pack + t] = y_pvecs[t][i];
+            }
+        }
+        let y_prefs: Vec<&[BlockQ8K]> = y_pvecs.iter().map(|v| v.as_slice()).collect();
+        for (ty, row_b) in [
+            (GgmlType::IQ2_XXS, &w_xxs),
+            (GgmlType::IQ2_XS, &w_xs),
+            (GgmlType::IQ1_M, &w_iq1),
+        ] {
+            let mut mat = Vec::with_capacity(row_b.len() * 3);
+            for _ in 0..3 {
+                mat.extend_from_slice(row_b);
+            }
+            let mut out_ref = vec![0.0f32; m_pack * 3];
+            let mut out_pack = vec![0.0f32; m_pack * 3];
+            unsafe {
+                matmul_rows_mt_ptr(ty, &mat, row_b.len(), 0, 3, &y_prefs, out_ref.as_mut_ptr(), 3);
+                matmul_rows_packed_ptr(ty, &mat, row_b.len(), 0, 3, packed.as_ptr(), nb, m_pack, out_pack.as_mut_ptr(), 3);
+            }
+            for i in 0..out_ref.len() {
+                assert!((out_ref[i] - out_pack[i]).abs() < 1e-4, "{ty:?} packed[{i}]: {} vs {}", out_pack[i], out_ref[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_pool_bg_workers_and_fg_parallel_for() {
+        let pool = Dsv41CpuPool::new(4);
+        let mut out = vec![0usize; 64];
+        struct BgCtx {
+            ptr: usize,
+            len: usize,
+        }
+        fn bg_driver(pr: &PoolRef, ca: usize) {
+            let c = unsafe { &*(ca as *const BgCtx) };
+            pr.parallel_for_workers(c.len, c, |ctx, i| unsafe {
+                *(ctx.ptr as *mut usize).add(i) = i * 3 + 7;
+            });
+        }
+        let ctx = BgCtx {
+            ptr: out.as_mut_ptr() as usize,
+            len: out.len(),
+        };
+        unsafe {
+            pool.spawn_bg(bg_driver, (&ctx as *const BgCtx) as usize);
+        }
+        pool.wait_bg();
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, i * 3 + 7);
+        }
+
+        pool.parallel_for(out.len(), &ctx, |c, i| unsafe {
+            *(c.ptr as *mut usize).add(i) += 1;
+        });
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, i * 3 + 8);
         }
     }
 }
