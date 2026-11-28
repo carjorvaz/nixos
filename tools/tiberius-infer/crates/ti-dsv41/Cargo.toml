@@ -1,0 +1,13 @@
+[package]
+name = "ti-dsv41"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native DeepSeek-V4.1-Flash GGUF inference engine, Cascade Lake AVX-512 VNNI IQ kernels, and fsdax Engram"
+
+[[bin]]
+name = "ti-dsv41-cpubench"
+path = "src/bin/ti_dsv41_cpubench.rs"
+
+[dependencies]
+ti-format = { path = "../ti-format" }

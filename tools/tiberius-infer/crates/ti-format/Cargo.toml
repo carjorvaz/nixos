@@ -9,4 +9,8 @@ description = "Zero-copy mmap .strata v1.0 container reader, zstd Section 0 mani
 name = "ti-inspect"
 path = "src/bin/ti_inspect.rs"
 
+[[bin]]
+name = "ti-gguf-inspect"
+path = "src/bin/ti_gguf_inspect.rs"
+
 [dependencies]

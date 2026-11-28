@@ -9,6 +9,7 @@
 //! - Section 3: `StrataExpertEntry` (`32 B` each; v1.1 `flags & 1` appends `u16` `vram_load_order`).
 //! - Section 4: Expert bodies or Engram 4 KiB pages (runs to EOF on `EngramShard` profiles).
 
+pub mod gguf;
 pub mod json;
 pub mod sha256;
 pub mod zstd_dec;
