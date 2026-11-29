@@ -185,6 +185,41 @@ let
     fi
   '';
 
+  # Headless NVML clock offsets for the RTX 2080 Ti 22G in the infer-tuned
+  # specialisation (+1000 MHz real GDDR6 -> 7800 MHz P2 / 8000 MHz P0;
+  # +120 MHz core V/F offset under the 280 W power limit). Uses ctypes against
+  # libnvidia-ml.so.1 so no X11 session or extra Python packages are needed.
+  nvmlTune = pkgs.writeText "tiberius-nvml-tune.py" ''
+    import ctypes
+    import sys
+
+
+    class NvmlClockOffsetV1(ctypes.Structure):
+        _fields_ = [
+            ("version", ctypes.c_uint),
+            ("type", ctypes.c_int),
+            ("pstate", ctypes.c_int),
+            ("clockOffsetMHz", ctypes.c_int),
+            ("minClockOffsetMHz", ctypes.c_int),
+            ("maxClockOffsetMHz", ctypes.c_int),
+        ]
+
+
+    lib = ctypes.CDLL(sys.argv[1])
+    if lib.nvmlInit_v2() == 0:
+        try:
+            handle = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == 0:
+                ver = (1 << 24) | ctypes.sizeof(NvmlClockOffsetV1)
+                # type 0 = GRAPHICS (+120 MHz), type 2 = MEM (+2000 transfer-rate units = +1000 MHz real)
+                for clk_type, offset in ((0, 120), (2, 2000)):
+                    for pstate in (0, 2):
+                        st = NvmlClockOffsetV1(ver, clk_type, pstate, offset, 0, 0)
+                        lib.nvmlDeviceSetClockOffsets(handle, ctypes.byref(st))
+        finally:
+            lib.nvmlShutdown()
+  '';
+
 in
 {
   imports = [
@@ -542,14 +577,18 @@ in
 
   # Boot-time low-latency inference specialisation (default boot entry remains
   # untouched; test via one-shot `systemctl reboot --boot-loader-entry=...`).
-  # Combines the factor-isolated runtime winners (perf gov + EPP=performance,
-  # 2.4 GHz uncore floor, RTX 2080 Ti SM boost floor, GPU IRQ->cpu0) with
-  # boot-only levers: `mitigations=off` (unthrottles Cascade Lake AVX-512
-  # vpgatherqq / removes VERW/eIBRS overhead), `preempt=none` (eliminates
-  # kernel preemption overhead), `pci=pcie_bus_perf` + `pcie_aspm=off` (unlocks
-  # 256 B MPS + 4096 B MRRS on the RTX 2080 Ti + root port), and tickless
-  # isolation on physical worker cores 1-11 while keeping C6 enabled for idle
-  # DIMM/Optane thermal headroom.
+  # Combines the factor-isolated runtime winners (perf gov + EPP=performance +
+  # EPB=0, Energy Efficient Turbo disabled in MSR 0x1FC bit 19 while keeping
+  # C6 enabled, 2.4 GHz uncore floor, 2 GiB ZFS ARC cap to keep hot weights
+  # below the 129 GiB 4-channel DDR4 boundary, THP defrag=defer to prevent
+  # synchronous compaction stalls, RTX 2080 Ti SM boost floor + headless NVML
+  # GDDR6/core V/F offsets + ClockPM cleared, GPU IRQ->cpu0) with boot-only
+  # levers: `mitigations=off` (unthrottles Cascade Lake AVX-512 vpgatherqq /
+  # removes VERW/eIBRS overhead), `preempt=none` (eliminates kernel preemption
+  # overhead), `pci=pcie_bus_perf` + `pcie_aspm=off` (unlocks 256 B MPS +
+  # 4096 B MRRS on the RTX 2080 Ti + root port), and scheduler-domain +
+  # tickless isolation on physical worker cores 1-11 while keeping C6 enabled
+  # for idle DIMM/Optane thermal headroom.
   specialisation.infer-tuned.configuration = {
     system.nixos.tags = [ "infer-tuned" ];
 
@@ -562,7 +601,7 @@ in
         "preempt=none"
         "pci=pcie_bus_perf"
         "pcie_aspm=off"
-        "isolcpus=managed_irq,1-11"
+        "isolcpus=domain,managed_irq,1-11"
         "nohz_full=1-11"
         "rcu_nocbs=1-11"
         "irqaffinity=0,12"
@@ -570,9 +609,12 @@ in
         "nowatchdog"
         "clocksource=tsc"
         "tsc=reliable"
+        "zfs.zfs_arc_max=2147483648"
       ];
       kernel.sysctl = {
         "vm.stat_interval" = 120;
+        "kernel.timer_migration" = 0;
+        "kernel.sched_autogroup_enabled" = 0;
       };
     };
 
@@ -588,12 +630,15 @@ in
       ];
 
       services = {
-        irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-11,13-23";
+        # Ban all non-CPU0 threads (including SMT sibling 12) so irqbalance
+        # cannot migrate the NVIDIA GPU IRQ off CPU 0.
+        irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-23";
 
         tiberius-infer-tune = {
           description = "Apply runtime CPU/uncore/PCIe/GPU inference tuning";
           wantedBy = [ "multi-user.target" ];
           after = [
+            "irqbalance.service"
             "nvidia-persistenced.service"
             "tiberius-gpu-power-limit.service"
             "systemd-modules-load.service"
@@ -607,9 +652,32 @@ in
               for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
                 [ -w "$f" ] && echo performance > "$f" || true
               done
+              # Set IA32_ENERGY_PERF_BIAS (MSR 0x1B0) to 0 (maximum performance) across all CPUs.
+              epb_set=0
+              for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do
+                if [ -w "$f" ]; then
+                  echo 0 > "$f" && epb_set=1 || true
+                fi
+              done
+              if [ "$epb_set" -eq 0 ]; then
+                ${pkgs.msr-tools}/bin/wrmsr -a 0x1b0 0 >/dev/null 2>&1 || true
+              fi
+              # Disable Energy Efficient Turbo (MSR 0x1FC bit 19 = 1) while keeping C6 intact.
+              pctl=$(${pkgs.msr-tools}/bin/rdmsr -p 0 -u 0x1fc 2>/dev/null || true)
+              if [ -n "$pctl" ]; then
+                new_pctl=$(( pctl | 0x80000 ))
+                if [ "$new_pctl" != "$pctl" ]; then
+                  ${pkgs.msr-tools}/bin/wrmsr -a 0x1fc "$(printf '0x%x' "$new_pctl")" || true
+                fi
+              fi
               unc_min=/sys/devices/system/cpu/intel_uncore_frequency/package_00_die_00/min_freq_khz
               [ -w "$unc_min" ] && echo 2400000 > "$unc_min" || true
+              # Cap ZFS ARC at 2 GiB to reclaim 6 GiB of fast <129 GiB 4-channel DDR4.
+              [ -w /sys/module/zfs/parameters/zfs_arc_max ] && echo 2147483648 > /sys/module/zfs/parameters/zfs_arc_max || true
+              # Avoid synchronous THP compaction stalls while keeping madvise hugepages async via khugepaged.
+              [ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo defer > /sys/kernel/mm/transparent_hugepage/defrag || true
               ${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi -i 0 -lgc 1500,2100 >/dev/null 2>&1 || true
+              ${pkgs.python3}/bin/python3 ${nvmlTune} "${config.hardware.nvidia.package}/lib/libnvidia-ml.so.1" || true
               for irq in $(${pkgs.gawk}/bin/awk '/nvidia/ { gsub(":", "", $1); print $1 }' /proc/interrupts); do
                 [ -w "/proc/irq/$irq/smp_affinity_list" ] && echo 0 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
               done
@@ -618,6 +686,14 @@ in
                 new_devctl=$(printf '%04x' $(( (0x$devctl & ~0x7000) | 0x5000 )))
                 if [ "$new_devctl" != "$devctl" ]; then
                   ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w="$new_devctl" || true
+                fi
+              fi
+              # Clear PCIe ClockPM (LnkCtl bit 8) on the RTX 2080 Ti to avoid clock-gating wake latency.
+              lnkctl=$(${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+10.w 2>/dev/null || true)
+              if [ -n "$lnkctl" ]; then
+                new_lnkctl=$(printf '%04x' $(( 0x$lnkctl & ~0x0100 )))
+                if [ "$new_lnkctl" != "$lnkctl" ]; then
+                  ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+10.w="$new_lnkctl" || true
                 fi
               fi
             '';

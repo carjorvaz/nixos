@@ -1,5 +1,9 @@
 //! Cascade Lake AVX-512 BW+VNNI (`_mm512_dpbusd_epi32`, **zero VBMI**) `IQ1_M` / `IQ2_XXS` /
-//! `IQ2_XS` single-token (`M=1`) and multi-token (`M=2..8`) kernels plus 12-core worker pool.
+//! `IQ2_XS` single-token (`M=1`) and multi-token (`M=2..8`, `M=9..32`) kernels (raw and compact
+//! `_R4` 4-row interleaved SoA) plus 12-core worker pool.
+
+#[path = "repack_r4.rs"]
+pub mod repack_r4;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -8,13 +12,17 @@ use std::thread::{self, JoinHandle};
 use ti_format::gguf::GgmlType;
 
 use crate::quants::{
-    dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, BlockQ8K, IQ1M_DELTA,
-    QK_K,
+    dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, BlockQ8K, QK_K,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::quants::IQ1M_DELTA;
+#[cfg(target_arch = "x86_64")]
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
+use repack_r4::{BlockIq1MR4, BlockIq2XsR4, BlockIq2XxsR4};
 
 /// Compile-time **16 KiB** pre-scaled grid (`8 × u8` of `(grid[j] + 1) * 8`), allowing direct
 /// `vpgatherqq` loads into ZMM without scalar `pdep` or GPR-to-XMM Port-5 transfers.
+#[cfg(target_arch = "x86_64")]
 const IQ1S_GRID_8X8: [u64; 2048] = {
     let mut t = [0u64; 2048];
     let mut i = 0usize;
@@ -34,10 +42,12 @@ const IQ1S_GRID_8X8: [u64; 2048] = {
 
 /// Compile-time **2 KiB** scale-pair LUT (`[l0,l0,l0,l0, l1,l1,l1,l1]` for 6-bit `(s0, s1)`)
 /// eliminating Port-5 `_mm512_set_epi32` packing in `IQ1_M`.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 #[repr(align(32))]
 struct Align32I32x8([i32; 8]);
 
+#[cfg(target_arch = "x86_64")]
 const IQ1M_SC8_LUT: [Align32I32x8; 64] = {
     let mut t = [Align32I32x8([0; 8]); 64];
     let mut k = 0usize;
@@ -51,6 +61,7 @@ const IQ1M_SC8_LUT: [Align32I32x8; 64] = {
 };
 
 /// Compile-time **256 B** packed `(l0: i16, l1: i16)` LUT for SIMD `_mm256_madd_epi16` `IQ1_M` bias sum.
+#[cfg(target_arch = "x86_64")]
 const IQ1M_SC2_I16_LUT: [i32; 64] = {
     let mut t = [0i32; 64];
     let mut k = 0usize;
@@ -65,6 +76,7 @@ const IQ1M_SC2_I16_LUT: [i32; 64] = {
 
 /// Compile-time **8 KiB** scale-pair LUT (`[l0,l0,l0,l0, l1,l1,l1,l1]` for 8-bit `(s0, s1)`)
 /// eliminating Port-5 `_mm512_set_epi32` packing in `IQ2_XS`.
+#[cfg(target_arch = "x86_64")]
 const IQ2XS_SC8_LUT: [Align32I32x8; 256] = {
     let mut t = [Align32I32x8([0; 8]); 256];
     let mut k = 0usize;
@@ -86,6 +98,8 @@ pub fn has_cascadelake_vnni() -> bool {
             && std::is_x86_feature_detected!("avx512vl")
             && std::is_x86_feature_detected!("avx512dq")
             && std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("f16c")
             && std::is_x86_feature_detected!("bmi2")
     }
@@ -97,12 +111,23 @@ pub fn has_cascadelake_vnni() -> bool {
 
 #[inline]
 pub fn active_isa_label() -> &'static str {
+    let r4 = repack_r4::use_cpu_r4();
     if has_cascadelake_vnni() {
         #[cfg(target_arch = "x86_64")]
         if use_vpgather() {
-            return "avx512bw+vnni+vpgather (0 VBMI)";
+            return if r4 {
+                "avx512bw+vnni+vpgather+r4 (0 VBMI)"
+            } else {
+                "avx512bw+vnni+vpgather (0 VBMI)"
+            };
         }
-        "avx512bw+vnni (0 VBMI)"
+        if r4 {
+            "avx512bw+vnni+r4 (0 VBMI)"
+        } else {
+            "avx512bw+vnni (0 VBMI)"
+        }
+    } else if r4 {
+        "scalar-portable+r4"
     } else {
         "scalar-portable"
     }
@@ -433,6 +458,134 @@ pub fn matmul_rows_mt(
             out.as_mut_ptr(),
             out_stride,
         );
+    }
+}
+
+/// Evaluate single-token (`M == 1`) rows `row_start..row_end` against a compact `_R4` weight matrix,
+/// writing sequentially into `out[0..(row_end - row_start)]`.
+///
+/// # Safety
+/// `r4_ptr` must point to a valid repacked `_R4` matrix of type `ty` covering at least
+/// `repack_r4::r4_n_groups(row_end) * nb` blocks; `y.len() == nb`; `out.len() == row_end - row_start`.
+#[inline]
+pub unsafe fn matmul_r4_m1_slice(
+    ty: GgmlType,
+    r4_ptr: *const u8,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    y: &[BlockQ8K],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(y.len(), nb);
+    debug_assert_eq!(out.len(), row_end.saturating_sub(row_start));
+    if row_start >= row_end {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_cascadelake_vnni() {
+        let g = use_vpgather();
+        match (ty, g) {
+            (GgmlType::IQ1_M, true) => {
+                avx512::matmul_iq1_m_r4_m1::<true>(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ1_M, false) => {
+                avx512::matmul_iq1_m_r4_m1::<false>(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ2_XXS, true) => {
+                avx512::matmul_iq2_xxs_r4_m1::<true>(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ2_XXS, false) => {
+                avx512::matmul_iq2_xxs_r4_m1::<false>(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ2_XS, true) => {
+                avx512::matmul_iq2_xs_r4_m1::<true>(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ2_XS, false) => {
+                avx512::matmul_iq2_xs_r4_m1::<false>(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            _ => panic!("matmul_r4_m1_slice: unsupported type {ty:?}"),
+        }
+    }
+
+    // Portable scalar fallback (writes at `out_ptr + r`, so pass `out.as_mut_ptr().sub(row_start)`?
+    // Avoid pointer subtraction underflow by shifting via small wrapper loop.)
+    let mut tmp = vec![0.0f32; row_end];
+    match ty {
+        GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
+        GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
+        GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
+        _ => panic!("matmul_r4_m1_slice: unsupported type {ty:?}"),
+    }
+    out.copy_from_slice(&tmp[row_start..row_end]);
+}
+
+/// Evaluate rows `row_start..row_end` for `m` tokens (`1..=32`) against a compact `_R4` weight
+/// matrix using block-major `packed[i * m + t]` (`i in 0..nb, t in 0..m`), writing column-major
+/// into `out_ptr[t * out_stride + r]`.
+///
+/// # Safety
+/// Caller guarantees `r4_ptr` covers at least `repack_r4::r4_n_groups(row_end) * nb` blocks,
+/// `packed` points to `nb * m` valid `BlockQ8K` blocks, and `out_ptr` is valid and unaliased for
+/// writes at `[t * out_stride + r]` for `t in 0..m`, `r in row_start..row_end`.
+pub unsafe fn matmul_r4_packed_ptr(
+    ty: GgmlType,
+    r4_ptr: *const u8,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    assert!(m >= 1 && m <= 32);
+    if row_start >= row_end {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_cascadelake_vnni() {
+        let g = use_vpgather();
+        match (ty, g) {
+            (GgmlType::IQ1_M, true) => {
+                avx512::dispatch_iq1_m_r4::<true>(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ1_M, false) => {
+                avx512::dispatch_iq1_m_r4::<false>(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ2_XXS, true) => {
+                avx512::dispatch_iq2_xxs_r4::<true>(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ2_XXS, false) => {
+                avx512::dispatch_iq2_xxs_r4::<false>(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ2_XS, true) => {
+                avx512::dispatch_iq2_xs_r4::<true>(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ2_XS, false) => {
+                avx512::dispatch_iq2_xs_r4::<false>(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            _ => panic!("matmul_r4_packed_ptr: unsupported type {ty:?}"),
+        }
+    }
+
+    match ty {
+        GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        _ => panic!("matmul_r4_packed_ptr: unsupported type {ty:?}"),
     }
 }
 
@@ -1206,13 +1359,15 @@ mod avx512 {
         out_stride: usize,
     ) {
         let zero = _mm512_setzero_si512();
-        let zero_ps = _mm512_setzero_ps();
+        let zero_ps = _mm256_setzero_ps();
         let mut sumf = [0.0f32; 32];
         for r in row_start..row_end {
             let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
-            // Fixed-size ZMM stores prevent LLVM from emitting `vzeroupper; call memset@GLIBC`!
-            _mm512_storeu_ps(sumf.as_mut_ptr(), zero_ps);
-            _mm512_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
+            // Fixed-size YMM stores prevent LLVM from emitting `vzeroupper; call memset@GLIBC` or ZMM FP32!
+            _mm256_storeu_ps(sumf.as_mut_ptr(), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(8), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(24), zero_ps);
             for i in 0..nb {
                 let blk = w_ptr.add(i * 66);
                 if i + 4 < nb {
@@ -1298,12 +1453,14 @@ mod avx512 {
         out_stride: usize,
     ) {
         let zero = _mm512_setzero_si512();
-        let zero_ps = _mm512_setzero_ps();
+        let zero_ps = _mm256_setzero_ps();
         let mut sumf = [0.0f32; 32];
         for r in row_start..row_end {
             let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
-            _mm512_storeu_ps(sumf.as_mut_ptr(), zero_ps);
-            _mm512_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr(), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(8), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(24), zero_ps);
             for i in 0..nb {
                 let blk = w_ptr.add(i * 74);
                 if i + 4 < nb {
@@ -1389,12 +1546,14 @@ mod avx512 {
         out_stride: usize,
     ) {
         let zero = _mm512_setzero_si512();
-        let zero_ps = _mm512_setzero_ps();
+        let zero_ps = _mm256_setzero_ps();
         let mut sumf = [0.0f32; 32];
         for r in row_start..row_end {
             let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
-            _mm512_storeu_ps(sumf.as_mut_ptr(), zero_ps);
-            _mm512_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr(), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(8), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
+            _mm256_storeu_ps(sumf.as_mut_ptr().add(24), zero_ps);
             for i in 0..nb {
                 let blk = w_ptr.add(i * 56);
                 if i + 4 < nb {
@@ -1468,6 +1627,1383 @@ mod avx512 {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Compact `_R4` AVX-512 BW+VNNI Kernels (0 VBMI, 0 vpmulld, 0 ZMM FP32!)
+    // -----------------------------------------------------------------------
+
+    #[inline(always)]
+    unsafe fn transpose4_ps(
+        r0: __m128,
+        r1: __m128,
+        r2: __m128,
+        r3: __m128,
+    ) -> (__m128, __m128, __m128, __m128) {
+        let t0 = _mm_unpacklo_ps(r0, r1);
+        let t1 = _mm_unpackhi_ps(r0, r1);
+        let t2 = _mm_unpacklo_ps(r2, r3);
+        let t3 = _mm_unpackhi_ps(r2, r3);
+        (
+            _mm_movelh_ps(t0, t2),
+            _mm_movehl_ps(t2, t0),
+            _mm_movelh_ps(t1, t3),
+            _mm_movehl_ps(t3, t1),
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn store_r4_m1_slice(
+        out: *mut f32,
+        r_base: usize,
+        row_start: usize,
+        row_end: usize,
+        v: __m128,
+    ) {
+        if r_base >= row_start && r_base + 4 <= row_end {
+            _mm_storeu_ps(out.add(r_base - row_start), v);
+        } else {
+            // Explicit unrolled 4-lane stores avoid LLVM emitting `vzeroupper; call memcpy@GLIBC`!
+            if r_base >= row_start && r_base < row_end {
+                *out.add(r_base - row_start) = f32::from_bits(_mm_extract_ps::<0>(v) as u32);
+            }
+            if r_base + 1 >= row_start && r_base + 1 < row_end {
+                *out.add(r_base + 1 - row_start) = f32::from_bits(_mm_extract_ps::<1>(v) as u32);
+            }
+            if r_base + 2 >= row_start && r_base + 2 < row_end {
+                *out.add(r_base + 2 - row_start) = f32::from_bits(_mm_extract_ps::<2>(v) as u32);
+            }
+            if r_base + 3 >= row_start && r_base + 3 < row_end {
+                *out.add(r_base + 3 - row_start) = f32::from_bits(_mm_extract_ps::<3>(v) as u32);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_r4_row_group(
+        out_ptr: *mut f32,
+        out_stride: usize,
+        t: usize,
+        r_base: usize,
+        row_start: usize,
+        row_end: usize,
+        v: __m128,
+    ) {
+        let base = out_ptr.add(t * out_stride);
+        if r_base >= row_start && r_base + 4 <= row_end {
+            _mm_storeu_ps(base.add(r_base), v);
+        } else {
+            if r_base >= row_start && r_base < row_end {
+                *base.add(r_base) = f32::from_bits(_mm_extract_ps::<0>(v) as u32);
+            }
+            if r_base + 1 >= row_start && r_base + 1 < row_end {
+                *base.add(r_base + 1) = f32::from_bits(_mm_extract_ps::<1>(v) as u32);
+            }
+            if r_base + 2 >= row_start && r_base + 2 < row_end {
+                *base.add(r_base + 2) = f32::from_bits(_mm_extract_ps::<2>(v) as u32);
+            }
+            if r_base + 3 >= row_start && r_base + 3 < row_end {
+                *base.add(r_base + 3) = f32::from_bits(_mm_extract_ps::<3>(v) as u32);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn iq1m_r4_gather_pair<const GATHER: bool>(
+        qs_p: *const u8,
+        qh32: u32,
+        qh_shuf: __m256i,
+        sh_v: __m256i,
+        m700: __m256i,
+        add2: __m512i,
+    ) -> __m512i {
+        let w0 = if GATHER {
+            let ql = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs_p as *const __m128i));
+            let hd = _mm256_shuffle_epi8(_mm256_set1_epi32(qh32 as i32), qh_shuf);
+            let idx = _mm256_or_si256(ql, _mm256_and_si256(_mm256_sllv_epi32(hd, sh_v), m700));
+            _mm512_i32gather_epi64::<8>(idx, IQ1S_GRID_8X8.as_ptr() as *const i64)
+        } else {
+            let q = (qs_p as *const u64).read_unaligned() as usize;
+            let h0 = qh32 as usize;
+            let h1 = (qh32 >> 8) as usize;
+            let h2 = (qh32 >> 16) as usize;
+            let h3 = (qh32 >> 24) as usize;
+            _mm512_set_epi64(
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 56) & 0xff) | ((h3 << 4) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 48) & 0xff) | ((h3 << 8) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 40) & 0xff) | ((h2 << 4) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 32) & 0xff) | ((h2 << 8) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 24) & 0xff) | ((h1 << 4) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 16) & 0xff) | ((h1 << 8) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked(((q >> 8) & 0xff) | ((h0 << 4) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((q & 0xff) | ((h0 << 8) & 0x700)) as i64,
+            )
+        };
+        let pos_delta = (!_pext_u32(qh32, 0x8888_8888)) as u8;
+        _mm512_mask_or_epi64(w0, pos_delta, w0, add2)
+    }
+
+    #[inline(always)]
+    unsafe fn iq2xxs_r4_gather8<const GATHER: bool>(gidx_p: *const u8) -> __m512i {
+        if GATHER {
+            let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(gidx_p as *const __m128i));
+            _mm512_i32gather_epi64::<8>(idx, IQ2XXS_GRID.as_ptr() as *const i64)
+        } else {
+            let g = (gidx_p as *const [u8; 8]).read_unaligned();
+            _mm512_set_epi64(
+                *IQ2XXS_GRID.get_unchecked(g[7] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[6] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[5] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[4] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[3] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[2] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[1] as usize) as i64,
+                *IQ2XXS_GRID.get_unchecked(g[0] as usize) as i64,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn iq2xs_r4_gather8<const GATHER: bool>(
+        idx_lo_p: *const u8,
+        hi_mask: u8,
+        b256: __m256i,
+    ) -> __m512i {
+        if GATHER {
+            let lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(idx_lo_p as *const __m128i));
+            let idx = _mm256_mask_or_epi32(lo, hi_mask, lo, b256);
+            _mm512_i32gather_epi64::<8>(idx, IQ2XS_GRID.as_ptr() as *const i64)
+        } else {
+            let g = (idx_lo_p as *const [u8; 8]).read_unaligned();
+            let hm = hi_mask as usize;
+            _mm512_set_epi64(
+                *IQ2XS_GRID.get_unchecked((g[7] as usize) | (((hm >> 7) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[6] as usize) | (((hm >> 6) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[5] as usize) | (((hm >> 5) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[4] as usize) | (((hm >> 4) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[3] as usize) | (((hm >> 3) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[2] as usize) | (((hm >> 2) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[1] as usize) | (((hm >> 1) & 1) << 8)) as i64,
+                *IQ2XS_GRID.get_unchecked((g[0] as usize) | ((hm & 1) << 8)) as i64,
+            )
+        }
+    }
+
+    /// Compact `IQ1_M_R4` `M == 1` kernel (`232 B/4r`, `packs_epi32` + `vpmaddwd`, 0 `vpmulld`, 0 ZMM FP32).
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq1_m_r4_m1<const GATHER: bool>(
+        mat: *const BlockIq1MR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y: *const BlockQ8K,
+        out_at_r0: *mut f32,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let add2 = _mm512_set1_epi64(0x0202_0202_0202_0202_i64);
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let qh_shuf = _mm256_setr_epi8(
+            0, -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1,
+            2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1,
+        );
+        let sh_v = _mm256_setr_epi32(8, 4, 8, 4, 8, 4, 8, 4);
+        let m700 = _mm256_set1_epi32(0x700);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                }
+                let yb = &*y.add(i);
+                let qp = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                let bs = _mm256_loadu_si256(yb.bsums.as_ptr() as *const __m256i);
+
+                let eval_k = |k: usize| -> __m256i {
+                    let sc_raw = _mm_loadl_epi64(b.sc4[k].as_ptr() as *const __m128i);
+                    let sc16_b = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let pr = _mm256_madd_epi16(_mm256_cvtepu8_epi16(sc16_b), bs);
+                    let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+
+                    let qs_p = b.qs[k].as_ptr();
+                    let qh_p = b.qh[k].as_ptr();
+                    let w0 = iq1m_r4_gather_pair::<GATHER>(qs_p, (qh_p as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, q0);
+                    let w1 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(8), (qh_p.add(4) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, q1);
+                    let w2 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(16), (qh_p.add(8) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, q2);
+                    let w3 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(24), (qh_p.add(12) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, q3);
+
+                    let az = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                    );
+                    _mm256_sub_epi32(fold512_to_256(az), bias)
+                };
+                let a0 = eval_k(0);
+                let a1 = eval_k(1);
+                let a2 = eval_k(2);
+                let a3 = eval_k(3);
+                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                let d4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
+                    _mm_set1_ps(yb.d * IQ1M_DELTA),
+                );
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+            }
+            store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
+        }
+    }
+
+    /// Compact `IQ1_M_R4` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel:
+    /// decodes each row `k` once for all `M` tokens, reduces 4 tokens at a time via `hsum256_4x`,
+    /// and transposes 4×4 in XMM registers after the `nb` loop (fits in DSB uop cache, 0 ZMM spills!).
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq1_m_r4_mt<const M: usize, const GATHER: bool>(
+        mat: *const BlockIq1MR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let add2 = _mm512_set1_epi64(0x0202_0202_0202_0202_i64);
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let qh_shuf = _mm256_setr_epi8(
+            0, -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1,
+            2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1,
+        );
+        let sh_v = _mm256_setr_epi32(8, 4, 8, 4, 8, 4, 8, 4);
+        let m700 = _mm256_set1_epi32(0x700);
+        let v_delta = _mm_set1_ps(IQ1M_DELTA);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum_lo = [_mm_setzero_ps(); 4];
+            let mut sum_hi = [_mm_setzero_ps(); 4];
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                }
+                let yb = yp.add(i * M);
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*yb.add(3)).d } else { 0.0 },
+                    if M > 2 { (*yb.add(2)).d } else { 0.0 },
+                    (*yb.add(1)).d,
+                    (*yb).d,
+                );
+                let d_hi = if M > 4 {
+                    _mm_set_ps(
+                        if M > 7 { (*yb.add(7)).d } else { 0.0 },
+                        if M > 6 { (*yb.add(6)).d } else { 0.0 },
+                        if M > 5 { (*yb.add(5)).d } else { 0.0 },
+                        (*yb.add(4)).d,
+                    )
+                } else {
+                    _mm_setzero_ps()
+                };
+                let wd4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)), v_delta);
+                let wd_k_arr = [
+                    _mm_shuffle_ps(wd4, wd4, 0x00),
+                    _mm_shuffle_ps(wd4, wd4, 0x55),
+                    _mm_shuffle_ps(wd4, wd4, 0xaa),
+                    _mm_shuffle_ps(wd4, wd4, 0xff),
+                ];
+
+                for k in 0..4 {
+                    // For M >= 3, keep `yb_k` anchored inside `for k in 0..4` so LLVM LICM does
+                    // not hoist `M * 4` ZMM activation loads out of `k` and spill to the stack.
+                    // For M == 2, `2 * 4` ZMMs fit cleanly in registers across `k = 0..4`.
+                    let mut yb_k = yb;
+                    if M >= 3 {
+                        core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    }
+                    let sc_raw = _mm_loadl_epi64(b.sc4[k].as_ptr() as *const __m128i);
+                    let sc16_b = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_w = _mm256_cvtepu8_epi16(sc16_b);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+                    let qs_p = b.qs[k].as_ptr();
+                    let qh_p = b.qh[k].as_ptr();
+                    let w0 = iq1m_r4_gather_pair::<GATHER>(qs_p, (qh_p as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let w1 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(8), (qh_p.add(4) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let w2 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(16), (qh_p.add(8) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let w3 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(24), (qh_p.add(12) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+
+                    let eval_t = |t: usize| -> __m256i {
+                        let yt = &*yb_k.add(t);
+                        let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
+                        let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
+                        let qp = yt.qs.as_ptr();
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        _mm256_sub_epi32(fold512_to_256(az), bias)
+                    };
+
+                    let wd_k = wd_k_arr[k];
+                    let t0 = eval_t(0);
+                    let t1 = eval_t(1);
+                    let t2 = if M > 2 { eval_t(2) } else { zero256 };
+                    let t3 = if M > 3 { eval_t(3) } else { zero256 };
+                    let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
+                    sum_lo[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo[k]);
+
+                    if M > 4 {
+                        let t4 = eval_t(4);
+                        let t5 = if M > 5 { eval_t(5) } else { zero256 };
+                        let t6 = if M > 6 { eval_t(6) } else { zero256 };
+                        let t7 = if M > 7 { eval_t(7) } else { zero256 };
+                        let tot_hi = hsum256_4x_epi32(t4, t5, t6, t7);
+                        sum_hi[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi[k]);
+                    }
+                }
+            }
+            let (c0, c1, c2, c3) = transpose4_ps(sum_lo[0], sum_lo[1], sum_lo[2], sum_lo[3]);
+            store_r4_row_group(out_ptr, out_stride, 0, r_base, row_start, row_end, c0);
+            store_r4_row_group(out_ptr, out_stride, 1, r_base, row_start, row_end, c1);
+            if M > 2 {
+                store_r4_row_group(out_ptr, out_stride, 2, r_base, row_start, row_end, c2);
+            }
+            if M > 3 {
+                store_r4_row_group(out_ptr, out_stride, 3, r_base, row_start, row_end, c3);
+            }
+            if M > 4 {
+                let (c4, c5, c6, c7) = transpose4_ps(sum_hi[0], sum_hi[1], sum_hi[2], sum_hi[3]);
+                store_r4_row_group(out_ptr, out_stride, 4, r_base, row_start, row_end, c4);
+                if M > 5 {
+                    store_r4_row_group(out_ptr, out_stride, 5, r_base, row_start, row_end, c5);
+                }
+                if M > 6 {
+                    store_r4_row_group(out_ptr, out_stride, 6, r_base, row_start, row_end, c6);
+                }
+                if M > 7 {
+                    store_r4_row_group(out_ptr, out_stride, 7, r_base, row_start, row_end, c7);
+                }
+            }
+        }
+    }
+
+    /// Compact `IQ1_M_R4` general multi-token (`M = 9..=32`) kernel decoding weights once across all `M`.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq1_m_r4_general<const GATHER: bool>(
+        mat: *const BlockIq1MR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let add2 = _mm512_set1_epi64(0x0202_0202_0202_0202_i64);
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let qh_shuf = _mm256_setr_epi8(
+            0, -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1,
+            2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1,
+        );
+        let sh_v = _mm256_setr_epi32(8, 4, 8, 4, 8, 4, 8, 4);
+        let m700 = _mm256_set1_epi32(0x700);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let mut sum = [[0.0f32; 32]; 4];
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let k0 = row_start.saturating_sub(r_base);
+            let k1 = (row_end - r_base).min(4);
+            let g = mat.add(rg * nb);
+            for k in 0..4 {
+                let p = sum[k].as_mut_ptr();
+                _mm256_storeu_ps(p, zero_ps);
+                _mm256_storeu_ps(p.add(8), zero_ps);
+                _mm256_storeu_ps(p.add(16), zero_ps);
+                _mm256_storeu_ps(p.add(24), zero_ps);
+            }
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                }
+                let yb = yp.add(i * m_tok);
+                for k in k0..k1 {
+                    let mut yb_k = yb;
+                    core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    let wd = f16_to_f32_hw(b.d[k]) * IQ1M_DELTA;
+                    let wd4 = _mm_set1_ps(wd);
+                    let sc_raw = _mm_loadl_epi64(b.sc4[k].as_ptr() as *const __m128i);
+                    let sc16_b = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_w = _mm256_cvtepu8_epi16(sc16_b);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+                    let qs_p = b.qs[k].as_ptr();
+                    let qh_p = b.qh[k].as_ptr();
+                    let w0 = iq1m_r4_gather_pair::<GATHER>(qs_p, (qh_p as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let w1 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(8), (qh_p.add(4) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let w2 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(16), (qh_p.add(8) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+                    let w3 = iq1m_r4_gather_pair::<GATHER>(qs_p.add(24), (qh_p.add(12) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
+
+                    let eval1 = |yt: &BlockQ8K| -> __m256i {
+                        let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
+                        let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
+                        let qp = yt.qs.as_ptr();
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        _mm256_sub_epi32(fold512_to_256(az), bias)
+                    };
+
+                    let mut t = 0usize;
+                    while t + 4 <= m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let y1 = &*yb_k.add(t + 1);
+                        let y2 = &*yb_k.add(t + 2);
+                        let y3 = &*yb_k.add(t + 3);
+                        let tot4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                        let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                        let cur = _mm_loadu_ps(sum[k].as_ptr().add(t));
+                        _mm_storeu_ps(
+                            sum[k].as_mut_ptr().add(t),
+                            _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), cur),
+                        );
+                        t += 4;
+                    }
+                    while t < m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let tot = hsum256_epi32(eval1(y0));
+                        let cur = *sum[k].get_unchecked(t);
+                        *sum[k].get_unchecked_mut(t) = (wd * y0.d).mul_add(tot as f32, cur);
+                        t += 1;
+                    }
+                }
+            }
+            for t in 0..m_tok {
+                for k in k0..k1 {
+                    *out_ptr.add(t * out_stride + r_base + k) = *sum[k].get_unchecked(t);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn dispatch_iq1_m_r4<const GATHER: bool>(
+        mat: *const BlockIq1MR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        m: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        match m {
+            1 => matmul_iq1_m_r4_m1::<GATHER>(mat, nb, row_start, row_end, packed, out_ptr.add(row_start)),
+            2 => matmul_iq1_m_r4_mt::<2, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            3 => matmul_iq1_m_r4_mt::<3, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            4 => matmul_iq1_m_r4_mt::<4, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            5 => matmul_iq1_m_r4_mt::<5, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            6 => matmul_iq1_m_r4_mt::<6, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            7 => matmul_iq1_m_r4_mt::<7, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            8 => matmul_iq1_m_r4_mt::<8, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            _ => matmul_iq1_m_r4_general::<GATHER>(mat, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        }
+    }
+
+    /// Compact `IQ2_XXS_R4` `M == 1` kernel (`280 B/4r`, pre-expanded signs, 0 `vpmulld`, 0 ZMM FP32).
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_xxs_r4_m1<const GATHER: bool>(
+        mat: *const BlockIq2XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y: *const BlockQ8K,
+        out_at_r0: *mut f32,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let shuf_s23 = _mm256_setr_epi8(
+            4, 4, 4, 4, 6, 6, 6, 6, 4, 4, 4, 4, 6, 6, 6, 6,
+            5, 5, 5, 5, 7, 7, 7, 7, 5, 5, 5, 5, 7, 7, 7, 7,
+        );
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                }
+                let yb = &*y.add(i);
+                let qp = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+
+                let eval_k = |k: usize| -> __m256i {
+                    let sc32 = (b.sc4[k].as_ptr() as *const u32).read_unaligned();
+                    let sr = _mm_cvtsi32_si128(sc32 as i32);
+                    let s8 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sr, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sr, 4), m_lo4),
+                    );
+                    let scb = _mm256_broadcastsi128_si256(_mm_or_si128(_mm_add_epi8(s8, s8), one8));
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s01));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s23));
+
+                    let gp = b.gidx[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq2xxs_r4_gather8::<GATHER>(gp);
+                    let w1 = iq2xxs_r4_gather8::<GATHER>(gp.add(8));
+                    let w2 = iq2xxs_r4_gather8::<GATHER>(gp.add(16));
+                    let w3 = iq2xxs_r4_gather8::<GATHER>(gp.add(24));
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let az = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                    );
+                    fold512_to_256(az)
+                };
+                let a0 = eval_k(0);
+                let a1 = eval_k(1);
+                let a2 = eval_k(2);
+                let a3 = eval_k(3);
+                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                let d4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
+                    _mm_set1_ps(yb.d * 0.125f32),
+                );
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+            }
+            store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
+        }
+    }
+
+    /// Compact `IQ2_XXS_R4` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_xxs_r4_mt<const M: usize, const GATHER: bool>(
+        mat: *const BlockIq2XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let shuf_s23 = _mm256_setr_epi8(
+            4, 4, 4, 4, 6, 6, 6, 6, 4, 4, 4, 4, 6, 6, 6, 6,
+            5, 5, 5, 5, 7, 7, 7, 7, 5, 5, 5, 5, 7, 7, 7, 7,
+        );
+        let v_eighth = _mm_set1_ps(0.125f32);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum_lo = [_mm_setzero_ps(); 4];
+            let mut sum_hi = [_mm_setzero_ps(); 4];
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                }
+                let yb = yp.add(i * M);
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*yb.add(3)).d } else { 0.0 },
+                    if M > 2 { (*yb.add(2)).d } else { 0.0 },
+                    (*yb.add(1)).d,
+                    (*yb).d,
+                );
+                let d_hi = if M > 4 {
+                    _mm_set_ps(
+                        if M > 7 { (*yb.add(7)).d } else { 0.0 },
+                        if M > 6 { (*yb.add(6)).d } else { 0.0 },
+                        if M > 5 { (*yb.add(5)).d } else { 0.0 },
+                        (*yb.add(4)).d,
+                    )
+                } else {
+                    _mm_setzero_ps()
+                };
+                let wd4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)), v_eighth);
+                let wd_k_arr = [
+                    _mm_shuffle_ps(wd4, wd4, 0x00),
+                    _mm_shuffle_ps(wd4, wd4, 0x55),
+                    _mm_shuffle_ps(wd4, wd4, 0xaa),
+                    _mm_shuffle_ps(wd4, wd4, 0xff),
+                ];
+
+                for k in 0..4 {
+                    // For M >= 3, keep `yb_k` anchored inside `for k in 0..4` so LLVM LICM does
+                    // not hoist `q` and `-q` out of `k` and spill 1.5-4 KiB of ZMMs per block.
+                    // For M == 2, keeping `q` live across `k = 0..4` stays in registers (~10% faster).
+                    let mut yb_k = yb;
+                    if M >= 3 {
+                        core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    }
+                    let sc32 = (b.sc4[k].as_ptr() as *const u32).read_unaligned();
+                    let sr = _mm_cvtsi32_si128(sc32 as i32);
+                    let s8 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sr, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sr, 4), m_lo4),
+                    );
+                    let scb = _mm256_broadcastsi128_si256(_mm_or_si128(_mm_add_epi8(s8, s8), one8));
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s01));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s23));
+
+                    let gp = b.gidx[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq2xxs_r4_gather8::<GATHER>(gp);
+                    let w1 = iq2xxs_r4_gather8::<GATHER>(gp.add(8));
+                    let w2 = iq2xxs_r4_gather8::<GATHER>(gp.add(16));
+                    let w3 = iq2xxs_r4_gather8::<GATHER>(gp.add(24));
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval_t = |t: usize| -> __m256i {
+                        let qp = (*yb_k.add(t)).qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let wd_k = wd_k_arr[k];
+                    let t0 = eval_t(0);
+                    let t1 = eval_t(1);
+                    let t2 = if M > 2 { eval_t(2) } else { zero256 };
+                    let t3 = if M > 3 { eval_t(3) } else { zero256 };
+                    let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
+                    sum_lo[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo[k]);
+
+                    if M > 4 {
+                        let t4 = eval_t(4);
+                        let t5 = if M > 5 { eval_t(5) } else { zero256 };
+                        let t6 = if M > 6 { eval_t(6) } else { zero256 };
+                        let t7 = if M > 7 { eval_t(7) } else { zero256 };
+                        let tot_hi = hsum256_4x_epi32(t4, t5, t6, t7);
+                        sum_hi[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi[k]);
+                    }
+                }
+            }
+            let (c0, c1, c2, c3) = transpose4_ps(sum_lo[0], sum_lo[1], sum_lo[2], sum_lo[3]);
+            store_r4_row_group(out_ptr, out_stride, 0, r_base, row_start, row_end, c0);
+            store_r4_row_group(out_ptr, out_stride, 1, r_base, row_start, row_end, c1);
+            if M > 2 {
+                store_r4_row_group(out_ptr, out_stride, 2, r_base, row_start, row_end, c2);
+            }
+            if M > 3 {
+                store_r4_row_group(out_ptr, out_stride, 3, r_base, row_start, row_end, c3);
+            }
+            if M > 4 {
+                let (c4, c5, c6, c7) = transpose4_ps(sum_hi[0], sum_hi[1], sum_hi[2], sum_hi[3]);
+                store_r4_row_group(out_ptr, out_stride, 4, r_base, row_start, row_end, c4);
+                if M > 5 {
+                    store_r4_row_group(out_ptr, out_stride, 5, r_base, row_start, row_end, c5);
+                }
+                if M > 6 {
+                    store_r4_row_group(out_ptr, out_stride, 6, r_base, row_start, row_end, c6);
+                }
+                if M > 7 {
+                    store_r4_row_group(out_ptr, out_stride, 7, r_base, row_start, row_end, c7);
+                }
+            }
+        }
+    }
+
+    /// Compact `IQ2_XXS_R4` general multi-token (`M = 9..=32`) kernel.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_xxs_r4_general<const GATHER: bool>(
+        mat: *const BlockIq2XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let shuf_s23 = _mm256_setr_epi8(
+            4, 4, 4, 4, 6, 6, 6, 6, 4, 4, 4, 4, 6, 6, 6, 6,
+            5, 5, 5, 5, 7, 7, 7, 7, 5, 5, 5, 5, 7, 7, 7, 7,
+        );
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let mut sum = [[0.0f32; 32]; 4];
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let k0 = row_start.saturating_sub(r_base);
+            let k1 = (row_end - r_base).min(4);
+            let g = mat.add(rg * nb);
+            for k in 0..4 {
+                let p = sum[k].as_mut_ptr();
+                _mm256_storeu_ps(p, zero_ps);
+                _mm256_storeu_ps(p.add(8), zero_ps);
+                _mm256_storeu_ps(p.add(16), zero_ps);
+                _mm256_storeu_ps(p.add(24), zero_ps);
+            }
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                }
+                let yb = yp.add(i * m_tok);
+                for k in k0..k1 {
+                    let mut yb_k = yb;
+                    core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    let wd = f16_to_f32_hw(b.d[k]) * 0.125f32;
+                    let wd4 = _mm_set1_ps(wd);
+                    let sc32 = (b.sc4[k].as_ptr() as *const u32).read_unaligned();
+                    let sr = _mm_cvtsi32_si128(sc32 as i32);
+                    let s8 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sr, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sr, 4), m_lo4),
+                    );
+                    let scb = _mm256_broadcastsi128_si256(_mm_or_si128(_mm_add_epi8(s8, s8), one8));
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s01));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s23));
+
+                    let gp = b.gidx[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq2xxs_r4_gather8::<GATHER>(gp);
+                    let w1 = iq2xxs_r4_gather8::<GATHER>(gp.add(8));
+                    let w2 = iq2xxs_r4_gather8::<GATHER>(gp.add(16));
+                    let w3 = iq2xxs_r4_gather8::<GATHER>(gp.add(24));
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval1 = |yt: &BlockQ8K| -> __m256i {
+                        let qp = yt.qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let mut t = 0usize;
+                    while t + 4 <= m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let y1 = &*yb_k.add(t + 1);
+                        let y2 = &*yb_k.add(t + 2);
+                        let y3 = &*yb_k.add(t + 3);
+                        let tot4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                        let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                        let cur = _mm_loadu_ps(sum[k].as_ptr().add(t));
+                        _mm_storeu_ps(
+                            sum[k].as_mut_ptr().add(t),
+                            _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), cur),
+                        );
+                        t += 4;
+                    }
+                    while t < m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let tot = hsum256_epi32(eval1(y0));
+                        let cur = *sum[k].get_unchecked(t);
+                        *sum[k].get_unchecked_mut(t) = (wd * y0.d).mul_add(tot as f32, cur);
+                        t += 1;
+                    }
+                }
+            }
+            for t in 0..m_tok {
+                for k in k0..k1 {
+                    *out_ptr.add(t * out_stride + r_base + k) = *sum[k].get_unchecked(t);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn dispatch_iq2_xxs_r4<const GATHER: bool>(
+        mat: *const BlockIq2XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        m: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        match m {
+            1 => matmul_iq2_xxs_r4_m1::<GATHER>(mat, nb, row_start, row_end, packed, out_ptr.add(row_start)),
+            2 => matmul_iq2_xxs_r4_mt::<2, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            3 => matmul_iq2_xxs_r4_mt::<3, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            4 => matmul_iq2_xxs_r4_mt::<4, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            5 => matmul_iq2_xxs_r4_mt::<5, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            6 => matmul_iq2_xxs_r4_mt::<6, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            7 => matmul_iq2_xxs_r4_mt::<7, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            8 => matmul_iq2_xxs_r4_mt::<8, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            _ => matmul_iq2_xxs_r4_general::<GATHER>(mat, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        }
+    }
+
+    /// Compact `IQ2_XS_R4` `M == 1` kernel (`312 B/4r`, pre-expanded signs, 0 `vpmulld`, 0 ZMM FP32).
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_xs_r4_m1<const GATHER: bool>(
+        mat: *const BlockIq2XsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y: *const BlockQ8K,
+        out_at_r0: *mut f32,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let b256 = _mm256_set1_epi32(256);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                }
+                let yb = &*y.add(i);
+                let qp = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+
+                let eval_k = |k: usize| -> __m256i {
+                    let sc_raw = _mm_loadl_epi64(b.sc[k].as_ptr() as *const __m128i);
+                    let s16 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+
+                    let lp = b.idx_lo[k].as_ptr();
+                    let hi = b.idx_hi[k];
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq2xs_r4_gather8::<GATHER>(lp, hi as u8, b256);
+                    let w1 = iq2xs_r4_gather8::<GATHER>(lp.add(8), (hi >> 8) as u8, b256);
+                    let w2 = iq2xs_r4_gather8::<GATHER>(lp.add(16), (hi >> 16) as u8, b256);
+                    let w3 = iq2xs_r4_gather8::<GATHER>(lp.add(24), (hi >> 24) as u8, b256);
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let az = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                    );
+                    fold512_to_256(az)
+                };
+                let a0 = eval_k(0);
+                let a1 = eval_k(1);
+                let a2 = eval_k(2);
+                let a3 = eval_k(3);
+                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                let d4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
+                    _mm_set1_ps(yb.d * 0.125f32),
+                );
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+            }
+            store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
+        }
+    }
+
+    /// Compact `IQ2_XS_R4` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_xs_r4_mt<const M: usize, const GATHER: bool>(
+        mat: *const BlockIq2XsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let b256 = _mm256_set1_epi32(256);
+        let v_eighth = _mm_set1_ps(0.125f32);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum_lo = [_mm_setzero_ps(); 4];
+            let mut sum_hi = [_mm_setzero_ps(); 4];
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                }
+                let yb = yp.add(i * M);
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*yb.add(3)).d } else { 0.0 },
+                    if M > 2 { (*yb.add(2)).d } else { 0.0 },
+                    (*yb.add(1)).d,
+                    (*yb).d,
+                );
+                let d_hi = if M > 4 {
+                    _mm_set_ps(
+                        if M > 7 { (*yb.add(7)).d } else { 0.0 },
+                        if M > 6 { (*yb.add(6)).d } else { 0.0 },
+                        if M > 5 { (*yb.add(5)).d } else { 0.0 },
+                        (*yb.add(4)).d,
+                    )
+                } else {
+                    _mm_setzero_ps()
+                };
+                let wd4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)), v_eighth);
+                let wd_k_arr = [
+                    _mm_shuffle_ps(wd4, wd4, 0x00),
+                    _mm_shuffle_ps(wd4, wd4, 0x55),
+                    _mm_shuffle_ps(wd4, wd4, 0xaa),
+                    _mm_shuffle_ps(wd4, wd4, 0xff),
+                ];
+
+                for k in 0..4 {
+                    // For M >= 3, keep `yb_k` anchored inside `for k in 0..4` so LLVM LICM does
+                    // not hoist `q` and `-q` out of `k` and spill 1.5-4 KiB of ZMMs per block.
+                    // For M == 2, keeping `q` live across `k = 0..4` stays in registers (~10% faster).
+                    let mut yb_k = yb;
+                    if M >= 3 {
+                        core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    }
+                    let sc_raw = _mm_loadl_epi64(b.sc[k].as_ptr() as *const __m128i);
+                    let s16 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+
+                    let lp = b.idx_lo[k].as_ptr();
+                    let hi = b.idx_hi[k];
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq2xs_r4_gather8::<GATHER>(lp, hi as u8, b256);
+                    let w1 = iq2xs_r4_gather8::<GATHER>(lp.add(8), (hi >> 8) as u8, b256);
+                    let w2 = iq2xs_r4_gather8::<GATHER>(lp.add(16), (hi >> 16) as u8, b256);
+                    let w3 = iq2xs_r4_gather8::<GATHER>(lp.add(24), (hi >> 24) as u8, b256);
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval_t = |t: usize| -> __m256i {
+                        let qp = (*yb_k.add(t)).qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let wd_k = wd_k_arr[k];
+                    let t0 = eval_t(0);
+                    let t1 = eval_t(1);
+                    let t2 = if M > 2 { eval_t(2) } else { zero256 };
+                    let t3 = if M > 3 { eval_t(3) } else { zero256 };
+                    let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
+                    sum_lo[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo[k]);
+
+                    if M > 4 {
+                        let t4 = eval_t(4);
+                        let t5 = if M > 5 { eval_t(5) } else { zero256 };
+                        let t6 = if M > 6 { eval_t(6) } else { zero256 };
+                        let t7 = if M > 7 { eval_t(7) } else { zero256 };
+                        let tot_hi = hsum256_4x_epi32(t4, t5, t6, t7);
+                        sum_hi[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi[k]);
+                    }
+                }
+            }
+            let (c0, c1, c2, c3) = transpose4_ps(sum_lo[0], sum_lo[1], sum_lo[2], sum_lo[3]);
+            store_r4_row_group(out_ptr, out_stride, 0, r_base, row_start, row_end, c0);
+            store_r4_row_group(out_ptr, out_stride, 1, r_base, row_start, row_end, c1);
+            if M > 2 {
+                store_r4_row_group(out_ptr, out_stride, 2, r_base, row_start, row_end, c2);
+            }
+            if M > 3 {
+                store_r4_row_group(out_ptr, out_stride, 3, r_base, row_start, row_end, c3);
+            }
+            if M > 4 {
+                let (c4, c5, c6, c7) = transpose4_ps(sum_hi[0], sum_hi[1], sum_hi[2], sum_hi[3]);
+                store_r4_row_group(out_ptr, out_stride, 4, r_base, row_start, row_end, c4);
+                if M > 5 {
+                    store_r4_row_group(out_ptr, out_stride, 5, r_base, row_start, row_end, c5);
+                }
+                if M > 6 {
+                    store_r4_row_group(out_ptr, out_stride, 6, r_base, row_start, row_end, c6);
+                }
+                if M > 7 {
+                    store_r4_row_group(out_ptr, out_stride, 7, r_base, row_start, row_end, c7);
+                }
+            }
+        }
+    }
+
+    /// Compact `IQ2_XS_R4` general multi-token (`M = 9..=32`) kernel.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_xs_r4_general<const GATHER: bool>(
+        mat: *const BlockIq2XsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let b256 = _mm256_set1_epi32(256);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let mut sum = [[0.0f32; 32]; 4];
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let k0 = row_start.saturating_sub(r_base);
+            let k1 = (row_end - r_base).min(4);
+            let g = mat.add(rg * nb);
+            for k in 0..4 {
+                let p = sum[k].as_mut_ptr();
+                _mm256_storeu_ps(p, zero_ps);
+                _mm256_storeu_ps(p.add(8), zero_ps);
+                _mm256_storeu_ps(p.add(16), zero_ps);
+                _mm256_storeu_ps(p.add(24), zero_ps);
+            }
+            for i in 0..nb {
+                let b = &*g.add(i);
+                if i + 3 < nb {
+                    let pf = g.add(i + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                }
+                let yb = yp.add(i * m_tok);
+                for k in k0..k1 {
+                    let mut yb_k = yb;
+                    core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    let wd = f16_to_f32_hw(b.d[k]) * 0.125f32;
+                    let wd4 = _mm_set1_ps(wd);
+                    let sc_raw = _mm_loadl_epi64(b.sc[k].as_ptr() as *const __m128i);
+                    let s16 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+
+                    let lp = b.idx_lo[k].as_ptr();
+                    let hi = b.idx_hi[k];
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq2xs_r4_gather8::<GATHER>(lp, hi as u8, b256);
+                    let w1 = iq2xs_r4_gather8::<GATHER>(lp.add(8), (hi >> 8) as u8, b256);
+                    let w2 = iq2xs_r4_gather8::<GATHER>(lp.add(16), (hi >> 16) as u8, b256);
+                    let w3 = iq2xs_r4_gather8::<GATHER>(lp.add(24), (hi >> 24) as u8, b256);
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval1 = |yt: &BlockQ8K| -> __m256i {
+                        let qp = yt.qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let mut t = 0usize;
+                    while t + 4 <= m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let y1 = &*yb_k.add(t + 1);
+                        let y2 = &*yb_k.add(t + 2);
+                        let y3 = &*yb_k.add(t + 3);
+                        let tot4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                        let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                        let cur = _mm_loadu_ps(sum[k].as_ptr().add(t));
+                        _mm_storeu_ps(
+                            sum[k].as_mut_ptr().add(t),
+                            _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), cur),
+                        );
+                        t += 4;
+                    }
+                    while t < m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let tot = hsum256_epi32(eval1(y0));
+                        let cur = *sum[k].get_unchecked(t);
+                        *sum[k].get_unchecked_mut(t) = (wd * y0.d).mul_add(tot as f32, cur);
+                        t += 1;
+                    }
+                }
+            }
+            for t in 0..m_tok {
+                for k in k0..k1 {
+                    *out_ptr.add(t * out_stride + r_base + k) = *sum[k].get_unchecked(t);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn dispatch_iq2_xs_r4<const GATHER: bool>(
+        mat: *const BlockIq2XsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        m: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        match m {
+            1 => matmul_iq2_xs_r4_m1::<GATHER>(mat, nb, row_start, row_end, packed, out_ptr.add(row_start)),
+            2 => matmul_iq2_xs_r4_mt::<2, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            3 => matmul_iq2_xs_r4_mt::<3, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            4 => matmul_iq2_xs_r4_mt::<4, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            5 => matmul_iq2_xs_r4_mt::<5, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            6 => matmul_iq2_xs_r4_mt::<6, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            7 => matmul_iq2_xs_r4_mt::<7, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            8 => matmul_iq2_xs_r4_mt::<8, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            _ => matmul_iq2_xs_r4_general::<GATHER>(mat, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        }
+    }
 }
 
 /// Lock-free generation-counter worker pool with hybrid spin-then-park and background leader support.
@@ -1488,17 +3024,21 @@ unsafe fn pin_to_core(core_id: usize) {
 #[cfg(not(target_os = "linux"))]
 unsafe fn pin_to_core(_core_id: usize) {}
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct PoolShared {
     n_threads: usize,
     stop: AtomicBool,
     gen: AtomicU64,
     skip_leader: AtomicBool,
-    done: AtomicUsize,
-    next_item: AtomicUsize,
     total_items: AtomicUsize,
     task_fn: AtomicUsize,
     task_ctx: AtomicUsize,
     parked_workers: AtomicUsize,
+    // Isolate hot 12-core contended atomics on dedicated 64B cache lines from read-mostly dispatch fields.
+    next_item: CachePadded<AtomicUsize>,
+    done: CachePadded<AtomicUsize>,
     mu: Mutex<()>,
     cv_work: Condvar,
 
@@ -1526,8 +3066,8 @@ impl PoolShared {
             workers
         };
         self.skip_leader.store(workers_only, Ordering::Release);
-        self.done.store(0, Ordering::Relaxed);
-        self.next_item.store(0, Ordering::Relaxed);
+        self.done.0.store(0, Ordering::Relaxed);
+        self.next_item.0.store(0, Ordering::Relaxed);
         self.total_items.store(items, Ordering::Relaxed);
         self.task_fn.store(invoke_addr, Ordering::Relaxed);
         self.task_ctx.store(ctx_addr, Ordering::Relaxed);
@@ -1538,13 +3078,13 @@ impl PoolShared {
 
         let exec: fn(usize, usize) = unsafe { core::mem::transmute(invoke_addr) };
         loop {
-            let idx = self.next_item.fetch_add(1, Ordering::Relaxed);
+            let idx = self.next_item.0.fetch_add(1, Ordering::Relaxed);
             if idx >= items {
                 break;
             }
             exec(ctx_addr, idx);
         }
-        while self.done.load(Ordering::Acquire) < expected_done {
+        while self.done.0.load(Ordering::Acquire) < expected_done {
             core::hint::spin_loop();
         }
     }
@@ -1568,12 +3108,12 @@ impl Dsv41CpuPool {
             stop: AtomicBool::new(false),
             gen: AtomicU64::new(0),
             skip_leader: AtomicBool::new(false),
-            done: AtomicUsize::new(0),
-            next_item: AtomicUsize::new(0),
             total_items: AtomicUsize::new(0),
             task_fn: AtomicUsize::new(0),
             task_ctx: AtomicUsize::new(0),
             parked_workers: AtomicUsize::new(0),
+            next_item: CachePadded(AtomicUsize::new(0)),
+            done: CachePadded(AtomicUsize::new(0)),
             mu: Mutex::new(()),
             cv_work: Condvar::new(),
             bg_gen: AtomicU64::new(0),
@@ -1602,6 +3142,15 @@ impl Dsv41CpuPool {
                     let g_ready = s.gen.load(Ordering::Acquire) != seen_g;
                     let bg_ready = tid == leader_tid && s.bg_gen.load(Ordering::Acquire) != seen_bg;
                     if !g_ready && !bg_ready {
+                        // Execute at most ONE tiny 32-row (~12-18 us) async `_R4` repack chunk
+                        // while idle between GPU layers (zero extra OS threads, zero contention
+                        // during `moe_cpu_tail`, immediate yield back to `g_ready`/`bg_ready`).
+                        if repack_r4::has_idle_repack_work()
+                            && repack_r4::run_one_idle_repack_chunk()
+                        {
+                            spins = 0;
+                            continue;
+                        }
                         if spins < 262_144 {
                             spins += 1;
                             core::hint::spin_loop();
@@ -1612,6 +3161,7 @@ impl Dsv41CpuPool {
                         while !s.stop.load(Ordering::Acquire)
                             && s.gen.load(Ordering::Acquire) == seen_g
                             && (tid != leader_tid || s.bg_gen.load(Ordering::Acquire) == seen_bg)
+                            && !repack_r4::has_idle_repack_work()
                         {
                             lk = s.cv_work.wait(lk).unwrap();
                         }
@@ -1649,13 +3199,13 @@ impl Dsv41CpuPool {
                             let f: fn(usize, usize) = unsafe { core::mem::transmute(f_addr) };
                             let tot = s.total_items.load(Ordering::Relaxed);
                             loop {
-                                let idx = s.next_item.fetch_add(1, Ordering::Relaxed);
+                                let idx = s.next_item.0.fetch_add(1, Ordering::Relaxed);
                                 if idx >= tot {
                                     break;
                                 }
                                 f(c_addr, idx);
                             }
-                            s.done.fetch_add(1, Ordering::Release);
+                            s.done.0.fetch_add(1, Ordering::Release);
                         }
                     }
                 }
@@ -1736,6 +3286,11 @@ impl Dsv41CpuPool {
     pub fn n_threads(&self) -> usize {
         self.sh.n_threads
     }
+
+    #[inline]
+    pub fn wake_idle_workers(&self) {
+        self.sh.wake_workers_if_parked();
+    }
 }
 
 #[derive(Clone)]
@@ -1747,6 +3302,11 @@ impl PoolRef {
     #[inline]
     pub fn n_threads(&self) -> usize {
         self.sh.n_threads
+    }
+
+    #[inline]
+    pub fn wake_idle_workers(&self) {
+        self.sh.wake_workers_if_parked();
     }
 
     /// Execute `items` across worker cores (`1..=workers`, leaving core `0` untouched).
@@ -2121,5 +3681,338 @@ mod tests {
                 assert_eq!(got[j], KSIGNS_IQ2XS[base + j], "mismatch at idx={}", base + j);
             }
         }
+    }
+
+    fn make_raw_mat(ty: GgmlType, nrows: usize, nb: usize) -> (Vec<u8>, usize) {
+        let rb = ty.nbytes(nb * QK_K).unwrap();
+        let mut raw = vec![0u8; nrows * rb];
+        let bsz = rb / nb;
+        for r in 0..nrows {
+            for i in 0..nb {
+                let off = r * rb + i * bsz;
+                match ty {
+                    GgmlType::IQ2_XXS => {
+                        // Realistic f16 super-scale (~0.015..0.03) matching DeepSeek-V4.1 weights
+                        let d16 = 0x2200u16.wrapping_add(((r * 13 + i * 7) & 0x03ff) as u16);
+                        raw[off..off + 2].copy_from_slice(&d16.to_le_bytes());
+                        for k in 2..66 {
+                            raw[off + k] = ((r * 41 + i * 19 + k * 29 + 7) & 0xff) as u8;
+                        }
+                    }
+                    GgmlType::IQ2_XS => {
+                        let d16 = 0x2200u16.wrapping_add(((r * 17 + i * 11) & 0x03ff) as u16);
+                        raw[off..off + 2].copy_from_slice(&d16.to_le_bytes());
+                        for k in 2..74 {
+                            raw[off + k] = ((r * 53 + i * 23 + k * 37 + 11) & 0xff) as u8;
+                        }
+                    }
+                    GgmlType::IQ1_M => {
+                        for k in 0..56 {
+                            raw[off + k] = ((r * 31 + i * 17 + k * 59 + 5) & 0xff) as u8;
+                        }
+                        // Realistic finite f16 super-scale across upper nibbles of sc[0..4] (0x2222)
+                        for s in 0..4 {
+                            raw[off + 48 + s * 2 + 1] = (raw[off + 48 + s * 2 + 1] & 0x0f) | 0x20;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        (raw, rb)
+    }
+
+    #[test]
+    fn r4_matches_scalar_across_formats_m1_to_m16_and_non_mult4_rows() {
+        let nb = 4usize; // 1024 cols
+        let n = nb * QK_K;
+        let max_m = 16usize;
+        let mut y_vecs = Vec::with_capacity(max_m);
+        for t in 0..max_m {
+            let mut x = vec![0.0f32; n];
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = (((i * 7 + t * 23) as f32) * 0.057).sin() * 1.35;
+            }
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_vecs.push(q);
+        }
+
+        // Test multiple non-multiple-of-4 row counts and multiple-of-4 row counts
+        for ty in [GgmlType::IQ1_M, GgmlType::IQ2_XXS, GgmlType::IQ2_XS] {
+            for nrows in [1usize, 3, 5, 13, 16] {
+                let (raw, rb) = make_raw_mat(ty, nrows, nb);
+                let r4 = repack_r4::AlignedR4Buf::from_raw(ty, &raw, nrows, nb);
+
+                // Scalar reference on every (tok, row)
+                let mut ref_all = vec![0.0f32; max_m * nrows];
+                for t in 0..max_m {
+                    for r in 0..nrows {
+                        let row = &raw[r * rb..(r + 1) * rb];
+                        ref_all[t * nrows + r] = match ty {
+                            GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+
+                // Verify matmul_r4_m1_slice on full range AND unaligned sub-slice
+                let mut out_m1 = vec![99.0f32; nrows];
+                let mut out_m1_sc = vec![0.0f32; nrows];
+                unsafe {
+                    matmul_r4_m1_slice(ty, r4.as_ptr(), nb, 0, nrows, &y_vecs[0], &mut out_m1);
+                    match ty {
+                        GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, y_vecs[0].as_ptr(), 1, out_m1_sc.as_mut_ptr(), nrows),
+                        GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, y_vecs[0].as_ptr(), 1, out_m1_sc.as_mut_ptr(), nrows),
+                        GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, y_vecs[0].as_ptr(), 1, out_m1_sc.as_mut_ptr(), nrows),
+                        _ => unreachable!(),
+                    }
+                }
+                for r in 0..nrows {
+                    assert_eq!(
+                        out_m1[r].to_bits(),
+                        out_m1_sc[r].to_bits(),
+                        "{ty:?} nrows={nrows} m1_slice r={r} bit mismatch vs R4 scalar: {} vs {}",
+                        out_m1[r],
+                        out_m1_sc[r]
+                    );
+                    let err = (out_m1[r] - ref_all[r]).abs();
+                    let tol = 1e-5f32 * ref_all[r].abs().max(1.0);
+                    assert!(
+                        err < tol,
+                        "{ty:?} nrows={nrows} m1_slice r={r}: got {} vs ref {} (err={err:.2e}, tol={tol:.2e})",
+                        out_m1[r],
+                        ref_all[r]
+                    );
+                }
+                if nrows >= 5 {
+                    let r0 = 1usize;
+                    let r1 = nrows - 1;
+                    let mut sub = vec![-77.0f32; r1 - r0];
+                    unsafe {
+                        matmul_r4_m1_slice(ty, r4.as_ptr(), nb, r0, r1, &y_vecs[0], &mut sub);
+                    }
+                    for r in r0..r1 {
+                        assert_eq!(sub[r - r0].to_bits(), out_m1_sc[r].to_bits());
+                        let err = (sub[r - r0] - ref_all[r]).abs();
+                        let tol = 1e-5f32 * ref_all[r].abs().max(1.0);
+                        assert!(
+                            err < tol,
+                            "{ty:?} nrows={nrows} sub_slice r={r}: got {} vs ref {} (err={err:.2e})",
+                            sub[r - r0],
+                            ref_all[r]
+                        );
+                    }
+                }
+
+                // Verify M = 1, 2, 3, 4, 6, 8 (and 5, 7, 9, 12, 16 on nrows=13)
+                let ms: &[usize] = if nrows == 13 {
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16]
+                } else {
+                    &[1, 2, 3, 4, 6, 8]
+                };
+                for &m in ms {
+                    let mut packed = vec![BlockQ8K::default(); nb * m];
+                    for i in 0..nb {
+                        for t in 0..m {
+                            packed[i * m + t] = y_vecs[t][i];
+                        }
+                    }
+                    let mut out = vec![-123.0f32; m * nrows];
+                    let mut out_sc = vec![0.0f32; m * nrows];
+                    unsafe {
+                        matmul_r4_packed_ptr(
+                            ty,
+                            r4.as_ptr(),
+                            nb,
+                            0,
+                            nrows,
+                            packed.as_ptr(),
+                            m,
+                            out.as_mut_ptr(),
+                            nrows,
+                        );
+                        match ty {
+                            GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_sc.as_mut_ptr(), nrows),
+                            GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_sc.as_mut_ptr(), nrows),
+                            GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_sc.as_mut_ptr(), nrows),
+                            _ => unreachable!(),
+                        }
+                    }
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let got = out[t * nrows + r];
+                            let sc = out_sc[t * nrows + r];
+                            let exp = ref_all[t * nrows + r];
+                            // Bit-exact against block-int FMA R4 scalar across ALL M = 1..=16!
+                            assert_eq!(
+                                got.to_bits(),
+                                sc.to_bits(),
+                                "{ty:?} nrows={nrows} M={m} t={t} r={r}: bit mismatch {got} vs {sc}"
+                            );
+                            let err = (got - exp).abs();
+                            let tol = 1e-5f32 * exp.abs().max(1.0);
+                            assert!(
+                                err < tol,
+                                "{ty:?} nrows={nrows} M={m} t={t} r={r}: got {got} vs ref {exp} (err={err:.2e}, tol={tol:.2e})"
+                            );
+                        }
+                    }
+
+                    // Also test sub-range slicing (row_start not multiple of 4, row_end not multiple of 4)
+                    if nrows == 13 && (m == 1 || m == 4 || m == 6 || m == 12) {
+                        let mut out_sub = vec![-999.0f32; m * nrows];
+                        unsafe {
+                            matmul_r4_packed_ptr(
+                                ty,
+                                r4.as_ptr(),
+                                nb,
+                                3,
+                                11,
+                                packed.as_ptr(),
+                                m,
+                                out_sub.as_mut_ptr(),
+                                nrows,
+                            );
+                        }
+                        for t in 0..m {
+                            for r in 0..nrows {
+                                if (3..11).contains(&r) {
+                                    let exp = ref_all[t * nrows + r];
+                                    let err = (out_sub[t * nrows + r] - exp).abs();
+                                    let tol = 1e-5f32 * exp.abs().max(1.0);
+                                    assert!(err < tol, "{ty:?} sub M={m} t={t} r={r}: err={err:.2e}");
+                                } else {
+                                    assert_eq!(out_sub[t * nrows + r], -999.0, "out-of-range clobber at t={t} r={r}");
+                                }
+                            }
+                        }
+                    }
+
+                    // On x86_64 Cascade Lake-SP, verify GATHER=true and GATHER=false are 100% bit-exact!
+                    #[cfg(target_arch = "x86_64")]
+                    if has_cascadelake_vnni() && nrows == 13 {
+                        let mut out_g = vec![0.0f32; m * nrows];
+                        let mut out_s = vec![0.0f32; m * nrows];
+                        unsafe {
+                            match ty {
+                                GgmlType::IQ1_M => {
+                                    avx512::dispatch_iq1_m_r4::<true>(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                                    avx512::dispatch_iq1_m_r4::<false>(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                                }
+                                GgmlType::IQ2_XXS => {
+                                    avx512::dispatch_iq2_xxs_r4::<true>(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                                    avx512::dispatch_iq2_xxs_r4::<false>(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                                }
+                                GgmlType::IQ2_XS => {
+                                    avx512::dispatch_iq2_xs_r4::<true>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                                    avx512::dispatch_iq2_xs_r4::<false>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        for i in 0..out_g.len() {
+                            assert_eq!(
+                                out_g[i].to_bits(),
+                                out_s[i].to_bits(),
+                                "{ty:?} M={m} idx={i}: gather={} vs scalar_lut={}",
+                                out_g[i],
+                                out_s[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r4_expert_cache_lazy_concurrent_and_eager() {
+        let d = 512usize;
+        let ff = 256usize;
+        let n_exp = 8usize;
+        let nb_x = d / QK_K;
+        let nb_ff = ff / QK_K;
+        let (g_one, g_rb) = make_raw_mat(GgmlType::IQ1_M, ff, nb_x);
+        let (u_one, u_rb) = make_raw_mat(GgmlType::IQ2_XXS, ff, nb_x);
+        let (d_one, d_rb) = make_raw_mat(GgmlType::IQ2_XS, d, nb_ff);
+        let mut g_all = Vec::with_capacity(n_exp * g_one.len());
+        let mut u_all = Vec::with_capacity(n_exp * u_one.len());
+        let mut d_all = Vec::with_capacity(n_exp * d_one.len());
+        for _ in 0..n_exp {
+            g_all.extend_from_slice(&g_one);
+            u_all.extend_from_slice(&u_one);
+            d_all.extend_from_slice(&d_one);
+        }
+        let desc = repack_r4::RawLayerDesc {
+            gate_ptr: g_all.as_ptr(),
+            gate_ty: GgmlType::IQ1_M,
+            gate_mat_bytes: ff * g_rb,
+            up_ptr: u_all.as_ptr(),
+            up_ty: GgmlType::IQ2_XXS,
+            up_mat_bytes: ff * u_rb,
+            down_ptr: d_all.as_ptr(),
+            down_ty: GgmlType::IQ2_XS,
+            down_mat_bytes: d * d_rb,
+        };
+
+        // 1) Lazy concurrent race: 8 threads simultaneously requesting experts 0..4
+        let cache = Arc::new(repack_r4::R4ExpertCache::new(1, n_exp, d, ff));
+        assert_eq!(cache.arena_bytes(), 0);
+        assert_eq!(cache.repacked_experts(), 0);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            handles.push(thread::spawn(move || {
+                let mut ptrs = Vec::new();
+                for eid in 0..4 {
+                    let p = unsafe { c.get_or_repack(0, eid, desc) };
+                    ptrs.push((p.gate_ptr as usize, p.up_ptr as usize, p.down_ptr as usize));
+                }
+                ptrs
+            }));
+        }
+        let results: Vec<Vec<(usize, usize, usize)>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for r in &results[1..] {
+            assert_eq!(r, &results[0], "concurrent threads must see identical repacked pointers");
+        }
+        assert_eq!(cache.repacked_experts(), 4);
+        assert!(cache.arena_bytes() > 0);
+        for eid in 4..n_exp {
+            assert!(!cache.is_ready(0, eid));
+        }
+
+        // 2) Eager full repack finishes remaining 4 experts
+        unsafe { cache.repack_all_eager(&[desc]) };
+        assert_eq!(cache.repacked_experts(), n_exp);
+        for eid in 0..n_exp {
+            assert!(cache.is_ready(0, eid));
+        }
+
+        // 3) Bounded concurrent race: 8 threads competing for 8 experts with budget for only 3
+        let exp_bytes = cache.expert_r4_bytes(&desc).unwrap();
+        let cap3 = exp_bytes * 3;
+        let bounded = Arc::new(repack_r4::R4ExpertCache::with_limits(
+            1, n_exp, d, ff, cap3, 1, 8,
+        ));
+        let mut b_handles = Vec::new();
+        for tid in 0..8usize {
+            let c = Arc::clone(&bounded);
+            b_handles.push(thread::spawn(move || {
+                for step in 0..n_exp {
+                    let eid = (tid + step) % n_exp;
+                    let _ = unsafe { c.try_get_or_repack(0, eid, desc) };
+                }
+            }));
+        }
+        for h in b_handles {
+            h.join().unwrap();
+        }
+        assert_eq!(bounded.repacked_experts(), 3);
+        assert!(bounded.arena_bytes() <= cap3);
     }
 }
