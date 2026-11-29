@@ -25,6 +25,30 @@ let
     "org"
   ];
 
+  appendOnlySources = [
+    ".gemini/antigravity"
+    ".gemini/antigravity-cli"
+  ];
+
+  appendOnlyExcludes = [
+    "/bin/"
+    "/builtin/"
+    "/cache/"
+    "/cli.log"
+    "/crashes/"
+    "/daemon/"
+    "/lib/"
+    "/log/"
+    "/persistent_terminals/"
+    "/presence/"
+    "/brain/tempmediaStorage/"
+    "*.lock"
+  ];
+
+  appendOnlyExcludeFlags = lib.concatMapStringsSep " " (
+    pattern: "--exclude=${lib.escapeShellArg pattern}"
+  ) appendOnlyExcludes;
+
   backupScript = pkgs.writeShellApplication {
     name = jobName;
     runtimeInputs = [
@@ -60,20 +84,22 @@ let
       ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote_host" \
         "install -d -m 0750 '$remote_root'"
 
-      for rel in ${builtins.concatStringsSep " " sources}; do
-        src="$HOME/$rel"
+      sync_tree() {
+        local rel="$1"
+        shift
+        local src="$HOME/$rel"
 
         if [ ! -e "$src" ]; then
           echo "${jobName}: skipping missing $rel"
-          continue
+          return 0
         fi
 
         echo "${jobName}: syncing $rel"
 
         rsync \
           --archive \
-          --delete \
           --exclude-from='${excludeFile}' \
+          "$@" \
           --human-readable \
           --itemize-changes \
           --mkpath \
@@ -82,6 +108,15 @@ let
           -e "ssh -o BatchMode=yes -o ConnectTimeout=10" \
           "$src/" \
           "$remote_host:$remote_root/$rel/"
+      }
+
+      for rel in ${builtins.concatStringsSep " " sources}; do
+        sync_tree "$rel" --delete
+      done
+
+      # Omit --delete so local Antigravity pruning cannot erase archived sessions on pius.
+      for rel in ${builtins.concatStringsSep " " appendOnlySources}; do
+        sync_tree "$rel" ${appendOnlyExcludeFlags}
       done
     '';
   };

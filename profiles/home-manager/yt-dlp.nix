@@ -1,4 +1,4 @@
-{ ... }:
+_:
 
 {
   # YouTube's EJS challenge solver needs both a JS runtime and the solver

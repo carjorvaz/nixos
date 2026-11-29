@@ -8,7 +8,6 @@
   writeText,
   copyDesktopItems,
   makeDesktopItem,
-  desktopToDarwinBundle,
   makeWrapper,
 }:
 

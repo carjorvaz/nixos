@@ -364,6 +364,7 @@ in
     # As brew would update them by unninstalling and installing the newest
     # version, it could lead to data loss.
     casks = [
+      "antigravity-cli" # STATE: Tern custom agent runs /opt/homebrew/bin/agy acp; sign in with agy.
       "ardia" # Chromium (Helium-patched) with an Arc-style sidebar; trial only, see notes in the reply
       "balenaetcher"
       "brave-browser"
