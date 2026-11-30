@@ -1,0 +1,175 @@
+use std::ffi::c_void;
+use std::time::Instant;
+
+use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
+
+use super::{div_ceil, Dsv41Runtime};
+
+impl Dsv41Runtime {
+    pub fn forward_chunk_spec(
+        &mut self,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() || tokens.len() > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "forward_chunk_spec: nt ({}) must be in 1..={DSV41_MAX_SPEC_M}",
+                tokens.len()
+            ));
+        }
+        let t_sv = Instant::now();
+        let res = self
+            .forward_chunk_impl(tokens, history, start_pos, true, true, true)?
+            .ok_or_else(|| "forward_chunk_spec returned no logits".to_string());
+        self.phase_telemetry.spec_verify_us = self
+            .phase_telemetry
+            .spec_verify_us
+            .saturating_add(t_sv.elapsed().as_micros() as u64);
+        res
+    }
+
+    pub fn rewind_kv_even(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if new_seq_len > self.kv.seq_len || (new_seq_len & 1) != 0 {
+            return Err(format!(
+                "invalid rewind_kv_even({new_seq_len}) for seq_len={}",
+                self.kv.seq_len
+            ));
+        }
+        self.vcache.sync_copy_stream()?;
+        self.poll_vcache_and_repack()?;
+        self.kv.seq_len = new_seq_len;
+        for b in &self.kv.state_kv_r2 {
+            b.memset_zero_async(0, b.bytes(), &self.stream)?;
+        }
+        for b in &self.kv.state_score_r2 {
+            b.memset_zero_async(0, b.bytes(), &self.stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit_spec_kv(&mut self, start_pos: usize, new_seq_len: usize) -> Result<(), String> {
+        let t_sv = Instant::now();
+        self.vcache.sync_copy_stream()?;
+        self.poll_vcache_and_repack()?;
+        let res = self.kv.commit_spec_kv(start_pos, new_seq_len, &self.stream);
+        self.phase_telemetry.spec_verify_us = self
+            .phase_telemetry
+            .spec_verify_us
+            .saturating_add(t_sv.elapsed().as_micros() as u64);
+        res
+    }
+
+    pub fn enable_dspark_main_hidden_capture(&mut self, enable: bool) -> Result<(), String> {
+        let was_enabled = self.dspark_main_hidden.is_some();
+        if enable && !was_enabled {
+            let bytes = DSV41_MAX_SPEC_M * 3 * self.cfg.n_embd * 4;
+            self.dspark_main_hidden = Some(self.ctx.alloc_bytes(bytes)?);
+            self.invalidate_decode_graphs();
+        } else if !enable && was_enabled {
+            self.dspark_main_hidden = None;
+            self.invalidate_decode_graphs();
+        }
+        Ok(())
+    }
+
+    pub fn dspark_main_hidden_device_ptr(&self) -> Option<u64> {
+        self.dspark_main_hidden.as_ref().map(|b| b.as_device_ptr())
+    }
+
+    pub fn download_dspark_main_hidden(&self, nt: usize) -> Result<Vec<f32>, String> {
+        let buf = self
+            .dspark_main_hidden
+            .as_ref()
+            .ok_or_else(|| "dspark_main_hidden capture is not enabled".to_string())?;
+        if nt == 0 || nt > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "download_dspark_main_hidden: nt={nt} out of range 1..={DSV41_MAX_SPEC_M}"
+            ));
+        }
+        let mut out = vec![0.0f32; nt * 3 * self.cfg.n_embd];
+        buf.download_at_async(0, &mut out, &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(out)
+    }
+
+    pub(super) fn launch_pool_mhc_mean(
+        &self,
+        inp_dev: u64,
+        dst_dev: u64,
+        nt: usize,
+        slot_idx: usize,
+    ) -> Result<(), String> {
+        let d = self.cfg.n_embd;
+        let mut inp = inp_dev;
+        let mut dst = dst_dev;
+        let mut nt_i = nt as i32;
+        let mut d_i = d as i32;
+        let mut sl_i = slot_idx as i32;
+        // SAFETY: device pointers and grid/block geometry match k_pool_mhc_mean kernel signature and allocated buffers.
+        unsafe {
+            self.kernels.pool_mhc_mean.launch(
+                (div_ceil(nt * (d >> 2), 256), 1, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                &mut [
+                    &mut inp as *mut _ as *mut c_void,
+                    &mut dst as *mut _ as *mut c_void,
+                    &mut nt_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut sl_i as *mut _ as *mut c_void,
+                ],
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dspark_attn_bidir_swa(
+        &self,
+        q_dev: u64,
+        mtp_ring_dev: u64,
+        kv_blk_dev: u64,
+        sinks_dev: u64,
+        out_dev: u64,
+        nt: usize,
+        n_head: usize,
+        swa_window: usize,
+        committed_len: usize,
+    ) -> Result<(), String> {
+        let hd = DSV41_HEAD_DIM;
+        let mut qp = q_dev;
+        let mut rp = mtp_ring_dev;
+        let mut kp = kv_blk_dev;
+        let mut sp = sinks_dev;
+        let mut op = out_dev;
+        let mut nt_i = nt as i32;
+        let mut nh_i = n_head as i32;
+        let mut hd_i = hd as i32;
+        let mut swa_i = swa_window as i32;
+        let mut cl_i = committed_len as i32;
+        let mut kqs = 1.0f32 / (hd as f32).sqrt();
+        // SAFETY: caller supplies valid device pointers matching k_dspark_attn_bidir_swa kernel ABI and dimensions.
+        unsafe {
+            self.kernels.dspark_attn_bidir_swa.launch(
+                (n_head as u32, nt as u32, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                &mut [
+                    &mut qp as *mut _ as *mut c_void,
+                    &mut rp as *mut _ as *mut c_void,
+                    &mut kp as *mut _ as *mut c_void,
+                    &mut sp as *mut _ as *mut c_void,
+                    &mut op as *mut _ as *mut c_void,
+                    &mut nt_i as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void,
+                    &mut hd_i as *mut _ as *mut c_void,
+                    &mut swa_i as *mut _ as *mut c_void,
+                    &mut cl_i as *mut _ as *mut c_void,
+                    &mut kqs as *mut _ as *mut c_void,
+                ],
+            )
+        }
+    }
+}

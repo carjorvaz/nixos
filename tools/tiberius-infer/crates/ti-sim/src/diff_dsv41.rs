@@ -817,6 +817,155 @@ fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
+pub(crate) struct MoeRawWeights<'a> {
+    pub d: usize,
+    pub ff: usize,
+    pub gate_ty: GgmlType,
+    pub gate_all: &'a [u8],
+    pub up_ty: GgmlType,
+    pub up_all: &'a [u8],
+    pub down_ty: GgmlType,
+    pub down_all: &'a [u8],
+    pub clamp: f32,
+}
+
+fn dot_moe_row_scalar(ty: GgmlType, row: &[u8], y: &[BlockQ8K]) -> f32 {
+    match ty {
+        GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, y),
+        GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, y),
+        GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, y),
+        GgmlType::Q2_K => {
+            let mut out = [0.0f32; 1];
+            dot_q2_k_q8_k_mt_scalar(row, &[y], &mut out);
+            out[0]
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn dequant_moe_row_f64(ty: GgmlType, row: &[u8], nb: usize) -> Vec<f64> {
+    match ty {
+        GgmlType::IQ2_XXS => independent_dequant_iq2_xxs_f64(row, nb),
+        GgmlType::IQ2_XS => independent_dequant_iq2_xs_f64(row, nb),
+        GgmlType::IQ1_M => independent_dequant_iq1_m_f64(row, nb),
+        GgmlType::Q2_K => independent_dequant_q2_k_f64(row, nb),
+        _ => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_moe_r4_vs_raw_with_tie_slack(
+    suite: &'static str,
+    scenario: &'static str,
+    seed: u64,
+    tick: u64,
+    label: &str,
+    weights: &MoeRawWeights<'_>,
+    cur: &[f32],
+    nt: usize,
+    jobs: &[(usize, Vec<(usize, f32)>)],
+    out_r4: &[f32],
+    out_raw: &[f32],
+    atol: f64,
+    rtol: f64,
+) -> Result<(), SimFailure> {
+    let d = weights.d;
+    let ff = weights.ff;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+    assert_eq!(cur.len(), nt * d);
+    assert_eq!(out_r4.len(), nt * d);
+    assert_eq!(out_raw.len(), nt * d);
+
+    let g_rb = weights.gate_ty.nbytes(d).unwrap();
+    let u_rb = weights.up_ty.nbytes(d).unwrap();
+    let d_rb = weights.down_ty.nbytes(ff).unwrap();
+    let mut tok_ties: Vec<Option<Vec<(usize, Vec<(usize, f64)>)>>> = vec![None; nt];
+
+    for t in 0..nt {
+        for r in 0..d {
+            let idx = t * d + r;
+            let got = out_r4[idx] as f64;
+            let exp = out_raw[idx] as f64;
+            if got.is_finite() && exp.is_finite() && (got - exp).abs() <= atol + rtol * exp.abs() {
+                continue;
+            }
+            if tok_ties[t].is_none() {
+                let mut x_q8 = vec![BlockQ8K::default(); nb_x];
+                quantize_row_q8_k(&cur[t * d..(t + 1) * d], &mut x_q8);
+                let mut per_exp = Vec::new();
+                let mut mid_f32 = vec![0.0f32; ff];
+                let mut mid_q8 = vec![BlockQ8K::default(); nb_ff];
+                for (eid, pairs) in jobs {
+                    for &(tok, wt) in pairs {
+                        if tok != t {
+                            continue;
+                        }
+                        for k in 0..ff {
+                            let g_off = (*eid * ff + k) * g_rb;
+                            let u_off = (*eid * ff + k) * u_rb;
+                            let g = dot_moe_row_scalar(
+                                weights.gate_ty,
+                                &weights.gate_all[g_off..g_off + g_rb],
+                                &x_q8,
+                            );
+                            let u = dot_moe_row_scalar(
+                                weights.up_ty,
+                                &weights.up_all[u_off..u_off + u_rb],
+                                &x_q8,
+                            )
+                            .clamp(-weights.clamp, weights.clamp);
+                            let silu_g = (g / (1.0f32 + (-g).exp())).min(weights.clamp);
+                            mid_f32[k] = silu_g * u;
+                        }
+                        quantize_row_q8_k(&mid_f32, &mut mid_q8);
+                        let mut ties = Vec::new();
+                        for k in 0..ff {
+                            let bd = mid_q8[k / QK_K].d as f64;
+                            if bd != 0.0 {
+                                let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                                if (frac - 0.5).abs() < 1e-2 {
+                                    ties.push((k, (wt as f64).abs() * bd.abs()));
+                                }
+                            }
+                        }
+                        if !ties.is_empty() {
+                            per_exp.push((*eid, ties));
+                        }
+                    }
+                }
+                tok_ties[t] = Some(per_exp);
+            }
+            let mut tie_slack = 0.0f64;
+            if let Some(ref per_exp) = tok_ties[t] {
+                for (eid, ties) in per_exp {
+                    let dn_off = (*eid * d + r) * d_rb;
+                    let dn_w = dequant_moe_row_f64(
+                        weights.down_ty,
+                        &weights.down_all[dn_off..dn_off + d_rb],
+                        nb_ff,
+                    );
+                    for &(k, wt_bd) in ties {
+                        tie_slack += wt_bd * dn_w[k].abs();
+                    }
+                }
+            }
+            check_close_f64(
+                suite,
+                scenario,
+                seed,
+                tick,
+                label,
+                got,
+                exp,
+                atol + tie_slack,
+                rtol,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, SimFailure> {
     let scenario = "dsv41_moe_r4_m1_to_m12_vs_raw_and_f64_oracle";
     let mut rng = SimRng::new(seed ^ 0xD541_0004);
@@ -903,6 +1052,17 @@ fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, SimFailure> {
     moe_r4.set_r4_limits(usize::MAX, 1, 16);
 
     let pool = Dsv41CpuPool::new(2);
+    let weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_all,
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_all,
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_all,
+        clamp: 7.0,
+    };
     let mut checks = 0u64;
 
     for m_tok in [1usize, 2, 3, 4, 6, 8, 12] {
@@ -920,18 +1080,22 @@ fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, SimFailure> {
         moe_r4.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_r4, &pool);
         moe_r4.eval_cpu_jobs_bg_sync(0, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
 
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            m_tok as u64,
+            &format!("M={m_tok} raw vs R4 MoE"),
+            &weights,
+            &cur,
+            m_tok,
+            &jobs,
+            &out_r4,
+            &out_raw,
+            1e-4,
+            1e-4,
+        )?;
         for i in 0..out_raw.len() {
-            check_close_f64(
-                SUITE,
-                scenario,
-                seed,
-                m_tok as u64,
-                &format!("M={m_tok} raw vs R4 MoE"),
-                out_r4[i] as f64,
-                out_raw[i] as f64,
-                1e-4,
-                1e-4,
-            )?;
             check_invariant(
                 SUITE,
                 scenario,
@@ -1497,14 +1661,25 @@ fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailure> {
         ff,
         n_exp,
         GgmlType::IQ2_XXS,
-        g_all,
+        g_all.clone(),
         GgmlType::IQ2_XS,
-        u_all,
+        u_all.clone(),
         GgmlType::IQ1_M,
-        d_all,
+        d_all.clone(),
         true,
     )
     .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "OwnedCpuMoe nolut", e))?;
+    let weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_all,
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_all,
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_all,
+        clamp: 7.0,
+    };
 
     own_r4.moe.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, false);
     own_nl.moe.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, true);
@@ -1553,6 +1728,21 @@ fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailure> {
         let mut out_gen = vec![0.0f32; 2 * d];
         own_raw.moe.eval_cpu_jobs(0, &cur2, 2, &jobs, 7.0, &mut out_gen, &pool);
 
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            n_cpu as u64,
+            "fused M=1 R4 vs general path",
+            &weights,
+            &cur,
+            1,
+            &jobs,
+            &out_fused_r4,
+            &out_gen[..d],
+            1e-5,
+            1e-5,
+        )?;
         for i in 0..d {
             check_close_f64(
                 SUITE,
@@ -1561,17 +1751,6 @@ fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailure> {
                 n_cpu as u64,
                 "fused M=1 raw vs general path",
                 out_fused_raw[i] as f64,
-                out_gen[i] as f64,
-                1e-5,
-                1e-5,
-            )?;
-            check_close_f64(
-                SUITE,
-                scenario,
-                seed,
-                n_cpu as u64,
-                "fused M=1 R4 vs general path",
-                out_fused_r4[i] as f64,
                 out_gen[i] as f64,
                 1e-5,
                 1e-5,
@@ -1608,18 +1787,22 @@ fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailure> {
         own_nl.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl, &pool);
         own_nl.moe.eval_cpu_jobs_bg_sync(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl_bg, &pool);
 
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            m_tok as u64,
+            "MoE R4 NOLUT vs raw",
+            &weights,
+            &cur_m,
+            m_tok,
+            &jobs,
+            &out_nl,
+            &out_raw,
+            1e-5,
+            1e-5,
+        )?;
         for i in 0..out_raw.len() {
-            check_close_f64(
-                SUITE,
-                scenario,
-                seed,
-                m_tok as u64,
-                "MoE R4 NOLUT vs raw",
-                out_nl[i] as f64,
-                out_raw[i] as f64,
-                1e-5,
-                1e-5,
-            )?;
             check_invariant(
                 SUITE,
                 scenario,
@@ -1989,19 +2172,46 @@ fn run_dspark_q2k_r4_and_q8_soa_diff(seed: u64, exhaustive: bool, is_heavy: bool
             "DSpark Q2_K_R4 layer MoE unique expert count and output length exact",
             || format!("uniq={uniq} exp={}", uniq_set.len()),
         )?;
-        for i in 0..out_raw.len() {
-            check_close_f64(
-                SUITE,
-                scenario,
-                seed,
-                5,
-                "DSpark Q2_K_R4 layer MoE vs raw Q2_K layer MoE",
-                out_r4[i] as f64,
-                out_raw[i] as f64,
-                1e-4,
-                1e-4,
-            )?;
+        let mut q2k_jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
+        for eid in 0..n_exp {
+            let mut pairs = Vec::new();
+            for t in 0..b {
+                for k in 0..top_k {
+                    if host_ids[t * top_k + k] as usize == eid {
+                        pairs.push((t, host_wts[t * top_k + k]));
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                q2k_jobs.push((eid, pairs));
+            }
         }
+        let q2k_weights = MoeRawWeights {
+            d,
+            ff,
+            gate_ty: GgmlType::Q2_K,
+            gate_all: &gate_all,
+            up_ty: GgmlType::Q2_K,
+            up_all: &up_all,
+            down_ty: GgmlType::Q2_K,
+            down_all: &down_all,
+            clamp: 10.0,
+        };
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            "DSpark Q2_K_R4 layer MoE vs raw Q2_K layer MoE",
+            &q2k_weights,
+            &host_cur,
+            b,
+            &q2k_jobs,
+            &out_r4,
+            &out_raw,
+            1e-4,
+            1e-4,
+        )?;
         checks += 2;
     }
 

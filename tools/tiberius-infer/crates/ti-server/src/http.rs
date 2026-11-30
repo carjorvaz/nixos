@@ -1,10 +1,9 @@
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ti_format::json::{parse_json, JVal};
 use ti_sched::{
@@ -12,12 +11,17 @@ use ti_sched::{
     Scheduler, SchedulerConfig, StepDelta,
 };
 
+pub use crate::telemetry::{
+    AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+};
+use crate::telemetry::append_prometheus_roofline;
 use crate::tokenizer::{
     json_escape, jval_to_json, ChatMessage, Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder,
     ToolCall, ToolSpec,
 };
 
 pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_ENGINE_QUEUE: usize = 128;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HEADER_COUNT: usize = 128;
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -35,18 +39,6 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-#[inline]
-fn wait_timeout_unpoisoned<'a, T>(
-    cv: &Condvar,
-    g: MutexGuard<'a, T>,
-    dur: Duration,
-) -> MutexGuard<'a, T> {
-    match cv.wait_timeout(g, dur) {
-        Ok((guard, _)) => guard,
-        Err(poisoned) => poisoned.into_inner().0,
-    }
-}
-
 #[derive(Clone)]
 pub struct ServerConfig {
     pub model_id: String,
@@ -55,28 +47,96 @@ pub struct ServerConfig {
     pub total_vram_bytes: usize,
 }
 
-struct PendingQueue {
-    items: VecDeque<RequestSubmission>,
-    shutdown: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    QueueFull,
+    Shutdown,
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::QueueFull => write!(f, "engine queue saturated: max queued requests reached"),
+            Self::Shutdown => write!(f, "engine shutting down"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+struct QueuePermit {
+    depth: Arc<AtomicUsize>,
+}
+
+impl QueuePermit {
+    fn try_acquire(depth: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = depth.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match depth.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        depth: Arc::clone(depth),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for QueuePermit {
+    fn drop(&mut self) {
+        let prev = self.depth.fetch_sub(1, Ordering::AcqRel);
+        assert!(prev > 0);
+    }
+}
+
+enum ActorCommand {
+    Submit {
+        req: RequestSubmission,
+        permit: QueuePermit,
+    },
+    Shutdown,
 }
 
 pub struct EngineHandle {
-    queue: Arc<(Mutex<PendingQueue>, Condvar)>,
+    cmd_tx: mpsc::SyncSender<ActorCommand>,
+    channel_depth: Arc<AtomicUsize>,
+    sched_pending: Arc<AtomicUsize>,
+    rejected_total: AtomicU64,
+    max_queue: usize,
     next_req_id: AtomicU64,
     pub tokenizer: Arc<Hy4Tokenizer>,
     pub metrics: Arc<EngineMetrics>,
+    pub phase_telemetry: Arc<AtomicPhaseTelemetry>,
     pub cfg: ServerConfig,
     shutdown_flag: Arc<AtomicBool>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl EngineHandle {
-    pub fn try_spawn<R: ModelRunner + Send + 'static>(
+    pub fn try_spawn<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
         runner: R,
         sched_cfg: SchedulerConfig,
         tokenizer: Hy4Tokenizer,
         srv_cfg: ServerConfig,
     ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_queue_cap(runner, sched_cfg, tokenizer, srv_cfg, MAX_ENGINE_QUEUE)
+    }
+
+    pub fn try_spawn_with_queue_cap<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Hy4Tokenizer,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+    ) -> Result<Arc<Self>, String> {
+        if max_queue == 0 {
+            return Err("max_queue must be >= 1".to_string());
+        }
         let metrics = Arc::new(EngineMetrics::default());
         metrics
             .vram_bytes_used
@@ -84,16 +144,17 @@ impl EngineHandle {
         metrics
             .vram_experts_loaded
             .store(srv_cfg.vram_experts_loaded as u64, Ordering::Relaxed);
-        let queue = Arc::new((
-            Mutex::new(PendingQueue {
-                items: VecDeque::new(),
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
+        let engine_kind = runner.engine_kind();
+        let phase_telemetry = Arc::new(AtomicPhaseTelemetry::new(engine_kind));
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ActorCommand>(max_queue.saturating_add(1));
+        let channel_depth = Arc::new(AtomicUsize::new(0));
+        let sched_pending = Arc::new(AtomicUsize::new(0));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let q_w = Arc::clone(&queue);
+
         let m_w = Arc::clone(&metrics);
+        let telemetry_w = Arc::clone(&phase_telemetry);
+        let sched_pending_w = Arc::clone(&sched_pending);
+        let shutdown_w = Arc::clone(&shutdown_flag);
         let worker = thread::Builder::new()
             .name("ti-scheduler".to_string())
             .spawn(move || {
@@ -101,48 +162,117 @@ impl EngineHandle {
                 if let Err(e) = runner.on_worker_start() {
                     eprintln!("[ti-scheduler] worker init error: {e}");
                 }
+                telemetry_w.publish(&runner.phase_metrics_snapshot());
                 let mut sched = Scheduler::new(runner, sched_cfg, m_w);
+                let mut shutdown_requested = false;
+                let mut mock_steps = 0u64;
+                let mut mock_other_us = 0u64;
+                let drain_bound = max_queue.saturating_add(1);
+
                 loop {
-                    let mut should_exit = false;
-                    {
-                        let (lock, cv) = &*q_w;
-                        let mut g = lock_unpoisoned(lock);
-                        while g.items.is_empty() && !sched.has_work() && !g.shutdown {
-                            g = wait_timeout_unpoisoned(cv, g, Duration::from_millis(200));
+                    if !sched.has_work() {
+                        if shutdown_requested || shutdown_w.load(Ordering::Acquire) {
+                            break;
                         }
-                        while let Some(req) = g.items.pop_front() {
-                            sched.submit(req);
-                        }
-                        if g.shutdown && !sched.has_work() {
-                            should_exit = true;
+                        match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(ActorCommand::Submit { req, permit }) => {
+                                sched.submit(req);
+                                sched_pending_w.store(sched.pending_len(), Ordering::Release);
+                                drop(permit);
+                            }
+                            Ok(ActorCommand::Shutdown) => {
+                                shutdown_requested = true;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
-                    if should_exit {
-                        sched.runner.flush_profile();
+
+                    for _ in 0..drain_bound {
+                        match cmd_rx.try_recv() {
+                            Ok(ActorCommand::Submit { req, permit }) => {
+                                sched.submit(req);
+                                sched_pending_w.store(sched.pending_len(), Ordering::Release);
+                                drop(permit);
+                            }
+                            Ok(ActorCommand::Shutdown) => {
+                                shutdown_requested = true;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let want_shutdown = shutdown_requested || shutdown_w.load(Ordering::Acquire);
+                    if want_shutdown && !sched.has_work() {
                         break;
                     }
+
                     if sched.has_work() {
-                        if let Err(e) = sched.step() {
-                            eprintln!("[ti-scheduler] step error: {e}");
-                            std::thread::sleep(Duration::from_millis(5));
+                        let t_step = Instant::now();
+                        let step_res = sched.step();
+                        let step_us = t_step.elapsed().as_micros() as u64;
+                        sched_pending_w.store(sched.pending_len(), Ordering::Release);
+                        match step_res {
+                            Err(e) => {
+                                eprintln!("[ti-scheduler] step error: {e}");
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Ok(0) => {
+                                if sched.running_len() == 0
+                                    && (shutdown_requested || shutdown_w.load(Ordering::Acquire))
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Ok(_) => {
+                                if engine_kind == EngineKind::Mock {
+                                    mock_steps = mock_steps.saturating_add(1);
+                                    mock_other_us = mock_other_us.saturating_add(step_us);
+                                }
+                            }
                         }
+                        let mut snap = sched.runner.phase_metrics_snapshot();
+                        if engine_kind == EngineKind::Mock {
+                            snap.steps = mock_steps;
+                            snap.other_us = mock_other_us;
+                        }
+                        telemetry_w.publish(&snap);
                     }
                 }
+
+                sched.runner.flush_profile();
+                sched_pending_w.store(0, Ordering::Release);
+                let mut final_snap = sched.runner.phase_metrics_snapshot();
+                if engine_kind == EngineKind::Mock {
+                    final_snap.steps = mock_steps;
+                    final_snap.other_us = mock_other_us;
+                }
+                telemetry_w.publish(&final_snap);
             })
             .map_err(|e| format!("spawn scheduler worker: {e}"))?;
 
         Ok(Arc::new(Self {
-            queue,
+            cmd_tx,
+            channel_depth,
+            sched_pending,
+            rejected_total: AtomicU64::new(0),
+            max_queue,
             next_req_id: AtomicU64::new(1),
             tokenizer: Arc::new(tokenizer),
             metrics,
+            phase_telemetry,
             cfg: srv_cfg,
             shutdown_flag,
             worker: Mutex::new(Some(worker)),
         }))
     }
 
-    pub fn spawn<R: ModelRunner + Send + 'static>(
+    pub fn spawn<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
         runner: R,
         sched_cfg: SchedulerConfig,
         tokenizer: Hy4Tokenizer,
@@ -154,35 +284,98 @@ impl EngineHandle {
         }
     }
 
+    pub fn try_submit(
+        &self,
+        priority: Priority,
+        prompt_tokens: Vec<i32>,
+        sampling: SamplingParams,
+    ) -> Result<(u64, mpsc::Receiver<StepDelta>), SubmitError> {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err(SubmitError::Shutdown);
+        }
+        let pending = self.sched_pending.load(Ordering::Acquire);
+        let avail = self.max_queue.saturating_sub(pending);
+        let Some(permit) = QueuePermit::try_acquire(&self.channel_depth, avail) else {
+            self.rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(SubmitError::QueueFull);
+        };
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        let cmd = ActorCommand::Submit {
+            req: RequestSubmission {
+                req_id,
+                priority,
+                prompt_tokens,
+                sampling,
+                tx,
+            },
+            permit,
+        };
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => Ok((req_id, rx)),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
+                Err(SubmitError::QueueFull)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(SubmitError::Shutdown),
+        }
+    }
+
     pub fn submit(
         &self,
         priority: Priority,
         prompt_tokens: Vec<i32>,
         sampling: SamplingParams,
     ) -> (u64, mpsc::Receiver<StepDelta>) {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        let (lock, cv) = &*self.queue;
-        let mut g = lock_unpoisoned(lock);
-        g.items.push_back(RequestSubmission {
-            req_id,
-            priority,
-            prompt_tokens,
-            sampling,
-            tx,
-        });
-        cv.notify_one();
-        (req_id, rx)
+        match self.try_submit(priority, prompt_tokens, sampling) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let (tx, rx) = mpsc::channel();
+                drop(tx);
+                (0, rx)
+            }
+        }
+    }
+
+    pub fn actor_queue_depth(&self) -> usize {
+        self.channel_depth
+            .load(Ordering::Acquire)
+            .saturating_add(self.sched_pending.load(Ordering::Acquire))
+            .min(self.max_queue)
+    }
+
+    pub fn actor_queue_capacity(&self) -> usize {
+        self.max_queue
+    }
+
+    pub fn actor_rejected_total(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
+    }
+
+    pub fn phase_snapshot(&self) -> PhaseTelemetryData {
+        self.phase_telemetry.load()
+    }
+
+    pub fn render_metrics(&self) -> String {
+        let mut out = self.metrics.render_prometheus();
+        let snap = self.phase_telemetry.load();
+        append_prometheus_roofline(
+            &mut out,
+            &snap,
+            self.actor_queue_depth(),
+            self.max_queue,
+            self.actor_rejected_total(),
+        );
+        out
     }
 
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        let (lock, cv) = &*self.queue;
-        {
-            let mut g = lock_unpoisoned(lock);
-            g.shutdown = true;
-            cv.notify_all();
-        }
+        let _ = self.cmd_tx.try_send(ActorCommand::Shutdown);
         if let Some(h) = lock_unpoisoned(&self.worker).take() {
             let _ = h.join();
         }
@@ -191,22 +384,12 @@ impl EngineHandle {
 
 impl Drop for EngineHandle {
     fn drop(&mut self) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        let (lock, cv) = &*self.queue;
-        {
-            let mut g = lock_unpoisoned(lock);
-            g.shutdown = true;
-            cv.notify_all();
-        }
-        if let Some(h) = lock_unpoisoned(&self.worker).take() {
-            let _ = h.join();
-        }
+        self.shutdown();
     }
 }
 
 struct ConnectionLimiter {
-    active: Mutex<usize>,
-    cv: Condvar,
+    active: AtomicUsize,
     max: usize,
 }
 
@@ -218,37 +401,48 @@ impl ConnectionLimiter {
     fn new(max: usize) -> Arc<Self> {
         assert!(max > 0, "max_connections must be > 0");
         Arc::new(Self {
-            active: Mutex::new(0),
-            cv: Condvar::new(),
+            active: AtomicUsize::new(0),
             max,
         })
     }
 
     fn try_acquire(self: &Arc<Self>) -> Option<ConnectionPermit> {
-        let mut g = lock_unpoisoned(&self.active);
-        if *g >= self.max {
-            return None;
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnectionPermit {
+                        limiter: Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
         }
-        *g += 1;
-        Some(ConnectionPermit {
-            limiter: Arc::clone(self),
-        })
     }
 
     fn wait_all_closed(&self) {
-        let mut g = lock_unpoisoned(&self.active);
-        while *g > 0 {
-            g = wait_timeout_unpoisoned(&self.cv, g, Duration::from_millis(50));
+        const MAX_WAIT_ITERS: usize = 600;
+        for _ in 0..MAX_WAIT_ITERS {
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        let mut g = lock_unpoisoned(&self.limiter.active);
-        assert!(*g > 0);
-        *g -= 1;
-        self.limiter.cv.notify_all();
+        let prev = self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+        assert!(prev > 0);
     }
 }
 
@@ -731,7 +925,7 @@ fn dispatch_request(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandle)
             write_response(w, "200 OK", "application/json", body.as_bytes(), req.close_conn)
         }
         ("GET", "/metrics") => {
-            let text = engine.metrics.render_prometheus();
+            let text = engine.render_metrics();
             write_response(
                 w,
                 "200 OK",
@@ -977,7 +1171,20 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         .unwrap_or(&engine.cfg.model_id)
         .to_string();
 
-    let (req_id, rx) = engine.submit(priority, prompt_tokens, sampling);
+    let (req_id, rx) = match engine.try_submit(priority, prompt_tokens, sampling) {
+        Ok(pair) => pair,
+        Err(SubmitError::QueueFull) => {
+            return write_json_error(
+                w,
+                "503 Service Unavailable",
+                "engine queue saturated: max queued requests reached",
+                req.close_conn,
+            );
+        }
+        Err(SubmitError::Shutdown) => {
+            return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
+        }
+    };
     let chat_id = format!("chatcmpl-{req_id}");
     let created = unix_secs();
     let started_in_think = effort != ReasoningEffort::NoThink;
@@ -987,6 +1194,7 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         let mut cached_tokens = 0usize;
         let mut completion_tokens = 0usize;
         let mut finish_reason = None;
+        let mut completed = false;
         while let Ok(ev) = rx.recv() {
             cached_tokens = ev.cached_tokens;
             completion_tokens = ev.completion_tokens;
@@ -997,8 +1205,12 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
             }
             if ev.finished {
                 finish_reason = ev.finish_reason;
+                completed = true;
                 break;
             }
+        }
+        if !completed && completion_tokens == 0 && engine.is_shutting_down() {
+            return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
         }
         let raw = engine.tokenizer.decode(&tok_ids, true);
         let parsed = engine.tokenizer.parse_completion(&raw, started_in_think);
@@ -1299,7 +1511,20 @@ fn handle_anthropic_messages(
         .unwrap_or(&engine.cfg.model_id)
         .to_string();
 
-    let (req_id, rx) = engine.submit(priority, prompt_tokens, sampling);
+    let (req_id, rx) = match engine.try_submit(priority, prompt_tokens, sampling) {
+        Ok(pair) => pair,
+        Err(SubmitError::QueueFull) => {
+            return write_json_error(
+                w,
+                "503 Service Unavailable",
+                "engine queue saturated: max queued requests reached",
+                req.close_conn,
+            );
+        }
+        Err(SubmitError::Shutdown) => {
+            return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
+        }
+    };
     let msg_id = format!("msg_{req_id}");
     let started_in_think = effort != ReasoningEffort::NoThink;
 
@@ -1308,6 +1533,7 @@ fn handle_anthropic_messages(
         let mut cached = 0usize;
         let mut out_tokens = 0usize;
         let mut finish_reason = None;
+        let mut completed = false;
         while let Ok(ev) = rx.recv() {
             cached = ev.cached_tokens;
             out_tokens = ev.completion_tokens;
@@ -1318,8 +1544,12 @@ fn handle_anthropic_messages(
             }
             if ev.finished {
                 finish_reason = ev.finish_reason;
+                completed = true;
                 break;
             }
+        }
+        if !completed && out_tokens == 0 && engine.is_shutting_down() {
+            return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
         }
         let raw = engine.tokenizer.decode(&tok_ids, true);
         let parsed = engine.tokenizer.parse_completion(&raw, started_in_think);

@@ -44,21 +44,22 @@ pub unsafe fn unpack_int4_64_no_vbmi(packed: *const u8) -> __m512i {
 pub unsafe fn dot_q8_1_int4_avx512_vnni(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) -> f32 {
     debug_assert_eq!(w.len(), x.len());
     let mut facc = _mm512_setzero_ps();
-    let mut bias_sum = 0.0f32;
-    let zero_off = -8.0f32;
+    let zero = _mm512_setzero_si512();
+    let ones = _mm512_set1_epi8(1);
 
     for i in 0..w.len() {
         let wb = &*w.as_ptr().add(i);
         let xb = &*x.as_ptr().add(i);
         let q_u8 = unpack_int4_64_no_vbmi(wb.qs.as_ptr());
         let x_i8 = _mm512_load_si512(xb.qs.as_ptr() as *const __m512i);
-        let ip = _mm512_dpbusd_epi32(_mm512_setzero_si512(), q_u8, x_i8);
+        let mut ip = _mm512_dpbusd_epi32(zero, q_u8, x_i8);
+        let sumx = _mm512_dpbusd_epi32(zero, ones, x_i8);
+        ip = _mm512_sub_epi32(ip, _mm512_slli_epi32::<3>(sumx));
         let scale = _mm512_set1_ps(wb.d * xb.d);
         facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ip), scale, facc);
-        bias_sum += zero_off * wb.d * xb.s;
     }
 
-    _mm512_reduce_add_ps(facc) + bias_sum
+    _mm512_reduce_add_ps(facc)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -83,9 +84,9 @@ pub unsafe fn dot_q8_1_int4_raw_i32_avx512_vnni(w: &[BlockQ4G64], x: &[BlockQ8_1
 pub unsafe fn dot_q8_1_int8_avx512_vnni(w: &[BlockQ8G64], x: &[BlockQ8_1G64]) -> f32 {
     debug_assert_eq!(w.len(), x.len());
     let mut facc = _mm512_setzero_ps();
-    let mut bias_sum = 0.0f32;
+    let zero = _mm512_setzero_si512();
+    let ones = _mm512_set1_epi8(1);
     let xor80 = _mm512_set1_epi8(-128i8);
-    let zero_off = -128.0f32;
 
     for i in 0..w.len() {
         let wb = &*w.as_ptr().add(i);
@@ -93,13 +94,14 @@ pub unsafe fn dot_q8_1_int8_avx512_vnni(w: &[BlockQ8G64], x: &[BlockQ8_1G64]) ->
         let w_i8 = _mm512_loadu_si512(wb.qs.as_ptr() as *const __m512i);
         let w_u8 = _mm512_xor_si512(w_i8, xor80);
         let x_i8 = _mm512_load_si512(xb.qs.as_ptr() as *const __m512i);
-        let ip = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, x_i8);
+        let mut ip = _mm512_dpbusd_epi32(zero, w_u8, x_i8);
+        let sumx = _mm512_dpbusd_epi32(zero, ones, x_i8);
+        ip = _mm512_sub_epi32(ip, _mm512_slli_epi32::<7>(sumx));
         let scale = _mm512_set1_ps(wb.d * xb.d);
         facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ip), scale, facc);
-        bias_sum += zero_off * wb.d * xb.s;
     }
 
-    _mm512_reduce_add_ps(facc) + bias_sum
+    _mm512_reduce_add_ps(facc)
 }
 
 #[cfg(target_arch = "x86_64")]

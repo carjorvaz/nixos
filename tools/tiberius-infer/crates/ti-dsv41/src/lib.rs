@@ -11,3 +11,5 @@ pub mod runtime;
 pub mod suffix;
 pub mod tables;
 pub mod vcache;
+
+pub use runtime::Dsv41PhaseTelemetry;

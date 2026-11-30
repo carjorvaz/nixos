@@ -1070,7 +1070,7 @@ mod avx512 {
         (g, mask64, sc)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn dot_iq2_xxs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 66);
@@ -1083,7 +1083,7 @@ mod avx512 {
             if i + 6 < nb {
                 _mm_prefetch(w_ptr.add((i + 6) * 66) as *const i8, _MM_HINT_T0);
             }
-            let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * y.get_unchecked(i).d * 0.125f32;
+            let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * (y.get_unchecked(i).d * 0.125f32);
             let q8_ptr = y.get_unchecked(i).qs.as_ptr();
             let mut acc_i32 = zero;
 
@@ -1094,12 +1094,12 @@ mod avx512 {
                 let dp = _mm512_dpbusd_epi32(zero, w, q8s);
                 acc_i32 = _mm512_add_epi32(acc_i32, _mm512_mullo_epi32(dp, sc));
             }
-            sumf += d * (hsum_epi32(acc_i32) as f32);
+            sumf = d.mul_add(hsum_epi32(acc_i32) as f32, sumf);
         }
         sumf
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1141,8 +1141,8 @@ mod avx512 {
                     acc0 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(dp0, s0));
                     acc1 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(dp1, s1));
                 }
-                sum0 += d0 * (hsum_epi32(acc0) as f32);
-                sum1 += d1 * (hsum_epi32(acc1) as f32);
+                sum0 = d0.mul_add(hsum_epi32(acc0) as f32, sum0);
+                sum1 = d1.mul_add(hsum_epi32(acc1) as f32, sum1);
             }
             *out.add(r - row_start) = sum0;
             *out.add(r - row_start + 1) = sum1;
@@ -1155,7 +1155,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn dot_iq2_xxs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -1185,7 +1185,7 @@ mod avx512 {
                     let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
                     acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
                 }
-                sumf[t] += wd * yb.d * (hsum_epi32(acc) as f32);
+                sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
             }
         }
         for t in 0..m_tok {
@@ -1222,7 +1222,7 @@ mod avx512 {
         (g, mask64, sc)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn dot_iq2_xs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 74);
@@ -1235,7 +1235,7 @@ mod avx512 {
             if i + 6 < nb {
                 _mm_prefetch(w_ptr.add((i + 6) * 74) as *const i8, _MM_HINT_T0);
             }
-            let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * y.get_unchecked(i).d * 0.125f32;
+            let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * (y.get_unchecked(i).d * 0.125f32);
             let q8_ptr = y.get_unchecked(i).qs.as_ptr();
             let mut acc_i32 = zero;
 
@@ -1247,12 +1247,12 @@ mod avx512 {
                 let dp = _mm512_dpbusd_epi32(zero, w, q8s);
                 acc_i32 = _mm512_add_epi32(acc_i32, _mm512_mullo_epi32(dp, sc));
             }
-            sumf += d * (hsum_epi32(acc_i32) as f32);
+            sumf = d.mul_add(hsum_epi32(acc_i32) as f32, sumf);
         }
         sumf
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1296,8 +1296,8 @@ mod avx512 {
                     acc0 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(dp0, s0));
                     acc1 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(dp1, s1));
                 }
-                sum0 += d0 * (hsum_epi32(acc0) as f32);
-                sum1 += d1 * (hsum_epi32(acc1) as f32);
+                sum0 = d0.mul_add(hsum_epi32(acc0) as f32, sum0);
+                sum1 = d1.mul_add(hsum_epi32(acc1) as f32, sum1);
             }
             *out.add(r - row_start) = sum0;
             *out.add(r - row_start + 1) = sum1;
@@ -1310,7 +1310,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn dot_iq2_xs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -1341,7 +1341,7 @@ mod avx512 {
                     let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
                     acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
                 }
-                sumf[t] += wd * yb.d * (hsum_epi32(acc) as f32);
+                sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
             }
         }
         for t in 0..m_tok {
@@ -1443,7 +1443,7 @@ mod avx512 {
         hsum256_epi32(iq1m_bias_prod9_256(iq1m_bias_sc_vec(sc0, sc1, sc2, sc3), bsums))
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn dot_iq1_m_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 56);
@@ -1463,7 +1463,7 @@ mod avx512 {
             let sc3 = sc_ptr.add(3).read_unaligned();
             let scale_u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
             let yb = y.get_unchecked(i);
-            let d = f16_to_f32_hw(scale_u16) * yb.d * IQ1M_DELTA;
+            let d = f16_to_f32_hw(scale_u16) * (yb.d * IQ1M_DELTA);
             let qs = blk;
             let qh = blk.add(32);
             let q8_ptr = yb.qs.as_ptr();
@@ -1485,13 +1485,13 @@ mod avx512 {
             let acc3 = _mm512_add_epi32(acc2, _mm512_mullo_epi32(dp3, sv3));
 
             let total = hsum_epi32(acc3) - iq1m_bias_sum(sc0, sc1, sc2, sc3, &yb.bsums);
-            sumf += d * (total as f32);
+            sumf = d.mul_add(total as f32, sumf);
         }
         sumf
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1571,8 +1571,8 @@ mod avx512 {
                 let b1_256 = _mm256_add_epi32(p1, _mm256_slli_epi32(p1, 3));
                 let tot0 = hsum256_epi32(_mm256_sub_epi32(fold512_to_256(acc0), b0_256));
                 let tot1 = hsum256_epi32(_mm256_sub_epi32(fold512_to_256(acc1), b1_256));
-                sum0 += d0 * (tot0 as f32);
-                sum1 += d1 * (tot1 as f32);
+                sum0 = d0.mul_add(tot0 as f32, sum0);
+                sum1 = d1.mul_add(tot1 as f32, sum1);
             }
             *out.add(r - row_start) = sum0;
             *out.add(r - row_start + 1) = sum1;
@@ -1585,7 +1585,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn dot_iq1_m_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -1622,7 +1622,7 @@ mod avx512 {
                     _mm512_add_epi32(_mm512_mullo_epi32(dp2, s2), _mm512_mullo_epi32(dp3, s3)),
                 );
                 let total = hsum_epi32(acc) - iq1m_bias_sum(sc0, sc1, sc2, sc3, &yb.bsums);
-                sumf[t] += wd * yb.d * (total as f32);
+                sumf[t] = (wd * yb.d).mul_add(total as f32, sumf[t]);
             }
         }
         for t in 0..m_tok {
@@ -1630,7 +1630,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1655,7 +1655,7 @@ mod avx512 {
         }
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1681,7 +1681,7 @@ mod avx512 {
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1707,7 +1707,7 @@ mod avx512 {
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_packed<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1770,8 +1770,10 @@ mod avx512 {
                     let s4 = hsum256_4x_epi32(a0, a1, a2, a3);
                     let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
                     let cur = _mm_loadu_ps(sumf.as_ptr().add(t));
-                    let prod = _mm_mul_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4));
-                    _mm_storeu_ps(sumf.as_mut_ptr().add(t), _mm_add_ps(cur, prod));
+                    _mm_storeu_ps(
+                        sumf.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
+                    );
                     t += 4;
                 }
                 while t < m_tok {
@@ -1789,7 +1791,8 @@ mod avx512 {
                         _mm512_add_epi32(_mm512_mullo_epi32(dp0, s0), _mm512_mullo_epi32(dp1, s1)),
                         _mm512_add_epi32(_mm512_mullo_epi32(dp2, s2), _mm512_mullo_epi32(dp3, s3)),
                     );
-                    *sumf.get_unchecked_mut(t) += wd * y0.d * (hsum_epi32(acc) as f32);
+                    let cur = *sumf.get_unchecked(t);
+                    *sumf.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum_epi32(acc) as f32, cur);
                     t += 1;
                 }
             }
@@ -1800,7 +1803,7 @@ mod avx512 {
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_packed<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1863,8 +1866,10 @@ mod avx512 {
                     let s4 = hsum256_4x_epi32(a0, a1, a2, a3);
                     let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
                     let cur = _mm_loadu_ps(sumf.as_ptr().add(t));
-                    let prod = _mm_mul_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4));
-                    _mm_storeu_ps(sumf.as_mut_ptr().add(t), _mm_add_ps(cur, prod));
+                    _mm_storeu_ps(
+                        sumf.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
+                    );
                     t += 4;
                 }
                 while t < m_tok {
@@ -1882,7 +1887,8 @@ mod avx512 {
                         _mm512_add_epi32(_mm512_mullo_epi32(dp0, s0), _mm512_mullo_epi32(dp1, s1)),
                         _mm512_add_epi32(_mm512_mullo_epi32(dp2, s2), _mm512_mullo_epi32(dp3, s3)),
                     );
-                    *sumf.get_unchecked_mut(t) += wd * y0.d * (hsum_epi32(acc) as f32);
+                    let cur = *sumf.get_unchecked(t);
+                    *sumf.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum_epi32(acc) as f32, cur);
                     t += 1;
                 }
             }
@@ -1893,7 +1899,7 @@ mod avx512 {
     }
 
     #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_packed<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1962,8 +1968,10 @@ mod avx512 {
                     let s4 = hsum256_4x_epi32(a0, a1, a2, a3);
                     let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
                     let cur = _mm_loadu_ps(sumf.as_ptr().add(t));
-                    let prod = _mm_mul_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4));
-                    _mm_storeu_ps(sumf.as_mut_ptr().add(t), _mm_add_ps(cur, prod));
+                    _mm_storeu_ps(
+                        sumf.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
+                    );
                     t += 4;
                 }
                 while t < m_tok {
@@ -1978,7 +1986,8 @@ mod avx512 {
                         _mm512_add_epi32(_mm512_mullo_epi32(dp2, s2), _mm512_mullo_epi32(dp3, s3)),
                     );
                     let tot = hsum256_epi32(_mm256_sub_epi32(fold512_to_256(acc), iq1m_bias_prod9_256(sc_v, &y0.bsums)));
-                    *sumf.get_unchecked_mut(t) += wd * y0.d * (tot as f32);
+                    let cur = *sumf.get_unchecked(t);
+                    *sumf.get_unchecked_mut(t) = (wd * y0.d).mul_add(tot as f32, cur);
                     t += 1;
                 }
             }

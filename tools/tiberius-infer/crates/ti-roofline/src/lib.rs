@@ -131,12 +131,11 @@ pub fn dot_q8_1_int4_scalar(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) -> f32 {
         let mut block_ip = 0i32;
         for k in 0..32 {
             let b = wb.qs[k];
-            let q0 = (b & 0x0F) as i32;
-            let q1 = (b >> 4) as i32;
+            let q0 = ((b & 0x0F) as i32) - 8;
+            let q1 = ((b >> 4) as i32) - 8;
             block_ip += q0 * (xb.qs[2 * k] as i32) + q1 * (xb.qs[2 * k + 1] as i32);
         }
-        sum += (wb.d as f64) * (xb.d as f64) * (block_ip as f64)
-            - 8.0f64 * (wb.d as f64) * (xb.s as f64);
+        sum += (wb.d as f64) * (xb.d as f64) * (block_ip as f64);
     }
     sum as f32
 }
@@ -183,13 +182,12 @@ pub fn dot_q8_1_int8_biased_raw_i32_scalar(w: &[BlockQ8G64], x: &[BlockQ8_1G64])
 pub fn dot_q8_1_int4_portable(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) -> f32 {
     assert_eq!(w.len(), x.len());
     let mut acc = [0.0f32; 4];
-    let mut bias = 0.0f32;
     for (wb, xb) in w.iter().zip(x.iter()) {
         let mut ip = [0i32; 4];
         for k in 0..32 {
             let b = wb.qs[k];
-            let q0 = (b & 0x0F) as i32;
-            let q1 = (b >> 4) as i32;
+            let q0 = ((b & 0x0F) as i32) - 8;
+            let q1 = ((b >> 4) as i32) - 8;
             let lane = (k >> 1) & 3;
             ip[lane] += q0 * (xb.qs[2 * k] as i32) + q1 * (xb.qs[2 * k + 1] as i32);
         }
@@ -197,28 +195,24 @@ pub fn dot_q8_1_int4_portable(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) -> f32 {
         for l in 0..4 {
             acc[l] += (ip[l] as f32) * scale;
         }
-        bias += -8.0f32 * wb.d * xb.s;
     }
-    acc[0] + acc[1] + acc[2] + acc[3] + bias
+    acc[0] + acc[1] + acc[2] + acc[3]
 }
 
 pub fn dot_q8_1_int8_portable(w: &[BlockQ8G64], x: &[BlockQ8_1G64]) -> f32 {
     assert_eq!(w.len(), x.len());
     let mut acc = [0.0f32; 4];
-    let mut bias = 0.0f32;
     for (wb, xb) in w.iter().zip(x.iter()) {
         let mut ip = [0i32; 4];
         for i in 0..64 {
-            let wu = (wb.qs[i] as u8 ^ 0x80) as i32;
-            ip[i & 3] += wu * (xb.qs[i] as i32);
+            ip[i & 3] += (wb.qs[i] as i32) * (xb.qs[i] as i32);
         }
         let scale = wb.d * xb.d;
         for l in 0..4 {
             acc[l] += (ip[l] as f32) * scale;
         }
-        bias += -128.0f32 * wb.d * xb.s;
     }
-    acc[0] + acc[1] + acc[2] + acc[3] + bias
+    acc[0] + acc[1] + acc[2] + acc[3]
 }
 
 #[inline]

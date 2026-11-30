@@ -11,6 +11,8 @@ use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, Verify
 use ti_kv::SeqKvState;
 use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
 
+use crate::telemetry::{EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
+
 const RUNTIME_MULTI_LOGIT_SPEC_READY: bool = true;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,6 +323,7 @@ impl ModelRunner for Dsv41ModelRunner {
             return Ok(Vec::new());
         }
 
+        let t_draft = Instant::now();
         let decision = match self.spec_mode {
             Dsv41SpecMode::Off => CascadeDecision::SkipToBaseline,
             Dsv41SpecMode::Dspark => {
@@ -340,6 +343,8 @@ impl ModelRunner for Dsv41ModelRunner {
         };
         match decision {
             CascadeDecision::UseSuffix(plan) => {
+                self.rt
+                    .record_spec_draft_us(t_draft.elapsed().as_micros() as u64);
                 if plan.tokens.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -364,6 +369,8 @@ impl ModelRunner for Dsv41ModelRunner {
                     rng_state,
                     &self.cascade.dspark_sched,
                 )?;
+                self.rt
+                    .record_spec_draft_us(t_draft.elapsed().as_micros() as u64);
                 if out.tokens.len() > capped_draft {
                     out.tokens.truncate(capped_draft);
                 }
@@ -599,5 +606,15 @@ impl ModelRunner for Dsv41ModelRunner {
         };
 
         Ok(logits.unwrap_or_default())
+    }
+}
+
+impl PhaseMetricsSnapshot for Dsv41ModelRunner {
+    fn engine_kind(&self) -> EngineKind {
+        EngineKind::Dsv41
+    }
+
+    fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
+        PhaseTelemetryData::from_dsv41(self.rt.phase_telemetry())
     }
 }

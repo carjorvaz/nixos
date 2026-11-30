@@ -4,10 +4,10 @@ use ti_cuda::cublas::{
 use ti_cuda::{MoeJobDesc, NVCC_SM75_FLAGS, TIBERIUS_SM75};
 use ti_roofline::io_bench::{benchmark_optane_paths, ensure_test_file};
 use ti_roofline::{
-    dot_q8_1_int4, dot_q8_1_int4_raw_i32_scalar, dot_q8_1_int4_raw_i32_vnni, dot_q8_1_int4_scalar,
-    dot_q8_1_int8, dot_q8_1_int8_biased_raw_i32_scalar, dot_q8_1_int8_biased_raw_i32_vnni,
-    dot_q8_1_int8_scalar, quantize_q4_g64, quantize_q8_1_g64, quantize_q8_g64, BlockQ4G64,
-    BlockQ8G64, BlockQ8_1G64,
+    dot_q8_1_int4, dot_q8_1_int4_portable, dot_q8_1_int4_raw_i32_scalar,
+    dot_q8_1_int4_raw_i32_vnni, dot_q8_1_int4_scalar, dot_q8_1_int8, dot_q8_1_int8_portable,
+    dot_q8_1_int8_biased_raw_i32_scalar, dot_q8_1_int8_biased_raw_i32_vnni, dot_q8_1_int8_scalar,
+    quantize_q4_g64, quantize_q8_1_g64, quantize_q8_g64, BlockQ4G64, BlockQ8G64, BlockQ8_1G64,
 };
 
 use crate::harness::{
@@ -15,6 +15,12 @@ use crate::harness::{
 };
 
 const SUITE: &str = "diff_roofline_cuda";
+
+const REGRESSION_SEEDS: [u64; 3] = [
+    0x51a0_0000_0000_0192,
+    0x51a0_0000_0000_1510,
+    0x51a0_0000_0000_086f,
+];
 
 fn independent_dot_q8_1_int4_f64(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) -> (f64, i64) {
     let mut sum_f64 = 0.0f64;
@@ -69,6 +75,7 @@ fn run_roofline_vnni_diff(seed: u64) -> Result<u64, SimFailure> {
     let (ind_q8, ind_raw8) = independent_dot_q8_1_int8_f64(&w_q8, &x_q8);
 
     let fast_q4 = dot_q8_1_int4(&w_q4, &x_q8);
+    let port_q4 = dot_q8_1_int4_portable(&w_q4, &x_q8);
     let scalar_q4 = dot_q8_1_int4_scalar(&w_q4, &x_q8);
     let raw4_sc = dot_q8_1_int4_raw_i32_scalar(&w_q4, &x_q8);
 
@@ -79,6 +86,17 @@ fn run_roofline_vnni_diff(seed: u64) -> Result<u64, SimFailure> {
         0,
         "dot_q8_1_int4 vs scalar",
         fast_q4 as f64,
+        scalar_q4 as f64,
+        1e-5,
+        1e-5,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        "dot_q8_1_int4_portable vs scalar",
+        port_q4 as f64,
         scalar_q4 as f64,
         1e-5,
         1e-5,
@@ -105,6 +123,7 @@ fn run_roofline_vnni_diff(seed: u64) -> Result<u64, SimFailure> {
     )?;
 
     let fast_q8 = dot_q8_1_int8(&w_q8, &x_q8);
+    let port_q8 = dot_q8_1_int8_portable(&w_q8, &x_q8);
     let scalar_q8 = dot_q8_1_int8_scalar(&w_q8, &x_q8);
     let raw8_sc = dot_q8_1_int8_biased_raw_i32_scalar(&w_q8, &x_q8);
     check_close_f64(
@@ -114,6 +133,17 @@ fn run_roofline_vnni_diff(seed: u64) -> Result<u64, SimFailure> {
         3,
         "dot_q8_1_int8 vs scalar",
         fast_q8 as f64,
+        scalar_q8 as f64,
+        1e-5,
+        1e-5,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        11,
+        "dot_q8_1_int8_portable vs scalar",
+        port_q8 as f64,
         scalar_q8 as f64,
         1e-5,
         1e-5,
@@ -191,7 +221,156 @@ fn run_roofline_vnni_diff(seed: u64) -> Result<u64, SimFailure> {
         1e-5,
     )?;
 
-    Ok(10)
+    Ok(12)
+}
+
+fn independent_signed_dot_q8_1_int4_f64(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) -> f64 {
+    let mut sum_f64 = 0.0f64;
+    for (wb, xb) in w.iter().zip(x.iter()) {
+        let mut bsum = 0i64;
+        for j in 0..32 {
+            let byte = wb.qs[j];
+            let lo = ((byte & 0x0F) as i64) - 8;
+            let hi = ((byte >> 4) as i64) - 8;
+            bsum += lo * (xb.qs[2 * j] as i64) + hi * (xb.qs[2 * j + 1] as i64);
+        }
+        sum_f64 += (wb.d as f64) * (xb.d as f64) * (bsum as f64);
+    }
+    sum_f64
+}
+
+fn independent_signed_dot_q8_1_int8_f64(w: &[BlockQ8G64], x: &[BlockQ8_1G64]) -> f64 {
+    let mut sum_f64 = 0.0f64;
+    for (wb, xb) in w.iter().zip(x.iter()) {
+        let mut bsum = 0i64;
+        for j in 0..64 {
+            bsum += (wb.qs[j] as i64) * (xb.qs[j] as i64);
+        }
+        sum_f64 += (wb.d as f64) * (xb.d as f64) * (bsum as f64);
+    }
+    sum_f64
+}
+
+fn run_roofline_pos_silu_dim5120_stress(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "q8_1_nonneg_post_silu_dim5120_cancellation_stress";
+    let mut rng = SimRng::new(seed ^ 0x700F_5120);
+    let nb = 80usize;
+    let dim = nb * 64;
+
+    let x_f32: Vec<f32> = (0..dim)
+        .map(|_| {
+            let u = rng.next_f32() * 3.6;
+            (u / (1.0 + (-u).exp())).clamp(0.0, 3.5)
+        })
+        .collect();
+    let sum_x: f64 = x_f32.iter().map(|&v| v as f64).sum();
+
+    let mut w4_f32: Vec<f32> = (0..dim).map(|_| rng.signed_f32(0.75)).collect();
+    let dot4: f64 = w4_f32
+        .iter()
+        .zip(&x_f32)
+        .map(|(&w, &x)| (w as f64) * (x as f64))
+        .sum();
+    let shift4 = (dot4 / sum_x.max(1e-6)) as f32;
+    for w in &mut w4_f32 {
+        *w -= shift4;
+    }
+
+    let mut w8_f32: Vec<f32> = (0..dim).map(|_| rng.signed_f32(0.75)).collect();
+    let dot8: f64 = w8_f32
+        .iter()
+        .zip(&x_f32)
+        .map(|(&w, &x)| (w as f64) * (x as f64))
+        .sum();
+    let shift8 = (dot8 / sum_x.max(1e-6)) as f32;
+    for w in &mut w8_f32 {
+        *w -= shift8;
+    }
+
+    let mut x_q8 = vec![BlockQ8_1G64 { qs: [0; 64], d: 0.0, s: 0.0 }; nb];
+    let mut w_q4 = vec![BlockQ4G64 { d: 0.0, qs: [0; 32] }; nb];
+    let mut w_q8 = vec![BlockQ8G64 { d: 0.0, qs: [0; 64] }; nb];
+    quantize_q8_1_g64(&x_f32, &mut x_q8);
+    quantize_q4_g64(&w4_f32, &mut w_q4);
+    quantize_q8_g64(&w8_f32, &mut w_q8);
+
+    let oracle_q4 = independent_signed_dot_q8_1_int4_f64(&w_q4, &x_q8);
+    let oracle_q8 = independent_signed_dot_q8_1_int8_f64(&w_q8, &x_q8);
+    let fast_q4 = dot_q8_1_int4(&w_q4, &x_q8);
+    let port_q4 = dot_q8_1_int4_portable(&w_q4, &x_q8);
+    let scalar_q4 = dot_q8_1_int4_scalar(&w_q4, &x_q8);
+    let fast_q8 = dot_q8_1_int8(&w_q8, &x_q8);
+    let port_q8 = dot_q8_1_int8_portable(&w_q8, &x_q8);
+    let scalar_q8 = dot_q8_1_int8_scalar(&w_q8, &x_q8);
+
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        "dim=5120 post-SiLU dot_q8_1_int4 vs signed f64 oracle",
+        fast_q4 as f64,
+        oracle_q4,
+        1e-4,
+        0.0,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        "dim=5120 post-SiLU dot_q8_1_int4_portable vs signed f64 oracle",
+        port_q4 as f64,
+        oracle_q4,
+        1e-4,
+        0.0,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        "dim=5120 post-SiLU dot_q8_1_int4 vs scalar",
+        fast_q4 as f64,
+        scalar_q4 as f64,
+        1e-4,
+        0.0,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        "dim=5120 post-SiLU dot_q8_1_int8 vs signed f64 oracle",
+        fast_q8 as f64,
+        oracle_q8,
+        1e-4,
+        0.0,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        "dim=5120 post-SiLU dot_q8_1_int8_portable vs signed f64 oracle",
+        port_q8 as f64,
+        oracle_q8,
+        1e-4,
+        0.0,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        "dim=5120 post-SiLU dot_q8_1_int8 vs scalar",
+        fast_q8 as f64,
+        scalar_q8 as f64,
+        1e-4,
+        0.0,
+    )?;
+
+    Ok(6)
 }
 
 fn run_roofline_io_checksum_parity(seed: u64) -> Result<u64, SimFailure> {
@@ -270,15 +449,23 @@ fn run_cuda_abi_and_target_invariants(seed: u64) -> Result<u64, SimFailure> {
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
+    for &reg_seed in &REGRESSION_SEEDS {
+        report.checks_passed += run_roofline_vnni_diff(reg_seed)?;
+        report.ticks_total += 12;
+    }
+    report.checks_passed += run_roofline_pos_silu_dim5120_stress(REGRESSION_SEEDS[0])?;
+    report.ticks_total += 6;
+
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let mut checks = 0u64;
         checks += run_roofline_vnni_diff(seed)?;
+        checks += run_roofline_pos_silu_dim5120_stress(seed)?;
         checks += run_cuda_abi_and_target_invariants(seed)?;
         if idx == 0 {
             checks += run_roofline_io_checksum_parity(seed)?;
         }
         report.seeds_run += 1;
-        report.ticks_total += 12;
+        report.ticks_total += 18;
         report.checks_passed += checks;
     }
 

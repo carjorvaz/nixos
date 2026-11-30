@@ -16,7 +16,7 @@
   "env": {
     "TI_DSV41_SPEC_MODE": "hybrid",
     "TI_DSV41_SPEC_REGIME": "b",
-    "TI_DSV41_DSPARK_GGUF": "${TI_DSV41_DSPARK_GGUF:-}"
+    "TI_DSV41_DSPARK_GGUF": "${TI_DSV41_DSPARK_GGUF:-/data/models/dsv41-dspark-1017/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf}"
   },
   "launch_cmd": [
     "ti-server",

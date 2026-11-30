@@ -24,6 +24,7 @@ use ti_dsv41::vcache::{
 };
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 
+use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, MoeRawWeights};
 use crate::harness::{
     check_close_f64, check_invariant, SimClock, SimConfig, SimFailure, SimReport, SimRng,
     TempFileGuard, ZipfSampler,
@@ -1746,7 +1747,7 @@ fn build_synthetic_moe_gguf(
     d: usize,
     ff: usize,
     n_exp: usize,
-) -> Result<Dsv41Config, SimFailure> {
+) -> Result<(Dsv41Config, Vec<u8>, Vec<u8>, Vec<u8>), SimFailure> {
     let mut rng = SimRng::new(seed ^ 0x40E0_0007);
     let gate_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
     let up_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
@@ -1824,58 +1825,63 @@ fn build_synthetic_moe_gguf(
         SimFailure::new(SUITE, "moe_r4_residency_dst", seed, 0, "write synthetic moe gguf", e.to_string())
     })?;
 
-    Ok(Dsv41Config {
-        block_count: 1,
-        n_embd: d,
-        context_length: 4096,
-        n_head: 8,
-        n_head_kv: 1,
-        n_embd_head_k: 64,
-        n_embd_head_v: 64,
-        n_rot: 64,
-        n_lora_q: 128,
-        o_lora_rank: 128,
-        o_group_count: 2,
-        sliding_window: 128,
-        n_expert: n_exp,
-        n_expert_used: 6,
-        n_expert_shared: 1,
-        n_ff_exp: ff,
-        expert_gating_func: 4,
-        expert_weights_scale: 1.5,
-        expert_weights_norm: true,
-        swiglu_clamp_exp: vec![7.0],
-        swiglu_clamp_shexp: vec![7.0],
-        rope_freq_base: 10000.0,
-        rope_freq_scale: 1.0,
-        rope_orig_ctx: 4096,
-        yarn_beta_fast: 32.0,
-        yarn_beta_slow: 1.0,
-        rms_eps: 1e-6,
-        indexer_head_count: 8,
-        indexer_key_length: 64,
-        indexer_top_k: 64,
-        compress_ratios: vec![0; 4],
-        compress_rope_freq_base: 10000.0,
-        kv_src: vec![-1],
-        topk_src: vec![-1],
-        cand_src: 0,
-        cand_topk_blocks: 64,
-        cand_block_size: 8,
-        hc_mult: 4,
-        hc_sinkhorn_iters: 4,
-        hc_eps: 1e-6,
-        ple_layers: vec![],
-        ple_ngram_size: 4,
-        ple_heads_per_ngram: 2,
-        ple_head_dim: 256,
-        ple_n_heads: 6,
-        ple_layer_multipliers: vec![],
-        ple_head_offsets: vec![],
-        ple_head_vocab_sizes: vec![],
-        engram_pad_token_id: 0,
-        engram_token_map: vec![],
-    })
+    Ok((
+        Dsv41Config {
+            block_count: 1,
+            n_embd: d,
+            context_length: 4096,
+            n_head: 8,
+            n_head_kv: 1,
+            n_embd_head_k: 64,
+            n_embd_head_v: 64,
+            n_rot: 64,
+            n_lora_q: 128,
+            o_lora_rank: 128,
+            o_group_count: 2,
+            sliding_window: 128,
+            n_expert: n_exp,
+            n_expert_used: 6,
+            n_expert_shared: 1,
+            n_ff_exp: ff,
+            expert_gating_func: 4,
+            expert_weights_scale: 1.5,
+            expert_weights_norm: true,
+            swiglu_clamp_exp: vec![7.0],
+            swiglu_clamp_shexp: vec![7.0],
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            rope_orig_ctx: 4096,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            rms_eps: 1e-6,
+            indexer_head_count: 8,
+            indexer_key_length: 64,
+            indexer_top_k: 64,
+            compress_ratios: vec![0; 4],
+            compress_rope_freq_base: 10000.0,
+            kv_src: vec![-1],
+            topk_src: vec![-1],
+            cand_src: 0,
+            cand_topk_blocks: 64,
+            cand_block_size: 8,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 4,
+            hc_eps: 1e-6,
+            ple_layers: vec![],
+            ple_ngram_size: 4,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 256,
+            ple_n_heads: 6,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            engram_pad_token_id: 0,
+            engram_token_map: vec![],
+        },
+        g_all,
+        u_all,
+        d_all,
+    ))
 }
 
 fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
@@ -1884,7 +1890,18 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
     let ff = 512usize;
     let n_exp = 6usize;
     let guard = TempFileGuard::new("dsv41_moe", seed, "gguf");
-    let cfg = build_synthetic_moe_gguf(&guard, seed, d, ff, n_exp)?;
+    let (cfg, g_all, u_all, d_all) = build_synthetic_moe_gguf(&guard, seed, d, ff, n_exp)?;
+    let weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_all,
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_all,
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_all,
+        clamp: 7.0,
+    };
     let gm = GgufModel::open(guard.path()).map_err(|e| {
         SimFailure::new(SUITE, scenario, seed, 0, "open synthetic moe gguf", e.to_string())
     })?;
@@ -1947,19 +1964,21 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
             )
         },
     )?;
-    for i in 0..d {
-        check_close_f64(
-            SUITE,
-            scenario,
-            seed,
-            1,
-            "M=1 raw vs R4 MoE parity",
-            out_r4[i] as f64,
-            out_raw[i] as f64,
-            1e-4,
-            1e-4,
-        )?;
-    }
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        "M=1 raw vs R4 MoE parity",
+        &weights,
+        &cur1,
+        1,
+        &job0,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
 
     let budget = exp_bytes * 2;
     moe_r4.set_r4_limits(budget, 2, 8);
@@ -2043,19 +2062,21 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
             )
         },
     )?;
-    for i in 0..out_raw12.len() {
-        check_close_f64(
-            SUITE,
-            scenario,
-            seed,
-            5,
-            "warm prefill nt=12 mixed raw+R4 parity",
-            out_r4_12[i] as f64,
-            out_raw12[i] as f64,
-            1e-4,
-            1e-4,
-        )?;
-    }
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        "warm prefill nt=12 mixed raw+R4 parity",
+        &weights,
+        &cur12,
+        12,
+        &prefill_jobs,
+        &out_r4_12,
+        &out_raw12,
+        1e-4,
+        1e-4,
+    )?;
 
     let jobs_m3 = vec![
         (1usize, vec![(0usize, 0.5f32), (1usize, 0.3f32)]),
@@ -2074,19 +2095,21 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
         "M>=2 expert repacks immediately while M=1 tail stays cold",
         || format!("repacked={} arena={}", moe_r4.r4_repacked_experts(), moe_r4.r4_arena_bytes()),
     )?;
-    for i in 0..out_raw3.len() {
-        check_close_f64(
-            SUITE,
-            scenario,
-            seed,
-            6,
-            "batched M=3 mixed raw+R4 parity",
-            out_r4_3[i] as f64,
-            out_raw3[i] as f64,
-            1e-4,
-            1e-4,
-        )?;
-    }
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        "batched M=3 mixed raw+R4 parity",
+        &weights,
+        &cur12[..3 * d],
+        3,
+        &jobs_m3,
+        &out_r4_3,
+        &out_raw3,
+        1e-4,
+        1e-4,
+    )?;
 
     let mixed_jobs = vec![
         (0usize, vec![(0usize, 0.35f32)]),
@@ -2107,18 +2130,22 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
         "budget cap never exceeded and overflow falls back to raw in both fg and bg",
         || format!("repacked={} arena={} bud_raw={bud_raw}", moe_r4.r4_repacked_experts(), moe_r4.r4_arena_bytes()),
     )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        "mixed R4+budget-fallback parity",
+        &weights,
+        &cur1,
+        1,
+        &mixed_jobs,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
     for i in 0..d {
-        check_close_f64(
-            SUITE,
-            scenario,
-            seed,
-            7,
-            "mixed R4+budget-fallback parity",
-            out_r4[i] as f64,
-            out_raw[i] as f64,
-            1e-4,
-            1e-4,
-        )?;
         check_invariant(
             SUITE,
             scenario,
@@ -2167,19 +2194,21 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
         "post-async-repack hit served from R4",
         || format!("hits_after={hits_after}"),
     )?;
-    for i in 0..d {
-        check_close_f64(
-            SUITE,
-            scenario,
-            seed,
-            10,
-            "post-async-repack R4 parity",
-            out_r4[i] as f64,
-            out_raw[i] as f64,
-            1e-4,
-            1e-4,
-        )?;
-    }
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        "post-async-repack R4 parity",
+        &weights,
+        &cur1,
+        1,
+        &job0,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
 
     drop(moe_raw);
     drop(moe_r4);

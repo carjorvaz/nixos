@@ -14,7 +14,7 @@ use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
 use ti_sched::{MockModelRunner, SchedulerConfig};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
-use ti_server::http::{serve, EngineHandle, ServerConfig};
+use ti_server::http::{serve, EngineHandle, ServerConfig, MAX_ENGINE_QUEUE};
 use ti_server::tokenizer::{Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -482,8 +482,10 @@ fn run() -> Result<(), (i32, String)> {
             },
         )
         .map_err(|e| (1, e))?;
-        eprintln!("[ti-server] listening in --mock mode on http://{addr}");
-        serve(listener, engine, stop).map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+        eprintln!("[ti-server] listening in --mock mode | queue={MAX_ENGINE_QUEUE} | http://{addr}");
+        let res = serve(listener, engine, Arc::clone(&stop));
+        stop.store(true, Ordering::SeqCst);
+        res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
         return Ok(());
     }
 
@@ -509,7 +511,7 @@ fn run() -> Result<(), (i32, String)> {
             .clamp(16, rt.max_chunk);
         let model_id = model_id_override.unwrap_or_else(|| "deepseek-v4.1-flash".to_string());
         eprintln!(
-            "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | http://{}",
+            "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | queue={} | http://{}",
             gp.display(),
             model_id,
             total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -518,6 +520,7 @@ fn run() -> Result<(), (i32, String)> {
             rt.use_cuda_graphs,
             chunk,
             rt.max_ctx,
+            MAX_ENGINE_QUEUE,
             addr
         );
         let sched_cfg = SchedulerConfig {
@@ -539,7 +542,9 @@ fn run() -> Result<(), (i32, String)> {
             },
         )
         .map_err(|e| (1, e))?;
-        serve(listener, engine, stop).map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+        let res = serve(listener, engine, Arc::clone(&stop));
+        stop.store(true, Ordering::SeqCst);
+        res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
         return Ok(());
     }
 
@@ -595,7 +600,7 @@ fn run() -> Result<(), (i32, String)> {
     let vram_experts_loaded = rt.vram_experts_loaded;
     let model_id = model_id_override.unwrap_or_else(|| "hy4-flash".to_string());
     eprintln!(
-        "[ti-server] loaded {} | model={} | vram={:.2} GiB | vram_experts={} (vcache={}) | moe_act={} | draft={} (k={}) | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | http://{}",
+        "[ti-server] loaded {} | model={} | vram={:.2} GiB | vram_experts={} (vcache={}) | moe_act={} | draft={} (k={}) | cublas={} | graphs={} | chunk={} | max_kv={} | slots={} | queue={} | http://{}",
         sp.display(),
         model_id,
         total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -609,6 +614,7 @@ fn run() -> Result<(), (i32, String)> {
         rt.prefill_chunk,
         max_kv_tokens,
         hy4_slots,
+        MAX_ENGINE_QUEUE,
         addr
     );
 
@@ -624,7 +630,9 @@ fn run() -> Result<(), (i32, String)> {
         },
     )
     .map_err(|e| (1, e))?;
-    serve(listener, engine, stop).map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+    let res = serve(listener, engine, Arc::clone(&stop));
+    stop.store(true, Ordering::SeqCst);
+    res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
     Ok(())
 }
 
