@@ -90,11 +90,6 @@ let
 
   karabinerJson = pkgs.writeText "karabiner.json" (builtins.toJSON karabinerConfig);
 
-  karabinerConfigDir = pkgs.runCommandLocal "karabiner-config" { } ''
-    mkdir -p "$out/assets/complex_modifications"
-    cp ${karabinerJson} "$out/karabiner.json"
-  '';
-
   fontconfigMacosConf = pkgs.writeText "fontconfig-macos-fonts.conf" ''
     <?xml version="1.0"?>
     <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
@@ -364,6 +359,7 @@ in
     # As brew would update them by unninstalling and installing the newest
     # version, it could lead to data loss.
     casks = [
+      "antigravity"
       "antigravity-cli" # STATE: Tern custom agent runs /opt/homebrew/bin/agy acp; sign in with agy.
       "ardia" # Chromium (Helium-patched) with an Arc-style sidebar; trial only, see notes in the reply
       "balenaetcher"
@@ -607,11 +603,6 @@ in
       ];
 
       file = {
-
-        # Keep the whole directory store-backed. Karabiner watches the parent
-        # directory and warns against symlinking only karabiner.json.
-        ".config/karabiner".source = karabinerConfigDir;
-
         # Keep cmux's embedded browser available for deliberate use, but route
         # automatic link opening to the system browser instead of unexpectedly
         # hijacking terminal links, `open https://...`, PR links, or detected
@@ -664,33 +655,52 @@ in
           '';
         };
 
-        karabinerConfigMigration = {
-          before = [ "checkLinkTargets" ];
-          after = [ ];
+        # Materialize ~/.config/karabiner and karabiner.json as real user-owned
+        # writable paths instead of a Nix store symlink. Karabiner-Elements 17+
+        # enforces 0700/0600 permissions and blocks Settings when the directory
+        # or karabiner.json is not writable for atomic saves.
+        karabinerConfigFiles = {
+          before = [ "karabinerReload" ];
+          after = [ "linkGeneration" ];
           data = ''
             target="$HOME/.config/karabiner"
-            backup="$HOME/.config/karabiner.pre-declarative"
+            config_file="$target/karabiner.json"
 
-            if [ -e "$target" ] && [ ! -L "$target" ]; then
-              if [ -e "$backup" ]; then
-                echo "Refusing to replace $target because $backup already exists." >&2
-                exit 1
-              fi
+            if [ -L "$target" ]; then
+              $DRY_RUN_CMD rm -f "$target"
+            fi
 
-              $DRY_RUN_CMD mv "$target" "$backup"
+            $DRY_RUN_CMD mkdir -p "$target/assets/complex_modifications"
+            $DRY_RUN_CMD chmod 0700 "$target" "$target/assets" "$target/assets/complex_modifications"
+
+            if [ -L "$config_file" ]; then
+              $DRY_RUN_CMD rm -f "$config_file"
+            fi
+
+            if [ ! -f "$config_file" ] || ! ${pkgs.diffutils}/bin/cmp -s ${karabinerJson} "$config_file"; then
+              tmp_file="$target/.karabiner.json.tmp.$$"
+              $DRY_RUN_CMD install -m 0600 ${karabinerJson} "$tmp_file"
+              $DRY_RUN_CMD mv -f "$tmp_file" "$config_file"
+            else
+              $DRY_RUN_CMD chmod 0600 "$config_file"
             fi
           '';
         };
 
         karabinerReload = {
           before = [ ];
-          after = [ "writeBoundary" ];
+          after = [ "karabinerConfigFiles" ];
           data = ''
-            if /bin/launchctl print "gui/$UID/org.pqrs.service.agent.karabiner_console_user_server" >/dev/null 2>&1; then
-              $DRY_RUN_CMD /bin/launchctl kickstart -k "gui/$UID/org.pqrs.service.agent.karabiner_console_user_server"
-            elif /bin/launchctl print "gui/$UID/org.pqrs.karabiner.karabiner_console_user_server" >/dev/null 2>&1; then
-              $DRY_RUN_CMD /bin/launchctl kickstart -k "gui/$UID/org.pqrs.karabiner.karabiner_console_user_server"
-            fi
+            for service in \
+              "org.pqrs.service.agent.Karabiner-Console-User-Server-v3" \
+              "org.pqrs.service.agent.karabiner_console_user_server" \
+              "org.pqrs.karabiner.karabiner_console_user_server"
+            do
+              if /bin/launchctl print "gui/$UID/$service" >/dev/null 2>&1; then
+                $DRY_RUN_CMD /bin/launchctl kickstart -k "gui/$UID/$service"
+                break
+              fi
+            done
           '';
         };
 
