@@ -69,9 +69,6 @@
     ott-rs.url = "git+ssh://git@github.com/carjorvaz/ott-rs.git?ref=refs/heads/master";
     ott-rs.inputs.nixpkgs.url = "github:NixOS/nixpkgs/567a49d1913ce81ac6e9582e3553dd90a955875f";
 
-    pdf-translator.url = "git+ssh://git@github.com/carjorvaz/pdf-translator-rs.git";
-    pdf-translator.inputs.nixpkgs.follows = "nixpkgs-unstable";
-
     rustab.url = "github:carjorvaz/rustab";
     rustab.inputs.nixpkgs.follows = "nixpkgs-unstable";
 
@@ -300,7 +297,6 @@
             inputs.ott-rs.nixosModules.ott-rs
             inputs.strava-trophy-rs.nixosModules.terreno
             inputs.olx-scraper.nixosModules.default
-            inputs.pdf-translator.nixosModules.pdf-translator
             inputs.telegram-mirror-rs.nixosModules.default
             ./hosts/pius.nix
             ./disko/pius.nix

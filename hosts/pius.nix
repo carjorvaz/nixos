@@ -69,7 +69,6 @@ in
     "${self}/profiles/nixos/telegram-mirror.nix"
     "${self}/profiles/nixos/firecrawl.nix"
     "${self}/profiles/nixos/hindsight.nix"
-    "${self}/profiles/nixos/pdf-translator.nix"
     "${self}/profiles/nixos/calibre.nix"
     "${self}/profiles/nixos/docker.nix"
     "${self}/profiles/nixos/home-assistant.nix"
