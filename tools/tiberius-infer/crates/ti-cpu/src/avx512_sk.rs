@@ -1,13 +1,3 @@
-//! Cascade Lake-SP `AVX-512 F + DQ + BW + VL + VNNI + F16C` (`vpdpbusd`) `S_K` MoE kernels.
-//!
-//! Hardware constraint on `tiberius` (Intel Xeon Gold 6246):
-//! - Supported: `avx512f`, `avx512dq`, `avx512bw`, `avx512vl`, `avx512vnni`, `f16c`.
-//! - **NOT supported**: `avx512vbmi` (`vpermb`, `vpermi2b`, `vpmultishiftqb`).
-//!
-//! Every function here uses `#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]`
-//! and replaces all VBMI instructions (`vpermb`/`vpermi2b`/`vpmultishiftqb`) with AVX-512 BW/F
-//! equivalents (`vpshufb`, `vpermd`, `vpermq`, `vpermi2q`, `vptestmb`, `vpbroadcastb`, `vpblendmb`).
-
 use core::arch::x86_64::*;
 
 use crate::q8_act::{ActPtrs, ActRow, BlockQ8_1G64, HY4_NSB};
@@ -69,7 +59,6 @@ const CB125_HI: [[u8; 64]; 4] = [
     make_cb125_lane(3, true),
 ];
 
-/// Transpose 64 bytes `src[4*k + j]` into 4 × 16-byte planes using ONLY AVX-512 BW+F (zero VBMI).
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
 #[inline]
 unsafe fn transpose4x16_no_vbmi(v: __m512i) -> __m512i {
@@ -79,10 +68,6 @@ unsafe fn transpose4x16_no_vbmi(v: __m512i) -> __m512i {
     _mm512_permutexvar_epi32(perm_d, t)
 }
 
-/// Store one `BlockQ8_1G64` into `ActRow` using zero-VBMI AVX-512 BW+F.
-///
-/// # Safety
-/// Caller must ensure `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni` and `b < 24`.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn store_block_avx512(a: &mut ActRow, b: usize, blk: &BlockQ8_1G64) {
     let sb = b >> 2;
@@ -108,10 +93,6 @@ pub unsafe fn store_block_avx512(a: &mut ActRow, b: usize, blk: &BlockQ8_1G64) {
     _mm_store_ps(a.xs4[sb].as_mut_ptr().add(l * 4), _mm_set1_ps(0.25 * blk.s));
 }
 
-/// Store two-term `BlockQ8_1G64` (`blk` + residual `blk2`) into `ActRow` using zero-VBMI AVX-512 BW+F.
-///
-/// # Safety
-/// Caller must ensure `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni` and `b < 24`.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
 pub unsafe fn store_block_hi_avx512(
     a: &mut ActRow,
@@ -359,7 +340,6 @@ unsafe fn unpack_planes_no_vbmi<const CODE: u8>(pl: *const u8, c: &UnpackConsts)
             planes
         }
         _ => {
-            // CODE_S8K
             let q0 = transpose4x16_c(_mm512_loadu_si512(pl as *const __m512i), c.tr_lane, c.tr_perm);
             let q1 = transpose4x16_c(_mm512_loadu_si512(pl.add(64) as *const __m512i), c.tr_lane, c.tr_perm);
             let q2 = transpose4x16_c(_mm512_loadu_si512(pl.add(128) as *const __m512i), c.tr_lane, c.tr_perm);
@@ -645,12 +625,6 @@ unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
     }
 }
 
-/// Batched `S_K` GEMM across `xs.len()` activation rows (`K = n_sb * 256`, `nrows` output rows)
-/// using Cascade Lake AVX-512 BW + VL + VNNI + F16C with zero VBMI instructions.
-///
-/// # Safety
-/// Caller must ensure `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c` support,
-/// `w.len() >= nrows * n_sb * code.superblock_bytes()`, and valid `out` stride.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 pub unsafe fn rows_gemm_ptrs_avx512(
     code: SkCode,
@@ -721,10 +695,6 @@ pub unsafe fn rows_gemm_ptrs_avx512(
     }
 }
 
-/// Zero-alloc wrapper for `ActRow` (`K = 1536`, `n_sb = 6`, `out_stride = nrows`).
-///
-/// # Safety
-/// Caller must verify Cascade Lake VNNI + F16C support and buffer bounds.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 pub unsafe fn rows_gemm_avx512(
     code: SkCode,
@@ -763,10 +733,6 @@ pub unsafe fn rows_gemm_avx512(
     }
 }
 
-/// AVX-512F Q8_1 quantization over 64-element blocks (`4 × __m512`, zero VBMI).
-///
-/// # Safety
-/// Caller must ensure `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c` support and `x.len() == out.len() * 64`.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 pub unsafe fn quantize_q8_1_g64_avx512(x: &[f32], out: &mut [BlockQ8_1G64]) {
     let abs_mask = _mm512_set1_epi32(0x7FFF_FFFF);
@@ -810,10 +776,6 @@ pub unsafe fn quantize_q8_1_g64_avx512(x: &[f32], out: &mut [BlockQ8_1G64]) {
     }
 }
 
-/// Fast AVX-512F clamped SwiGLU + smooth_q divisor over 64 elements.
-///
-/// # Safety
-/// Caller must ensure `avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c` support.
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 pub unsafe fn swiglu_limit_64_avx512(
     g: &[f32; 64],

@@ -54,6 +54,89 @@ RAM_CAP_GIB = 145.0
 OPTANE_WARN_C = 78.0
 DIMM_WARN_C = 80.0
 
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+def expand_template(value: str, environ: dict[str, str]) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        var = match.group(1)
+        default = match.group(2)
+        val = environ.get(var)
+        if val is not None and val != "":
+            return val
+        return default if default is not None else ""
+
+    return _ENV_VAR_RE.sub(_repl, value)
+
+
+def resolve_launch_config(
+    cfg: dict[str, Any],
+    environ: dict[str, str] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    base_env = dict(os.environ if environ is None else environ)
+    root = repo_root or Path(__file__).resolve().parent.parent
+
+    merged_env = dict(base_env)
+    for k, raw_v in (cfg.get("env") or {}).items():
+        raw_s = str(raw_v)
+        expanded = expand_template(raw_s, base_env)
+        if "${" in raw_s and expanded == "":
+            continue
+        merged_env[str(k)] = expanded
+
+    raw_cmd = cfg.get("launch_cmd") or []
+    cmd = [expand_template(str(arg), merged_env) for arg in raw_cmd]
+    if cmd:
+        exe = cmd[0]
+        if exe == "ti-server":
+            override = merged_env.get("TI_SERVER_BIN", "").strip()
+            if override:
+                cmd[0] = override
+            else:
+                found = shutil.which("ti-server", path=merged_env.get("PATH"))
+                if found:
+                    cmd[0] = found
+                else:
+                    local_rel = root / "target" / "release" / "ti-server"
+                    if local_rel.is_file():
+                        cmd[0] = str(local_rel)
+    return cmd, merged_env
+
+
+def export_to_frontier(
+    res: dict[str, Any],
+    frontier_path: Path,
+    track: str,
+    commit: str,
+    status: str = "accepted",
+    notes: str = "",
+    render_md: bool = False,
+) -> dict[str, Any]:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import frontier  # noqa: E402
+
+    metrics, gates_ok = frontier.ledger_row_to_metrics(res)
+    entry = frontier.record_entry(
+        frontier_path=frontier_path,
+        track=track,
+        run=str(res.get("name", "unnamed")),
+        commit=commit,
+        status=status,
+        metrics=metrics,
+        gates_ok=gates_ok,
+        model=str(res.get("model")) if res.get("model") else None,
+        notes=notes,
+        source="bench_export",
+    )
+    if render_md:
+        rows = frontier.load_entries(frontier_path)
+        md_path = frontier_path.with_suffix(".md")
+        md_path.write_text(frontier.render_markdown(rows), encoding="utf-8")
+    return entry
+
 
 def log(*args: Any) -> None:
     print(time.strftime("%H:%M:%S"), *args, flush=True)
@@ -671,11 +754,10 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
         if cfg.get("launch_cmd"):
             log_file = Path(cfg.get("log_path", f"/tmp/ti_{name}.log"))
             log_fh = log_file.open("w", encoding="utf-8")
-            env = os.environ.copy()
-            env.update(cfg.get("env") or {})
+            launch_cmd, env = resolve_launch_config(cfg)
             t_start = time.monotonic()
             proc = subprocess.Popen(
-                cfg["launch_cmd"],
+                launch_cmd,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 env=env,
@@ -872,11 +954,27 @@ def show_ledger(path: Path) -> int:
         print(f"No ledger at {path}", file=sys.stderr)
         return 1
     rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
-    keys = ["c1_decode", "c4_aggregate", "c8_aggregate", "prefill_4096", "prefill_32768", "ttft_short_ms", "peak_vram_mib"]
-    print("name".ljust(22) + "".join(k[:13].rjust(14) for k in keys) + "  ok     flags")
+    cols = [
+        ("c1_decode", ("c1_decode",)),
+        ("c4_aggregate", ("c4_aggregate",)),
+        ("c8_aggregate", ("c8_aggregate",)),
+        ("prefill_4096", ("prefill_4096",)),
+        ("prefill_32k", ("prefill_32000", "prefill_32768")),
+        ("ttft_short_ms", ("ttft_short_ms",)),
+        ("peak_vram_mib", ("peak_vram_mib",)),
+    ]
+    print("name".ljust(24) + "".join(lbl[:13].rjust(14) for lbl, _ in cols) + "  ok     flags")
     for d in rows:
-        vals = "".join(str(d.get(k, "-"))[:13].rjust(14) for k in keys)
-        print(f"{d.get('name', '?')[:22].ljust(22)}{vals}  {'PASS' if d.get('ok') else 'FAIL':<5}  {','.join(d.get('flags', []))}")
+        parts = []
+        for _, keys in cols:
+            val = "-"
+            for k in keys:
+                if d.get(k) is not None:
+                    val = str(d[k])
+                    break
+            parts.append(val[:13].rjust(14))
+        vals = "".join(parts)
+        print(f"{d.get('name', '?')[:24].ljust(24)}{vals}  {'PASS' if d.get('ok') else 'FAIL':<5}  {','.join(d.get('flags', []))}")
     return 0
 
 
@@ -884,14 +982,59 @@ def _self_test() -> int:
     assert looping("alpha beta gamma delta epsilon zeta eta theta " * 20) is True
     assert looping(" ".join(f"w{i}" for i in range(120))) is False
     with tempfile.TemporaryDirectory() as td:
-        lp = Path(td) / "ledger.jsonl"
+        tmp = Path(td)
+        lp = tmp / "ledger.jsonl"
         lp.write_text("\n".join([
-            json.dumps({"name": "a", "ok": True, "c1_decode": 12.0, "c4_aggregate": 16.0}),
-            json.dumps({"name": "c", "ok": True, "c1_decode": 14.5, "c4_aggregate": 16.5}),
-            json.dumps({"name": "b", "ok": True, "c1_decode": 12.1, "c4_aggregate": 16.1}),
-        ]) + "\n")
+            json.dumps({"name": "a", "ok": True, "c1_decode": 12.0, "c4_aggregate": 16.0, "prefill_32000": 420.0}),
+            json.dumps({"name": "c", "ok": True, "c1_decode": 14.5, "c4_aggregate": 16.5, "prefill_32000": 450.0}),
+            json.dumps({"name": "b", "ok": True, "c1_decode": 12.1, "c4_aggregate": 16.1, "prefill_32000": 421.0}),
+            json.dumps({"name": "reg", "ok": True, "c1_decode": 14.5, "c4_aggregate": 14.0, "prefill_32000": 450.0}),
+        ]) + "\n", encoding="utf-8")
         v = evaluate_ab(lp, "a", "c", "b", "c1_decode")
         assert v["accepted"] is True, v
+        v_reg = evaluate_ab(lp, "a", "reg", "b", "c1_decode")
+        assert v_reg["accepted"] is False and v_reg["regressions"], v_reg
+        assert show_ledger(lp) == 0
+
+        # Portable binary & env resolution
+        fake_bin = tmp / "target" / "release" / "ti-server"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        cmd1, env1 = resolve_launch_config(
+            {"launch_cmd": ["ti-server", "--port", "${PORT:-8080}"], "env": {"TI_CPU_SPIN_US": "2500", "OPT": "${UNSET_VAR:-}"}},
+            environ={"PATH": ""},
+            repo_root=tmp,
+        )
+        assert cmd1 == [str(fake_bin), "--port", "8080"], cmd1
+        assert env1["TI_CPU_SPIN_US"] == "2500" and "OPT" not in env1, env1
+        cmd2, _ = resolve_launch_config(
+            {"launch_cmd": ["ti-server", "--mock"]},
+            environ={"TI_SERVER_BIN": "/custom/ti-server", "PATH": ""},
+            repo_root=tmp,
+        )
+        assert cmd2[0] == "/custom/ti-server", cmd2
+
+        # Frontier export hook
+        fp = tmp / "FRONTIER.jsonl"
+        entry = export_to_frontier(
+            {
+                "name": "self-test-hy4",
+                "model": "hy4-flash",
+                "ok": True,
+                "c1_decode": 16.1,
+                "c4_aggregate": 25.5,
+                "c8_aggregate": 30.0,
+                "prefill_4096": 520.0,
+                "prefill_32000": 455.0,
+                "peak_vram_mib": 21100.0,
+            },
+            frontier_path=fp,
+            track="hy4-sq96-off",
+            commit="deadbee",
+            status="baseline",
+            render_md=True,
+        )
+        assert entry["score"] > 20.0 and fp.is_file() and fp.with_suffix(".md").is_file()
     print("bench_hy4 self-test PASSED")
     return 0
 
@@ -904,6 +1047,11 @@ def main() -> int:
     p_run = sub.add_parser("run")
     p_run.add_argument("--config", required=True)
     p_run.add_argument("--ledger", default="ledger.jsonl")
+    p_run.add_argument("--frontier", default=None, help="Optional FRONTIER.jsonl path to export run")
+    p_run.add_argument("--track", default=None, help="Frontier track name when --frontier is set")
+    p_run.add_argument("--commit", default="local", help="Git commit SHA when --frontier is set")
+    p_run.add_argument("--frontier-status", choices=("baseline", "accepted", "rejected"), default="accepted")
+    p_run.add_argument("--notes", default="")
 
     p_ab = sub.add_parser("ab")
     p_ab.add_argument("--ledger", default="ledger.jsonl")
@@ -927,6 +1075,20 @@ def main() -> int:
     if args.cmd == "run":
         cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
         res = run_benchmark(cfg, Path(args.ledger))
+        if args.frontier:
+            if not args.track:
+                print("ERROR: --track is required with --frontier", file=sys.stderr)
+                return 2
+            st = args.frontier_status if res.get("ok") else "rejected"
+            export_to_frontier(
+                res,
+                frontier_path=Path(args.frontier),
+                track=args.track,
+                commit=args.commit,
+                status=st,
+                notes=args.notes,
+                render_md=True,
+            )
         return 0 if res.get("ok") else 1
     ap.print_help()
     return 2

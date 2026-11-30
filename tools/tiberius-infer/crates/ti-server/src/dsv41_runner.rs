@@ -1,7 +1,3 @@
-//! Single-slot `ti_sched::ModelRunner` adapter over `ti_dsv41::Dsv41Runtime`
-//! with exact + sliding-window-safe prefix KV cache reuse, Phase S0/S1/S3 speculative
-//! decoding integration hooks, and Prometheus metrics.
-
 use std::path::Path;
 use std::time::Instant;
 
@@ -15,10 +11,8 @@ use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, Verify
 use ti_kv::SeqKvState;
 use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
 
-/// Live Phase S0 multi-logit speculative verification (`forward_chunk_spec` + `commit_spec_kv`) is wired.
 const RUNTIME_MULTI_LOGIT_SPEC_READY: bool = true;
 
-/// Speculative drafting strategy for `Dsv41ModelRunner` (`TI_DSV41_SPEC_MODE=off|suffix|dspark|hybrid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dsv41SpecMode {
     Off,
@@ -45,7 +39,6 @@ impl Dsv41SpecMode {
         {
             return m;
         }
-        // If `TI_DSV41_DSPARK_GGUF` is configured without an explicit mode, default to `Hybrid`.
         if std::env::var("TI_DSV41_DSPARK_GGUF")
             .ok()
             .map(|s| !s.trim().is_empty())
@@ -68,7 +61,6 @@ enum PendingDraftSource {
 }
 
 pub struct Dsv41ModelRunner {
-    // CRITICAL CUDA RAII ORDER: `dspark` borrows `rt.ctx` and MUST drop BEFORE `rt`!
     pub dspark: Option<Dspark1017Runner>,
     pub rt: Dsv41Runtime,
     pub spec_mode: Dsv41SpecMode,
@@ -105,7 +97,9 @@ impl Dsv41ModelRunner {
         };
         if let Ok(pm) = std::env::var("TI_DSV41_DSPARK_PMIN") {
             if let Ok(v) = pm.parse::<f32>() {
-                dspark_sched.p_min_early_stop = v.clamp(0.0, 0.99);
+                if v.is_finite() {
+                    dspark_sched.p_min_early_stop = v.clamp(0.0, 0.99);
+                }
             }
         }
 
@@ -155,8 +149,7 @@ impl Dsv41ModelRunner {
         }
     }
 
-    /// Convert a `SuffixDraftPlan` into `ti_sched::DraftCandidate` entries (greedy or 1-hot stochastic).
-    pub(crate) fn suffix_plan_to_candidates(plan: &SuffixDraftPlan) -> Vec<DraftCandidate> {
+    pub fn suffix_plan_to_candidates(plan: &SuffixDraftPlan) -> Vec<DraftCandidate> {
         plan.tokens
             .iter()
             .map(|t| DraftCandidate {
@@ -166,8 +159,7 @@ impl Dsv41ModelRunner {
             .collect()
     }
 
-    /// Convert a `DsparkBlockOutput` into `ti_sched::DraftCandidate` entries (greedy or lossless pruned `q_dist`).
-    pub(crate) fn dspark_output_to_candidates(out: &DsparkBlockOutput) -> Vec<DraftCandidate> {
+    pub fn dspark_output_to_candidates(out: &DsparkBlockOutput) -> Vec<DraftCandidate> {
         out.tokens
             .iter()
             .map(|t| DraftCandidate {
@@ -177,17 +169,7 @@ impl Dsv41ModelRunner {
             .collect()
     }
 
-    /// Compute the maximum safely reusable prefix length for `prompt_tokens` against
-    /// the tokens currently resident in `self.rt.kv`.
-    ///
-    /// Guarantees zero KV corruption:
-    /// - Exact continuation (`lcp == kv_len`): all raw ring slots, compressed caches,
-    ///   and pending `r2` pair state remain 100% intact.
-    /// - Rewind (`lcp < kv_len`): requires rounding down to an even boundary (`even_lcp`)
-    ///   so `state_kv_r2` has no pending odd-token state, AND verifying that tokens written
-    ///   in `[even_lcp..kv_len)` never wrapped around `raw_ring_size` onto any slot needed
-    ///   by positions `>= even_lcp` (within `sliding_window`).
-    fn compute_safe_prefix_reuse(
+    pub fn compute_safe_prefix_reuse(
         kv_tokens: &[i32],
         prompt_tokens: &[i32],
         sliding_window: usize,
@@ -196,7 +178,6 @@ impl Dsv41ModelRunner {
         if kv_tokens.is_empty() || prompt_tokens.len() <= 1 {
             return 0;
         }
-        // Always leave at least 1 trailing prompt token so forward_chunk produces next-token logits.
         let max_k = kv_tokens.len().min(prompt_tokens.len() - 1);
         let mut lcp = 0usize;
         while lcp < max_k && kv_tokens[lcp] == prompt_tokens[lcp] {
@@ -212,7 +193,6 @@ impl Dsv41ModelRunner {
         if even_lcp < 2 {
             return 0;
         }
-        // Conservative 2-token margin around sliding_window.
         let q_min = even_lcp.saturating_sub(sliding_window + 2);
         if kv_tokens.len() <= q_min + raw_ring_size {
             even_lcp
@@ -260,8 +240,6 @@ impl ModelRunner for Dsv41ModelRunner {
             self.rt.cfg.sliding_window,
             self.rt.kv.raw_ring_size,
         );
-        // When DSpark is active, only exact continuation preserves `mtp_kv_rings` without slot overwrite;
-        // partial rewind cleanly resets both target KV and DSpark's 384 KiB SWA-128 ring.
         if self.dspark.is_some() && reuse < self.kv_tokens.len() {
             reuse = 0;
         }
@@ -275,16 +253,14 @@ impl ModelRunner for Dsv41ModelRunner {
         } else if reuse < self.kv_tokens.len() {
             self.rt.rewind_kv_even(reuse)?;
             self.kv_tokens.truncate(reuse);
-            // Start a new document segment in the rolling 64K suffix ring and seed the reused prefix
-            // so suffix queries see the exact active prompt without bridging rolled-back tokens.
             self.cascade.suffix.begin_sequence();
             self.cascade.suffix.extend_tokens(&self.kv_tokens);
         }
         self.cascade.entropy_gate.reset();
         self.pending_spec_start_pos = None;
         self.pending_draft_source = PendingDraftSource::None;
-        debug_assert_eq!(self.rt.kv.seq_len, reuse);
-        debug_assert_eq!(self.kv_tokens.len(), reuse);
+        assert_eq!(self.rt.kv.seq_len, reuse);
+        assert_eq!(self.kv_tokens.len(), reuse);
         self.in_use = true;
         Ok(SeqKvState {
             swa_ring_id: 0,
@@ -310,12 +286,9 @@ impl ModelRunner for Dsv41ModelRunner {
         Ok((start..seq.seq_len).map(|p| (p, p)).collect())
     }
 
-    fn commit_prefix(&mut self, _seq: &SeqKvState, _full_tokens: &[i32]) {
-        // Prefix state is already tracked live in `self.kv_tokens` and `self.rt.kv`.
-    }
+    fn commit_prefix(&mut self, _seq: &SeqKvState, _full_tokens: &[i32]) {}
 
     fn free_seq(&mut self, _seq: SeqKvState) {
-        // Keep `self.kv_tokens`, rolling 64K suffix cache, and GPU KV resident for prefix reuse.
         self.pending_spec_start_pos = None;
         self.pending_draft_source = PendingDraftSource::None;
         self.in_use = false;
@@ -430,7 +403,6 @@ impl ModelRunner for Dsv41ModelRunner {
             ));
         }
 
-        // Update Phase S1 / Phase S3 online calibration & live `T_verify(M)` cost curve.
         let verify_ms = self.last_verify_elapsed_ms.take();
         match core::mem::replace(&mut self.pending_draft_source, PendingDraftSource::None) {
             PendingDraftSource::None => {}
@@ -463,8 +435,6 @@ impl ModelRunner for Dsv41ModelRunner {
             }
         }
 
-        // Truncate host token mirror to committed prefix and ingest ONLY accepted tokens into
-        // the rolling 64K suffix cache (rejected drafts NEVER pollute the suffix index!).
         self.kv_tokens.truncate(new_len);
         if new_len > start_pos {
             self.cascade
@@ -473,12 +443,8 @@ impl ModelRunner for Dsv41ModelRunner {
         }
         seq.seq_len = new_len;
 
-        // Always finalize `r=2` KV stash unconditionally after `forward_chunk_spec`
-        // (even on full accept when `new_len == self.rt.kv.seq_len`, because odd `new_len`
-        // must restore `state_{kv,score}_r2[slot][0]` from `spec_r2_*`).
         self.rt.commit_spec_kv(start_pos, new_len)?;
 
-        // Inject ONLY the committed tokens' `main_hidden[0 .. new_len - start_pos]` into DSpark's SWA-128 ring!
         if let Some(ref mut ds) = self.dspark {
             if new_len > start_pos {
                 ds.inject_committed_kv(&self.rt, start_pos, new_len - start_pos)?;
@@ -496,6 +462,8 @@ impl ModelRunner for Dsv41ModelRunner {
         _phys_slots: &[(usize, usize)],
         logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
+        assert_eq!(tokens.len(), positions.len());
+        assert_eq!(tokens.len(), tok_histories.len());
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -543,7 +511,6 @@ impl ModelRunner for Dsv41ModelRunner {
                 ds.inject_committed_kv(&self.rt, pos0, tokens.len())?;
                 lg
             } else {
-                // Bulk prefill: run [0..bulk_len) in 1 batched call, then capture last min(nt, 128) in <=8 chunks!
                 let (bulk_len, tail_chunks) = plan_dspark_prefill_chunks(
                     tokens.len(),
                     ds.model.cfg.sliding_window,
@@ -580,8 +547,6 @@ impl ModelRunner for Dsv41ModelRunner {
         let elapsed_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
         self.kv_tokens.extend_from_slice(tokens);
 
-        // Feed rolling 64K suffix cache on normal committed steps (prefill & M=1 decode),
-        // and update live `T_verify(M)` + `TargetEntropyGate` telemetry.
         if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
             self.cascade.suffix.extend_tokens(tokens);
             if tokens.len() <= DSV41_MAX_SPEC_M {
@@ -634,102 +599,5 @@ impl ModelRunner for Dsv41ModelRunner {
         };
 
         Ok(logits.unwrap_or_default())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ti_sched::specinfer_verify_step;
-
-    #[test]
-    fn prefix_reuse_rules_prevent_ring_wrap_and_odd_r2_corruption() {
-        // Exact continuation (even or odd) is always safe (leaving >= 1 token to run)
-        assert_eq!(
-            Dsv41ModelRunner::compute_safe_prefix_reuse(&[1, 2, 3], &[1, 2, 3, 4], 512, 800),
-            3
-        );
-        // Same exact prompt leaves 1 trailing token -> rewinds to even prefix 2
-        assert_eq!(
-            Dsv41ModelRunner::compute_safe_prefix_reuse(&[1, 2, 3], &[1, 2, 3], 512, 800),
-            2
-        );
-        // Rewind within unwrapped ring (len <= 800): rounds down to even lcp
-        let kv: Vec<i32> = (0..100).collect();
-        let mut p: Vec<i32> = (0..45).collect();
-        p.push(999);
-        assert_eq!(
-            Dsv41ModelRunner::compute_safe_prefix_reuse(&kv, &p, 512, 800),
-            44
-        );
-        // Rewind on long context within ring slack (kv_len - lcp < 800 - 514 = 286)
-        let kv_long: Vec<i32> = (0..2050).collect();
-        let mut p_long: Vec<i32> = (0..2001).collect();
-        p_long.push(9999);
-        assert_eq!(
-            Dsv41ModelRunner::compute_safe_prefix_reuse(&kv_long, &p_long, 512, 800),
-            2000
-        );
-        // Rewind where ring wrapped and overwrote needed window -> returns 0 (safe full reset)
-        let kv_wrap: Vec<i32> = (0..2400).collect();
-        let mut p_wrap: Vec<i32> = (0..2001).collect();
-        p_wrap.push(9999);
-        assert_eq!(
-            Dsv41ModelRunner::compute_safe_prefix_reuse(&kv_wrap, &p_wrap, 512, 800),
-            0
-        );
-    }
-
-    #[test]
-    fn suffix_plan_integrates_losslessly_with_ti_sched_specinfer_verify_step() {
-        assert_eq!(Dsv41SpecMode::parse("off"), Some(Dsv41SpecMode::Off));
-        assert_eq!(Dsv41SpecMode::parse("suffix"), Some(Dsv41SpecMode::Suffix));
-        assert_eq!(Dsv41SpecMode::parse("dspark"), Some(Dsv41SpecMode::Dspark));
-        assert_eq!(Dsv41SpecMode::parse("hybrid"), Some(Dsv41SpecMode::Hybrid));
-
-        let mut drafter = SuffixDrafter::new(SuffixDraftConfig {
-            cost_model: VerifyCostModel::tiberius_regime_b(),
-            ..Default::default()
-        });
-        let seq: Vec<i32> = (0..20).collect();
-        drafter.extend_tokens(&seq);
-        drafter.extend_tokens(&seq);
-
-        let plan = drafter.draft(&[1, 2, 3, 4, 5], 6, 5, 0.8, 16);
-        let cands = Dsv41ModelRunner::suffix_plan_to_candidates(&plan);
-        assert!(!cands.is_empty());
-        assert_eq!(cands[0].token_id, 7);
-        assert_eq!(cands[0].q_dist, vec![(7, 1.0)]);
-
-        // Monte-Carlo check with ti_sched::specinfer_verify_step: 1-hot q_dist matches exact target p!
-        let mut logits = vec![-20.0f32; 16];
-        logits[7] = 0.0; // p(7) = 0.5
-        logits[9] = 0.0; // p(9) = 0.5
-        let params = SamplingParams {
-            temperature: 1.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 16,
-            seed: 42,
-            stop_tokens: Vec::new(),
-        };
-        let mut rng = 0xCAFE_BABE_1234_5678u64;
-        let mut count_7 = 0usize;
-        let mut count_9 = 0usize;
-        let trials = 4000usize;
-        for _ in 0..trials {
-            let (_acc, tok) = specinfer_verify_step(&logits, &cands[0], &params, &mut rng);
-            if tok == 7 {
-                count_7 += 1;
-            } else if tok == 9 {
-                count_9 += 1;
-            }
-        }
-        let frac_7 = count_7 as f64 / trials as f64;
-        let frac_9 = count_9 as f64 / trials as f64;
-        assert!(
-            (frac_7 - 0.5).abs() < 0.03 && (frac_9 - 0.5).abs() < 0.03,
-            "1-hot suffix draft must preserve exact target distribution: frac_7={frac_7:.3}, frac_9={frac_9:.3}"
-        );
     }
 }

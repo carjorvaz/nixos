@@ -1,5 +1,3 @@
-//! Exact GGML block layouts, scalar dequantizers, `quantize_row_q8_k`, and reference dot products.
-
 use crate::tables::{
     IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
@@ -60,7 +58,6 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// Scalar bit-exact replica of `quantize_row_q8_K_ref` (`ggml-quants.c:2769-2807`).
 pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
     assert_eq!(x.len() % QK_K, 0);
     let nb = x.len() / QK_K;
@@ -180,7 +177,6 @@ unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     }
 }
 
-/// Bit-exact replica of `quantize_row_q8_K_ref` (`ggml-quants.c:2769-2807`), AVX-512 accelerated on x86_64.
 pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
     assert_eq!(x.len() % QK_K, 0);
     let nb = x.len() / QK_K;
@@ -389,7 +385,6 @@ pub fn dequantize_row_iq1_m(raw: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Scalar reference `ggml_vec_dot_iq2_xxs_q8_K_generic` (`quants.c:906-945`).
 pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let nb = y.len();
     assert_eq!(raw_w.len(), nb * 66);
@@ -421,7 +416,6 @@ pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     sumf
 }
 
-/// Scalar reference `ggml_vec_dot_iq2_xs_q8_K_generic` (`quants.c:948-996`).
 pub fn dot_iq2_xs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let nb = y.len();
     assert_eq!(raw_w.len(), nb * 74);
@@ -468,7 +462,6 @@ pub fn dot_iq2_xs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     sumf
 }
 
-/// Scalar reference `ggml_vec_dot_iq1_m_q8_K_generic` (`quants.c:1193-1251`).
 pub fn dot_iq1_m_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let nb = y.len();
     assert_eq!(raw_w.len(), nb * 56);
@@ -523,108 +516,4 @@ pub fn dot_iq1_m_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         sumf += d * yb.d * ((sumi1 as f32) + IQ1M_DELTA * (sumi2 as f32));
     }
     sumf
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quant_dequant_dot_consistency() {
-        // Test quantized dot products match f32 dot product closely across IQ1_M, IQ2_XXS, IQ2_XS, IQ4_NL.
-        let mut x = vec![0.0f32; QK_K];
-        for (i, v) in x.iter_mut().enumerate() {
-            *v = ((i as f32) * 0.137).sin() * 1.8;
-        }
-        let mut yq = vec![BlockQ8K::default(); 1];
-        quantize_row_q8_k(&x, &mut yq);
-
-        // IQ2_XXS deterministic raw pattern
-        let mut raw_xxs = [0u8; 66];
-        raw_xxs[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1.0
-        for i in 2..66 {
-            raw_xxs[i] = ((i * 37 + 11) & 0xff) as u8;
-        }
-        let mut f_xxs = vec![0.0f32; QK_K];
-        dequantize_row_iq2_xxs(&raw_xxs, &mut f_xxs);
-        let exact_xxs: f32 = f_xxs
-            .iter()
-            .enumerate()
-            .map(|(j, &w)| w * (yq[0].d * yq[0].qs[j] as f32))
-            .sum();
-        let dot_xxs = dot_iq2_xxs_q8_k_scalar(&raw_xxs, &yq);
-        assert!((exact_xxs - dot_xxs).abs() < 1e-3, "{exact_xxs} vs {dot_xxs}");
-
-        // IQ2_XS deterministic raw pattern
-        let mut raw_xs = [0u8; 74];
-        raw_xs[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
-        for i in 2..74 {
-            raw_xs[i] = ((i * 53 + 7) & 0xff) as u8;
-        }
-        let mut f_xs = vec![0.0f32; QK_K];
-        dequantize_row_iq2_xs(&raw_xs, &mut f_xs);
-        let exact_xs: f32 = f_xs
-            .iter()
-            .enumerate()
-            .map(|(j, &w)| w * (yq[0].d * yq[0].qs[j] as f32))
-            .sum();
-        let dot_xs = dot_iq2_xs_q8_k_scalar(&raw_xs, &yq);
-        assert!((exact_xs - dot_xs).abs() < 1e-3, "{exact_xs} vs {dot_xs}");
-
-        // IQ1_M deterministic raw pattern
-        let mut raw_iq1m = [0u8; 56];
-        for (k, b) in raw_iq1m.iter_mut().enumerate() {
-            *b = ((k * 29 + 5) & 0xff) as u8;
-        }
-        // Set upper nibbles of scales to valid normal f16 (0x3c00 -> d = 1.0)
-        for s in 0..4 {
-            raw_iq1m[48 + s * 2 + 1] = 0x3c; // scale nibbles -> 0x3333 -> nonzero f16
-        }
-        let mut f_iq1m = vec![0.0f32; QK_K];
-        dequantize_row_iq1_m(&raw_iq1m, &mut f_iq1m);
-        let exact_iq1m: f32 = f_iq1m
-            .iter()
-            .enumerate()
-            .map(|(j, &w)| w * (yq[0].d * yq[0].qs[j] as f32))
-            .sum();
-        let dot_iq1m = dot_iq1_m_q8_k_scalar(&raw_iq1m, &yq);
-        assert!((exact_iq1m - dot_iq1m).abs() < 1e-3, "{exact_iq1m} vs {dot_iq1m}");
-
-        // IQ4_NL roundtrip sanity
-        let mut raw_iq4nl = [0u8; 18];
-        raw_iq4nl[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
-        for j in 0..16 {
-            raw_iq4nl[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
-        }
-        let mut f_iq4nl = [0.0f32; 32];
-        dequantize_row_iq4_nl(&raw_iq4nl, &mut f_iq4nl);
-        assert!((f_iq4nl[0] - 0.5 * -127.0).abs() < 1e-5);
-        assert!((f_iq4nl[16] - 0.5 * 113.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn quantize_row_q8_k_bit_exact() {
-        let mut x = vec![0.0f32; QK_K * 4];
-        for i in 0..QK_K {
-            x[i] = ((i as f32) * 0.137).sin() * 2.3;
-        }
-        // Block 1: all zeros
-        // Block 2: negative max tie
-        for i in 0..QK_K {
-            x[2 * QK_K + i] = if i == 17 { -3.5 } else if i == 99 { 3.5 } else { ((i as f32) * 0.05).cos() };
-        }
-        // Block 3: half-way rounding values
-        for i in 0..QK_K {
-            x[3 * QK_K + i] = ((i as i32) - 128) as f32 * 0.0125;
-        }
-        let mut ref_q = vec![BlockQ8K::default(); 4];
-        let mut fast_q = vec![BlockQ8K::default(); 4];
-        quantize_row_q8_k_scalar(&x, &mut ref_q);
-        quantize_row_q8_k(&x, &mut fast_q);
-        for b in 0..4 {
-            assert_eq!(ref_q[b].d.to_bits(), fast_q[b].d.to_bits(), "d mismatch block {b}");
-            assert_eq!(ref_q[b].qs, fast_q[b].qs, "qs mismatch block {b}");
-            assert_eq!(ref_q[b].bsums, fast_q[b].bsums, "bsums mismatch block {b}");
-        }
-    }
 }

@@ -1,27 +1,20 @@
-//! Pure-Rust Hy4-Flash Section-0 BPE tokenizer, GPT-2 `ByteLevel` codec,
-//! streaming UTF-8 decoder, and `chat_template` formatter/output parser.
-//!
-//! Matches `Hy4-Flash-SQ-128.strata` Section-0 `tokenizer_json` (`vocab_size = 120832`,
-//! `120000..120831` `added_tokens`, `119744` `merges`, 4-step pre-tokenizer:
-//! `\p{N}{1,3}`, CJK/Kana isolation, GPT-2/DeepSeek3 regex, `ByteLevel`).
-
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 use ti_format::json::{parse_json, JVal};
 use ti_format::StrataFile;
 
-pub const HY4_BOS_ID: i32 = 120_000; // <｜hy_start:opensource｜>
-pub const HY4_MID_ID: i32 = 120_001; // <｜hy_middle:opensource｜>
-pub const HY4_PAD_ID: i32 = 120_002; // <｜hy_pad:opensource｜>
-pub const HY4_EOT_ID: i32 = 120_008; // <｜hy_EOT｜>
-pub const HY4_EOS_ID: i32 = 120_025; // <｜hy_end:opensource｜>
+pub const HY4_BOS_ID: i32 = 120_000;
+pub const HY4_MID_ID: i32 = 120_001;
+pub const HY4_PAD_ID: i32 = 120_002;
+pub const HY4_EOT_ID: i32 = 120_008;
+pub const HY4_EOS_ID: i32 = 120_025;
 pub const HY4_THINK_OPEN_ID: i32 = 120_029;
 pub const HY4_THINK_CLOSE_ID: i32 = 120_030;
 
-pub const DSV41_BOS_ID: i32 = 0; // <｜begin▁of▁sentence｜>
-pub const DSV41_EOS_ID: i32 = 1; // <｜end▁of▁sentence｜>
+pub const DSV41_BOS_ID: i32 = 0;
+pub const DSV41_EOS_ID: i32 = 1;
 
 pub const TOK_BOS: &str = "<｜hy_start:opensource｜>";
 pub const TOK_MID: &str = "<｜hy_middle:opensource｜>";
@@ -110,12 +103,12 @@ pub struct Hy4Tokenizer {
     id_to_piece: Vec<String>,
     is_special: Vec<bool>,
     is_added: Vec<bool>,
-    piece_to_id: HashMap<String, i32>,
-    merges: HashMap<(String, String), usize>,
+    piece_to_id: BTreeMap<String, i32>,
+    merges: BTreeMap<(String, String), usize>,
     added_by_first_byte: [Vec<AddedToken>; 256],
     byte_to_char: [char; 256],
-    char_to_byte: HashMap<char, u8>,
-    bpe_cache: RwLock<HashMap<String, Vec<i32>>>,
+    char_to_byte: BTreeMap<char, u8>,
+    bpe_cache: RwLock<BTreeMap<String, Vec<i32>>>,
     pub dialect: ChatDialect,
     pub bos_id: Option<i32>,
     pub eos_id: i32,
@@ -126,7 +119,7 @@ pub struct Hy4Tokenizer {
     pub stop_tokens: Vec<i32>,
 }
 
-fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
+fn build_gpt2_byte_tables() -> ([char; 256], BTreeMap<char, u8>) {
     let mut keep = [false; 256];
     for b in 33u8..=126 {
         keep[b as usize] = true;
@@ -138,14 +131,17 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
         keep[b as usize] = true;
     }
     let mut byte_to_char = ['\0'; 256];
-    let mut char_to_byte = HashMap::with_capacity(256);
+    let mut char_to_byte = BTreeMap::new();
     let mut next_extra = 0u32;
     for b in 0..=255u16 {
         let bu = b as u8;
         let ch = if keep[b as usize] {
             char::from(bu)
         } else {
-            let c = char::from_u32(256 + next_extra).unwrap();
+            let c = match char::from_u32(256 + next_extra) {
+                Some(ch) => ch,
+                None => unreachable!(),
+            };
             next_extra += 1;
             c
         };
@@ -207,7 +203,7 @@ impl Hy4Tokenizer {
         let mut id_to_piece = vec![String::new(); n_vocab];
         let mut is_special = vec![false; n_vocab];
         let mut is_added = vec![false; n_vocab];
-        let mut piece_to_id = HashMap::with_capacity(n_vocab);
+        let mut piece_to_id = BTreeMap::new();
 
         for (k, v) in vocab_obj {
             let id = v.as_i64()? as i32;
@@ -232,11 +228,17 @@ impl Hy4Tokenizer {
             }
         }
         for bucket in &mut added_by_first_byte {
-            bucket.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+            bucket.sort_by(|a, b| {
+                b.content
+                    .len()
+                    .cmp(&a.content.len())
+                    .then_with(|| a.content.cmp(&b.content))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
 
         let merges_arr = model.req("merges")?.as_arr()?;
-        let mut merges = HashMap::with_capacity(merges_arr.len());
+        let mut merges = BTreeMap::new();
         for (rank, entry) in merges_arr.iter().enumerate() {
             match entry {
                 JVal::Arr(pair) if pair.len() == 2 => {
@@ -273,7 +275,7 @@ impl Hy4Tokenizer {
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(HashMap::new()),
+            bpe_cache: RwLock::new(BTreeMap::new()),
             dialect: ChatDialect::Hy4,
             bos_id: Some(HY4_BOS_ID),
             eos_id: HY4_EOS_ID,
@@ -285,8 +287,6 @@ impl Hy4Tokenizer {
         })
     }
 
-    /// Load a GPT-2 ByteLevel BPE tokenizer directly from GGUF v3 metadata
-    /// (`tokenizer.ggml.tokens`, `tokenizer.ggml.merges`, `tokenizer.ggml.token_type`).
     pub fn from_gguf(model: &GgufModel) -> Result<Self, String> {
         let tokens = model
             .meta("tokenizer.ggml.tokens")
@@ -306,7 +306,7 @@ impl Hy4Tokenizer {
         let mut id_to_piece = Vec::with_capacity(n_vocab);
         let mut is_special = vec![false; n_vocab];
         let mut is_added = vec![false; n_vocab];
-        let mut piece_to_id = HashMap::with_capacity(n_vocab);
+        let mut piece_to_id = BTreeMap::new();
         let mut added_by_first_byte: [Vec<AddedToken>; 256] =
             core::array::from_fn(|_| Vec::new());
 
@@ -315,7 +315,6 @@ impl Hy4Tokenizer {
             let ty = token_types.get(idx).copied().unwrap_or(1);
             id_to_piece.push(piece.clone());
             piece_to_id.insert(piece.clone(), id);
-            // GGUF token_type: 1=normal, 2=unknown, 3=control(special), 4=user_defined(added non-special)
             if (ty == 3 || ty == 4) && !piece.is_empty() {
                 let special = ty == 3;
                 is_special[idx] = special;
@@ -330,14 +329,20 @@ impl Hy4Tokenizer {
             }
         }
         for bucket in &mut added_by_first_byte {
-            bucket.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+            bucket.sort_by(|a, b| {
+                b.content
+                    .len()
+                    .cmp(&a.content.len())
+                    .then_with(|| a.content.cmp(&b.content))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         }
 
         let merges_slice = model
             .meta("tokenizer.ggml.merges")
             .and_then(|v| v.as_str_slice())
             .unwrap_or(&[]);
-        let mut merges = HashMap::with_capacity(merges_slice.len());
+        let mut merges = BTreeMap::new();
         for (rank, entry) in merges_slice.iter().enumerate() {
             if let Some((a, b)) = entry.split_once(' ') {
                 merges.insert((a.to_string(), b.to_string()), rank);
@@ -372,7 +377,7 @@ impl Hy4Tokenizer {
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(HashMap::new()),
+            bpe_cache: RwLock::new(BTreeMap::new()),
             dialect: ChatDialect::DeepSeekV41,
             bos_id,
             eos_id,
@@ -384,14 +389,13 @@ impl Hy4Tokenizer {
         })
     }
 
-    /// Minimal synthetic tokenizer for `--mock` mode & tests when no `.strata` file is open.
     pub fn mock_tokenizer() -> Self {
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
         let n_vocab = 120_832usize;
         let mut id_to_piece = vec![String::new(); n_vocab];
         let mut is_special = vec![false; n_vocab];
         let mut is_added = vec![false; n_vocab];
-        let mut piece_to_id = HashMap::new();
+        let mut piece_to_id = BTreeMap::new();
         for b in 0u8..=255 {
             let s: String = core::iter::once(byte_to_char[b as usize]).collect();
             id_to_piece[b as usize] = s.clone();
@@ -424,18 +428,24 @@ impl Hy4Tokenizer {
             });
         }
         for b in &mut added_by_first_byte {
-            b.sort_by(|x, y| y.content.len().cmp(&x.content.len()));
+            b.sort_by(|x, y| {
+                y.content
+                    .len()
+                    .cmp(&x.content.len())
+                    .then_with(|| x.content.cmp(&y.content))
+                    .then_with(|| x.id.cmp(&y.id))
+            });
         }
         Self {
             id_to_piece,
             is_special,
             is_added,
             piece_to_id,
-            merges: HashMap::new(),
+            merges: BTreeMap::new(),
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(HashMap::new()),
+            bpe_cache: RwLock::new(BTreeMap::new()),
             dialect: ChatDialect::Hy4,
             bos_id: Some(HY4_BOS_ID),
             eos_id: HY4_EOS_ID,
@@ -522,10 +532,6 @@ impl Hy4Tokenizer {
     }
 
     fn encode_plain(&self, s: &str, out: &mut Vec<i32>) {
-        // Step 1: Split \p{N}{1,3} (Isolated)
-        // Step 2: Split [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+ (Isolated)
-        // Step 3: Split DeepSeek/GPT-2 regex (Isolated)
-        // Step 4: ByteLevel + BPE
         for seg1 in split_numbers_1_to_3(s) {
             for seg2 in split_cjk_kana(seg1) {
                 for piece in split_step3_regex(seg2) {
@@ -536,16 +542,22 @@ impl Hy4Tokenizer {
                     for &byte in piece.as_bytes() {
                         byte_level.push(self.byte_to_char[byte as usize]);
                     }
-                    if let Some(cached) = self.bpe_cache.read().ok().and_then(|g| g.get(&byte_level).cloned()) {
+                    let cached = match self.bpe_cache.read() {
+                        Ok(g) => g.get(&byte_level).cloned(),
+                        Err(p) => p.into_inner().get(&byte_level).cloned(),
+                    };
+                    if let Some(cached) = cached {
                         out.extend_from_slice(&cached);
                         continue;
                     }
                     let ids = self.bpe_encode_word(&byte_level);
                     if byte_level.len() <= 128 {
-                        if let Ok(mut g) = self.bpe_cache.write() {
-                            if g.len() < 65_536 {
-                                g.insert(byte_level, ids.clone());
-                            }
+                        let mut g = match self.bpe_cache.write() {
+                            Ok(guard) => guard,
+                            Err(p) => p.into_inner(),
+                        };
+                        if g.len() < 65_536 {
+                            g.insert(byte_level, ids.clone());
                         }
                     }
                     out.extend_from_slice(&ids);
@@ -641,7 +653,6 @@ impl Hy4Tokenizer {
     }
 }
 
-/// Incremental UTF-8 safe streaming decoder across token boundaries (prevents U+FFFD splits on CJK).
 #[derive(Default)]
 pub struct StreamUtf8Decoder {
     pending: Vec<u8>,
@@ -654,29 +665,32 @@ impl StreamUtf8Decoder {
             return String::new();
         }
         self.pending.append(&mut bytes);
-        match core::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let out = s.to_string();
-                self.pending.clear();
-                out
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                let out = core::str::from_utf8(&self.pending[..valid])
-                    .unwrap_or("")
-                    .to_string();
-                if e.error_len().is_some() {
-                    // Invalid sequence: emit replacement & drop bad byte
-                    let mut res = out;
-                    res.push('\u{FFFD}');
-                    self.pending.drain(..=valid);
-                    res
-                } else {
-                    self.pending.drain(..valid);
-                    out
+        let mut out = String::new();
+        loop {
+            match core::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(s) = core::str::from_utf8(&self.pending[..valid]) {
+                            out.push_str(s);
+                        }
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..valid + err_len);
+                    } else {
+                        self.pending.drain(..valid);
+                        break;
+                    }
                 }
             }
         }
+        out
     }
 
     pub fn flush(&mut self) -> String {
@@ -702,7 +716,7 @@ fn utf8_char_len(b0: u8) -> usize {
     }
 }
 
-fn split_numbers_1_to_3(s: &str) -> Vec<&str> {
+pub fn split_numbers_1_to_3(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut text_start = 0usize;
     let mut iter = s.char_indices().peekable();
@@ -742,7 +756,7 @@ fn is_cjk_or_kana(c: char) -> bool {
         || ('\u{30a0}'..='\u{30ff}').contains(&c)
 }
 
-fn split_cjk_kana(s: &str) -> Vec<&str> {
+pub fn split_cjk_kana(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut in_cjk = false;
@@ -766,9 +780,37 @@ fn split_cjk_kana(s: &str) -> Vec<&str> {
 fn is_ascii_punct_branch1(c: char) -> bool {
     matches!(
         c,
-        '!' | '"' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | '/'
-            | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '_' | '`' | '{'
-            | '|' | '}' | '~'
+        '!' | '"'
+            | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '\''
+            | '('
+            | ')'
+            | '*'
+            | '+'
+            | ','
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '['
+            | '\\'
+            | ']'
+            | '^'
+            | '_'
+            | '`'
+            | '{'
+            | '|'
+            | '}'
+            | '~'
     )
 }
 
@@ -792,7 +834,7 @@ fn is_punct_or_sym(c: char) -> bool {
         || (!c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && !is_combining_mark(c))
 }
 
-fn split_step3_regex(s: &str) -> Vec<&str> {
+pub fn split_step3_regex(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -801,10 +843,11 @@ fn split_step3_regex(s: &str) -> Vec<&str> {
     while i < s.len() {
         let rem = &s[i..];
         let mut chars = rem.char_indices();
-        let (_, c0) = chars.next().unwrap();
+        let Some((_, c0)) = chars.next() else {
+            break;
+        };
         let c1_opt = chars.next().map(|(off, c)| (i + off, c));
 
-        // 1. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
         let mut matched_end: Option<usize> = None;
         if is_ascii_punct_branch1(c0) {
             if let Some((p1, c1)) = c1_opt {
@@ -818,7 +861,6 @@ fn split_step3_regex(s: &str) -> Vec<&str> {
             }
         }
 
-        // 2. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
         if matched_end.is_none() {
             if is_letter_or_mark(c0) {
                 let mut e = i + c0.len_utf8();
@@ -851,7 +893,6 @@ fn split_step3_regex(s: &str) -> Vec<&str> {
             }
         }
 
-        // 3.  ?[\p{P}\p{S}]+[\r\n]*
         if matched_end.is_none() {
             let p_start = if c0 == ' ' {
                 c1_opt.filter(|(_, c1)| is_punct_or_sym(*c1)).map(|(p1, _)| p1)
@@ -875,7 +916,6 @@ fn split_step3_regex(s: &str) -> Vec<&str> {
             }
         }
 
-        // 4. \s*[\r\n]+ | 5. \s+(?!\S) | 6. \s+
         if matched_end.is_none() && c0.is_whitespace() {
             let mut ws_end = s.len();
             let mut last_nl_end: Option<usize> = None;
@@ -895,7 +935,6 @@ fn split_step3_regex(s: &str) -> Vec<&str> {
             } else if ws_end == s.len() {
                 matched_end = Some(ws_end);
             } else if last_ws_start > i {
-                // \s+(?!\S) leaves trailing single space for next token
                 matched_end = Some(last_ws_start);
             } else {
                 matched_end = Some(ws_end);
@@ -919,7 +958,6 @@ fn split_step3_regex(s: &str) -> Vec<&str> {
     out
 }
 
-/// Format OpenAI/Anthropic chat messages into Hy4 prompt string + tokenize.
 pub fn format_hy4_prompt(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
@@ -993,10 +1031,9 @@ pub fn format_hy4_prompt(
                     for tc in &m.tool_calls {
                         out.push_str(TOK_TOOL_CALL_OPEN);
                         out.push_str(&tc.name);
-                        if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true) {
-                            let mut sorted_args: Vec<(String, JVal)> = args.into_iter().collect();
-                            sorted_args.sort_by(|a, b| a.0.cmp(&b.0));
-                            for (k, v) in sorted_args {
+                        if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true)
+                        {
+                            for (k, v) in args {
                                 out.push_str(TOK_ARG_KEY_OPEN);
                                 out.push_str(&k);
                                 out.push_str(TOK_ARG_KEY_CLOSE);
@@ -1054,7 +1091,6 @@ pub fn format_hy4_prompt(
     out
 }
 
-/// Format OpenAI/Anthropic chat messages into the DeepSeek-V4.1 GGUF chat template.
 pub fn format_dsv41_prompt(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
@@ -1154,9 +1190,7 @@ pub fn format_dsv41_prompt(
                         out.push_str("\">\n");
                         if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true)
                         {
-                            let mut sorted_args: Vec<(String, JVal)> = args.into_iter().collect();
-                            sorted_args.sort_by(|a, b| a.0.cmp(&b.0));
-                            for (k, v) in sorted_args {
+                            for (k, v) in args {
                                 let (is_str, val_s) = match v {
                                     JVal::Str(s) => (true, s),
                                     other => (false, jval_to_json(&other)),
@@ -1210,7 +1244,6 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     Some(&tag[start..start + end])
 }
 
-/// Parse `<think>...</think>` and `<｜DSML｜ calls>` blocks from DeepSeek-V4.1 assistant output.
 pub fn parse_dsv41_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
     let mut out = ParsedCompletion::default();
     let work = raw.strip_prefix(DSV41_THINK_OPEN).unwrap_or(raw);
@@ -1303,8 +1336,6 @@ pub struct ParsedCompletion {
     pub tool_calls: Vec<ToolCall>,
 }
 
-/// Parse `<think:opensource>...</think:opensource>` and `<tool_call:opensource>` blocks from
-/// raw assistant output (remembering generation prompt often starts *inside* `<think:opensource>`).
 pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
     let mut out = ParsedCompletion::default();
     let work = if let Some(rest) = raw.strip_prefix(TOK_THINK_OPEN) {
@@ -1324,7 +1355,6 @@ pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCo
         work
     };
 
-    // Strip any wrapping <tool_calls:opensource>...</tool_calls:opensource>
     let cleaned = after_think
         .replace(TOK_TOOL_CALLS_OPEN, "")
         .replace(TOK_TOOL_CALLS_CLOSE, "");
@@ -1354,7 +1384,6 @@ pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCo
 
 fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
     let b = block.trim();
-    // Format A: JSON `{"name":"...","arguments":{...}}`
     if b.starts_with('{') {
         if let Ok(JVal::Obj(obj)) = parse_json(b.as_bytes(), true) {
             let name = obj
@@ -1374,7 +1403,6 @@ fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
             };
         }
     }
-    // Format B: Hy4 XML `fn_name<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource>`
     let first_key = b.find(TOK_ARG_KEY_OPEN).unwrap_or(b.len());
     let name = b[..first_key].trim().to_string();
     let mut args = Vec::new();
@@ -1476,130 +1504,5 @@ pub fn jval_to_json(v: &JVal) -> String {
                 .collect();
             format!("{{{}}}", items.join(","))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bpe_pretokenizer_and_utf8_streaming_roundtrip() {
-        let mini_json = r#"{
-            "added_tokens": [
-                {"id": 120000, "content": "<｜hy_start:opensource｜>", "special": true},
-                {"id": 120025, "content": "<｜hy_end:opensource｜>", "special": true},
-                {"id": 120029, "content": "<think:opensource>", "special": false},
-                {"id": 120030, "content": "</think:opensource>", "special": false}
-            ],
-            "model": {
-                "type": "BPE",
-                "vocab": {
-                    "h": 0, "e": 1, "l": 2, "o": 3, "Ġ": 4, "w": 5, "r": 6, "d": 7,
-                    "he": 8, "ll": 9, "hel": 10, "hell": 11, "hello": 12,
-                    "Ġw": 13, "or": 14, "ld": 15, "Ġwor": 16, "Ġworld": 17,
-                    "1": 18, "2": 19, "3": 20, "4": 21,
-                    "å": 22, "¥": 23, "½": 24, "ç": 25, "¨": 26, "ĭ": 27,
-                    "123": 28
-                },
-                "merges": [
-                    ["h", "e"], ["l", "l"], ["he", "l"], ["hel", "l"], ["hell", "o"],
-                    ["Ġ", "w"], ["o", "r"], ["l", "d"], ["Ġw", "or"], ["Ġwor", "ld"]
-                ]
-            }
-        }"#;
-        let tok = Hy4Tokenizer::from_tokenizer_json(mini_json).unwrap();
-        let ids = tok.encode("<think:opensource>hello world", true);
-        assert_eq!(ids, vec![HY4_BOS_ID, HY4_THINK_OPEN_ID, 12, 17]);
-        assert_eq!(tok.decode(&ids, false), "<｜hy_start:opensource｜><think:opensource>hello world");
-        assert_eq!(tok.decode(&ids, true), "<think:opensource>hello world");
-
-        // Numbers split 1..3
-        assert_eq!(split_numbers_1_to_3("abc1234xyz"), vec!["abc", "123", "4", "xyz"]);
-        // CJK split isolated
-        assert_eq!(split_cjk_kana("好的，hello"), vec!["好的", "，hello"]);
-
-        // Streaming UTF-8 decoder must hold partial 3-byte char '好' ([0xE5, 0xA5, 0xBD] -> 22,23,24)
-        let mut dec = StreamUtf8Decoder::default();
-        assert_eq!(dec.push_token(&tok, 22, false), "");
-        assert_eq!(dec.push_token(&tok, 23, false), "");
-        assert_eq!(dec.push_token(&tok, 24, false), "好");
-        assert_eq!(dec.flush(), "");
-    }
-
-    #[test]
-    fn chat_template_and_tool_call_parsing() {
-        let msgs = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "What is the secret?".to_string(),
-            reasoning_content: None,
-            tool_calls: vec![],
-        }];
-        let tools = vec![ToolSpec {
-            name: "lookup_secret".to_string(),
-            description: "Lookup a secret key".to_string(),
-            parameters_json: r#"{"type":"object"}"#.to_string(),
-        }];
-        let prompt = format_hy4_prompt(&msgs, &tools, ReasoningEffort::High, true);
-        assert!(prompt.contains("reasoning_effort:high"));
-        assert!(prompt.contains("lookup_secret"));
-        assert!(prompt.ends_with("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"));
-
-        let raw = "checking...</think:opensource><tool_call:opensource>lookup_secret<arg_key:opensource>key</arg_key:opensource><arg_value:opensource>alpha</arg_value:opensource></tool_call:opensource>";
-        let parsed = parse_assistant_completion(raw, true);
-        assert_eq!(parsed.reasoning_content, "checking...");
-        assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].name, "lookup_secret");
-        assert_eq!(parsed.tool_calls[0].arguments_json, r#"{"key":"alpha"}"#);
-    }
-
-    #[test]
-    fn jval_to_json_is_deterministic_canonical_schema_order() {
-        let input = br#"{"required":["key"],"properties":{"key":{"type":"string"}},"type":"object"}"#;
-        let expected = r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}"#;
-        for _ in 0..50 {
-            let val = parse_json(input, true).unwrap();
-            assert_eq!(jval_to_json(&val), expected);
-        }
-    }
-
-    #[test]
-    fn dsv41_chat_template_and_dsml_tool_call_parsing() {
-        let msgs = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "Be concise.".to_string(),
-                reasoning_content: None,
-                tool_calls: vec![],
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Check weather in Lisbon".to_string(),
-                reasoning_content: None,
-                tool_calls: vec![],
-            },
-        ];
-        let tools = vec![ToolSpec {
-            name: "get_weather".to_string(),
-            description: "Fetch weather".to_string(),
-            parameters_json: r#"{"type":"object","properties":{"city":{"type":"string"}}}"#.to_string(),
-        }];
-        let p_think = format_dsv41_prompt(&msgs, &tools, ReasoningEffort::High, true);
-        assert!(p_think.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75"));
-        assert!(p_think.contains("<｜DSML｜ calls>"));
-        assert!(p_think.contains("<｜User｜>Check weather in Lisbon"));
-        assert!(p_think.ends_with("<｜Assistant｜><think>"));
-
-        let p_chat = format_dsv41_prompt(&msgs, &[], ReasoningEffort::NoThink, true);
-        assert!(p_chat.ends_with("<｜Assistant｜></think>"));
-        assert!(!p_chat.contains("Reasoning Effort:"));
-
-        let raw = "Need Lisbon weather.</think>\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Lisbon</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-        let parsed = parse_dsv41_completion(raw, true);
-        assert_eq!(parsed.reasoning_content, "Need Lisbon weather.");
-        assert!(parsed.content.is_empty());
-        assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].name, "get_weather");
-        assert_eq!(parsed.tool_calls[0].arguments_json, r#"{"city":"Lisbon","days":3}"#);
     }
 }

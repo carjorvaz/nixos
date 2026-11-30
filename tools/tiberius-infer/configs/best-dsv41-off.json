@@ -1,0 +1,31 @@
+{
+  "name": "best-dsv41-off",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "deepseek-v4.1-flash",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "log_path": "/tmp/dsv41_best-dsv41-off.log",
+  "env": {
+    "TI_DSV41_SPEC_MODE": "off",
+    "TI_DSV41_SPEC_REGIME": "b"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--gguf", "${TI_DSV41_GGUF:-/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf}",
+    "--model-id", "deepseek-v4.1-flash",
+    "--expert-profile", "${TI_DSV41_EXPERT_PROFILE:-/optane-pool/dsv41-expert-profile.bin}",
+    "--threads", "12",
+    "--max-kv-tokens", "36864",
+    "--prefill-chunk", "4096",
+    "--prefill-pcie-frac", "0.40",
+    "--port", "8080"
+  ]
+}

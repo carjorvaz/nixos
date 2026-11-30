@@ -1,11 +1,3 @@
-//! Adaptive `~14 GiB` exclusive VRAM hot-expert cache (`vcache`) with:
-//! - Marginal-hit-per-byte cross-layer budget allocation (`TI_DSV41_VCACHE_MODE=global|uniform`,
-//!   default `global`) with strict per-layer safety floor (`>= 24-28` slots/layer).
-//! - Zero-fragmentation exact size-class global pools with W-TinyLFU + LRU cross-layer eviction.
-//! - Optional `cuMemHostRegister` pinned zero-copy DMA helper (graceful fallback on `RLIMIT_MEMLOCK`
-//!   refusal) to eliminate 12-core promotion memcpy.
-//! - Parallel double-buffered preload, non-blocking 40-slot promotion ring, and `madvise(MADV_DONTNEED)`.
-
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::ffi::c_void;
@@ -15,11 +7,12 @@ use ti_cuda::{
 };
 use ti_format::gguf::GgmlType;
 
+use crate::config::Dsv41RuntimeConfig;
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::moe::CpuMoeExperts;
 use crate::profile::rank_layer_experts;
 
-pub const DSV41_VRAM_HARD_CAP_BYTES: usize = 20_700usize * 1024 * 1024; // ~20.21 GiB (keeps peak <= 20,900 MiB even with M=1..8 CUDA graphs!)
+pub const DSV41_VRAM_HARD_CAP_BYTES: usize = 20_700usize * 1024 * 1024;
 pub const DEFAULT_MIN_SLOTS_PER_LAYER: usize = 28;
 const VPROM_RING_LEN: usize = 40;
 const PRELOAD_BATCH: usize = 8;
@@ -33,6 +26,7 @@ extern "C" {
 #[inline]
 pub(crate) fn madvise_dontneed(ptr: *const u8, len: usize) {
     #[cfg(target_os = "linux")]
+    // SAFETY: madvise(MADV_DONTNEED) operates on the page-aligned subrange inside [ptr, ptr + len).
     unsafe {
         const PAGE: usize = 4096;
         const MADV_DONTNEED: i32 = 4;
@@ -47,11 +41,24 @@ pub(crate) fn madvise_dontneed(ptr: *const u8, len: usize) {
 }
 
 #[inline]
-fn align256(n: usize) -> usize {
+pub fn align256(n: usize) -> usize {
     (n + 255) & !255
 }
 
-/// Align `[addr, addr + len)` outward to 4 KiB page boundaries for `cuMemHostRegister_v2`.
+#[inline]
+pub fn effective_hysteresis(mode: VcacheMode, same_layer: bool, hysteresis: f32) -> f32 {
+    match mode {
+        VcacheMode::Uniform => hysteresis,
+        VcacheMode::Global => {
+            if same_layer {
+                (hysteresis * 0.92).max(1.10)
+            } else {
+                (hysteresis * 1.04).max(1.25)
+            }
+        }
+    }
+}
+
 #[inline]
 pub fn align_page_range(addr: usize, len: usize) -> Option<(usize, usize)> {
     if addr == 0 || len == 0 {
@@ -66,12 +73,9 @@ pub fn align_page_range(addr: usize, len: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// VRAM allocation and replacement mode (`TI_DSV41_VCACHE_MODE=global|uniform`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VcacheMode {
-    /// Marginal-hit-per-byte cross-layer budget + exact size-class global pools + W-TinyLFU/LRU.
     Global,
-    /// Legacy equal `target_bytes / n_layers` per-layer slabs + per-layer EMA.
     Uniform,
 }
 
@@ -99,14 +103,6 @@ impl VcacheMode {
     }
 }
 
-/// Compute per-layer initial VRAM slot counts under `budget` (`target_bytes`).
-///
-/// - `Uniform`: exact legacy `per_layer_budget = target_bytes / n_layers`, `(per_layer_budget / st).min(n_expert)`.
-/// - `Global`: enforces a strict per-layer safety floor `eff_floor` (e.g. `28` slots/layer so
-///   uniform/prefill never starves), then greedily allocates the remaining bytes across all layers
-///   by **marginal hit probability per byte** `(count_norm / slot_stride)` (or balanced `1 / (slots * stride)`
-///   when no profile is supplied), reclaiming `~170-215 MiB` of per-layer remainder truncation while
-///   allocating more capacity to skewed and compact `IQ1_M` layers.
 pub fn compute_global_slot_allocation(
     slot_strides: &[usize],
     n_expert: usize,
@@ -139,7 +135,6 @@ pub fn compute_global_slot_allocation(
         return vec![0; n_layers];
     }
 
-    // Clamp floor only if total VRAM budget cannot afford `min_floor_slots` across all layers.
     let max_feasible_floor = (target_bytes / sum_strides).min(n_expert);
     let eff_floor = min_floor_slots.min(max_feasible_floor);
     let mut slots = vec![eff_floor; n_layers];
@@ -167,7 +162,6 @@ pub fn compute_global_slot_allocation(
                     continue;
                 }
                 let marg_prob = (sorted_c[il][s] as f64) / layer_tots[il];
-                // Tiny positive tie-breaker ensures zero leftover bytes even if profile tail has 0 counts.
                 let gain = (marg_prob + 1e-12 / ((s + 1) as f64)) / (st as f64);
                 let is_better = match best_il {
                     None => true,
@@ -188,7 +182,6 @@ pub fn compute_global_slot_allocation(
             used_bytes += slot_strides[il];
         }
     } else {
-        // Without a profile, pack remaining budget evenly weighted by experts-per-byte.
         loop {
             let mut best_il: Option<usize> = None;
             let mut best_score = -1.0f64;
@@ -215,9 +208,6 @@ pub fn compute_global_slot_allocation(
     slots
 }
 
-/// Optional `cuMemHostRegister_v2` pinned host memory tracker for zero-copy async H2D promotions.
-///
-/// Gracefully handles `RLIMIT_MEMLOCK` / driver rejection without failing cache construction.
 #[derive(Default)]
 pub struct PinnedHostDmaRegistry {
     ranges: Vec<(usize, usize, Option<CudaHostRegistration>)>,
@@ -230,9 +220,6 @@ impl PinnedHostDmaRegistry {
         Self::default()
     }
 
-    /// Attempt to register `[ptr, ptr + len)` with `cuMemHostRegister_v2`.
-    /// Returns `true` if registered (or already covered by an existing pinned range),
-    /// and `false` on graceful fallback (e.g. `RLIMIT_MEMLOCK` refusal).
     pub fn try_register_region(&mut self, ctx: &CudaContext, ptr: *const u8, len: usize) -> bool {
         let Some((start, aligned_len)) = align_page_range(ptr as usize, len) else {
             return false;
@@ -254,8 +241,6 @@ impl PinnedHostDmaRegistry {
         }
     }
 
-    /// Attempt to register MoE layer host weight tensors up to `max_pin_bytes`, stopping gracefully
-    /// on the first `RLIMIT_MEMLOCK` / driver error.
     pub fn try_register_moe_layers(
         &mut self,
         ctx: &CudaContext,
@@ -277,7 +262,6 @@ impl PinnedHostDmaRegistry {
                 if self.try_register_region(ctx, ptr, bytes) {
                     pinned_tensors += 1;
                 } else {
-                    // Stop probing once OS/driver refuses further pinned host memory (e.g. RLIMIT_MEMLOCK).
                     return pinned_tensors;
                 }
             }
@@ -301,8 +285,7 @@ impl PinnedHostDmaRegistry {
         self.is_range_covered(ptr as usize, len)
     }
 
-    #[cfg(test)]
-    fn insert_mock_range(&mut self, addr: usize, len: usize) {
+    pub fn insert_mock_range(&mut self, addr: usize, len: usize) {
         if let Some((s, alen)) = align_page_range(addr, len) {
             self.ranges.push((s, s + alen, None));
             self.registered_bytes += alen;
@@ -320,14 +303,12 @@ pub struct VramExpertLoc {
     pub down_ty: GgmlType,
 }
 
-/// Exact `slot_stride` global VRAM slab shared by all layers with identical expert byte footprint
-/// (0% fragmentation; supports cross-layer dynamic rebalancing under per-layer safety floors).
 struct SizeClassPool {
     slot_stride: usize,
     n_slots: usize,
     slab: CudaBuffer,
-    slot_owner: Vec<(u16, u16)>, // length n_slots: (layer_idx, expert_id)
-    promoting_slot: Vec<bool>,   // length n_slots
+    slot_owner: Vec<(u16, u16)>,
+    promoting_slot: Vec<bool>,
     member_layers: Vec<usize>,
 }
 
@@ -339,11 +320,11 @@ struct LayerVcacheMeta {
     slot_stride: usize,
     min_slots: usize,
     resident_count: usize,
-    exp_to_slot: Vec<i32>,    // length n_expert (-1 = host only, >=0 = slot in pool)
-    ema_score: Vec<f32>,      // short-term recency-weighted EMA
-    freq_score: Vec<f32>,     // W-TinyLFU long-term decayed frequency
-    last_touch: Vec<u64>,     // LRU tie-break timestamp
-    promoting_exp: Vec<bool>, // length n_expert
+    exp_to_slot: Vec<i32>,
+    ema_score: Vec<f32>,
+    freq_score: Vec<f32>,
+    last_touch: Vec<u64>,
+    promoting_exp: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -361,33 +342,28 @@ struct VpromSlot {
     pending: Option<PromoteCmd>,
 }
 
-/// Tracks exact `(layer, expert)` pairs that transitioned to resident in `poll_completions()`
-/// and have not yet been drained (e.g. for on-upload GPU `SoA16` repack).
-///
-/// Deduplicates on push and drops evicted entries so size stays bounded by `<= resident_experts`
-/// even when a caller never drains (e.g. `TI_DSV41_OPT_GPU_SOA=0`).
-#[derive(Default, Debug)]
-struct NewlyResidentQueue {
+#[derive(Default, Clone, Debug)]
+pub struct NewlyResidentQueue {
     entries: Vec<(usize, usize)>,
 }
 
 impl NewlyResidentQueue {
     #[inline]
-    fn push(&mut self, il: usize, eid: usize) {
+    pub fn push(&mut self, il: usize, eid: usize) {
         if !self.entries.contains(&(il, eid)) {
             self.entries.push((il, eid));
         }
     }
 
     #[inline]
-    fn remove(&mut self, il: usize, eid: usize) {
+    pub fn remove(&mut self, il: usize, eid: usize) {
         if let Some(pos) = self.entries.iter().position(|&x| x == (il, eid)) {
             self.entries.swap_remove(pos);
         }
     }
 
     #[inline]
-    fn drain_all(&mut self) -> Vec<(usize, usize)> {
+    pub fn drain_all(&mut self) -> Vec<(usize, usize)> {
         core::mem::take(&mut self.entries)
     }
 }
@@ -406,6 +382,7 @@ pub struct Dsv41Vcache {
     ema_decay_override: Option<f32>,
     pub mode: VcacheMode,
     pub enabled: bool,
+    pub deterministic: bool,
     pub resident_experts: usize,
     pub total_vram_bytes: usize,
     pub hits: u64,
@@ -424,40 +401,41 @@ impl Dsv41Vcache {
         pool: &Dsv41CpuPool,
         initial_profile: Option<&[u64]>,
     ) -> Result<Self, String> {
-        let mode = VcacheMode::from_env();
-        let min_floor = std::env::var("TI_DSV41_VCACHE_FLOOR")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MIN_SLOTS_PER_LAYER);
-        let max_swaps_per_layer = std::env::var("TI_DSV41_VCACHE_MAX_SWAPS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(match mode {
-                VcacheMode::Global => 2,
-                VcacheMode::Uniform => 1,
-            })
-            .clamp(1, 6);
-        let admit_min_score = std::env::var("TI_DSV41_VCACHE_ADMIT_MIN")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(match mode {
-                // 2-hit W-TinyLFU admission filter: rejects 1-hit wonders (score = 1.25) so preloaded
-                // profile hot experts never get thrashed, while immediately admitting 2nd-hit working-set
-                // experts (score ~2.0-2.5). Proven +39.6% c1 post-load (43.37 t/s, 91.3% hit), +9.4% c1 warm!
-                VcacheMode::Global => 1.5,
-                VcacheMode::Uniform => 0.0,
-            });
-        let ema_decay_override = std::env::var("TI_DSV41_VCACHE_EMA_DECAY")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.5 && *v <= 0.9999);
+        let rt_cfg = Dsv41RuntimeConfig::from_env()?;
+        Self::new_with_config(ctx, moe, n_expert, budget_mib, pool, initial_profile, &rt_cfg)
+    }
+
+    pub fn new_with_config(
+        ctx: &CudaContext,
+        moe: &CpuMoeExperts,
+        n_expert: usize,
+        budget_mib: Option<usize>,
+        pool: &Dsv41CpuPool,
+        initial_profile: Option<&[u64]>,
+        rt_cfg: &Dsv41RuntimeConfig,
+    ) -> Result<Self, String> {
+        rt_cfg.validate()?;
+        let mode = rt_cfg.vcache_mode;
+        let min_floor = rt_cfg.vcache_floor;
+        let max_swaps_per_layer = rt_cfg.vcache_max_swaps.clamp(1, 6);
+        let admit_min_score = rt_cfg.vcache_admit_min_score;
+        let ema_decay_override = rt_cfg.vcache_ema_decay_override;
+        let deterministic = rt_cfg.deterministic;
         let copy_stream = ctx.new_stream()?;
         let (free_b, total_b) = ctx.mem_info()?;
         let used_b = total_b.saturating_sub(free_b);
 
         let dspark_reserve_bytes = if budget_mib.is_none() {
-            crate::dspark::dspark_vram_reserve_bytes_from_env()
+            match rt_cfg.dspark_gguf.as_deref() {
+                Some(p) => match crate::dspark::estimate_dspark_vram_reserve_mib(
+                    p,
+                    rt_cfg.dspark_prune_vocab,
+                ) {
+                    Ok(mib) => mib * 1024 * 1024,
+                    Err(_) => 800 * 1024 * 1024,
+                },
+                None => 0,
+            }
         } else {
             0
         };
@@ -505,6 +483,7 @@ impl Dsv41Vcache {
                 ema_decay_override,
                 mode,
                 enabled: false,
+                deterministic,
                 resident_experts: 0,
                 total_vram_bytes: 0,
                 hits: 0,
@@ -524,8 +503,6 @@ impl Dsv41Vcache {
             min_floor,
         );
 
-        // Group layers into exact-stride pools in Global mode (0% fragmentation), or 1-layer pools
-        // in Uniform mode for strict A/B comparability.
         let mut pool_groups: Vec<(usize, Vec<usize>)> = Vec::new();
         if mode == VcacheMode::Global {
             let mut by_stride: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -587,7 +564,6 @@ impl Dsv41Vcache {
             });
         }
 
-        // Assign initial resident experts into each pool slab cleanly.
         let mut pool_cursors = vec![0usize; pools.len()];
         for il in 0..n_layers {
             let n_slots = per_layer_slots[il];
@@ -614,8 +590,6 @@ impl Dsv41Vcache {
                             layers[il].freq_score[eid] = 0.0;
                         }
                         VcacheMode::Global => {
-                            // Soft profile prior: keeps profile ranking warm when domain matches,
-                            // while allowing instant 1-hit eviction if TIEXPROF mismatches live domain.
                             layers[il].ema_score[eid] = 0.05 + 0.20 * norm;
                             layers[il].freq_score[eid] = 0.20 * norm;
                         }
@@ -643,20 +617,8 @@ impl Dsv41Vcache {
             });
         }
 
-        // Optional cuMemHostRegister zero-copy DMA registration (opt-in via TI_DSV41_VCACHE_PIN_DMA=1
-        // or TI_DSV41_VCACHE_PIN_MIB=<N>, gracefully falling back if RLIMIT_MEMLOCK refuses).
         let mut pinned_dma = PinnedHostDmaRegistry::new();
-        let pin_mib = std::env::var("TI_DSV41_VCACHE_PIN_MIB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| {
-                if std::env::var("TI_DSV41_VCACHE_PIN_DMA").ok().as_deref() == Some("1") {
-                    // Default safe cap (64 GiB) stays well below tiberius's 128 GiB 4-channel cliff.
-                    Some(64 * 1024)
-                } else {
-                    None
-                }
-            });
+        let pin_mib = rt_cfg.effective_vcache_pin_mib();
         if let Some(mib) = pin_mib {
             let n_reg = pinned_dma.try_register_moe_layers(
                 ctx,
@@ -691,6 +653,7 @@ impl Dsv41Vcache {
             ema_decay_override,
             mode,
             enabled: true,
+            deterministic,
             resident_experts,
             total_vram_bytes,
             hits: 0,
@@ -703,8 +666,11 @@ impl Dsv41Vcache {
         Ok(vcache)
     }
 
-    /// Register an external host weight arena (e.g. `_R4` repacked DDR4 experts) for zero-copy
-    /// async H2D promotion DMA without 12-core memcpy. Gracefully returns `false` if refused.
+    #[inline]
+    pub fn set_deterministic(&mut self, deterministic: bool) {
+        self.deterministic = deterministic;
+    }
+
     pub fn try_register_host_region(&mut self, ctx: &CudaContext, ptr: *const u8, len: usize) -> bool {
         self.pinned_dma.try_register_region(ctx, ptr, len)
     }
@@ -714,12 +680,10 @@ impl Dsv41Vcache {
         self.pinned_dma.registered_bytes
     }
 
-    /// Return current per-layer resident slot counts (diagnostics / telemetry).
     pub fn per_layer_resident_counts(&self) -> Vec<usize> {
         self.layers.iter().map(|l| l.resident_count).collect()
     }
 
-    /// Return the layer groupings of each size-class pool (diagnostics / telemetry).
     pub fn pool_layer_groups(&self) -> Vec<Vec<usize>> {
         self.pools.iter().map(|p| p.member_layers.clone()).collect()
     }
@@ -847,13 +811,10 @@ impl Dsv41Vcache {
         Ok(())
     }
 
-    /// Drain exact `(layer_idx, expert_id)` pairs that completed H2D upload and became resident
-    /// inside `poll_completions()` since the last drain (deduplicated, excluding evicted entries).
     pub fn drain_newly_resident(&mut self) -> Vec<(usize, usize)> {
         self.newly_resident.drain_all()
     }
 
-    /// Return up to `k` currently resident expert IDs in layer `il` (for profiling/diagnostics).
     pub fn first_resident_eids(&self, il: usize, k: usize) -> Vec<usize> {
         if !self.enabled || il >= self.layers.len() || k == 0 {
             return Vec::new();
@@ -897,15 +858,13 @@ impl Dsv41Vcache {
     }
 
     #[inline]
-    fn effective_score(mode: VcacheMode, ema: f32, freq: f32) -> f32 {
+    pub fn effective_score(mode: VcacheMode, ema: f32, freq: f32) -> f32 {
         match mode {
             VcacheMode::Uniform => ema,
             VcacheMode::Global => ema + 0.25 * freq,
         }
     }
 
-    /// Record layer expert accesses, track hit rate, and asynchronously enqueue at most 1 hot miss
-    /// on the non-blocking 40-slot promotion ring when `allow_promote == true`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_and_maybe_promote(
         &mut self,
@@ -923,7 +882,7 @@ impl Dsv41Vcache {
         }
         self.poll_completions(moe)?;
 
-        if !allow_promote {
+        if !allow_promote || self.deterministic {
             let lm = &self.layers[il];
             for &eid in eids {
                 self.accesses += 1;
@@ -944,7 +903,6 @@ impl Dsv41Vcache {
         let pidx = self.layers[il].pool_idx;
 
         let mut active_mask = [0u64; 8];
-        // Up to `max_swaps_per_layer` hottest distinct non-resident misses on stack (zero heap allocs).
         let mut misses: [(usize, f32); 8] = [(0, 0.0); 8];
         let mut n_misses = 0usize;
         {
@@ -957,8 +915,6 @@ impl Dsv41Vcache {
                     *fr *= 0.999;
                 }
             }
-            // Pass 1: apply ALL batch score updates first so shared misses in M > 1 / prefill
-            // batches are ranked by their true final post-batch score rather than first-hit score.
             for &eid in eids {
                 self.accesses += 1;
                 lm.ema_score[eid] += 1.0;
@@ -973,8 +929,6 @@ impl Dsv41Vcache {
                     self.hits += 1;
                 }
             }
-            // Pass 2: collect true top-K hottest distinct misses across the entire batch (no
-            // early truncation after the first 8 misses!).
             let cap = self.max_swaps_per_layer.min(misses.len());
             if cap > 0 {
                 let mut seen_miss_mask = [0u64; 8];
@@ -1000,7 +954,6 @@ impl Dsv41Vcache {
                         misses[n_misses] = (eid, s);
                         n_misses += 1;
                     } else {
-                        // Replace the weakest entry in `misses[..cap]` if `s` is strictly hotter.
                         let mut min_i = 0usize;
                         let mut min_s = misses[0].1;
                         for j in 1..cap {
@@ -1020,7 +973,6 @@ impl Dsv41Vcache {
         if n_misses == 0 {
             return Ok(());
         }
-        // Sort descending by admission score (<= 8 items).
         misses[..n_misses].sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let max_sw = self.max_swaps_per_layer.min(n_misses);
@@ -1039,8 +991,6 @@ impl Dsv41Vcache {
                 break;
             };
 
-            // Select coldest evictable slot in `il`'s size-class pool (strictly enforcing
-            // `resident_count > min_slots` on peer layers so no layer can ever starve!).
             let mut best_victim: Option<(usize, usize, usize, f32, u64)> = None;
             let pool_ref = &self.pools[pidx];
             for (s, &(owner_il_u16, owner_e_u16)) in pool_ref.slot_owner.iter().enumerate() {
@@ -1083,16 +1033,7 @@ impl Dsv41Vcache {
                 break;
             };
 
-            let eff_hyst = match mode {
-                VcacheMode::Uniform => hysteresis,
-                VcacheMode::Global => {
-                    if victim_il == il {
-                        (hysteresis * 0.92).max(1.10)
-                    } else {
-                        (hysteresis * 1.04).max(1.25)
-                    }
-                }
-            };
+            let eff_hyst = effective_hysteresis(mode, victim_il == il, hysteresis);
 
             if miss_score > min_score * eff_hyst && self.pools[pidx].n_slots > 0 {
                 self.layers[victim_il].exp_to_slot[old_e] = -1;
@@ -1203,7 +1144,6 @@ impl Dsv41Vcache {
                 });
                 self.swaps += 1;
             } else {
-                // Remaining misses have even lower scores; no further promotions can pass hysteresis.
                 break;
             }
         }
@@ -1230,259 +1170,5 @@ impl Dsv41Vcache {
 impl Drop for Dsv41Vcache {
     fn drop(&mut self) {
         let _ = self.copy_stream.synchronize();
-        // `pinned_dma` drops after `copy_stream.synchronize()` completes, ensuring zero
-        // in-flight H2D transfers before `cuMemHostUnregister`.
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Exact 40-layer byte strides of `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS` (`n_expert = 384`).
-    fn dsv41_iq2xxs_layer_strides() -> Vec<usize> {
-        // 5120 * 2304 / 256 = 46,080 superblocks; IQ1_M=56B, IQ2_XXS=66B, IQ2_XS=74B
-        let iq1m = align256(46_080 * 56);
-        let iq2xxs = align256(46_080 * 66);
-        let iq2xs = align256(46_080 * 74);
-        let mut strides = vec![3 * iq1m; 40];
-        for &l in &[7, 8] {
-            strides[l] = 2 * iq1m + iq2xxs;
-        }
-        for &l in &[11, 12, 15, 24, 29, 31, 32, 36, 37] {
-            strides[l] = iq1m + 2 * iq2xxs;
-        }
-        for &l in &[10, 18, 22, 25, 28] {
-            strides[l] = 3 * iq2xxs;
-        }
-        for &l in &[17, 19, 27, 34, 35] {
-            strides[l] = iq1m + 2 * iq2xs;
-        }
-        for &l in &[23, 26, 33] {
-            strides[l] = 2 * iq2xxs + iq2xs;
-        }
-        strides[38] = iq2xxs + 2 * iq2xs;
-        strides[39] = 3 * iq2xs;
-        strides
-    }
-
-    #[test]
-    fn global_allocation_beats_uniform_on_skewed_profile_and_respects_floor_and_budget() {
-        let strides = dsv41_iq2xxs_layer_strides();
-        let nl = strides.len();
-        let ne = 384usize;
-        let budget = 14usize * 1024 * 1024 * 1024; // 14.0 GiB
-
-        // Construct realistic cross-layer varying Zipf profile (mirrors dsv41-expert-profile.bin)
-        let mut counts = vec![0u64; nl * ne];
-        for il in 0..nl {
-            let alpha = 0.75 + 0.55 * ((il % 7) as f64 / 6.0);
-            for e in 0..ne {
-                counts[il * ne + e] = (100_000.0 / ((e + 1) as f64).powf(alpha)) as u64;
-            }
-        }
-
-        let u_slots = compute_global_slot_allocation(
-            &strides,
-            ne,
-            budget,
-            Some(&counts),
-            VcacheMode::Uniform,
-            DEFAULT_MIN_SLOTS_PER_LAYER,
-        );
-        let g_slots = compute_global_slot_allocation(
-            &strides,
-            ne,
-            budget,
-            Some(&counts),
-            VcacheMode::Global,
-            DEFAULT_MIN_SLOTS_PER_LAYER,
-        );
-
-        let u_bytes: usize = u_slots.iter().zip(&strides).map(|(&s, &st)| s * st).sum();
-        let g_bytes: usize = g_slots.iter().zip(&strides).map(|(&s, &st)| s * st).sum();
-        assert!(u_bytes <= budget);
-        assert!(g_bytes <= budget);
-        assert!(
-            g_bytes > u_bytes,
-            "global packing should reclaim per-layer truncation waste"
-        );
-
-        // Strict per-layer safety floor respected on every layer
-        for &s in &g_slots {
-            assert!(s >= DEFAULT_MIN_SLOTS_PER_LAYER);
-            assert!(s <= ne);
-        }
-
-        // Compute static profile hit rate
-        let hit_rate = |slots: &[usize]| -> f64 {
-            let mut hits = 0u64;
-            let mut tot = 0u64;
-            for il in 0..nl {
-                let mut row = counts[il * ne..(il + 1) * ne].to_vec();
-                row.sort_unstable_by(|a, b| b.cmp(a));
-                hits += row[..slots[il]].iter().sum::<u64>();
-                tot += row.iter().sum::<u64>();
-            }
-            hits as f64 / tot as f64
-        };
-        let u_hr = hit_rate(&u_slots);
-        let g_hr = hit_rate(&g_slots);
-        assert!(
-            g_hr > u_hr,
-            "global marginal-hit-per-byte ({g_hr:.4}) must beat uniform ({u_hr:.4})"
-        );
-
-        // Uniform / OOD prefill coverage (total resident slots / total experts) must NOT regress!
-        let u_total: usize = u_slots.iter().sum();
-        let g_total: usize = g_slots.iter().sum();
-        assert!(
-            g_total >= u_total,
-            "global resident count ({g_total}) must not hurt uniform/prefill vs uniform ({u_total})"
-        );
-    }
-
-    #[test]
-    fn vcache_mode_parse_and_page_alignment_and_pinned_registry() {
-        assert_eq!(VcacheMode::parse("global"), Some(VcacheMode::Global));
-        assert_eq!(VcacheMode::parse("UNIFORM"), Some(VcacheMode::Uniform));
-        assert_eq!(VcacheMode::parse("bogus"), None);
-
-        assert_eq!(align_page_range(0, 100), None);
-        assert_eq!(align_page_range(4096, 0), None);
-        assert_eq!(align_page_range(4100, 100), Some((4096, 4096)));
-        assert_eq!(align_page_range(4096, 4097), Some((4096, 8192)));
-
-        let mut reg = PinnedHostDmaRegistry::new();
-        reg.insert_mock_range(0x1000_0100, 8192);
-        assert!(reg.is_range_covered(0x1000_0100, 8192));
-        assert!(reg.is_range_covered(0x1000_0000, 4096));
-        assert!(!reg.is_range_covered(0x2000_0000, 4096));
-    }
-
-    #[test]
-    fn global_allocation_gracefully_handles_tiny_budgets() {
-        let strides = vec![8 * 1024 * 1024; 40];
-        let tiny_budget = 40 * 10 * 8 * 1024 * 1024; // only 10 slots/layer feasible (< 28 floor)
-        let slots = compute_global_slot_allocation(
-            &strides,
-            384,
-            tiny_budget,
-            None,
-            VcacheMode::Global,
-            28,
-        );
-        assert_eq!(slots.iter().sum::<usize>(), 400);
-        assert!(slots.iter().all(|&s| s == 10));
-    }
-
-    #[test]
-    fn cross_layer_wtinylfu_rebalances_hot_layer_without_violating_peer_safety_floor() {
-        // Pure-Rust mirror of `SizeClassPool` + `LayerVcacheMeta` eviction policy:
-        // 2 layers sharing one exact-stride pool (`n_slots = 16`, `min_slots = 4`, `n_expert = 64`).
-        // Layer 0 uses 12 hot experts while Layer 1 uses only 3 hot experts -> Global pool should
-        // smoothly donate surplus slots from Layer 1 to Layer 0 while NEVER dropping Layer 1 below `min_slots=4`.
-        let ne = 64usize;
-        let floor = 4usize;
-        let mut slot_owner: Vec<(usize, usize)> = (0..8)
-            .map(|e| (0, e))
-            .chain((0..8).map(|e| (1, e)))
-            .collect();
-        let mut exp_to_slot = [vec![-1i32; ne], vec![-1i32; ne]];
-        for (s, &(il, e)) in slot_owner.iter().enumerate() {
-            exp_to_slot[il][e] = s as i32;
-        }
-        let mut resident_count = [8usize, 8usize];
-        let mut ema = [vec![0.05f32; ne], vec![0.05f32; ne]];
-        let mut freq = [vec![0.05f32; ne], vec![0.05f32; ne]];
-        let mut last_touch = [vec![0u64; ne], vec![0u64; ne]];
-
-        let mut tick = 0u64;
-        let mut cross_swaps = 0usize;
-        for step in 0..80usize {
-            // Layer 0 cycles across 12 hot experts (0..12); Layer 1 only needs 3 experts (0..3).
-            let l0_eids = [step % 12, (step + 3) % 12, (step + 6) % 12];
-            let l1_eids = [0, 1, 2];
-            for (il, eids) in [(0usize, &l0_eids[..]), (1usize, &l1_eids[..])] {
-                tick += 1;
-                for v in &mut ema[il] {
-                    *v *= 0.995;
-                }
-                for v in &mut freq[il] {
-                    *v *= 0.999;
-                }
-                let mut best_miss: Option<(usize, f32)> = None;
-                for &e in eids {
-                    ema[il][e] += 1.0;
-                    freq[il][e] += 1.0;
-                    last_touch[il][e] = tick;
-                    if exp_to_slot[il][e] < 0 {
-                        let sc = Dsv41Vcache::effective_score(VcacheMode::Global, ema[il][e], freq[il][e]);
-                        if best_miss.map_or(true, |(_, bs)| sc > bs) {
-                            best_miss = Some((e, sc));
-                        }
-                    }
-                }
-                if let Some((me, msc)) = best_miss {
-                    let mut best_v: Option<(usize, usize, usize, f32, u64)> = None;
-                    for (s, &(v_il, v_e)) in slot_owner.iter().enumerate() {
-                        if v_il == il && eids.contains(&v_e) {
-                            continue;
-                        }
-                        if v_il != il && resident_count[v_il] <= floor {
-                            continue;
-                        }
-                        let vsc = Dsv41Vcache::effective_score(VcacheMode::Global, ema[v_il][v_e], freq[v_il][v_e]);
-                        let lt = last_touch[v_il][v_e];
-                        if best_v.map_or(true, |(_, _, _, min_s, min_lt)| {
-                            vsc < min_s - 1e-6 || ((vsc - min_s).abs() <= 1e-6 && lt < min_lt)
-                        }) {
-                            best_v = Some((s, v_il, v_e, vsc, lt));
-                        }
-                    }
-                    if let Some((slot, v_il, v_e, vsc, _)) = best_v {
-                        let hyst = if v_il == il { 1.15 } else { 1.30 };
-                        if msc > vsc * hyst {
-                            exp_to_slot[v_il][v_e] = -1;
-                            slot_owner[slot] = (il, me);
-                            exp_to_slot[il][me] = slot as i32;
-                            if v_il != il {
-                                resident_count[v_il] -= 1;
-                                resident_count[il] += 1;
-                                cross_swaps += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            assert!(
-                resident_count[0] >= floor && resident_count[1] >= floor,
-                "safety floor violated at step {step}: {resident_count:?}"
-            );
-            assert_eq!(resident_count[0] + resident_count[1], 16);
-        }
-        assert!(cross_swaps >= 4, "expected cross-layer donation from L1 -> L0, got {cross_swaps}");
-        assert_eq!(resident_count[0], 12, "L0 should capture all 12 hot experts");
-        assert_eq!(resident_count[1], floor, "L1 must stop exactly at safety floor={floor}");
-    }
-
-    #[test]
-    fn newly_resident_queue_dedups_removes_evicted_and_drains_cleanly() {
-        let mut q = NewlyResidentQueue::default();
-        assert!(q.drain_all().is_empty());
-
-        q.push(3, 42);
-        q.push(7, 19);
-        q.push(3, 42); // duplicate ignored
-        q.push(12, 99);
-        q.remove(7, 19); // evicted before drain
-        q.remove(0, 0); // absent no-op
-
-        let drained = q.drain_all();
-        assert_eq!(drained.len(), 2);
-        assert!(drained.contains(&(3, 42)));
-        assert!(drained.contains(&(12, 99)));
-        assert!(!drained.contains(&(7, 19)));
-        assert!(q.drain_all().is_empty());
     }
 }

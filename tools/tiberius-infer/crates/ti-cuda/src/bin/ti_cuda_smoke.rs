@@ -1,27 +1,48 @@
-//! `ti-cuda-smoke`: Validate `libcuda.so.1` PTX loading, `sm_75` RMSNorm/RoPE parity vs `f64` oracle,
-//! and CUDA Graph capture/replay on RTX 2080 Ti (`tiberius`).
-//!
-//! Usage:
-//!   ti-cuda-smoke [--ptx path/to/sm75_rmsnorm_rope.ptx] [--cu path/to/sm75_rmsnorm_rope.cu]
-
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::Command;
 use ti_cuda::CudaContext;
 
+fn find_nvcc() -> PathBuf {
+    if let Ok(p) = std::env::var("CUDA_NVCC") {
+        if !p.is_empty() && std::path::Path::new(&p).exists() {
+            return PathBuf::from(p);
+        }
+    }
+    for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
+        if let Ok(home) = std::env::var(var) {
+            if !home.is_empty() {
+                let p = std::path::Path::new(&home).join("bin/nvcc");
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+    }
+    PathBuf::from("nvcc")
+}
+
 fn compile_ptx_via_nvcc(cu_path: &std::path::Path) -> Result<Vec<u8>, String> {
     let out_ptx = std::env::temp_dir().join(format!("ti_cuda_smoke_{}.ptx", std::process::id()));
-    let status = Command::new("nvcc")
+    let nvcc = find_nvcc();
+    let status = Command::new(&nvcc)
         .args(["-O3", "-arch=sm_75", "-ptx"])
         .arg(cu_path)
         .arg("-o")
         .arg(&out_ptx)
         .status()
-        .map_err(|e| format!("failed spawning nvcc: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&out_ptx);
+            format!("failed spawning nvcc ({}): {e}", nvcc.display())
+        })?;
     if !status.success() {
+        let _ = std::fs::remove_file(&out_ptx);
         return Err(format!("nvcc -arch=sm_75 -ptx exited with {status}"));
     }
-    let bytes = std::fs::read(&out_ptx).map_err(|e| format!("read ptx: {e}"))?;
+    let bytes = std::fs::read(&out_ptx).map_err(|e| {
+        let _ = std::fs::remove_file(&out_ptx);
+        format!("read ptx: {e}")
+    })?;
     let _ = std::fs::remove_file(&out_ptx);
     Ok(bytes)
 }
@@ -44,7 +65,21 @@ fn rmsnorm_f64_oracle(x: &[f32], w: &[f32], dim: usize, eps: f32) -> Vec<f32> {
     y
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
 fn main() {
+    if let Err(e) = run() {
+        eprintln!("ti-cuda-smoke error: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut ptx_path: Option<PathBuf> = None;
     let mut cu_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels/sm75_rmsnorm_rope.cu");
@@ -53,42 +88,38 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--ptx" => {
-                i += 1;
-                ptx_path = Some(PathBuf::from(&args[i]));
+                ptx_path = Some(PathBuf::from(next_arg(&args, &mut i, "--ptx")?));
             }
             "--cu" => {
-                i += 1;
-                cu_path = PathBuf::from(&args[i]);
+                cu_path = PathBuf::from(next_arg(&args, &mut i, "--cu")?);
             }
             "-h" | "--help" => {
                 println!("Usage: ti-cuda-smoke [--ptx PATH] [--cu PATH]");
-                return;
+                return Ok(());
             }
             other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
+                return Err(format!("unknown arg: {other}"));
             }
         }
         i += 1;
     }
 
-    let ctx = CudaContext::new(0).expect("init CUDA device 0");
-    let info = ctx.device_info(0).expect("query device info");
+    let ctx = CudaContext::new(0)?;
+    let info = ctx.device_info(0)?;
     println!(
         "CUDA Device 0: {} (sm_{}{}, SMs={}, SMEM/SM={} B, driver={})",
         info.name, info.cc_major, info.cc_minor, info.sms, info.smem_per_sm, info.driver_version
     );
 
     let ptx = if let Some(p) = ptx_path {
-        std::fs::read(&p).expect("read --ptx file")
+        std::fs::read(&p).map_err(|e| format!("read --ptx {}: {e}", p.display()))?
     } else {
-        compile_ptx_via_nvcc(&cu_path).expect("compile sm75_rmsnorm_rope.cu with nvcc -arch=sm_75")
+        compile_ptx_via_nvcc(&cu_path)?
     };
-    let module = ctx.load_ptx(&ptx).expect("cuModuleLoadData");
-    let k_rms = module.function("k_rmsnorm_f32").expect("get k_rmsnorm_f32");
-    let k_rope = module.function("k_rope_neox_f32").expect("get k_rope_neox_f32");
+    let module = ctx.load_ptx(&ptx)?;
+    let k_rms = module.function("k_rmsnorm_f32")?;
+    let k_rope = module.function("k_rope_neox_f32")?;
 
-    // 1. RMSNorm parity vs f64 oracle (16 rows x 3072 dim = Hy4-Flash hidden size)
     let rows = 16usize;
     let dim = 3072usize;
     let eps = 1e-5f32;
@@ -143,7 +174,6 @@ fn main() {
     println!("RMSNorm sm_75 vs f64 oracle (rows={rows}, dim={dim}): max_abs_err={max_abs:.3e}");
     assert!(max_abs < 1e-5, "RMSNorm max_abs_err {max_abs} >= 1e-5");
 
-    // 2. CUDA Graph capture & replay ([RMSNorm -> RoPE])
     let mut n_tok_i = rows as i32;
     let mut n_heads_i = 48i32;
     let mut head_dim_i = 64i32;
@@ -161,7 +191,6 @@ fn main() {
         &mut theta_f as *mut _ as *mut c_void,
     ];
 
-    // Warmup eager once before graph capture
     unsafe {
         k_rms
             .launch((rows as u32, 1, 1), (256, 1, 1), 0, &stream, &mut rms_params)
@@ -207,4 +236,5 @@ fn main() {
         "CUDA Graph [RMSNorm -> RoPE] 100x replay: {:.2} us/step (bit-exact vs eager)",
         (elapsed_ms * 1000.0) / 100.0
     );
+    Ok(())
 }

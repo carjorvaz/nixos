@@ -1,5 +1,3 @@
-//! Inspect a (possibly sharded) GGUF v3 model and summarize tensor byte groups.
-
 use std::path::PathBuf;
 use ti_format::gguf::GgufModel;
 
@@ -13,27 +11,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .ok_or("usage: ti-gguf-inspect <model-00001-of-0000N.gguf> [--tokenizer]")?;
     let m = GgufModel::open(&path)?;
-    let arch = m.meta("general.architecture").and_then(|v| v.as_str()).unwrap_or("?");
-    let name = m.meta("general.name").and_then(|v| v.as_str()).unwrap_or("?");
-    println!("model={name} arch={arch} shards={} kvs={} tensors={}", m.shards.len(), m.metadata.len(), m.tensors.len());
+    let arch = m
+        .meta("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let name = m
+        .meta("general.name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    println!(
+        "model={name} arch={arch} shards={} kvs={} tensors={}",
+        m.shards.len(),
+        m.metadata.len(),
+        m.tensors.len()
+    );
     if dump_tok {
         println!(
             "tokenizer: model={:?} pre={:?} bos={:?} eos={:?} pad={:?} add_bos={:?} add_eos={:?}",
             m.meta("tokenizer.ggml.model").and_then(|v| v.as_str()),
             m.meta("tokenizer.ggml.pre").and_then(|v| v.as_str()),
-            m.meta("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u32()),
-            m.meta("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u32()),
-            m.meta("tokenizer.ggml.padding_token_id").and_then(|v| v.as_u32()),
-            m.meta("tokenizer.ggml.add_bos_token").and_then(|v| v.as_bool()),
-            m.meta("tokenizer.ggml.add_eos_token").and_then(|v| v.as_bool()),
+            m.meta("tokenizer.ggml.bos_token_id")
+                .and_then(|v| v.as_u32()),
+            m.meta("tokenizer.ggml.eos_token_id")
+                .and_then(|v| v.as_u32()),
+            m.meta("tokenizer.ggml.padding_token_id")
+                .and_then(|v| v.as_u32()),
+            m.meta("tokenizer.ggml.add_bos_token")
+                .and_then(|v| v.as_bool()),
+            m.meta("tokenizer.ggml.add_eos_token")
+                .and_then(|v| v.as_bool()),
         );
-        if let Some(toks) = m.meta("tokenizer.ggml.tokens").and_then(|v| v.as_str_slice()) {
-            let types = m.meta("tokenizer.ggml.token_type").and_then(|v| v.as_i32_slice());
-            let merges = m.meta("tokenizer.ggml.merges").and_then(|v| v.as_str_slice());
-            println!("vocab_len={} merges_len={}", toks.len(), merges.map_or(0, |x| x.len()));
+        if let Some(toks) = m
+            .meta("tokenizer.ggml.tokens")
+            .and_then(|v| v.as_str_slice())
+        {
+            let types = m
+                .meta("tokenizer.ggml.token_type")
+                .and_then(|v| v.as_i32_slice());
+            let merges = m
+                .meta("tokenizer.ggml.merges")
+                .and_then(|v| v.as_str_slice());
+            println!(
+                "vocab_len={} merges_len={}",
+                toks.len(),
+                merges.map_or(0, |x| x.len())
+            );
             for (id, t) in toks.iter().enumerate() {
                 let tt = types.and_then(|a| a.get(id).copied()).unwrap_or(1);
-                if tt == 3 || tt == 4 || id <= 5 || t.contains("think") || t.contains("User") || t.contains("Assistant") || t.contains("DSML") {
+                if tt == 3
+                    || tt == 4
+                    || id <= 5
+                    || t.contains("think")
+                    || t.contains("User")
+                    || t.contains("Assistant")
+                    || t.contains("DSML")
+                {
                     if !t.starts_with("<|place_holder_") {
                         println!("  tok[{id}] type={tt} = {t:?}");
                     }
@@ -43,7 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ct) = m.meta("tokenizer.chat_template").and_then(|v| v.as_str()) {
             println!("=== chat_template ({} bytes) ===", ct.len());
             for line in ct.lines() {
-                if line.contains("<｜") || line.contains("think") || line.contains("DSML") || line.contains("Reasoning Effort") {
+                if line.contains("<｜")
+                    || line.contains("think")
+                    || line.contains("DSML")
+                    || line.contains("Reasoning Effort")
+                {
                     println!("  {line}");
                 }
             }

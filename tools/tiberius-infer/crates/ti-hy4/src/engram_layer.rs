@@ -1,5 +1,3 @@
-//! `Hy4-Flash` Engram layer (`L1, L11, L21, L31`) using `ti-engram` `MAP_SHARED` `fsdax`.
-
 use std::path::Path;
 
 use ti_engram::{
@@ -10,7 +8,7 @@ use ti_format::StrataFile;
 use crate::mhc::sigmoid_f32;
 use crate::weights::Hy4Weights;
 
-const ENGRAM_EPS: f32 = 1.1920929e-7; // FLT_EPSILON matching hy4_kernels.hip.h
+const ENGRAM_EPS: f32 = 1.1920929e-7;
 
 pub struct EngramRuntime {
     pub reader: EngramReader,
@@ -23,7 +21,6 @@ impl EngramRuntime {
     }
 }
 
-/// Apply one Engram module `mo` at layer `il` (`1, 11, 21, 31`) in-place on 4-stream `x [T, 4, 3072]`.
 pub fn apply_engram_layer(
     weights: &Hy4Weights,
     eng: &EngramRuntime,
@@ -53,7 +50,6 @@ pub fn apply_engram_layer(
         lnw.push(weights.read_f32_vec(&format!("{p}.lookup_per_head_norms.{c}.weight"))?);
     }
 
-    // 1. Dequantize & RMSNorm each 96-dim lookup head -> er [T, 1536]
     let mut er = vec![0.0f32; t * (ENGRAM_COLS * ENGRAM_ROW_DIM)];
     let mut tmp96 = [0.0f32; ENGRAM_ROW_DIM];
     for tok in 0..t {
@@ -78,7 +74,6 @@ pub fn apply_engram_layer(
         }
     }
 
-    // 2. 5 projections (key_projs.0..3 + value_proj) sharing `er` activations
     let er_dyn = weights.prepare_dyn_act(&er, t, ENGRAM_COLS * ENGRAM_ROW_DIM, true);
     let mut keys = vec![vec![0.0f32; t * hid]; nhc];
     for j in 0..nhc {
@@ -101,7 +96,6 @@ pub fn apply_engram_layer(
         true,
     )?;
 
-    // 3. Load biases, norm_key * norm_query, pre_gamma, per_hc_scales -> k_engram_apply
     let val_bias = weights.read_f32_vec(&format!("{p}.value_proj.bias"))?;
     let pre_gamma = weights.read_f32_vec(&format!("{p}.unified_pre_gamma"))?;
     let mut key_bias = Vec::with_capacity(nhc);

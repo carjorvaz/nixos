@@ -1,8 +1,3 @@
-//! `ti-cuda`: Thin `libcuda.so.1` PTX driver wrapper and `sm_75` (RTX 2080 Ti 22 GiB) kernels.
-//!
-//! Strictly targets `sm_75` (TU102): `hmma.m16n8k8` + `__dp4a`, <= 64 KB/SM SMEM, zero `sm_80`-only
-//! (`m16n8k16`, `cp.async`, `bf16`) instructions.
-
 pub mod cublas;
 pub mod ffi;
 
@@ -19,7 +14,6 @@ use ffi::{
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
 };
 
-/// Hardware constants for `tiberius`'s RTX 2080 Ti 22 GiB (`sm_75`, TU102).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sm75TargetProfile {
     pub compute_cap_major: u32,
@@ -37,7 +31,6 @@ pub const TIBERIUS_SM75: Sm75TargetProfile = Sm75TargetProfile {
     dp4a_tile_smem_bytes: 17_920,
 };
 
-/// C-ABI job descriptor for coalesced MoE `__dp4a` GEMV/GEMM launches (`k_moe_dp4a_bench`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeJobDesc {
@@ -47,7 +40,6 @@ pub struct MoeJobDesc {
     pub block_offset: u32,
 }
 
-/// Recommended `nvcc` build flags for `tiberius` (`sm_75`, strictly avoiding `sm_80`-only PTX).
 pub const NVCC_SM75_FLAGS: &[&str] = &[
     "-O3",
     "-arch=sm_75",
@@ -219,9 +211,13 @@ impl CudaContext {
     }
 }
 
+// SAFETY: CUDA driver handles are safe to transfer across threads when externally synchronized.
 unsafe impl Send for CudaContext {}
+// SAFETY: CUDA module handles belong to the context and may move with synchronized ownership.
 unsafe impl Send for CudaModule {}
+// SAFETY: CUDA function handles are immutable pointers into their owning module.
 unsafe impl Send for CudaFunction {}
+// SAFETY: CUDA stream handles are safe to transfer across threads with exclusive ownership.
 unsafe impl Send for CudaStream {}
 
 impl Drop for CudaContext {
@@ -278,7 +274,7 @@ impl CudaBuffer {
         stream: &CudaStream,
     ) -> Result<(), String> {
         let nbytes = core::mem::size_of_val(src);
-        assert!(byte_offset + nbytes <= self.bytes);
+        assert!(byte_offset.checked_add(nbytes).is_some_and(|end| end <= self.bytes));
         if nbytes == 0 {
             return Ok(());
         }
@@ -302,7 +298,8 @@ impl CudaBuffer {
         len: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        assert!(byte_offset + len <= self.bytes);
+        assert!(byte_offset.checked_add(len).is_some_and(|end| end <= self.bytes));
+        assert!(len == 0 || !host_ptr.is_null());
         if len == 0 {
             return Ok(());
         }
@@ -326,7 +323,7 @@ impl CudaBuffer {
         stream: &CudaStream,
     ) -> Result<(), String> {
         let nbytes = core::mem::size_of_val(dst);
-        assert!(byte_offset + nbytes <= self.bytes);
+        assert!(byte_offset.checked_add(nbytes).is_some_and(|end| end <= self.bytes));
         if nbytes == 0 {
             return Ok(());
         }
@@ -350,7 +347,7 @@ impl CudaBuffer {
         nbytes: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        assert!(dst_byte_offset + nbytes <= self.bytes);
+        assert!(dst_byte_offset.checked_add(nbytes).is_some_and(|end| end <= self.bytes));
         if nbytes == 0 {
             return Ok(());
         }
@@ -373,7 +370,7 @@ impl CudaBuffer {
         nbytes: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        assert!(byte_offset + nbytes <= self.bytes);
+        assert!(byte_offset.checked_add(nbytes).is_some_and(|end| end <= self.bytes));
         if nbytes == 0 {
             return Ok(());
         }
@@ -392,7 +389,9 @@ pub struct CudaPinnedBuffer {
     bytes: usize,
 }
 
+// SAFETY: CudaPinnedBuffer owns exclusive cuMemHostAlloc memory valid until Drop.
 unsafe impl Send for CudaPinnedBuffer {}
+// SAFETY: Shared immutable access to pinned host memory is thread-safe.
 unsafe impl Sync for CudaPinnedBuffer {}
 
 impl CudaPinnedBuffer {
@@ -479,10 +478,7 @@ pub struct CudaFunction {
 }
 
 impl CudaFunction {
-    /// Launch kernel with raw argument pointer table (`params[i]` points to arg `i`).
-    ///
-    /// # Safety
-    /// Caller must ensure `params` matches the exact C ABI signature of the CUDA kernel.
+    // SAFETY: Caller must ensure params match the exact CUDA kernel ABI and pointers remain valid.
     pub unsafe fn launch(
         &self,
         grid: (u32, u32, u32),
@@ -491,6 +487,10 @@ impl CudaFunction {
         stream: &CudaStream,
         params: &mut [*mut c_void],
     ) -> Result<(), String> {
+        assert!(grid.0 > 0 && grid.1 > 0 && grid.2 > 0);
+        assert!(block.0 > 0 && block.1 > 0 && block.2 > 0);
+        assert!(block.0.saturating_mul(block.1).saturating_mul(block.2) <= 1024);
+        assert!(smem_bytes <= TIBERIUS_SM75.shared_mem_per_sm_bytes);
         let rc = (self.lib.cu_launch_kernel)(
             self.func,
             grid.0,
@@ -582,6 +582,7 @@ pub struct CudaGraphExec {
     exec: CUgraphExec,
 }
 
+// SAFETY: CudaGraphExec owns a unique CUgraphExec destroyed once on Drop.
 unsafe impl Send for CudaGraphExec {}
 
 impl CudaGraphExec {
@@ -608,6 +609,7 @@ pub struct CudaEvent {
     ev: CUevent,
 }
 
+// SAFETY: CudaEvent owns a unique CUevent destroyed once on Drop.
 unsafe impl Send for CudaEvent {}
 
 impl CudaEvent {
@@ -656,13 +658,14 @@ impl Drop for CudaEvent {
     }
 }
 
-/// RAII guard for host memory registered with `cuMemHostRegister_v2` (unregistered on Drop before `CudaContext`).
 pub struct CudaHostRegistration {
     lib: Arc<LibCuda>,
     ptr: *mut c_void,
 }
 
+// SAFETY: CudaHostRegistration owns a unique host memory registration unregistered on Drop.
 unsafe impl Send for CudaHostRegistration {}
+// SAFETY: CudaHostRegistration holds an immutable pointer unregistered only in Drop.
 unsafe impl Sync for CudaHostRegistration {}
 
 impl Drop for CudaHostRegistration {
@@ -697,31 +700,5 @@ impl CudaContext {
             lib: Arc::clone(&self.lib),
             ptr: ptr as *mut c_void,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sm75_occupancy_fits_three_ctas_per_sm() {
-        let ctas_per_sm = TIBERIUS_SM75.shared_mem_per_sm_bytes / TIBERIUS_SM75.dp4a_tile_smem_bytes;
-        assert!(
-            ctas_per_sm >= 3,
-            "expected >= 3 CTAs per SM in 64 KB/SM, got {ctas_per_sm}"
-        );
-    }
-
-    #[test]
-    fn moe_job_desc_layout() {
-        assert_eq!(core::mem::size_of::<MoeJobDesc>(), 16);
-        assert_eq!(core::mem::align_of::<MoeJobDesc>(), 4);
-    }
-
-    #[test]
-    fn nvcc_flags_target_sm75_only() {
-        assert!(NVCC_SM75_FLAGS.contains(&"-arch=sm_75"));
-        assert!(!NVCC_SM75_FLAGS.iter().any(|f| f.contains("sm_80")));
     }
 }

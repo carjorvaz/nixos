@@ -1,10 +1,4 @@
-//! Zero-copy multi-shard GGUF v3 reader over `MmapFile` (`MAP_SHARED`).
-//!
-//! Automatically resolves split `-00001-of-0000N.gguf` shards (following symlinks
-//! such as shard 6 on `/optane-pool` `fsdax`) and validates every tensor slice
-//! against its shard bounds and `general.alignment`.
-
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,6 +8,9 @@ use crate::MmapFile;
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 pub const GGUF_VERSION: u32 = 3;
 pub const GGUF_DEFAULT_ALIGNMENT: usize = 32;
+const MAX_GGUF_DEPTH: usize = 32;
+const MAX_GGUF_DIMS: usize = 16;
+const MAX_GGUF_SHARDS: usize = 4096;
 
 #[repr(u32)]
 #[allow(non_camel_case_types)]
@@ -269,7 +266,9 @@ pub struct GgufTensorInfo {
 impl GgufTensorInfo {
     #[inline]
     pub fn nelems(&self) -> usize {
-        self.dims.iter().fold(1usize, |acc, &d| acc * (d as usize))
+        self.dims
+            .iter()
+            .fold(1usize, |acc, &d| acc.saturating_mul(d as usize))
     }
 }
 
@@ -286,19 +285,29 @@ pub struct GgufShard {
 
 pub struct GgufModel {
     pub shards: Vec<GgufShard>,
-    pub metadata: HashMap<String, GgufValue>,
-    pub tensors: HashMap<String, GgufTensorInfo>,
+    pub metadata: BTreeMap<String, GgufValue>,
+    pub tensors: BTreeMap<String, GgufTensorInfo>,
     pub tensor_order: Vec<String>,
 }
 
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
@@ -317,6 +326,22 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
+    fn check_min_bytes(&self, count: usize, min_elem_bytes: usize) -> io::Result<()> {
+        let need = count
+            .checked_mul(min_elem_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "array byte size overflow"))?;
+        if need > self.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "unexpected EOF: need >= {need} bytes, remaining {}",
+                    self.remaining()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
     }
@@ -324,28 +349,42 @@ impl<'a> Cursor<'a> {
         Ok(self.u8()? as i8)
     }
     fn u16(&mut self) -> io::Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
     }
     fn i16(&mut self) -> io::Result<i16> {
-        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        let b = self.take(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
     }
     fn u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn i32(&mut self) -> io::Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn f32(&mut self) -> io::Result<f32> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let b = self.take(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     fn i64(&mut self) -> io::Result<i64> {
-        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let b = self.take(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     fn f64(&mut self) -> io::Result<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let b = self.take(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     fn str(&mut self) -> io::Result<String> {
         let len = usize::try_from(self.u64()?)
@@ -366,76 +405,16 @@ impl<'a> Cursor<'a> {
             7 => Ok(GgufValue::Bool(self.u8()? != 0)),
             8 => Ok(GgufValue::String(self.str()?)),
             9 => {
-                let elem_ty = self.u32()?;
-                let n = usize::try_from(self.u64()?)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "array length overflow"))?;
-                if !read_arr_body {
-                    match elem_ty {
-                        0 | 1 | 7 => { let _ = self.take(n)?; }
-                        2 | 3 => { let _ = self.take(n * 2)?; }
-                        4 | 5 | 6 => { let _ = self.take(n * 4)?; }
-                        10 | 11 | 12 => { let _ = self.take(n * 8)?; }
-                        8 => { for _ in 0..n { let _ = self.str()?; } }
-                        _ => { for _ in 0..n { let _ = self.value(elem_ty, false)?; } }
-                    }
-                    return Ok(GgufValue::Array(GgufArray::Nested(Vec::new())));
+                if self.depth >= MAX_GGUF_DEPTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "gguf array nesting depth exceeded",
+                    ));
                 }
-                let arr = match elem_ty {
-                    0 => GgufArray::U8(self.take(n)?.to_vec()),
-                    1 => GgufArray::I8(self.take(n)?.iter().map(|&b| b as i8).collect()),
-                    2 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.u16()?); }
-                        GgufArray::U16(v)
-                    }
-                    3 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.i16()?); }
-                        GgufArray::I16(v)
-                    }
-                    4 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.u32()?); }
-                        GgufArray::U32(v)
-                    }
-                    5 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.i32()?); }
-                        GgufArray::I32(v)
-                    }
-                    6 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.f32()?); }
-                        GgufArray::F32(v)
-                    }
-                    7 => GgufArray::Bool(self.take(n)?.iter().map(|&b| b != 0).collect()),
-                    8 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.str()?); }
-                        GgufArray::String(v)
-                    }
-                    10 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.u64()?); }
-                        GgufArray::U64(v)
-                    }
-                    11 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.i64()?); }
-                        GgufArray::I64(v)
-                    }
-                    12 => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.f64()?); }
-                        GgufArray::F64(v)
-                    }
-                    _ => {
-                        let mut v = Vec::with_capacity(n);
-                        for _ in 0..n { v.push(self.value(elem_ty, true)?); }
-                        GgufArray::Nested(v)
-                    }
-                };
-                Ok(GgufValue::Array(arr))
+                self.depth += 1;
+                let res = self.read_array(read_arr_body);
+                self.depth -= 1;
+                res
             }
             10 => Ok(GgufValue::U64(self.u64()?)),
             11 => Ok(GgufValue::I64(self.i64()?)),
@@ -446,16 +425,150 @@ impl<'a> Cursor<'a> {
             )),
         }
     }
+
+    fn read_array(&mut self, read_arr_body: bool) -> io::Result<GgufValue> {
+        let elem_ty = self.u32()?;
+        let n = usize::try_from(self.u64()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "array length overflow"))?;
+        if !read_arr_body {
+            match elem_ty {
+                0 | 1 | 7 => {
+                    let _ = self.take(n)?;
+                }
+                2 | 3 => {
+                    self.check_min_bytes(n, 2)?;
+                    let _ = self.take(n * 2)?;
+                }
+                4 | 5 | 6 => {
+                    self.check_min_bytes(n, 4)?;
+                    let _ = self.take(n * 4)?;
+                }
+                10 | 11 | 12 => {
+                    self.check_min_bytes(n, 8)?;
+                    let _ = self.take(n * 8)?;
+                }
+                8 => {
+                    self.check_min_bytes(n, 8)?;
+                    for _ in 0..n {
+                        let _ = self.str()?;
+                    }
+                }
+                9 => {
+                    self.check_min_bytes(n, 12)?;
+                    for _ in 0..n {
+                        let _ = self.value(9, false)?;
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown gguf array element type {elem_ty}"),
+                    ));
+                }
+            }
+            return Ok(GgufValue::Array(GgufArray::Nested(Vec::new())));
+        }
+        let arr = match elem_ty {
+            0 => GgufArray::U8(self.take(n)?.to_vec()),
+            1 => GgufArray::I8(self.take(n)?.iter().map(|&b| b as i8).collect()),
+            2 => {
+                self.check_min_bytes(n, 2)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.u16()?);
+                }
+                GgufArray::U16(v)
+            }
+            3 => {
+                self.check_min_bytes(n, 2)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.i16()?);
+                }
+                GgufArray::I16(v)
+            }
+            4 => {
+                self.check_min_bytes(n, 4)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.u32()?);
+                }
+                GgufArray::U32(v)
+            }
+            5 => {
+                self.check_min_bytes(n, 4)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.i32()?);
+                }
+                GgufArray::I32(v)
+            }
+            6 => {
+                self.check_min_bytes(n, 4)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.f32()?);
+                }
+                GgufArray::F32(v)
+            }
+            7 => GgufArray::Bool(self.take(n)?.iter().map(|&b| b != 0).collect()),
+            8 => {
+                self.check_min_bytes(n, 8)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.str()?);
+                }
+                GgufArray::String(v)
+            }
+            9 => {
+                self.check_min_bytes(n, 12)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.value(9, true)?);
+                }
+                GgufArray::Nested(v)
+            }
+            10 => {
+                self.check_min_bytes(n, 8)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.u64()?);
+                }
+                GgufArray::U64(v)
+            }
+            11 => {
+                self.check_min_bytes(n, 8)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.i64()?);
+                }
+                GgufArray::I64(v)
+            }
+            12 => {
+                self.check_min_bytes(n, 8)?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.f64()?);
+                }
+                GgufArray::F64(v)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown gguf array element type {elem_ty}"),
+                ));
+            }
+        };
+        Ok(GgufValue::Array(arr))
+    }
 }
 
-/// Detect split GGUF shard filenames (`*-00001-of-0000N.gguf`) in directory order.
 pub fn resolve_split_shards(first_path: &Path) -> io::Result<Vec<PathBuf>> {
     let fname = first_path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid GGUF filename"))?;
     if let Some(stem) = fname.strip_suffix(".gguf") {
-        // Expect suffix `-NNNNN-of-MMMMM` (15 bytes).
         if stem.len() > 15 {
             let suffix = &stem[stem.len() - 15..];
             let b = suffix.as_bytes();
@@ -466,9 +579,15 @@ pub fn resolve_split_shards(first_path: &Path) -> io::Result<Vec<PathBuf>> {
             {
                 let prefix = &stem[..stem.len() - 15];
                 let total: usize = std::str::from_utf8(&b[10..15])
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(1);
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if total == 0 || total > MAX_GGUF_SHARDS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid GGUF split shard count {total}"),
+                    ));
+                }
                 let dir = first_path.parent().unwrap_or_else(|| Path::new("."));
                 let mut paths = Vec::with_capacity(total);
                 for idx in 1..=total {
@@ -482,11 +601,19 @@ pub fn resolve_split_shards(first_path: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 #[inline]
-fn align_up(pos: usize, align: usize) -> usize {
-    if align <= 1 {
-        pos
+fn align_up(pos: usize, align: usize) -> io::Result<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid GGUF alignment {align} (must be power of two)"),
+        ));
+    }
+    if align == 1 {
+        Ok(pos)
     } else {
-        (pos + align - 1) & !(align - 1)
+        pos.checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "align_up overflow"))
     }
 }
 
@@ -506,7 +633,7 @@ fn parse_shard_header(
     shard_idx: usize,
     file_len: usize,
 ) -> io::Result<(
-    HashMap<String, GgufValue>,
+    BTreeMap<String, GgufValue>,
     usize,
     usize,
     u64,
@@ -529,17 +656,31 @@ fn parse_shard_header(
     }
     let tensor_count = cur.u64()?;
     let kv_count = cur.u64()?;
+    let kv_count_usize = usize::try_from(kv_count)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "kv_count overflow"))?;
+    let tensor_count_usize = usize::try_from(tensor_count)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tensor_count overflow"))?;
+    cur.check_min_bytes(kv_count_usize, 12)?;
 
-    let mut local_meta = HashMap::new();
+    let mut local_meta = BTreeMap::new();
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
-    for _ in 0..kv_count {
+    for _ in 0..kv_count_usize {
         let key = cur.str()?;
         let vty = cur.u32()?;
         let keep_full = shard_idx == 0 || key == "general.alignment";
         let val = cur.value(vty, keep_full)?;
         if key == "general.alignment" {
             if let Some(a) = val.as_u64() {
-                alignment = usize::try_from(a).unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+                let parsed = usize::try_from(a).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "general.alignment overflow")
+                })?;
+                if parsed == 0 || !parsed.is_power_of_two() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid general.alignment {parsed}"),
+                    ));
+                }
+                alignment = parsed;
             }
         }
         if shard_idx == 0 {
@@ -547,10 +688,18 @@ fn parse_shard_header(
         }
     }
 
-    let mut raw_tensors = Vec::with_capacity(tensor_count as usize);
-    for _ in 0..tensor_count {
+    cur.check_min_bytes(tensor_count_usize, 24)?;
+    let mut raw_tensors = Vec::with_capacity(tensor_count_usize);
+    for _ in 0..tensor_count_usize {
         let name = cur.str()?;
         let n_dims = cur.u32()? as usize;
+        if n_dims > MAX_GGUF_DIMS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tensor {name} has {n_dims} dims > max {MAX_GGUF_DIMS}"),
+            ));
+        }
+        cur.check_min_bytes(n_dims, 8)?;
         let mut dims = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
             dims.push(cur.u64()?);
@@ -559,12 +708,18 @@ fn parse_shard_header(
         let rel_off = usize::try_from(cur.u64()?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "tensor offset overflow")
         })?;
-        let nelems = dims.iter().fold(1usize, |acc, &d| acc * (d as usize));
+        let nelems = dims.iter().try_fold(1usize, |acc, &d| {
+            let du = usize::try_from(d).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "tensor dim exceeds usize")
+            })?;
+            acc.checked_mul(du)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tensor nelems overflow"))
+        })?;
         let nbytes = ggml_type.nbytes(nelems)?;
         raw_tensors.push((name, dims, ggml_type, rel_off, nbytes));
     }
 
-    let data_start = align_up(cur.pos, alignment);
+    let data_start = align_up(cur.pos, alignment)?;
     if data_start > file_len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -592,8 +747,8 @@ impl GgufModel {
     pub fn open_with_mmap_limit(first_shard_path: &Path, max_mmap_bytes: usize) -> io::Result<Self> {
         let shard_paths = resolve_split_shards(first_shard_path)?;
         let mut shards = Vec::with_capacity(shard_paths.len());
-        let mut metadata = HashMap::new();
-        let mut tensors = HashMap::new();
+        let mut metadata = BTreeMap::new();
+        let mut tensors = BTreeMap::new();
         let mut tensor_order = Vec::new();
 
         for (shard_idx, spath) in shard_paths.into_iter().enumerate() {
@@ -742,145 +897,5 @@ impl GgufModel {
         let info = self.tensors.get(name)?;
         let shard = &self.shards[info.shard_idx];
         Some((&shard.file, info.file_offset as u64, info.nbytes))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_path(tag: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("ti_gguf_test_{tag}_{}_{n}.gguf", std::process::id()))
-    }
-
-    #[test]
-    fn split_filename_detection() {
-        let p = Path::new("/data/models/DeepSeek-V4.1-IQ2_XXS-00001-of-00006.gguf");
-        let shards = resolve_split_shards(p).unwrap();
-        assert_eq!(shards.len(), 6);
-        assert!(shards[0].ends_with("DeepSeek-V4.1-IQ2_XXS-00001-of-00006.gguf"));
-        assert!(shards[5].ends_with("DeepSeek-V4.1-IQ2_XXS-00006-of-00006.gguf"));
-
-        let single = Path::new("/tmp/single_model.gguf");
-        assert_eq!(resolve_split_shards(single).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn parse_synthetic_gguf_v3() {
-        let path = temp_path("synth");
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&GGUF_MAGIC);
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
-        buf.extend_from_slice(&2u64.to_le_bytes()); // kv_count
-
-        // KV 0: general.architecture = "deepseek41"
-        let k0 = b"general.architecture";
-        let v0 = b"deepseek41";
-        buf.extend_from_slice(&(k0.len() as u64).to_le_bytes());
-        buf.extend_from_slice(k0);
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&(v0.len() as u64).to_le_bytes());
-        buf.extend_from_slice(v0);
-
-        // KV 1: test.arr = i32[3, 7, 11]
-        let k1 = b"test.arr";
-        buf.extend_from_slice(&(k1.len() as u64).to_le_bytes());
-        buf.extend_from_slice(k1);
-        buf.extend_from_slice(&9u32.to_le_bytes()); // Array
-        buf.extend_from_slice(&5u32.to_le_bytes()); // I32
-        buf.extend_from_slice(&3u64.to_le_bytes());
-        for x in [3i32, 7, 11] {
-            buf.extend_from_slice(&x.to_le_bytes());
-        }
-
-        // Tensor 0: "blk.0.w" [4] F32 at offset 0
-        let tn = b"blk.0.w";
-        buf.extend_from_slice(&(tn.len() as u64).to_le_bytes());
-        buf.extend_from_slice(tn);
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&4u64.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
-        buf.extend_from_slice(&0u64.to_le_bytes()); // offset
-
-        while buf.len() % 32 != 0 {
-            buf.push(0);
-        }
-        for val in [1.5f32, -2.0, 3.25, 4.5] {
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(&buf).unwrap();
-        drop(f);
-
-        let model = GgufModel::open(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(model.meta("general.architecture").unwrap().as_str(), Some("deepseek41"));
-        assert_eq!(model.meta("test.arr").unwrap().as_i32_slice(), Some(&[3i32, 7, 11][..]));
-        let bytes = model.tensor_bytes("blk.0.w").unwrap();
-        let got: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        assert_eq!(got, vec![1.5, -2.0, 3.25, 4.5]);
-    }
-
-    #[test]
-    fn non_mmap_header_and_tensor_file_loc() {
-        use std::os::unix::fs::FileExt;
-        let path = temp_path("nommap");
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&GGUF_MAGIC);
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes());
-        buf.extend_from_slice(&1u64.to_le_bytes());
-
-        let k0 = b"general.architecture";
-        let v0 = b"deepseek41";
-        buf.extend_from_slice(&(k0.len() as u64).to_le_bytes());
-        buf.extend_from_slice(k0);
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&(v0.len() as u64).to_le_bytes());
-        buf.extend_from_slice(v0);
-
-        let tn = b"blk.0.engram";
-        buf.extend_from_slice(&(tn.len() as u64).to_le_bytes());
-        buf.extend_from_slice(tn);
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&4u64.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes());
-
-        while buf.len() % 32 != 0 {
-            buf.push(0);
-        }
-        let expected = [2.25f32, -0.5, 4.0, -8.75];
-        for val in expected {
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(&buf).unwrap();
-        drop(f);
-
-        let model = GgufModel::open_with_mmap_limit(&path, 0).unwrap();
-        assert!(model.tensor_bytes("blk.0.engram").is_none());
-        let (file, off, nbytes) = model.tensor_file_loc("blk.0.engram").unwrap();
-        assert_eq!(nbytes, 16);
-        let mut raw = [0u8; 16];
-        file.read_exact_at(&mut raw, off).unwrap();
-        let got: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        assert_eq!(got, expected);
-        drop(model);
-        let _ = std::fs::remove_file(&path);
     }
 }

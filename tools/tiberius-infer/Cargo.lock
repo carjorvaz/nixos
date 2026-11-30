@@ -72,3 +72,19 @@ dependencies = [
  "ti-kv",
  "ti-sched",
 ]
+
+[[package]]
+name = "ti-sim"
+version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+ "ti-cuda",
+ "ti-dsv41",
+ "ti-engram",
+ "ti-format",
+ "ti-hy4",
+ "ti-kv",
+ "ti-roofline",
+ "ti-sched",
+ "ti-server",
+]

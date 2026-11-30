@@ -1,7 +1,3 @@
-//! Exact `.strata` v1.0 `S_K` codecs (`S1_25`, `S1_5`, `S2_K..S8_K`) and `f64`/`f32` oracles.
-//!
-//! Matches `Niko1221/Strata/engine/src/quant/sk_codecs.cpp` bit-for-bit.
-
 use crate::q8_act::BlockQ8_1G64;
 
 pub const QK_S: usize = 256;
@@ -53,7 +49,7 @@ impl SkCode {
     #[inline]
     pub const fn half_bias(self) -> f32 {
         match self {
-            Self::S1_25 => 2.0, // in fast SIMD plane path (+2 biased codebook); scalar uses signed i8
+            Self::S1_25 => 2.0,
             Self::S1_5 => 0.0,
             Self::S2K => 1.5,
             Self::S3K => 3.5,
@@ -79,7 +75,6 @@ impl SkCode {
     }
 }
 
-/// Exact IEEE 754 binary16 -> binary32 conversion matching `sk_codecs.cpp:52-78`.
 #[inline]
 pub fn fp16_to_fp32(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;
@@ -106,26 +101,23 @@ pub fn fp16_to_fp32(h: u16) -> f32 {
     f32::from_bits(f)
 }
 
-/// Exact IEEE 754 binary32 -> binary16 (round-to-nearest-even) returning raw `u16` bits.
 #[inline]
 pub fn fp32_to_fp16_bits(v: f32) -> u16 {
     let x = v.to_bits();
     let sign = ((x >> 16) & 0x8000) as u16;
     let abs = x & 0x7FFF_FFFF;
     if abs >= 0x4780_0000 {
-        // Overflow to inf, or NaN
         if abs > 0x7F80_0000 {
             return sign | 0x7E00 | (((abs >> 13) as u16) & 0x01FF).max(1);
         }
         return sign | 0x7C00;
     }
     if abs < 0x3880_0000 {
-        // Subnormal or underflow to 0 (2^-25 = 0x3300_0000 is exact tie to even 0)
         if abs <= 0x3300_0000 {
             return sign;
         }
         let exp = (abs >> 23) as i32;
-        let shift = (126 - exp) as u32; // 14..=24
+        let shift = (126 - exp) as u32;
         let mant = (abs & 0x007F_FFFF) | 0x0080_0000;
         let round_bit = 1u32 << (shift - 1);
         let sticky = mant & (round_bit - 1);
@@ -153,13 +145,11 @@ pub fn fp32_to_fp16_bits(v: f32) -> u16 {
     sign | ((exp as u16) << 10) | (frac as u16)
 }
 
-/// Round an `f32` through IEEE 754 `binary16` (`round-to-nearest-even`).
 #[inline]
 pub fn round_f16(v: f32) -> f32 {
     fp16_to_fp32(fp32_to_fp16_bits(v))
 }
 
-/// Exact match to `kS125Codebook` (`sk_codecs.cpp:81-90`).
 pub const S125_CODEBOOK: [[i8; 4]; 32] = [
     [-1, -1, -1, -1], [-1, -1, -1,  1], [-1, -1,  1, -1], [-1, -1,  1,  1],
     [-1,  1, -1, -1], [-1,  1, -1,  1], [-1,  1,  1, -1], [-1,  1,  1,  1],
@@ -276,7 +266,6 @@ pub fn unpack_s125_sb(pl: &[u8], q: &mut [i8; 256], fine: &mut [f32; 4]) {
     fine[3] = 0.5 + (((f1 >> 4) & 0x0F) as f32) / 15.0;
 }
 
-/// Exact dequantization of one `S_K` row (`ncols % 256 == 0`) to `f32`.
 pub fn dequant_sk_row(raw: &[u8], code: SkCode, out: &mut [f32]) {
     assert_eq!(out.len() % QK_S, 0);
     let n_sb = out.len() / QK_S;
@@ -343,7 +332,6 @@ pub fn dequant_sk_row(raw: &[u8], code: SkCode, out: &mut [f32]) {
     }
 }
 
-/// Scalar `f64` oracle: dequantizes weights to `f32` and dots in `f64` against `f32` activations.
 pub fn dot_sk_f64_oracle(raw: &[u8], code: SkCode, x_f32: &[f32]) -> f64 {
     let mut w = vec![0.0f32; x_f32.len()];
     dequant_sk_row(raw, code, &mut w);
@@ -354,7 +342,6 @@ pub fn dot_sk_f64_oracle(raw: &[u8], code: SkCode, x_f32: &[f32]) -> f64 {
     acc
 }
 
-/// Scalar `S_K x Q8_1_G64` row dot product (single-term or two-term `hi` mode).
 pub fn dot_sk_q8_1_row_scalar(
     raw: &[u8],
     code: SkCode,

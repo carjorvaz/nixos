@@ -1,8 +1,3 @@
-//! `ti-cuda-trunk-bench`: Validate Phase 2 `sm_75` PTX trunk kernels (`S4_K`, `S6_K`, `S8_K`,
-//! `Q8_ROW`, `mHC`, `SwiGLU`, `MLA` online-sink attention) vs `f64` host oracles, audit PTX
-//! for zero `sm_80`-only instructions, and benchmark `Hy4-Flash` trunk shapes (`M = 1, 4, 8`) +
-//! 42-layer CUDA Graph trunk projection on RTX 2080 Ti (`tiberius`).
-
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,20 +5,47 @@ use std::process::Command;
 use ti_cpu::{dot_sk_f64_oracle, SkCode};
 use ti_cuda::CudaContext;
 
+fn find_nvcc() -> PathBuf {
+    if let Ok(p) = std::env::var("CUDA_NVCC") {
+        if !p.is_empty() && Path::new(&p).exists() {
+            return PathBuf::from(p);
+        }
+    }
+    for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
+        if let Ok(home) = std::env::var(var) {
+            if !home.is_empty() {
+                let p = Path::new(&home).join("bin/nvcc");
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+    }
+    PathBuf::from("nvcc")
+}
+
 fn compile_and_audit_ptx(cu_path: &Path) -> Result<Vec<u8>, String> {
     let stem = cu_path.file_stem().and_then(|s| s.to_str()).unwrap_or("k");
     let out_ptx = std::env::temp_dir().join(format!("ti_cuda_trunk_{stem}_{}.ptx", std::process::id()));
-    let status = Command::new("nvcc")
+    let nvcc = find_nvcc();
+    let status = Command::new(&nvcc)
         .args(["-O3", "-arch=sm_75", "--use_fast_math", "-ptx"])
         .arg(cu_path)
         .arg("-o")
         .arg(&out_ptx)
         .status()
-        .map_err(|e| format!("failed spawning nvcc: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&out_ptx);
+            format!("failed spawning nvcc ({}): {e}", nvcc.display())
+        })?;
     if !status.success() {
+        let _ = std::fs::remove_file(&out_ptx);
         return Err(format!("nvcc -arch=sm_75 -ptx exited with {status}"));
     }
-    let bytes = std::fs::read(&out_ptx).map_err(|e| format!("read ptx: {e}"))?;
+    let bytes = std::fs::read(&out_ptx).map_err(|e| {
+        let _ = std::fs::remove_file(&out_ptx);
+        format!("read ptx: {e}")
+    })?;
     let _ = std::fs::remove_file(&out_ptx);
     let txt = String::from_utf8_lossy(&bytes);
     for forbidden in ["m16n8k16", "cp.async", ".bf16"] {
@@ -42,7 +64,7 @@ fn fill_sk_matrix(code: SkCode, n: usize, k: usize, seed: u64) -> Vec<u8> {
     for r in 0..n {
         for s in 0..n_sb {
             let blk = &mut w[(r * n_sb + s) * sb..(r * n_sb + s + 1) * sb];
-            blk[0..2].copy_from_slice(&0x3000u16.to_le_bytes()); // fp16 0.125
+            blk[0..2].copy_from_slice(&0x3000u16.to_le_bytes());
             blk[2..6].copy_from_slice(&[200, 215, 230, 245]);
             for b in &mut blk[6..] {
                 prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -66,7 +88,21 @@ fn rel_l2_f64(got: &[f32], reference: &[f64]) -> (f64, f64) {
     ((diff_sq / (ref_sq + 1e-18)).sqrt(), max_abs)
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
 fn main() {
+    if let Err(e) = run() {
+        eprintln!("ti-cuda-trunk-bench error: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut ptx_dir: Option<PathBuf> = None;
     let mut reps = 10usize;
@@ -74,20 +110,18 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--ptx-dir" => {
-                i += 1;
-                ptx_dir = Some(PathBuf::from(&args[i]));
+                ptx_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--ptx-dir")?));
             }
             "--reps" => {
-                i += 1;
-                reps = args[i].parse().expect("valid --reps");
+                let raw = next_arg(&args, &mut i, "--reps")?;
+                reps = raw.parse().map_err(|_| format!("invalid --reps: {raw}"))?;
             }
             "-h" | "--help" => {
                 println!("Usage: ti-cuda-trunk-bench [--ptx-dir DIR] [--reps 10]");
-                return;
+                return Ok(());
             }
             other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
+                return Err(format!("unknown arg: {other}"));
             }
         }
         i += 1;
@@ -95,18 +129,20 @@ fn main() {
 
     let k_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels");
     let ptx_sk = if let Some(ref d) = ptx_dir {
-        std::fs::read(d.join("sm75_sk_gemv.ptx")).expect("read sm75_sk_gemv.ptx")
+        let p = d.join("sm75_sk_gemv.ptx");
+        std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?
     } else {
-        compile_and_audit_ptx(&k_dir.join("sm75_sk_gemv.cu")).expect("compile sm75_sk_gemv.cu")
+        compile_and_audit_ptx(&k_dir.join("sm75_sk_gemv.cu"))?
     };
     let ptx_mhc = if let Some(ref d) = ptx_dir {
-        std::fs::read(d.join("sm75_mhc_attn.ptx")).expect("read sm75_mhc_attn.ptx")
+        let p = d.join("sm75_mhc_attn.ptx");
+        std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?
     } else {
-        compile_and_audit_ptx(&k_dir.join("sm75_mhc_attn.cu")).expect("compile sm75_mhc_attn.cu")
+        compile_and_audit_ptx(&k_dir.join("sm75_mhc_attn.cu"))?
     };
 
-    let ctx = CudaContext::new(0).expect("init CUDA device 0");
-    let info = ctx.device_info(0).expect("device_info");
+    let ctx = CudaContext::new(0)?;
+    let info = ctx.device_info(0)?;
     println!(
         "ti-cuda-trunk-bench: {} (sm_{}{}, {} SMs, driver={}) | PTX sm_75 audit: 0 forbidden sm_80+ ops",
         info.name, info.cc_major, info.cc_minor, info.sms, info.driver_version
@@ -128,7 +164,6 @@ fn main() {
     let k_swiglu = mod_mhc.function("k_swiglu_clamp_f32").unwrap();
     let k_mla = mod_mhc.function("k_mla_online_sink_f32").unwrap();
 
-    // 1. Verify S4_K, S6_K, S8_K, Q8_ROW GEMV vs f64 oracle (hi=1 two-term Q8_1)
     for (label, code, func) in [
         ("S4_K", SkCode::S4K, &k_s4k),
         ("S6_K", SkCode::S6K, &k_s6k),
@@ -195,7 +230,6 @@ fn main() {
         assert!(rel < 1e-4, "{label} rel_l2={rel} >= 1e-4");
     }
 
-    // 2. Verify Q8_ROW [128, 128] vs f64 oracle
     {
         let (m, n, k) = (2usize, 128usize, 128usize);
         let mut w_host = vec![0u8; n * 4 + n * k];
@@ -263,7 +297,6 @@ fn main() {
         assert!(rel < 1e-4, "Q8_ROW rel_l2={rel}");
     }
 
-    // 3. Verify mHC pre+post + SwiGLU + MLA online-sink vs f64 oracle
     {
         let (t, hid) = (2usize, 3072usize);
         let x_h: Vec<f32> = (0..t * 4 * hid).map(|i| ((i as f32) * 0.011).sin()).collect();
@@ -328,7 +361,6 @@ fn main() {
         println!("  [parity mHC pre+RMSNorm T={t}] rel_l2={rel_hc:.3e} max_abs={max_hc:.3e}");
         assert!(max_hc < 1e-5, "mHC max_abs={max_hc}");
 
-        // Exercise k_add_rms_post_f32 and k_swiglu_clamp_f32 smoke
         let mut null_ptr = 0u64;
         unsafe {
             let mut a2: [*mut c_void; 7] = [
@@ -349,7 +381,6 @@ fn main() {
         }
         stream.synchronize().unwrap();
 
-        // MLA online sink parity
         let (nh, nk) = (32usize, 64usize);
         let qa_h: Vec<f32> = (0..nh * 576).map(|j| ((j as f32) * 0.013).sin() * 0.5).collect();
         let cache_h: Vec<f32> = (0..nk * 576).map(|j| ((j as f32) * 0.021).cos() * 0.5).collect();
@@ -403,7 +434,6 @@ fn main() {
         assert!(max_mla < 1e-5, "MLA max_abs={max_mla}");
     }
 
-    // 4. Benchmark key Hy4-Flash trunk matrix shapes at M = 1, 4, 8 (+ CUDA Graph 42-layer projection)
     println!("\nBenchmarking Hy4-Flash trunk shapes (reps={reps}):");
     let mut sum_3072_s8_ms = [0.0f64; 3];
     let mut sum_1536_s8_ms = [0.0f64; 3];
@@ -488,7 +518,6 @@ fn main() {
     }
     println!("\nProjected 42-layer Hy4-Flash GPU trunk GEMV-only time (CUDA Graph, S8_K upper bound):");
     for (mi, &m) in [1usize, 4usize, 8usize].iter().enumerate() {
-        // Approximate 42L trunk weight passes: 30 SWA o_proj [3072x16384] + 12 DSA o_proj (~half) + 41*(down/up/shared ~5*1536x3072 + 3072x3072) + lm_head
         let proj_ms = 36.0 * sum_16384_s8_ms[mi]
             + 205.0 * sum_1536_s8_ms[mi]
             + 82.0 * sum_3072_s8_ms[mi]
@@ -496,4 +525,5 @@ fn main() {
         let tok_s = (m as f64) / (proj_ms * 1e-3);
         println!("  [M={m}] projected GPU trunk GEMV: {proj_ms:.2} ms -> {tok_s:.1} agg tok/s (trunk ceiling)");
     }
+    Ok(())
 }

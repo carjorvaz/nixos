@@ -1,5 +1,3 @@
-//! Full 42-layer `Hy4-Flash` model state, KV cache, oracle hooks, and greedy decode.
-
 use std::path::Path;
 
 use ti_cpu::MoePool;
@@ -59,8 +57,6 @@ impl Hy4Runtime {
         self.tok_history.clear();
     }
 
-    /// Run `tokens` starting at `p0 = self.tok_history.len()`, firing `hook(name, &[f32])` at
-    /// `x_L{il}_engram`, `x_L{il}_attn`, `x_L{il}_mlp`, and returning final 4-stream `x [T, 4, HID]`.
     pub fn forward_chunk<F>(
         &mut self,
         tokens: &[i32],
@@ -69,10 +65,12 @@ impl Hy4Runtime {
     where
         F: FnMut(&str, &[f32]),
     {
+        let t = tokens.len();
+        assert!(t <= 65_536, "forward_chunk tokens {t} exceeds 65536");
+        let cfg = self.weights.cfg().clone();
+        assert!(cfg.hc_mult > 0 && cfg.hidden > 0);
         let p0 = self.tok_history.len();
         self.tok_history.extend_from_slice(tokens);
-        let t = tokens.len();
-        let cfg = self.weights.cfg().clone();
         let mut x = vec![0.0f32; t * cfg.hc_mult * cfg.hidden];
         self.weights.embed_tokens(tokens, &mut x)?;
 
@@ -110,11 +108,12 @@ impl Hy4Runtime {
         Ok(x)
     }
 
-    /// Collapse 4-stream `x[first..T]` with `hc_head` + `model.norm` and project `lm_head.weight` -> `[T - first, vocab]`.
     pub fn head_logits(&self, x: &[f32], t_total: usize, first: usize) -> Result<Vec<f32>, String> {
         let cfg = self.weights.cfg();
+        assert!(first < t_total, "head_logits: first ({first}) >= t_total ({t_total})");
         let n = t_total - first;
         let stride = cfg.hc_mult * cfg.hidden;
+        assert!(x.len() >= t_total * stride, "head_logits: x.len() ({}) < {}", x.len(), t_total * stride);
         let xs = &x[first * stride..t_total * stride];
 
         let hfn = self.weights.read_f32_vec("model.hc_head.hc_head_fn")?;
@@ -131,7 +130,6 @@ impl Hy4Runtime {
         Ok(logits)
     }
 
-    /// Argmax helper for the last row of logits `[n, vocab]`.
     pub fn argmax_last(logits: &[f32], vocab: usize) -> (i32, f32) {
         let start = logits.len() - vocab;
         let (idx, val) = argmax_f32(&logits[start..]);

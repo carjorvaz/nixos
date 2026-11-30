@@ -1,12 +1,6 @@
-//! `ti-server`: Zero-dependency OpenAI + Anthropic HTTP/1.1 + SSE inference server
-//! supporting both `Hy4-Flash` (`.strata`) and `DeepSeek-V4.1-Flash` (`.gguf`).
-
-mod dsv41_runner;
-mod http;
-mod tokenizer;
-
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,10 +13,9 @@ use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
 use ti_sched::{MockModelRunner, SchedulerConfig};
-
-use crate::dsv41_runner::Dsv41ModelRunner;
-use crate::http::{serve, EngineHandle, ServerConfig};
-use crate::tokenizer::{Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
+use ti_server::dsv41_runner::Dsv41ModelRunner;
+use ti_server::http::{serve, EngineHandle, ServerConfig};
+use ti_server::tokenizer::{Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
@@ -36,6 +29,7 @@ fn install_signal_handlers() {
     }
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
+    // SAFETY: handle_sig is async-signal-safe and only writes an AtomicBool.
     unsafe {
         signal(SIGINT, handle_sig);
         signal(SIGTERM, handle_sig);
@@ -91,7 +85,36 @@ fn print_help() {
     );
 }
 
-fn main() {
+fn req_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_arg<T: FromStr>(args: &[String], i: &mut usize, flag: &str) -> Result<T, String> {
+    let raw = req_arg(args, i, flag)?;
+    raw.parse::<T>()
+        .map_err(|_| format!("invalid {flag}: '{raw}'"))
+}
+
+fn parse_finite_f32(args: &[String], i: &mut usize, flag: &str) -> Result<f32, String> {
+    let v: f32 = parse_arg(args, i, flag)?;
+    if !v.is_finite() {
+        return Err(format!("{flag} must be finite"));
+    }
+    Ok(v)
+}
+
+fn parse_finite_f64(args: &[String], i: &mut usize, flag: &str) -> Result<f64, String> {
+    let v: f64 = parse_arg(args, i, flag)?;
+    if !v.is_finite() {
+        return Err(format!("{flag} must be finite"));
+    }
+    Ok(v)
+}
+
+fn run() -> Result<(), (i32, String)> {
     let args: Vec<String> = std::env::args().collect();
     let mut strata_path: Option<PathBuf> = None;
     let mut gguf_path: Option<PathBuf> = None;
@@ -101,7 +124,7 @@ fn main() {
     let mut port: u16 = 8080;
     let mut vram_experts_mib: Option<usize> = None;
     let mut max_kv_tokens: usize = 32768;
-    let mut max_slots: usize = 16;
+    let mut max_slots: Option<usize> = None;
     let mut kv_dtype = KvDtype::Q8;
     let mut fp16_act = true;
     let mut mmap_experts = true;
@@ -129,60 +152,49 @@ fn main() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_help();
-                return;
+                return Ok(());
             }
             "--strata" => {
-                i += 1;
-                strata_path = Some(PathBuf::from(args.get(i).expect("--strata requires path")));
+                strata_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--strata").map_err(|e| (2, e))?,
+                ));
             }
             "--gguf" => {
-                i += 1;
-                gguf_path = Some(PathBuf::from(args.get(i).expect("--gguf requires path")));
+                gguf_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--gguf").map_err(|e| (2, e))?,
+                ));
             }
             "--engram" => {
-                i += 1;
-                engram_path = Some(PathBuf::from(args.get(i).expect("--engram requires path")));
+                engram_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--engram").map_err(|e| (2, e))?,
+                ));
             }
             "--model-id" => {
-                i += 1;
-                model_id_override = Some(args.get(i).expect("--model-id requires value").clone());
+                model_id_override = Some(
+                    req_arg(&args, &mut i, "--model-id")
+                        .map_err(|e| (2, e))?
+                        .to_string(),
+                );
             }
             "--host" => {
-                i += 1;
-                host = args.get(i).expect("--host requires value").clone();
+                host = req_arg(&args, &mut i, "--host")
+                    .map_err(|e| (2, e))?
+                    .to_string();
             }
             "--port" => {
-                i += 1;
-                port = args
-                    .get(i)
-                    .expect("--port requires value")
-                    .parse()
-                    .expect("invalid --port");
+                port = parse_arg(&args, &mut i, "--port").map_err(|e| (2, e))?;
             }
             "--vram-experts-mib" => {
-                i += 1;
                 vram_experts_mib = Some(
-                    args.get(i)
-                        .expect("--vram-experts-mib requires value")
-                        .parse()
-                        .expect("invalid --vram-experts-mib"),
+                    parse_arg(&args, &mut i, "--vram-experts-mib").map_err(|e| (2, e))?,
                 );
             }
             "--max-kv-tokens" => {
-                i += 1;
-                max_kv_tokens = args
-                    .get(i)
-                    .expect("--max-kv-tokens requires value")
-                    .parse()
-                    .expect("invalid --max-kv-tokens");
+                max_kv_tokens =
+                    parse_arg(&args, &mut i, "--max-kv-tokens").map_err(|e| (2, e))?;
             }
             "--max-slots" => {
-                i += 1;
-                max_slots = args
-                    .get(i)
-                    .expect("--max-slots requires value")
-                    .parse()
-                    .expect("invalid --max-slots");
+                max_slots = Some(parse_arg(&args, &mut i, "--max-slots").map_err(|e| (2, e))?);
             }
             "--kv-q8" => kv_dtype = KvDtype::Q8,
             "--kv-fp16" => kv_dtype = KvDtype::Fp16,
@@ -191,167 +203,138 @@ fn main() {
             "--mmap-experts" => mmap_experts = true,
             "--preload-experts" => mmap_experts = false,
             "--threads" => {
-                i += 1;
-                threads = args
-                    .get(i)
-                    .expect("--threads requires value")
-                    .parse()
-                    .expect("invalid --threads");
+                threads = parse_arg(&args, &mut i, "--threads").map_err(|e| (2, e))?;
             }
             "--prefill-chunk" => {
-                i += 1;
                 prefill_chunk = Some(
-                    args.get(i)
-                        .expect("--prefill-chunk requires value")
-                        .parse()
-                        .expect("invalid --prefill-chunk"),
+                    parse_arg(&args, &mut i, "--prefill-chunk").map_err(|e| (2, e))?,
                 );
             }
             "--prefill-cpu-frac" => {
-                i += 1;
-                prefill_cpu_frac = args
-                    .get(i)
-                    .expect("--prefill-cpu-frac requires float")
-                    .parse::<f32>()
-                    .expect("invalid --prefill-cpu-frac")
+                prefill_cpu_frac = parse_finite_f32(&args, &mut i, "--prefill-cpu-frac")
+                    .map_err(|e| (2, e))?
                     .clamp(0.0, 1.0);
             }
             "--prefill-pcie-frac" => {
-                i += 1;
                 prefill_pcie_frac = Some(
-                    args.get(i)
-                        .expect("--prefill-pcie-frac requires float")
-                        .parse::<f32>()
-                        .expect("invalid --prefill-pcie-frac")
+                    parse_finite_f32(&args, &mut i, "--prefill-pcie-frac")
+                        .map_err(|e| (2, e))?
                         .clamp(0.0, 1.0),
                 );
             }
             "--no-cuda-graphs" => use_cuda_graphs = false,
             "--cuda-graphs" => use_cuda_graphs = true,
             "--vcache-frac" => {
-                i += 1;
-                vcache_frac = args
-                    .get(i)
-                    .expect("--vcache-frac requires float")
-                    .parse::<f32>()
-                    .expect("invalid --vcache-frac")
+                vcache_frac = parse_finite_f32(&args, &mut i, "--vcache-frac")
+                    .map_err(|e| (2, e))?
                     .clamp(0.0, 0.8);
             }
             "--vcache-decay" => {
-                i += 1;
-                vcache_decay = args
-                    .get(i)
-                    .expect("--vcache-decay requires float")
-                    .parse::<f64>()
-                    .expect("invalid --vcache-decay");
+                vcache_decay =
+                    parse_finite_f64(&args, &mut i, "--vcache-decay").map_err(|e| (2, e))?;
             }
             "--vcache-max-swaps" => {
-                i += 1;
-                vcache_max_swaps = args
-                    .get(i)
-                    .expect("--vcache-max-swaps requires integer")
-                    .parse::<usize>()
-                    .expect("invalid --vcache-max-swaps");
+                vcache_max_swaps =
+                    parse_arg(&args, &mut i, "--vcache-max-swaps").map_err(|e| (2, e))?;
             }
             "--pcie-miss-frac" => {
-                i += 1;
-                pcie_miss_frac = args
-                    .get(i)
-                    .expect("--pcie-miss-frac requires float")
-                    .parse::<f32>()
-                    .expect("invalid --pcie-miss-frac");
+                pcie_miss_frac =
+                    parse_finite_f32(&args, &mut i, "--pcie-miss-frac").map_err(|e| (2, e))?;
             }
             "--moe-act" => {
-                i += 1;
-                match args.get(i).expect("--moe-act requires q8|hi").as_str() {
+                let raw = req_arg(&args, &mut i, "--moe-act").map_err(|e| (2, e))?;
+                match raw {
                     "q8" | "Q8" => moe_hi = false,
                     "hi" | "HI" => moe_hi = true,
                     other => {
-                        eprintln!("unknown --moe-act '{other}' (expected q8|hi)");
-                        std::process::exit(2);
+                        return Err((
+                            2,
+                            format!("unknown --moe-act '{other}' (expected q8|hi)"),
+                        ));
                     }
                 }
             }
             "--dfly-max-k" => {
-                i += 1;
-                dfly_max_k = args
-                    .get(i)
-                    .expect("--dfly-max-k requires integer")
-                    .parse::<usize>()
-                    .expect("invalid --dfly-max-k")
+                dfly_max_k = parse_arg::<usize>(&args, &mut i, "--dfly-max-k")
+                    .map_err(|e| (2, e))?
                     .clamp(1, DFLY_KMAX);
             }
             "--draft" => {
-                i += 1;
-                draft_mode = DraftMode::parse(
-                    args.get(i).expect("--draft requires off|dfly2"),
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                });
+                let raw = req_arg(&args, &mut i, "--draft").map_err(|e| (2, e))?;
+                draft_mode = DraftMode::parse(raw).map_err(|e| (2, e))?;
             }
             "--dfly-conf" => {
-                i += 1;
-                dfly_conf = args
-                    .get(i)
-                    .expect("--dfly-conf requires float")
-                    .parse()
-                    .expect("invalid --dfly-conf");
+                dfly_conf = parse_finite_f32(&args, &mut i, "--dfly-conf").map_err(|e| (2, e))?;
             }
             "--expert-profile" => {
-                i += 1;
                 expert_profile = Some(PathBuf::from(
-                    args.get(i).expect("--expert-profile requires path"),
+                    req_arg(&args, &mut i, "--expert-profile").map_err(|e| (2, e))?,
                 ));
             }
             "--record-expert-profile" => {
-                i += 1;
                 record_expert_profile = Some(PathBuf::from(
-                    args.get(i).expect("--record-expert-profile requires path"),
+                    req_arg(&args, &mut i, "--record-expert-profile").map_err(|e| (2, e))?,
                 ));
             }
             "--record-profile-corpus" => {
-                i += 1;
                 record_profile_corpus = Some(PathBuf::from(
-                    args.get(i).expect("--record-profile-corpus requires path"),
+                    req_arg(&args, &mut i, "--record-profile-corpus").map_err(|e| (2, e))?,
                 ));
             }
             "--mock" => mock = true,
             "--verify-tokenizer" => {
-                i += 1;
                 verify_tok = Some(
-                    args.get(i)
-                        .expect("--verify-tokenizer requires text")
-                        .clone(),
+                    req_arg(&args, &mut i, "--verify-tokenizer")
+                        .map_err(|e| (2, e))?
+                        .to_string(),
                 );
             }
             other => {
-                eprintln!("unknown argument: {other}");
-                std::process::exit(2);
+                return Err((2, format!("unknown argument: {other}")));
             }
         }
         i += 1;
     }
 
+    if max_kv_tokens == 0 {
+        return Err((2, "--max-kv-tokens must be >= 1".to_string()));
+    }
+    if threads == 0 {
+        return Err((2, "--threads must be >= 1".to_string()));
+    }
+    if let Some(0) = max_slots {
+        return Err((2, "--max-slots must be >= 1".to_string()));
+    }
+
     if let Some(text) = verify_tok {
         if let Some(gp) = gguf_path.as_deref() {
-            let gm = GgufModel::open_with_mmap_limit(gp, 0).expect("open GGUF headers");
-            let tok = Hy4Tokenizer::from_gguf(&gm).expect("load GGUF tokenizer");
+            let gm = GgufModel::open_with_mmap_limit(gp, 0)
+                .map_err(|e| (1, format!("open GGUF headers: {e}")))?;
+            let tok =
+                Hy4Tokenizer::from_gguf(&gm).map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
             let ids = tok.encode(&text, false);
             let ids_bos = tok.encode(&text, true);
             let dec = tok.decode(&ids, false);
             println!("dialect={:?}", tok.dialect);
             println!("vocab_size={}", tok.vocab_size());
-            println!("bos={:?} eos={} think={:?}/{:?} stops={:?}", tok.bos_id, tok.eos_id, tok.think_open_id, tok.think_close_id, tok.stop_tokens);
+            println!(
+                "bos={:?} eos={} think={:?}/{:?} stops={:?}",
+                tok.bos_id, tok.eos_id, tok.think_open_id, tok.think_close_id, tok.stop_tokens
+            );
             println!("encode_ids={ids:?}");
             println!("encode_ids_bos={ids_bos:?}");
             println!("roundtrip={dec:?}");
-            return;
+            return Ok(());
         }
-        let sp = strata_path.expect("--verify-tokenizer requires --strata <PATH> or --gguf <PATH>");
-        let sf = StrataFile::open(&sp).expect("open strata");
-        let tok = Hy4Tokenizer::from_strata(&sf).expect("load Section-0 tokenizer");
+        let sp = strata_path.ok_or_else(|| {
+            (
+                2,
+                "--verify-tokenizer requires --strata <PATH> or --gguf <PATH>".to_string(),
+            )
+        })?;
+        let sf = StrataFile::open(&sp).map_err(|e| (1, format!("open strata: {e}")))?;
+        let tok = Hy4Tokenizer::from_strata(&sf)
+            .map_err(|e| (1, format!("load Section-0 tokenizer: {e}")))?;
         let ids = tok.encode(&text, false);
         let dec = tok.decode(&ids, false);
         let oracle_gen8 = [120029, 3354, 298, 2643, 688, 737, 8933, 10784];
@@ -360,23 +343,20 @@ fn main() {
         println!("encode_ids={ids:?}");
         println!("roundtrip={dec:?}");
         println!("oracle_gen8_decode={dec8:?}");
-        return;
+        return Ok(());
     }
 
-    // Offline corpus profiler for DeepSeek-V4.1 GGUF -> TIEXPROF
     if let Some(corpus_path) = record_profile_corpus {
-        let gp = gguf_path.unwrap_or_else(|| {
-            eprintln!("--record-profile-corpus requires --gguf <PATH>");
-            std::process::exit(2);
-        });
-        let out_profile = record_expert_profile.unwrap_or_else(|| {
-            eprintln!("--record-profile-corpus requires --record-expert-profile <OUT>");
-            std::process::exit(2);
-        });
-        let corpus_text = std::fs::read_to_string(&corpus_path).unwrap_or_else(|e| {
-            eprintln!("read corpus {}: {e}", corpus_path.display());
-            std::process::exit(1);
-        });
+        let gp = gguf_path
+            .ok_or_else(|| (2, "--record-profile-corpus requires --gguf <PATH>".to_string()))?;
+        let out_profile = record_expert_profile.ok_or_else(|| {
+            (
+                2,
+                "--record-profile-corpus requires --record-expert-profile <OUT>".to_string(),
+            )
+        })?;
+        let corpus_text = std::fs::read_to_string(&corpus_path)
+            .map_err(|e| (1, format!("read corpus {}: {e}", corpus_path.display())))?;
         let t0 = Instant::now();
         let mut rt = Dsv41Runtime::load_with_config(
             &gp,
@@ -388,14 +368,9 @@ fn main() {
                 record_profile_path: Some(out_profile.clone()),
             },
         )
-        .unwrap_or_else(|e| {
-            eprintln!("Dsv41Runtime::load failed: {e}");
-            std::process::exit(1);
-        });
-        let tok = Hy4Tokenizer::from_gguf(&rt.model).unwrap_or_else(|e| {
-            eprintln!("load GGUF tokenizer: {e}");
-            std::process::exit(1);
-        });
+        .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
+        let tok = Hy4Tokenizer::from_gguf(&rt.model)
+            .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
         let tokens = tok.encode(&corpus_text, true);
         let total_toks = tokens.len();
         eprintln!(
@@ -404,22 +379,22 @@ fn main() {
             corpus_path.display(),
             out_profile.display()
         );
-        let chunk_sz = prefill_chunk.unwrap_or(2048).clamp(64, rt.max_chunk.min(rt.max_ctx));
+        let chunk_sz = prefill_chunk
+            .unwrap_or(2048)
+            .clamp(64, rt.max_chunk.min(rt.max_ctx));
         let mut off = 0usize;
         let t_run = Instant::now();
         while off < tokens.len() {
             let take = (tokens.len() - off).min(chunk_sz);
             if rt.kv.seq_len + take > rt.max_ctx {
-                rt.reset().expect("reset kv between corpus windows");
+                rt.reset()
+                    .map_err(|e| (1, format!("reset kv between corpus windows: {e}")))?;
             }
             let pos0 = rt.kv.seq_len;
             let hist_start = off - pos0;
             let hist = &tokens[hist_start..off + take];
             rt.forward_chunk(&tokens[off..off + take], hist, pos0, false)
-                .unwrap_or_else(|e| {
-                    eprintln!("corpus forward_chunk failed at off={off}: {e}");
-                    std::process::exit(1);
-                });
+                .map_err(|e| (1, format!("corpus forward_chunk failed at off={off}: {e}")))?;
             off += take;
             eprintln!(
                 "  [profile] {off}/{total_toks} tokens ({:.1} tok/s, vcache_hit={:.2}%)",
@@ -431,46 +406,54 @@ fn main() {
                 }
             );
         }
-        rt.flush_expert_profile().unwrap_or_else(|e| {
-            eprintln!("flush_expert_profile failed: {e}");
-            std::process::exit(1);
-        });
+        rt.flush_expert_profile()
+            .map_err(|e| (1, format!("flush_expert_profile failed: {e}")))?;
         eprintln!(
             "[ti-server] corpus profiling complete in {:.2}s (total {:.2}s)",
             t_run.elapsed().as_secs_f64(),
             t0.elapsed().as_secs_f64()
         );
-        return;
+        return Ok(());
     }
 
     if strata_path.is_some() && gguf_path.is_some() {
-        eprintln!("--strata and --gguf are mutually exclusive");
-        std::process::exit(2);
+        return Err((2, "--strata and --gguf are mutually exclusive".to_string()));
+    }
+
+    if gguf_path.is_some() {
+        let gguf_slots = max_slots.unwrap_or(1);
+        if gguf_slots > 1 {
+            return Err((
+                2,
+                format!("--gguf only supports --max-slots 1 (got {gguf_slots})"),
+            ));
+        }
     }
 
     install_signal_handlers();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_poll = Arc::clone(&stop);
-    std::thread::spawn(move || {
-        while !stop_poll.load(Ordering::Relaxed) {
-            if STOP_SIGNAL.load(Ordering::Relaxed) {
-                stop_poll.store(true, Ordering::SeqCst);
-                break;
+    let _ = std::thread::Builder::new()
+        .name("ti-sig-poll".to_string())
+        .spawn(move || {
+            while !stop_poll.load(Ordering::Relaxed) {
+                if STOP_SIGNAL.load(Ordering::Relaxed) {
+                    stop_poll.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    });
+        });
 
     let addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
-        eprintln!("failed binding {addr}: {e}");
-        std::process::exit(1);
-    });
+    let listener =
+        TcpListener::bind(&addr).map_err(|e| (1, format!("failed binding {addr}: {e}")))?;
 
     if mock {
+        let hy4_slots = max_slots.unwrap_or(16);
         let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK).max(16);
         let sched_cfg = SchedulerConfig {
-            max_slots,
+            max_slots: hy4_slots,
             max_batch_tokens: chunk,
             prefill_chunk_size: chunk,
             interactive_batch_prefill_cap: 16,
@@ -487,7 +470,7 @@ fn main() {
             b'o' as i32,
         ];
         let runner = MockModelRunner::new(tok.vocab_size(), reply, HY4_EOS_ID);
-        let engine = EngineHandle::spawn(
+        let engine = EngineHandle::try_spawn(
             runner,
             sched_cfg,
             tok,
@@ -497,13 +480,11 @@ fn main() {
                 vram_experts_loaded: 0,
                 total_vram_bytes: 0,
             },
-        );
+        )
+        .map_err(|e| (1, e))?;
         eprintln!("[ti-server] listening in --mock mode on http://{addr}");
-        if let Err(e) = serve(listener, engine, stop) {
-            eprintln!("[ti-server] error: {e}");
-            std::process::exit(1);
-        }
-        return;
+        serve(listener, engine, stop).map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+        return Ok(());
     }
 
     if let Some(gp) = gguf_path {
@@ -517,15 +498,10 @@ fn main() {
                 record_profile_path: record_expert_profile,
             },
         )
-        .unwrap_or_else(|e| {
-            eprintln!("Dsv41Runtime::load failed: {e}");
-            std::process::exit(1);
-        });
+        .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
         rt.use_cuda_graphs = use_cuda_graphs;
-        let tok = Hy4Tokenizer::from_gguf(&rt.model).unwrap_or_else(|e| {
-            eprintln!("load GGUF tokenizer: {e}");
-            std::process::exit(1);
-        });
+        let tok = Hy4Tokenizer::from_gguf(&rt.model)
+            .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
         let total_vram_bytes = rt.total_vram_bytes();
         let vram_experts_loaded = rt.vcache.resident_experts;
         let chunk = prefill_chunk
@@ -551,7 +527,7 @@ fn main() {
             interactive_batch_prefill_cap: 16,
         };
         let runner = Dsv41ModelRunner::new(rt);
-        let engine = EngineHandle::spawn(
+        let engine = EngineHandle::try_spawn(
             runner,
             sched_cfg,
             tok,
@@ -561,35 +537,32 @@ fn main() {
                 vram_experts_loaded,
                 total_vram_bytes,
             },
-        );
-        if let Err(e) = serve(listener, engine, stop) {
-            eprintln!("[ti-server] error: {e}");
-            std::process::exit(1);
-        }
-        return;
+        )
+        .map_err(|e| (1, e))?;
+        serve(listener, engine, stop).map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+        return Ok(());
     }
 
+    let hy4_slots = max_slots.unwrap_or(16);
     let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
     let sched_cfg = SchedulerConfig {
-        max_slots,
+        max_slots: hy4_slots,
         max_batch_tokens: chunk.max(16),
         prefill_chunk_size: chunk.max(16),
         interactive_batch_prefill_cap: 16,
     };
 
-    let sp = strata_path.unwrap_or_else(|| {
-        eprintln!("--strata <PATH> or --gguf <PATH> is required (or pass --mock)");
-        std::process::exit(2);
-    });
+    let sp = strata_path.ok_or_else(|| {
+        (
+            2,
+            "--strata <PATH> or --gguf <PATH> is required (or pass --mock)".to_string(),
+        )
+    })?;
     let tok = {
-        let sf = StrataFile::open(&sp).unwrap_or_else(|e| {
-            eprintln!("open strata {}: {e}", sp.display());
-            std::process::exit(1);
-        });
-        Hy4Tokenizer::from_strata(&sf).unwrap_or_else(|e| {
-            eprintln!("load Section-0 tokenizer: {e}");
-            std::process::exit(1);
-        })
+        let sf = StrataFile::open(&sp)
+            .map_err(|e| (1, format!("open strata {}: {e}", sp.display())))?;
+        Hy4Tokenizer::from_strata(&sf)
+            .map_err(|e| (1, format!("load Section-0 tokenizer: {e}")))?
     };
     let mut rt = Hy4GpuRuntime::load_with_options(
         &sp,
@@ -600,7 +573,7 @@ fn main() {
             vram_experts_mib: vram_experts_mib.unwrap_or(11264),
             max_kv_tokens,
             kv_dtype,
-            max_swa_slots: max_slots,
+            max_swa_slots: hy4_slots,
             use_cuda_graphs,
             prefill_chunk: chunk,
             prefill_cpu_frac,
@@ -616,10 +589,7 @@ fn main() {
             record_profile_path: record_expert_profile,
         },
     )
-    .unwrap_or_else(|e| {
-        eprintln!("Hy4GpuRuntime::load failed: {e}");
-        std::process::exit(1);
-    });
+    .map_err(|e| (1, format!("Hy4GpuRuntime::load failed: {e}")))?;
     rt.prec.fp16_act = fp16_act;
     let total_vram_bytes = rt.total_vram_bytes;
     let vram_experts_loaded = rt.vram_experts_loaded;
@@ -638,11 +608,11 @@ fn main() {
         rt.use_cuda_graphs,
         rt.prefill_chunk,
         max_kv_tokens,
-        max_slots,
+        hy4_slots,
         addr
     );
 
-    let engine = EngineHandle::spawn(
+    let engine = EngineHandle::try_spawn(
         rt,
         sched_cfg,
         tok,
@@ -652,9 +622,15 @@ fn main() {
             vram_experts_loaded,
             total_vram_bytes,
         },
-    );
-    if let Err(e) = serve(listener, engine, stop) {
-        eprintln!("[ti-server] error: {e}");
-        std::process::exit(1);
+    )
+    .map_err(|e| (1, e))?;
+    serve(listener, engine, stop).map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+    Ok(())
+}
+
+fn main() {
+    if let Err((code, msg)) = run() {
+        eprintln!("{msg}");
+        std::process::exit(code);
     }
 }

@@ -1,11 +1,3 @@
-//! `ti-engram-bench`: Real-shard Engram hash + MAP_SHARED fsdax gather + Q8 dequant benchmark.
-//!
-//! Usage:
-//!   ti-engram-bench --trunk /optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata \
-//!                   --engram /optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata \
-//!                   --tokens 1024 --reps 7
-//!   ti-engram-bench --synthetic
-
 use std::path::PathBuf;
 use std::time::Instant;
 use ti_engram::{
@@ -28,7 +20,7 @@ fn median_f64(mut v: Vec<f64>) -> f64 {
     }
 }
 
-fn build_synthetic_pair(dir: &std::path::Path) -> (PathBuf, PathBuf, EngramCfg) {
+fn build_synthetic_pair(dir: &std::path::Path) -> Result<(PathBuf, PathBuf, EngramCfg), String> {
     let total_pages = 256usize;
     let total_rows = total_pages * ENGRAM_ROWS_PER_PAGE as usize;
     let mut shard = vec![0u8; (1 + total_pages) * STRATA_PAGE_SIZE];
@@ -61,8 +53,8 @@ fn build_synthetic_pair(dir: &std::path::Path) -> (PathBuf, PathBuf, EngramCfg) 
     let pid = std::process::id();
     let shard_path = dir.join(format!("ti_engram_bench_shard_{pid}.strata"));
     let trunk_path = dir.join(format!("ti_engram_bench_trunk_{pid}.strata"));
-    std::fs::write(&shard_path, &shard).unwrap();
-    std::fs::write(&trunk_path, &trunk).unwrap();
+    std::fs::write(&shard_path, &shard).map_err(|e| format!("write synthetic shard: {e}"))?;
+    std::fs::write(&trunk_path, &trunk).map_err(|e| format!("write synthetic trunk: {e}"))?;
 
     let cfg = EngramCfg {
         n_mod: ENGRAM_MODULES,
@@ -95,10 +87,17 @@ fn build_synthetic_pair(dir: &std::path::Path) -> (PathBuf, PathBuf, EngramCfg) 
         total_pages: Some(total_pages as i64),
         module_row_counts: vec![(total_rows / 4) as i64; 4],
     };
-    (trunk_path, shard_path, cfg)
+    Ok((trunk_path, shard_path, cfg))
 }
 
-fn main() {
+fn req_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut trunk_path: Option<PathBuf> = None;
     let mut engram_path: Option<PathBuf> = None;
@@ -110,54 +109,54 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--trunk" => {
-                i += 1;
-                trunk_path = Some(PathBuf::from(&args[i]));
+                trunk_path = Some(PathBuf::from(req_arg(&args, &mut i, "--trunk")?));
             }
             "--engram" => {
-                i += 1;
-                engram_path = Some(PathBuf::from(&args[i]));
+                engram_path = Some(PathBuf::from(req_arg(&args, &mut i, "--engram")?));
             }
             "--tokens" => {
-                i += 1;
-                n_tokens = args[i].parse().expect("valid --tokens");
+                let s = req_arg(&args, &mut i, "--tokens")?;
+                n_tokens = s.parse().map_err(|_| format!("invalid --tokens: {s}"))?;
             }
             "--reps" => {
-                i += 1;
-                reps = args[i].parse().expect("valid --reps");
+                let s = req_arg(&args, &mut i, "--reps")?;
+                reps = s.parse().map_err(|_| format!("invalid --reps: {s}"))?;
             }
             "--synthetic" => synthetic = true,
             "-h" | "--help" => {
                 println!("Usage: ti-engram-bench --trunk SQ128.strata --engram Engram-Q8.strata [--tokens 1024] [--reps 7]");
                 println!("       ti-engram-bench --synthetic [--tokens 1024] [--reps 7]");
-                return;
+                return Ok(());
             }
-            other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
-            }
+            other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
     }
 
+    if n_tokens == 0 || reps == 0 {
+        return Err("--tokens and --reps must be >= 1".to_string());
+    }
+
     let (t_path, e_path, trunk_sf, cfg, cleanup) = if synthetic {
         let dir = std::env::temp_dir();
-        let (tp, ep, c) = build_synthetic_pair(&dir);
-        let tsf = StrataFile::open(&tp).expect("open synthetic trunk .strata");
+        let (tp, ep, c) = build_synthetic_pair(&dir)?;
+        let tsf = StrataFile::open(&tp)?;
         (tp, ep, tsf, c, true)
     } else {
-        let tp = trunk_path.expect("--trunk is required (or pass --synthetic)");
-        let ep = engram_path.expect("--engram is required (or pass --synthetic)");
-        let tsf = StrataFile::open(&tp).expect("open trunk .strata");
+        let tp = trunk_path.ok_or_else(|| "--trunk is required (or pass --synthetic)".to_string())?;
+        let ep =
+            engram_path.ok_or_else(|| "--engram is required (or pass --synthetic)".to_string())?;
+        let tsf = StrataFile::open(&tp)?;
         let c = if !tsf.manifest_json().is_empty() {
-            parse_engram_cfg_json(tsf.manifest_json()).expect("parse trunk engram_meta")
+            parse_engram_cfg_json(tsf.manifest_json())?
         } else {
-            let esf = StrataFile::open(&ep).expect("open engram .strata");
-            esf.parse_engram_cfg().expect("parse engram shard meta")
+            let esf = StrataFile::open(&ep)?;
+            esf.parse_engram_cfg()?
         };
         (tp, ep, tsf, c, false)
     };
 
-    let reader = EngramReader::open(&e_path, Some(&trunk_sf)).expect("open EngramReader");
+    let reader = EngramReader::open(&e_path, Some(&trunk_sf))?;
     println!(
         "Engram pairing VERIFIED: engram_shard_sha256 == sections[4].sha256 = {}",
         format_hex(reader.shard_sec4_sha256())
@@ -170,7 +169,6 @@ fn main() {
         reader.seed_rows()
     );
 
-    // Build deterministic active token sequence using valid entries in token_map.
     let valid_tokens: Vec<i32> = cfg
         .token_map
         .iter()
@@ -178,7 +176,9 @@ fn main() {
         .filter_map(|(id, &cid)| if cid >= 0 { Some(id as i32) } else { None })
         .take(4096)
         .collect();
-    assert!(!valid_tokens.is_empty(), "no valid tokens in token_map");
+    if valid_tokens.is_empty() {
+        return Err("no valid tokens in token_map".to_string());
+    }
     let mut tokens = Vec::with_capacity(n_tokens);
     let mut prng = 0x9E37_79B9_7F4A_7C15u64;
     for _ in 0..n_tokens {
@@ -187,8 +187,7 @@ fn main() {
         tokens.push(valid_tokens[idx]);
     }
 
-    // Pre-hash all 4 modules once to separate hashing cost, and also measure end-to-end (hash + gather + dequant).
-    let lookups_per_tok = cfg.n_mod * cfg.n_cols; // 64
+    let lookups_per_tok = cfg.n_mod * cfg.n_cols;
     let total_lookups = n_tokens * lookups_per_tok;
     let mut all_row_ids = vec![0u64; total_lookups];
     let mut all_valid = vec![0u8; total_lookups];
@@ -207,12 +206,8 @@ fn main() {
         );
     }
 
-    // Warmup
-    let stats = reader
-        .fetch_and_dequant_f32(&all_row_ids, &all_valid, &mut out_f32)
-        .expect("warmup fetch_and_dequant_f32");
+    let stats = reader.fetch_and_dequant_f32(&all_row_ids, &all_valid, &mut out_f32)?;
 
-    // 1. Batch / prefill-style (n_tokens x 64 lookups)
     let mut e2e_ms = Vec::with_capacity(reps);
     let mut gather_ms = Vec::with_capacity(reps);
     let mut checksum = 0.0f64;
@@ -231,9 +226,7 @@ fn main() {
             );
         }
         let t1 = Instant::now();
-        reader
-            .fetch_and_dequant_f32(&all_row_ids, &all_valid, &mut out_f32)
-            .expect("bench fetch_and_dequant_f32");
+        reader.fetch_and_dequant_f32(&all_row_ids, &all_valid, &mut out_f32)?;
         let t2 = Instant::now();
         gather_ms.push((t2 - t1).as_secs_f64() * 1000.0);
         e2e_ms.push((t2 - t0).as_secs_f64() * 1000.0);
@@ -259,7 +252,6 @@ fn main() {
         checksum
     );
 
-    // 2. Single-token decode step simulation (1 token = 4 modules x 16 = 64 lookups across rotating positions)
     let mut step_us = Vec::with_capacity(256);
     let mut step_rids = vec![0u64; cfg.n_cols];
     let mut step_valid = vec![0u8; cfg.n_cols];
@@ -267,18 +259,34 @@ fn main() {
     for pos in 2..(2 + 256).min(n_tokens) {
         let t0 = Instant::now();
         for m in 0..cfg.n_mod {
-            engram_hash(&cfg, m, &tokens, pos, pos + 1, &mut step_rids, &mut step_valid);
-            reader
-                .fetch_and_dequant_f32(&step_rids, &step_valid, &mut step_out)
-                .expect("decode step gather");
+            engram_hash(
+                &cfg,
+                m,
+                &tokens,
+                pos,
+                pos + 1,
+                &mut step_rids,
+                &mut step_valid,
+            );
+            reader.fetch_and_dequant_f32(&step_rids, &step_valid, &mut step_out)?;
         }
         step_us.push(t0.elapsed().as_secs_f64() * 1e6);
     }
-    let med_step_us = median_f64(step_us);
-    println!("c=1 Decode step (64 lookups across 4 modules): median {med_step_us:.2} us/tok");
+    if !step_us.is_empty() {
+        let med_step_us = median_f64(step_us);
+        println!("c=1 Decode step (64 lookups across 4 modules): median {med_step_us:.2} us/tok");
+    }
 
     if cleanup {
         let _ = std::fs::remove_file(&t_path);
         let _ = std::fs::remove_file(&e_path);
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
 }

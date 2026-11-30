@@ -1,8 +1,4 @@
-//! Phase 2.4b kernel accuracy, radix top-k, vcache parity, decode (`c1`), prefill (`1K/4K`),
-//! live `M=1..8` verification curve (`TI_DSV41_BENCH_MCURVE=1`), and Phase S0/S1 256-token
-//! bit-exact rollback parity + Suffix-Tree speculative decode benchmark (`TI_DSV41_BENCH_SPEC=1`).
-
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -106,12 +102,10 @@ fn mem_avail_gib() -> f64 {
     0.0
 }
 
-/// Authentic GGUF GPT-2 ByteLevel BPE encoder (`tokenizer.ggml.tokens` + `tokenizer.ggml.merges`)
-/// for DeepSeek-V4.1-Flash Prose / Reasoning / Code / Edit-RAG prompt tokenization inside the bench binary.
 struct BenchVocab {
-    tok_to_id: HashMap<String, i32>,
+    tok_to_id: BTreeMap<String, i32>,
     id_to_tok: Vec<String>,
-    merges: HashMap<(String, String), usize>,
+    merges: BTreeMap<(String, String), usize>,
     byte_to_char: [char; 256],
     bos_id: i32,
     user_id: Option<i32>,
@@ -135,8 +129,6 @@ fn build_gpt2_byte_to_char() -> [char; 256] {
     table
 }
 
-/// Split UTF-8 text into GPT-2/DeepSeek-style pre-tokens before BPE merging so prompt token IDs
-/// match the model's exact BPE vocabulary boundaries (critical for authentic Edit/RAG suffix hits).
 fn split_pretokens(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let b = s.as_bytes();
@@ -173,7 +165,6 @@ fn split_pretokens(s: &str) -> Vec<&str> {
                 while i < n && b[i] == b' ' {
                     i += 1;
                 }
-                // Keep trailing space attached to following word/punct if multiple spaces precede it
                 if i - start > 1 && i < n && (b[i].is_ascii_alphabetic() || b[i].is_ascii_punctuation()) {
                     i -= 1;
                 }
@@ -197,7 +188,6 @@ fn split_pretokens(s: &str) -> Vec<&str> {
         } else if c0.is_ascii_punctuation() {
             let start = i;
             if i + 1 < n && b[i + 1].is_ascii_alphabetic() {
-                // DeepSeek/GPT-2 branch 1: single ASCII punct + ASCII letters (e.g. `_slots`, `.pop`, `&mut`)
                 i += 2;
                 while i < n && b[i].is_ascii_alphabetic() {
                     i += 1;
@@ -228,13 +218,12 @@ impl BenchVocab {
             GgufValue::Array(GgufArray::String(v)) => v,
             _ => return None,
         };
-        let mut tok_to_id = HashMap::with_capacity(arr.len());
+        let mut tok_to_id = BTreeMap::new();
         for (i, s) in arr.iter().enumerate() {
             tok_to_id.entry(s.clone()).or_insert(i as i32);
         }
-        let mut merges = HashMap::new();
+        let mut merges = BTreeMap::new();
         if let Some(GgufValue::Array(GgufArray::String(ms))) = m.meta("tokenizer.ggml.merges") {
-            merges.reserve(ms.len());
             for (rank, entry) in ms.iter().enumerate() {
                 if let Some((a, b)) = entry.split_once(' ') {
                     merges.insert((a.to_string(), b.to_string()), rank);
@@ -390,8 +379,6 @@ fn run_c1_decode(
     Ok(())
 }
 
-/// Measure live post-`_R4` + post-`sm_75` verification curve `T_verify(M)` for `M in [1, 2, 3, 4, 6, 8]`
-/// using real coherent model-generated tokens and `forward_chunk_spec` + `commit_spec_kv`.
 fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn std::error::Error>> {
     println!("\n=== Live M=1,2,3,4,6,8 Coherent Verification Curve (TI_DSV41_BENCH_MCURVE=1) ===");
     let base_p: Vec<i32> = vec![
@@ -403,8 +390,6 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
     }
     coh_prompt.truncate(64);
 
-    // Warm up vcache + _R4 AND generate 280 authentic coherent greedy tokens to feed M=1..8 steps.
-    // Run 2 passes over coh_stream so vcache (~80%+) and _R4 are equally warm before M=1 starts!
     rt.reset()?;
     let mut hist = coh_prompt.clone();
     let mut next = argmax_f32(&rt.forward_with_history(&coh_prompt, &hist)?) as i32;
@@ -414,7 +399,6 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
         hist.push(next);
         next = argmax_f32(&rt.forward_with_history(&[next], &hist)?) as i32;
     }
-    // Second warmup pass (M=4) stabilizes vcache to ~80%+ before measuring M=1..8
     rt.reset()?;
     let mut h_warm = coh_prompt.clone();
     let _ = rt.forward_with_history(&coh_prompt, &h_warm)?;
@@ -444,7 +428,6 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
         let mut h = coh_prompt.clone();
         let _ = rt.forward_with_history(&coh_prompt, &h)?;
 
-        // Warmup 6 steps (captures M-token decode_graphs + head_all graph + warms _R4 for batch M).
         let mut cur = 0usize;
         for _ in 0..6 {
             let chunk = &coh_stream[cur..cur + m];
@@ -507,7 +490,6 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
         );
     }
 
-    // Re-measure M=1 right after M=8 at matched ~82% warm vcache hit rate for fair T(M)/T(1) ratios!
     {
         rt.reset()?;
         let mut h = coh_prompt.clone();
@@ -555,7 +537,6 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
         );
     }
 
-    // Linearly interpolate M=5 and M=7 from measured neighbors
     measured[5] = 0.5 * (measured[4] + measured[6]);
     measured[7] = 0.5 * (measured[6] + measured[8]);
     println!(
@@ -568,8 +549,6 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
     })
 }
 
-/// Phase S0 256-token bit-exact greedy KV rollback parity gate across ALL 4 even/odd parity
-/// combinations (`start_pos` even/odd x `new_seq_len` even/odd), `r=2` CSA, `r=1` HCA, and Engram.
 fn run_phase_s0_rollback_parity_gate(
     rt: &mut Dsv41Runtime,
     prompt: &[i32],
@@ -578,19 +557,14 @@ fn run_phase_s0_rollback_parity_gate(
     println!("\n=== Phase S0 {n_tokens}-Token Bit-Exact Odd/Even KV Rollback Parity Gate ===");
     let vocab = rt.vocab_size;
 
-    // 1. Direct post-rollback M=1 logit bit-exactness check across all 4 parity combinations!
-    // Run clean M=1 prefix -> capture clean M=1 logits; then reset, run bogus rejected drafts via
-    // forward_chunk_spec + commit_spec_kv(start_pos, new_len), then run M=1 and assert max_abs_diff == 0.0!
     for &(prefix_extra, k_draft, accept_draft) in &[
-        (0usize, 3usize, 1usize), // even start -> even commit (rollback 2)
-        (0, 3, 0),                // even start -> odd commit (rollback 3)
-        (1, 3, 0),                // odd start  -> even commit (rollback 3)
-        (1, 3, 1),                // odd start  -> odd commit (rollback 2)
-        (1, 4, 4),                // odd start  -> even full-accept (0 rollback)
-        (0, 4, 4),                // even start -> odd full-accept (0 rollback, restores odd state_r2!)
+        (0usize, 3usize, 1usize),
+        (0, 3, 0),
+        (1, 3, 0),
+        (1, 3, 1),
+        (1, 4, 4),
+        (0, 4, 4),
     ] {
-        // Ensure prompt has the requested even/odd parity by inserting a benign space before <Assistant>
-        // (preserving valid chat syntax so probe logits aren't artificial post-BOS ties).
         let mut pfx = prompt.to_vec();
         if (pfx.len() & 1) != (prefix_extra & 1) {
             let insert_at = pfx.len().saturating_sub(1);
@@ -600,7 +574,6 @@ fn run_phase_s0_rollback_parity_gate(
         let n_acc = 1 + accept_draft;
         let new_len = start_pos + n_acc;
 
-        // Clean M=1 reference for tokens [start_pos .. new_len] + 2 probe M=1 steps after!
         rt.reset()?;
         let mut ref_hist = pfx.clone();
         let mut ref_tok = argmax_f32(&rt.forward_with_history(&pfx, &ref_hist)?) as i32;
@@ -610,7 +583,6 @@ fn run_phase_s0_rollback_parity_gate(
             ref_hist.push(ref_tok);
             ref_tok = argmax_f32(&rt.forward_with_history(&[ref_tok], &ref_hist)?) as i32;
         }
-        // Re-run clean M=1 stopping right at new_len to capture reference probe1/probe2 logits
         rt.reset()?;
         let mut ref_hist = pfx.clone();
         let _ = rt.forward_with_history(&pfx, &ref_hist)?;
@@ -625,7 +597,6 @@ fn run_phase_s0_rollback_parity_gate(
         ref_hist.push(probe2_tok);
         let ref_probe2_logits = rt.forward_with_history(&[probe2_tok], &ref_hist)?;
 
-        // Clean M=(1+k_draft) reference with NO bogus drafts (same M kernel path!) -> rollback to new_len
         rt.reset()?;
         let mut cln_hist = pfx.clone();
         let _ = rt.forward_with_history(&pfx, &cln_hist)?;
@@ -640,7 +611,6 @@ fn run_phase_s0_rollback_parity_gate(
         cln_hist.push(probe2_tok);
         let cln_probe2_logits = rt.forward_with_history(&[probe2_tok], &cln_hist)?;
 
-        // Speculative verify with injected bogus rejected drafts + commit_spec_kv(start_pos, new_len)
         rt.reset()?;
         let mut sp_hist = pfx.clone();
         let _ = rt.forward_with_history(&pfx, &sp_hist)?;
@@ -649,7 +619,7 @@ fn run_phase_s0_rollback_parity_gate(
             if i < n_acc {
                 verify_toks.push(true_seq[i]);
             } else {
-                verify_toks.push((50_000 + i * 17) as i32); // bogus rejected draft token
+                verify_toks.push((50_000 + i * 17) as i32);
             }
         }
         let mut sp_ver_hist = sp_hist.clone();
@@ -659,13 +629,11 @@ fn run_phase_s0_rollback_parity_gate(
         sp_hist.extend_from_slice(&true_seq[..n_acc]);
         assert_eq!(rt.kv.seq_len, new_len);
 
-        // Run the exact same 2 M=1 probe steps after commit_spec_kv!
         sp_hist.push(probe1_tok);
         let sp_probe1_logits = rt.forward_with_history(&[probe1_tok], &sp_hist)?;
         sp_hist.push(probe2_tok);
         let sp_probe2_logits = rt.forward_with_history(&[probe2_tok], &sp_hist)?;
 
-        // 1) Causal & rollback isolation: bogus drafts MUST NOT perturb accepted rows OR post-rollback probes!
         let iso_row_cos = cosine_sim(
             &cln_spec_logits[..n_acc * vocab],
             &sp_spec_logits[..n_acc * vocab],
@@ -688,7 +656,6 @@ fn run_phase_s0_rollback_parity_gate(
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
 
-        // 2) Cross-batch parity vs serial M=1 (checks cos_sim + top-1 + max diff)
         let cos1 = cosine_sim(&ref_probe1_logits, &sp_probe1_logits);
         let cos2 = cosine_sim(&ref_probe2_logits, &sp_probe2_logits);
         let max_d1 = ref_probe1_logits
@@ -720,7 +687,6 @@ fn run_phase_s0_rollback_parity_gate(
         );
     }
 
-    // 2. Full 256-token serial M=1 vs forced multi-parity speculative verify+rollback rollout!
     rt.reset()?;
     let mut ser_hist = prompt.to_vec();
     let mut ser_next = argmax_f32(&rt.forward_with_history(prompt, &ser_hist)?) as i32;
@@ -740,7 +706,7 @@ fn run_phase_s0_rollback_parity_gate(
     let mut spec_next = argmax_f32(&rt.forward_with_history(prompt, &spec_hist)?) as i32;
     let mut spec_gen = Vec::with_capacity(n_tokens);
     let mut step_idx = 0usize;
-    let mut parity_counts = [0usize; 4]; // [EE, EO, OE, OO]
+    let mut parity_counts = [0usize; 4];
     while spec_gen.len() < n_tokens {
         let rem = n_tokens - spec_gen.len();
         let k = ((step_idx % 5) + 1).min(rem.saturating_sub(1));
@@ -752,8 +718,7 @@ fn run_phase_s0_rollback_parity_gate(
             spec_next = argmax_f32(&lg) as i32;
             continue;
         }
-        // Mix exact oracle drafts (so some accept) + deliberately wrong drafts (to force rollbacks!)
-        let force_reject_at = step_idx % (k + 1); // 0..=k
+        let force_reject_at = step_idx % (k + 1);
         let mut verify_toks = Vec::with_capacity(1 + k);
         verify_toks.push(spec_next);
         let base_idx = spec_gen.len();
@@ -769,7 +734,6 @@ fn run_phase_s0_rollback_parity_gate(
         tmp_hist.extend_from_slice(&verify_toks);
         let all_logits = rt.forward_chunk_spec(&verify_toks, &tmp_hist, start_pos)?;
 
-        // Greedy verify rows 0..=k
         let mut acc_draft = 0usize;
         let mut bonus = 0i32;
         spec_gen.push(spec_next);
@@ -827,7 +791,6 @@ fn run_phase_s0_rollback_parity_gate(
     Ok(())
 }
 
-/// Live Phase S1 Suffix-Tree speculative benchmark across Prose, Reasoning, Code, and Edit/RAG.
 fn run_spec_suffix_bench(
     rt: &mut Dsv41Runtime,
     cost_seed: VerifyCostModel,
@@ -862,7 +825,6 @@ fn run_spec_suffix_bench(
         ),
     ];
 
-    // 1. Run 256-token Phase S0 odd/even KV rollback parity gate only if not skipped (default ON)
     if std::env::var("TI_DSV41_SPEC_SKIP_PARITY").ok().as_deref() != Some("1") {
         let code_prompt_ids = vocab_enc.encode_chat_prompt(prompts[2].1, prompts[2].2);
         run_phase_s0_rollback_parity_gate(rt, &code_prompt_ids, n_gen)?;
@@ -881,7 +843,6 @@ fn run_spec_suffix_bench(
     for &(name, text, open_think) in &prompts {
         let prompt_ids = vocab_enc.encode_chat_prompt(text, open_think);
 
-        // Helper for one clean M=1 serial baseline run
         let run_base = |rt: &mut Dsv41Runtime| -> Result<(f64, Vec<i32>), Box<dyn std::error::Error>> {
             rt.reset()?;
             let mut h = prompt_ids.clone();
@@ -899,7 +860,6 @@ fn run_spec_suffix_bench(
             Ok(((n_gen as f64) / dt, gen))
         };
 
-        // 0. Short 64-tok warmup on this workload's topic so vcache is warm before Base1 -> Spec -> Base2!
         {
             rt.reset()?;
             let mut h = prompt_ids.clone();
@@ -911,10 +871,8 @@ fn run_spec_suffix_bench(
             }
         }
 
-        // 1. Control A1 (warm serial M=1)
         let (base1_tps, base_gen) = run_base(rt)?;
 
-        // 2. Candidate B: Live Suffix-Tree Speculative Decode (session cache preserved across workloads!)
         rt.reset()?;
         drafter.begin_sequence();
         drafter.extend_tokens(&prompt_ids);
@@ -1003,7 +961,6 @@ fn run_spec_suffix_bench(
         let dt_spec = t_spec.elapsed().as_secs_f64();
         let spec_tps = (n_gen as f64) / dt_spec;
 
-        // 3. Control A2 (warm flanking serial M=1)
         let (base2_tps, _base2_gen) = run_base(rt)?;
         let base_avg_tps = 0.5 * (base1_tps + base2_tps);
         let speedup = spec_tps / base_avg_tps;
@@ -1057,8 +1014,6 @@ fn run_spec_suffix_bench(
     Ok(())
 }
 
-/// Live Phase S3 `DSpark-1017` (`dspark` or `hybrid` Suffix+DSpark cascade) A/B/A benchmark
-/// across Prose, Reasoning, Code, and Edit/RAG (`TI_DSV41_DSPARK_GGUF=...`).
 fn run_spec_dspark_bench(
     rt: &mut Dsv41Runtime,
     dspark_gguf: &std::path::Path,
@@ -1154,7 +1109,6 @@ fn run_spec_dspark_bench(
             Ok(((n_gen as f64) / dt, gen))
         };
 
-        // Topic warmup (64 tokens)
         {
             rt.reset()?;
             let mut h = prompt_ids.clone();
@@ -1166,10 +1120,8 @@ fn run_spec_dspark_bench(
             }
         }
 
-        // Control A1
         let (base1_tps, base_gen) = run_base(rt)?;
 
-        // Candidate B: DSpark-1017 (or Hybrid Suffix+DSpark)
         cascade.suffix.begin_sequence();
         cascade.suffix.extend_tokens(&prompt_ids);
         cascade.entropy_gate.reset();
@@ -1344,7 +1296,6 @@ fn run_spec_dspark_bench(
         let dt_spec = t_spec.elapsed().as_secs_f64();
         let spec_tps = (n_gen as f64) / dt_spec;
 
-        // Control A2
         let (base2_tps, _base2_gen) = run_base(rt)?;
         let base_avg_tps = 0.5 * (base1_tps + base2_tps);
         let vs_b2 = spec_tps / base2_tps;
@@ -1483,7 +1434,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if std::env::var("TI_DSV41_BENCH_EXTRA").ok().as_deref() == Some("1") {
-        // 1. Coherent prompt c1 decode (extended prompt_16, natural language distribution)
         let base_p: Vec<i32> = vec![
             671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102, 294, 29585, 344, 76405, 16,
         ];
@@ -1518,7 +1468,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  gpu_events ms/tok: {s}");
         }
 
-        // 2. Batched M=4 decode throughput (c4 aggregate equivalent: 32 steps x 4 tokens = 128 tokens)
         rt.reset()?;
         let mut b_hist: Vec<i32> = (0..128).map(|i| base_p[i % base_p.len()]).collect();
         let _ = rt.forward_with_history(&b_hist, &b_hist)?;
@@ -1554,7 +1503,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             proc_rss_gib()
         );
 
-        // 3. Long prefill (32K when max_ctx >= 32768)
         if max_ctx >= 32768 {
             rt.reset()?;
             rt.reset_stats();

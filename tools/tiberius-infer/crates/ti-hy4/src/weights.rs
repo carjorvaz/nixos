@@ -1,5 +1,3 @@
-//! Zero-copy `.strata` Section-1 trunk tensor loader, `RowPool`, and `F32`/`Q8_ROW`/`S_K` GEMM.
-
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,7 +9,6 @@ use ti_cpu::{
 };
 use ti_format::{Hy4Manifest, StrataFile, TrunkTensor, WeightFormat};
 
-/// Wrapper allowing disjoint row slices of `&mut [f32]` to be written safely across `RowPool` workers.
 #[derive(Clone, Copy)]
 struct MutF32Ptr(*mut f32);
 unsafe impl Send for MutF32Ptr {}
@@ -41,7 +38,6 @@ struct RowPoolShared {
     n_threads: usize,
 }
 
-/// Persistent physical-core pinned fork-join pool for trunk matrix row parallelism.
 pub struct RowPool {
     shared: Arc<RowPoolShared>,
     threads: Vec<JoinHandle<()>>,
@@ -106,7 +102,6 @@ impl RowPool {
         self.shared.n_threads
     }
 
-    /// Execute `f(r0, r1)` partitioned cleanly across `0..nrows`.
     pub fn par_rows<F: Fn(usize, usize) + Sync>(&self, nrows: usize, f: F) {
         if nrows == 0 {
             return;
@@ -205,7 +200,6 @@ fn pin_thread_linux(cpu: usize) {
     }
 }
 
-/// Trunk + MoE weights loaded from `Hy4-Flash-SQ-*.strata`.
 pub struct Hy4Weights {
     pub sf: StrataFile,
     pub manifest: Hy4Manifest,
@@ -292,7 +286,6 @@ impl Hy4Weights {
         Ok(())
     }
 
-    /// Quantize `[M, K]` float32 activations once for reuse across multiple projections with the same input.
     pub fn prepare_dyn_act(&self, x: &[f32], t: usize, k: usize, hi: bool) -> Vec<DynActRow> {
         assert_eq!(x.len(), t * k);
         let mut out = Vec::with_capacity(t);
@@ -304,7 +297,6 @@ impl Hy4Weights {
         out
     }
 
-    /// Dequantize an `S_K` or `F32` matrix `[N, K]` into `f32` (used for `kv_b_proj` head absorption).
     pub fn dequant_matrix_f32(&self, name: &str) -> Result<(usize, usize, Vec<f32>), String> {
         let (tt, raw) = self.trunk_tensor(name)?;
         if tt.shape.len() != 2 {
@@ -324,7 +316,6 @@ impl Hy4Weights {
         Ok((n, k, out))
     }
 
-    /// Compute `Y[M, N] = X[M, K] @ W[N, K]^T` supporting `S_K`, `F32`, and `Q8_ROW`.
     pub fn linear(
         &self,
         name: &str,
@@ -362,7 +353,6 @@ impl Hy4Weights {
                 });
             }
             WeightFormat::Q8Row => {
-                // Q8_ROW layout: [N * f32 scales] at 0..4*N, followed by [N * K * i8] at 4*N..4*N + N*K
                 let scales_bytes = n * 4;
                 if raw.len() < scales_bytes + n * k {
                     return Err(format!("Q8_ROW '{name}' truncated: {}", raw.len()));

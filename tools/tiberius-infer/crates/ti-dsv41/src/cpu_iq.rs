@@ -1,7 +1,3 @@
-//! Cascade Lake AVX-512 BW+VNNI (`_mm512_dpbusd_epi32`, **zero VBMI**) `IQ1_M` / `IQ2_XXS` /
-//! `IQ2_XS` single-token (`M=1`) and multi-token (`M=2..8`, `M=9..32`) kernels (raw and compact
-//! `_R4` 4-row interleaved SoA) plus 12-core worker pool.
-
 #[path = "repack_r4.rs"]
 pub mod repack_r4;
 
@@ -20,8 +16,6 @@ use crate::quants::IQ1M_DELTA;
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
 use repack_r4::{BlockIq1MR4, BlockIq1MR4Nolut, BlockIq2XsR4, BlockIq2XxsR4};
 
-/// Compile-time **16 KiB** pre-scaled grid (`8 × u8` of `(grid[j] + 1) * 8`), allowing direct
-/// `vpgatherqq` loads into ZMM without scalar `pdep` or GPR-to-XMM Port-5 transfers.
 #[cfg(target_arch = "x86_64")]
 const IQ1S_GRID_8X8: [u64; 2048] = {
     let mut t = [0u64; 2048];
@@ -40,8 +34,6 @@ const IQ1S_GRID_8X8: [u64; 2048] = {
     t
 };
 
-/// Compile-time **2 KiB** scale-pair LUT (`[l0,l0,l0,l0, l1,l1,l1,l1]` for 6-bit `(s0, s1)`)
-/// eliminating Port-5 `_mm512_set_epi32` packing in `IQ1_M`.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 #[repr(align(32))]
@@ -60,7 +52,6 @@ const IQ1M_SC8_LUT: [Align32I32x8; 64] = {
     t
 };
 
-/// Compile-time **256 B** packed `(l0: i16, l1: i16)` LUT for SIMD `_mm256_madd_epi16` `IQ1_M` bias sum.
 #[cfg(target_arch = "x86_64")]
 const IQ1M_SC2_I16_LUT: [i32; 64] = {
     let mut t = [0i32; 64];
@@ -74,8 +65,6 @@ const IQ1M_SC2_I16_LUT: [i32; 64] = {
     t
 };
 
-/// Compile-time **8 KiB** scale-pair LUT (`[l0,l0,l0,l0, l1,l1,l1,l1]` for 8-bit `(s0, s1)`)
-/// eliminating Port-5 `_mm512_set_epi32` packing in `IQ2_XS`.
 #[cfg(target_arch = "x86_64")]
 const IQ2XS_SC8_LUT: [Align32I32x8; 256] = {
     let mut t = [Align32I32x8([0; 8]); 256];
@@ -138,29 +127,21 @@ pub fn active_isa_label() -> &'static str {
     }
 }
 
-/// Returns true if hardware AVX-512 `vpgatherqq` is faster than scalar LUT loads + `_mm512_set_epi64`
-/// (i.e. Cascade Lake GDS microcode mitigation is disabled via `mitigations=off` / `GDS_MITG_DIS=1`).
-/// Override with `TI_DSV41_CPU_GATHER=1` or `0`.
 #[cfg(target_arch = "x86_64")]
 pub fn use_vpgather() -> bool {
     static USE_GATHER: OnceLock<bool> = OnceLock::new();
     *USE_GATHER.get_or_init(|| {
-        if let Ok(v) = std::env::var("TI_DSV41_CPU_GATHER") {
-            match v.as_str() {
-                "1" | "true" | "on" => return true,
-                "0" | "false" | "off" => return false,
-                _ => {}
-            }
+        if let Some(v) = crate::config::Dsv41RuntimeConfig::from_env_or_default().cpu_gather {
+            return v;
         }
         if !has_cascadelake_vnni() {
             return false;
         }
+        // SAFETY: has_cascadelake_vnni() verified AVX-512 BW+VNNI+F16C+BMI2 support.
         unsafe { avx512::probe_vpgather_faster() }
     })
 }
 
-/// Dispatch `M` token dot products against one quantized weight row (`IQ1_M`, `IQ2_XXS`, `IQ2_XS`).
-/// `y_blocks` contains `M` slices each of length `nb = cols / 256`.
 #[inline]
 pub fn dot_row_mt(
     ty: GgmlType,
@@ -212,12 +193,6 @@ pub fn dot_row_mt(
     }
 }
 
-/// Evaluate a slice of rows `row_start..row_end` for `M` tokens (`1..=32`) writing column-major
-/// into `out_ptr[m * out_stride + row]` across disjoint row slices without aliasing `&mut`.
-///
-/// # Safety
-/// Caller must ensure `out_ptr` is valid for writes at `[m * out_stride + r]` for all `m in 0..y_rows.len()`,
-/// `r in row_start..row_end`, and no two concurrent threads write to the same `(m, r)`.
 pub unsafe fn matmul_rows_mt_ptr(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -284,13 +259,6 @@ pub unsafe fn matmul_rows_mt_ptr(
     }
 }
 
-/// Evaluate rows `row_start..row_end` for `m` tokens (`1..=32`) using block-major L1-contiguous
-/// `packed` blocks of layout `packed[i * m + t]` (`i in 0..nb, t in 0..m`), writing column-major
-/// into `out_ptr[t * out_stride + r]`.
-///
-/// # Safety
-/// Caller guarantees `packed` points to `nb * m` valid `BlockQ8K` blocks, `out_ptr` is valid for
-/// writes at `[t * out_stride + r]` for `t in 0..m`, `r in row_start..row_end`, without aliasing.
 pub unsafe fn matmul_rows_packed_ptr(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -366,7 +334,6 @@ pub unsafe fn matmul_rows_packed_ptr(
         }
     }
 
-    // Portable fallback: unpack token-major once per tile
     let mut unpacked = vec![BlockQ8K::default(); m * nb];
     for t in 0..m {
         for i in 0..nb {
@@ -384,8 +351,6 @@ pub unsafe fn matmul_rows_packed_ptr(
     }
 }
 
-/// Evaluate single-token (`M == 1`) rows `row_start..row_end` writing sequentially into
-/// `out[0..(row_end - row_start)]` (used by the fused `M == 1` CPU MoE path with stack tiles).
 #[inline]
 pub fn matmul_rows_m1_slice(
     ty: GgmlType,
@@ -439,7 +404,7 @@ pub fn matmul_rows_m1_slice(
     }
 }
 
-/// Safe single-slice convenience wrapper around [`matmul_rows_mt_ptr`].
+#[allow(clippy::too_many_arguments)]
 pub fn matmul_rows_mt(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -450,8 +415,18 @@ pub fn matmul_rows_mt(
     out: &mut [f32],
     out_stride: usize,
 ) {
+    assert!(row_start <= row_end);
     let m = y_rows.len();
-    assert!(out.len() >= (m.saturating_sub(1)) * out_stride + row_end);
+    if row_start == row_end || m == 0 {
+        return;
+    }
+    assert!(m <= 32);
+    assert!(mat_bytes.len() >= row_end.checked_mul(row_bytes).expect("mat size overflow"));
+    let nb = y_rows[0].len();
+    assert!(row_bytes >= ty.nbytes(nb * QK_K).expect("unsupported quant type"));
+    assert!(y_rows.iter().all(|y| y.len() == nb));
+    assert!(out.len() >= (m - 1).checked_mul(out_stride).and_then(|v| v.checked_add(row_end)).expect("out len overflow"));
+    // SAFETY: All matrix, activation, and output slice bounds are asserted above.
     unsafe {
         matmul_rows_mt_ptr(
             ty,
@@ -466,14 +441,45 @@ pub fn matmul_rows_mt(
     }
 }
 
-/// Evaluate single-token (`M == 1`) rows `row_start..row_end` against an `_R4` weight matrix
-/// (selecting `BlockIq1MR4Nolut` when `ty == IQ1_M && iq1m_nolut`), writing sequentially into
-/// `out[0..(row_end - row_start)]`.
-///
-/// # Safety
-/// `r4_ptr` must point to a valid repacked `_R4` matrix of type `ty` (matching `iq1m_nolut`)
-/// covering at least `repack_r4::r4_n_groups(row_end) * nb` blocks; `y.len() == nb`;
-/// `out.len() == row_end - row_start`.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_rows_packed(
+    ty: GgmlType,
+    mat: &[u8],
+    row_bytes: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[BlockQ8K],
+    nb: usize,
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    assert!(r0 <= r1);
+    if r0 == r1 || m == 0 {
+        return;
+    }
+    assert!(m <= 32);
+    assert!(mat.len() >= r1.checked_mul(row_bytes).expect("mat size overflow"));
+    assert!(row_bytes >= ty.nbytes(nb * QK_K).expect("unsupported quant type"));
+    assert!(packed.len() >= nb.checked_mul(m).expect("packed len overflow"));
+    assert!(out.len() >= (m - 1).checked_mul(out_stride).and_then(|v| v.checked_add(r1)).expect("out len overflow"));
+    // SAFETY: All matrix, packed Q8_K, and output slice bounds are asserted above.
+    unsafe {
+        matmul_rows_packed_ptr(
+            ty,
+            mat,
+            row_bytes,
+            r0,
+            r1,
+            packed.as_ptr(),
+            nb,
+            m,
+            out.as_mut_ptr(),
+            out_stride,
+        );
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn matmul_r4_m1_slice_ext(
@@ -554,11 +560,6 @@ pub unsafe fn matmul_r4_m1_slice_ext(
     out.copy_from_slice(&tmp[row_start..row_end]);
 }
 
-/// Evaluate single-token (`M == 1`) rows `row_start..row_end` against a compact `_R4` weight matrix,
-/// writing sequentially into `out[0..(row_end - row_start)]`.
-///
-/// # Safety
-/// Same invariants as [`matmul_r4_m1_slice_ext`] with `iq1m_nolut = false`.
 #[inline]
 pub unsafe fn matmul_r4_m1_slice(
     ty: GgmlType,
@@ -572,14 +573,6 @@ pub unsafe fn matmul_r4_m1_slice(
     matmul_r4_m1_slice_ext(ty, r4_ptr, nb, row_start, row_end, y, out, false);
 }
 
-/// Evaluate rows `row_start..row_end` for `m` tokens (`1..=32`) against an `_R4` weight matrix
-/// (selecting `BlockIq1MR4Nolut` when `ty == IQ1_M && iq1m_nolut`) using block-major
-/// `packed[i * m + t]` (`i in 0..nb, t in 0..m`), writing column-major into `out_ptr[t * out_stride + r]`.
-///
-/// # Safety
-/// Caller guarantees `r4_ptr` covers at least `repack_r4::r4_n_groups(row_end) * nb` blocks
-/// matching `iq1m_nolut`, `packed` points to `nb * m` valid `BlockQ8K` blocks, and `out_ptr` is
-/// valid and unaliased for writes at `[t * out_stride + r]` for `t in 0..m`, `r in row_start..row_end`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn matmul_r4_packed_ptr_ext(
     ty: GgmlType,
@@ -660,12 +653,6 @@ pub unsafe fn matmul_r4_packed_ptr_ext(
     }
 }
 
-/// Evaluate rows `row_start..row_end` for `m` tokens (`1..=32`) against a compact `_R4` weight
-/// matrix using block-major `packed[i * m + t]` (`i in 0..nb, t in 0..m`), writing column-major
-/// into `out_ptr[t * out_stride + r]`.
-///
-/// # Safety
-/// Same invariants as [`matmul_r4_packed_ptr_ext`] with `iq1m_nolut = false`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn matmul_r4_packed_ptr(
     ty: GgmlType,
@@ -681,14 +668,302 @@ pub unsafe fn matmul_r4_packed_ptr(
     matmul_r4_packed_ptr_ext(ty, r4_ptr, nb, row_start, row_end, packed, m, out_ptr, out_stride, false);
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_r4_m1_ext(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    y: &[BlockQ8K],
+    out: &mut [f32],
+    iq1m_nolut: bool,
+) {
+    assert!(r0 <= r1);
+    if r0 == r1 {
+        return;
+    }
+    assert_eq!(y.len(), nb);
+    assert_eq!(out.len(), r1 - r0);
+    let need = repack_r4::r4_matrix_bytes_ext(ty, r1, nb, iq1m_nolut)
+        .expect("unsupported _R4 quant type");
+    assert!(r4.len() >= need, "AlignedR4Buf len {} < required {need}", r4.len());
+    // SAFETY: AlignedR4Buf is 64B-aligned and verified >= required bytes; y and out lengths match.
+    unsafe {
+        matmul_r4_m1_slice_ext(ty, r4.as_ptr(), nb, r0, r1, y, out, iq1m_nolut);
+    }
+}
+
+pub fn matmul_r4_m1(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    y: &[BlockQ8K],
+    out: &mut [f32],
+) {
+    matmul_r4_m1_ext(ty, r4, nb, r0, r1, y, out, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_r4_packed_ext(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    iq1m_nolut: bool,
+) {
+    assert!(r0 <= r1);
+    if r0 == r1 || m == 0 {
+        return;
+    }
+    assert!(m <= 32);
+    let need = repack_r4::r4_matrix_bytes_ext(ty, r1, nb, iq1m_nolut)
+        .expect("unsupported _R4 quant type");
+    assert!(r4.len() >= need, "AlignedR4Buf len {} < required {need}", r4.len());
+    assert!(packed.len() >= nb.checked_mul(m).expect("packed len overflow"));
+    assert!(out.len() >= (m - 1).checked_mul(out_stride).and_then(|v| v.checked_add(r1)).expect("out len overflow"));
+    // SAFETY: AlignedR4Buf, packed Q8_K, and output slice bounds are asserted above.
+    unsafe {
+        matmul_r4_packed_ptr_ext(
+            ty,
+            r4.as_ptr(),
+            nb,
+            r0,
+            r1,
+            packed.as_ptr(),
+            m,
+            out.as_mut_ptr(),
+            out_stride,
+            iq1m_nolut,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_r4_packed(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    matmul_r4_packed_ext(ty, r4, nb, r0, r1, packed, m, out, out_stride, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_r4_scalar_ext(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    iq1m_nolut: bool,
+) {
+    assert!(r0 <= r1);
+    if r0 == r1 || m == 0 {
+        return;
+    }
+    assert!(m <= 32);
+    let need = repack_r4::r4_matrix_bytes_ext(ty, r1, nb, iq1m_nolut)
+        .expect("unsupported _R4 quant type");
+    assert!(r4.len() >= need, "AlignedR4Buf len {} < required {need}", r4.len());
+    assert!(packed.len() >= nb.checked_mul(m).expect("packed len overflow"));
+    assert!(out.len() >= (m - 1).checked_mul(out_stride).and_then(|v| v.checked_add(r1)).expect("out len overflow"));
+    // SAFETY: AlignedR4Buf, packed Q8_K, and output slice bounds are asserted above.
+    unsafe {
+        match ty {
+            GgmlType::IQ1_M if iq1m_nolut => repack_r4::matmul_iq1_m_r4_nolut_scalar(
+                r4.as_ptr() as *const BlockIq1MR4Nolut,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
+            GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(
+                r4.as_ptr() as *const BlockIq1MR4,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
+            GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(
+                r4.as_ptr() as *const BlockIq2XxsR4,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
+            GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(
+                r4.as_ptr() as *const BlockIq2XsR4,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
+            _ => panic!("matmul_r4_scalar_ext: unsupported type {ty:?}"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_r4_scalar(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    packed: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    matmul_r4_scalar_ext(ty, r4, nb, r0, r1, packed, m, out, out_stride, false);
+}
+
+pub fn avx512_parity_signs_u64(lo7: u64) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(avx512::parity_signs_u64(lo7))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = lo7;
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn avx512_raw_gather_vs_scalar(
+    ty: GgmlType,
+    mat: &[u8],
+    row_bytes: usize,
+    nrows: usize,
+    y0: &[BlockQ8K],
+    packed: &[BlockQ8K],
+    nb: usize,
+    m: usize,
+) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !has_cascadelake_vnni() {
+            return None;
+        }
+        assert!(m >= 1 && m <= 32);
+        assert!(mat.len() >= nrows.checked_mul(row_bytes).expect("mat len overflow"));
+        assert!(row_bytes >= ty.nbytes(nb * QK_K).expect("unsupported quant type"));
+        assert_eq!(y0.len(), nb);
+        assert!(packed.len() >= nb.checked_mul(m).expect("packed len overflow"));
+        let mut out_g1 = vec![0.0f32; nrows];
+        let mut out_s1 = vec![0.0f32; nrows];
+        let mut out_gp = vec![0.0f32; m * nrows];
+        // SAFETY: Cascade Lake AVX-512 VNNI detected and all slice bounds are asserted above.
+        unsafe {
+            match ty {
+                GgmlType::IQ2_XXS => {
+                    avx512::matmul_iq2_xxs_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
+                    avx512::matmul_iq2_xxs_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
+                    avx512::matmul_iq2_xxs_packed::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows);
+                }
+                GgmlType::IQ2_XS => {
+                    avx512::matmul_iq2_xs_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
+                    avx512::matmul_iq2_xs_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
+                    avx512::matmul_iq2_xs_packed::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows);
+                }
+                GgmlType::IQ1_M => {
+                    avx512::matmul_iq1_m_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
+                    avx512::matmul_iq1_m_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
+                    avx512::matmul_iq1_m_packed::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows);
+                }
+                _ => return None,
+            }
+        }
+        Some((out_g1, out_s1, out_gp))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ty, mat, row_bytes, nrows, y0, packed, nb, m);
+        None
+    }
+}
+
+pub fn avx512_r4_gather_vs_scalar(
+    ty: GgmlType,
+    r4: &repack_r4::AlignedR4Buf,
+    nb: usize,
+    nrows: usize,
+    packed: &[BlockQ8K],
+    m: usize,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !has_cascadelake_vnni() {
+            return None;
+        }
+        assert!(m >= 1 && m <= 32);
+        let need = repack_r4::r4_matrix_bytes(ty, nrows, nb)?;
+        assert!(r4.len() >= need, "AlignedR4Buf len {} < required {need}", r4.len());
+        assert!(packed.len() >= nb.checked_mul(m).expect("packed len overflow"));
+        let mut out_g = vec![0.0f32; m * nrows];
+        let mut out_s = vec![0.0f32; m * nrows];
+        // SAFETY: Cascade Lake AVX-512 VNNI detected and all slice bounds are asserted above.
+        unsafe {
+            match ty {
+                GgmlType::IQ1_M => {
+                    avx512::dispatch_iq1_m_r4::<true>(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                    avx512::dispatch_iq1_m_r4::<false>(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                }
+                GgmlType::IQ2_XXS => {
+                    avx512::dispatch_iq2_xxs_r4::<true>(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                    avx512::dispatch_iq2_xxs_r4::<false>(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                }
+                GgmlType::IQ2_XS => {
+                    avx512::dispatch_iq2_xs_r4::<true>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                    avx512::dispatch_iq2_xs_r4::<false>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                }
+                _ => return None,
+            }
+        }
+        Some((out_g, out_s))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (ty, r4, nb, nrows, packed, m);
+        None
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx512 {
     use super::*;
     use core::arch::x86_64::*;
 
-    /// Micro-probe (~30 us at startup) comparing `vpgatherqq` vs scalar `_mm512_set_epi64` on `IQ1S_GRID_8X8`.
-    /// When GDS microcode mitigation is active on Cascade Lake, `vpgatherqq` is ~1.6-2x slower; when disabled
-    /// (`mitigations=off` or `IA32_MCU_OPT_CTRL` bit 4), `vpgatherqq` is substantially faster.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,f16c,bmi2")]
     pub unsafe fn probe_vpgather_faster() -> bool {
         let base = IQ1S_GRID_8X8.as_ptr() as *const i64;
@@ -696,7 +971,6 @@ mod avx512 {
         let step = _mm256_set1_epi32(19);
         let mask = _mm256_set1_epi32(2047);
 
-        // Warmup
         let mut acc_g = _mm512_setzero_si512();
         let mut cur = idx;
         for _ in 0..64 {
@@ -735,7 +1009,6 @@ mod avx512 {
         std::hint::black_box(acc_s);
         let dt_scalar = t1.elapsed().as_nanos();
 
-        // Pick gather only if clearly faster (at least 10% win)
         dt_gather * 10 < dt_scalar * 9
     }
 
@@ -757,8 +1030,6 @@ mod avx512 {
         _mm_cvtsi128_si32(s32)
     }
 
-    /// Compute 8-byte even-parity sign masks (`KSIGNS_IQ2XS[x] == x | ((popcnt(x) & 1) << 7)`)
-    /// in parallel across all 8 bytes of a `u64` whose byte MSBs are 0 — zero L1D LUT loads.
     #[inline(always)]
     pub(super) fn parity_signs_u64(lo7: u64) -> u64 {
         let mut p = lo7 ^ (lo7 >> 4);
@@ -1113,7 +1384,6 @@ mod avx512 {
 
             _mm512_set_epi64(g7, g6, g5, g4, g3, g2, g1, g0)
         };
-        // Extract the 8 delta bits (bits 3,7 of each qh byte). Bit==0 -> delta=+1 -> OR +2 into each weight byte.
         let delta_bits = _pext_u32(qh32, 0x8888_8888) as u8;
         let w = _mm512_mask_or_epi64(w0, !delta_bits, w0, _mm512_set1_epi64(ADD_POS_DELTA));
 
@@ -1269,7 +1539,6 @@ mod avx512 {
                 let su1 = (s1[0] >> 12) | ((s1[1] >> 8) & 0x00f0) | ((s1[2] >> 4) & 0x0f00) | (s1[3] & 0xf000);
                 let d1 = f16_to_f32_hw(su1) * yd;
 
-                // Fully unrolled p=0..3 streaming 1 ZMM (64 i8) at a time for both rows -> zero ZMM spills.
                 let q8_0 = _mm512_loadu_si512(q8_ptr as *const __m512i);
                 let (w00, sv00) = iq1m_decode_pair::<GATHER>(b0, b0.add(32), s0[0], 0);
                 let (w10, sv10) = iq1m_decode_pair::<GATHER>(b1, b1.add(32), s1[0], 0);
@@ -1455,7 +1724,6 @@ mod avx512 {
         let mut sumf = [0.0f32; 32];
         for r in row_start..row_end {
             let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
-            // Fixed-size YMM stores prevent LLVM from emitting `vzeroupper; call memset@GLIBC` or ZMM FP32!
             _mm256_storeu_ps(sumf.as_mut_ptr(), zero_ps);
             _mm256_storeu_ps(sumf.as_mut_ptr().add(8), zero_ps);
             _mm256_storeu_ps(sumf.as_mut_ptr().add(16), zero_ps);
@@ -1720,10 +1988,6 @@ mod avx512 {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Compact `_R4` AVX-512 BW+VNNI Kernels (0 VBMI, 0 vpmulld, 0 ZMM FP32!)
-    // -----------------------------------------------------------------------
-
     #[inline(always)]
     unsafe fn transpose4_ps(
         r0: __m128,
@@ -1754,7 +2018,6 @@ mod avx512 {
         if r_base >= row_start && r_base + 4 <= row_end {
             _mm_storeu_ps(out.add(r_base - row_start), v);
         } else {
-            // Explicit unrolled 4-lane stores avoid LLVM emitting `vzeroupper; call memcpy@GLIBC`!
             if r_base >= row_start && r_base < row_end {
                 *out.add(r_base - row_start) = f32::from_bits(_mm_extract_ps::<0>(v) as u32);
             }
@@ -1880,7 +2143,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ1_M_R4` `M == 1` kernel (`232 B/4r`, `packs_epi32` + `vpmaddwd`, 0 `vpmulld`, 0 ZMM FP32).
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_r4_m1<const GATHER: bool>(
@@ -1977,9 +2239,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ1_M_R4` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel:
-    /// decodes each row `k` once for all `M` tokens, reduces 4 tokens at a time via `hsum256_4x`,
-    /// and transposes 4×4 in XMM registers after the `nb` loop (fits in DSB uop cache, 0 ZMM spills!).
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_r4_mt<const M: usize, const GATHER: bool>(
@@ -2049,9 +2308,6 @@ mod avx512 {
                 ];
 
                 for k in 0..4 {
-                    // For M >= 3, keep `yb_k` anchored inside `for k in 0..4` so LLVM LICM does
-                    // not hoist `M * 4` ZMM activation loads out of `k` and spill to the stack.
-                    // For M == 2, `2 * 4` ZMMs fit cleanly in registers across `k = 0..4`.
                     let mut yb_k = yb;
                     if M >= 3 {
                         core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
@@ -2136,7 +2392,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ1_M_R4` general multi-token (`M = 9..=32`) kernel decoding weights once across all `M`.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_r4_general<const GATHER: bool>(
@@ -2286,8 +2541,6 @@ mod avx512 {
         }
     }
 
-    /// Zero-LUT `IQ1_M_R4_NOLUT` `M == 1` kernel (`312 B/4r`, 1 × 64B load -> 4 quarters,
-    /// `packs_epi32` + `vpmaddwd`, 0 LUT, 0 gather, 0 VBMI, 0 `vpmulld`, 0 ZMM FP32).
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_r4_nolut_m1(
@@ -2388,7 +2641,6 @@ mod avx512 {
         }
     }
 
-    /// Zero-LUT `IQ1_M_R4_NOLUT` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_r4_nolut_mt<const M: usize>(
@@ -2543,7 +2795,6 @@ mod avx512 {
         }
     }
 
-    /// Zero-LUT `IQ1_M_R4_NOLUT` general multi-token (`M = 9..=32`) kernel.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq1_m_r4_nolut_general(
@@ -2694,7 +2945,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ2_XXS_R4` `M == 1` kernel (`280 B/4r`, pre-expanded signs, 0 `vpmulld`, 0 ZMM FP32).
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_r4_m1<const GATHER: bool>(
@@ -2787,7 +3037,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ2_XXS_R4` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_r4_mt<const M: usize, const GATHER: bool>(
@@ -2856,9 +3105,6 @@ mod avx512 {
                 ];
 
                 for k in 0..4 {
-                    // For M >= 3, keep `yb_k` anchored inside `for k in 0..4` so LLVM LICM does
-                    // not hoist `q` and `-q` out of `k` and spill 1.5-4 KiB of ZMMs per block.
-                    // For M == 2, keeping `q` live across `k = 0..4` stays in registers (~10% faster).
                     let mut yb_k = yb;
                     if M >= 3 {
                         core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
@@ -2944,7 +3190,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ2_XXS_R4` general multi-token (`M = 9..=32`) kernel.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xxs_r4_general<const GATHER: bool>(
@@ -3095,7 +3340,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ2_XS_R4` `M == 1` kernel (`312 B/4r`, pre-expanded signs, 0 `vpmulld`, 0 ZMM FP32).
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_r4_m1<const GATHER: bool>(
@@ -3191,7 +3435,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ2_XS_R4` multi-token (`M = 2..=8`) 0-spill 4-token-transpose kernel.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_r4_mt<const M: usize, const GATHER: bool>(
@@ -3257,9 +3500,6 @@ mod avx512 {
                 ];
 
                 for k in 0..4 {
-                    // For M >= 3, keep `yb_k` anchored inside `for k in 0..4` so LLVM LICM does
-                    // not hoist `q` and `-q` out of `k` and spill 1.5-4 KiB of ZMMs per block.
-                    // For M == 2, keeping `q` live across `k = 0..4` stays in registers (~10% faster).
                     let mut yb_k = yb;
                     if M >= 3 {
                         core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
@@ -3351,7 +3591,6 @@ mod avx512 {
         }
     }
 
-    /// Compact `IQ2_XS_R4` general multi-token (`M = 9..=32`) kernel.
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn matmul_iq2_xs_r4_general<const GATHER: bool>(
@@ -3506,7 +3745,6 @@ mod avx512 {
     }
 }
 
-/// Lock-free generation-counter worker pool with hybrid spin-then-park and background leader support.
 #[cfg(target_os = "linux")]
 unsafe fn pin_to_core(core_id: usize) {
     let mut set: [u64; 16] = [0; 16];
@@ -3536,7 +3774,6 @@ struct PoolShared {
     task_fn: AtomicUsize,
     task_ctx: AtomicUsize,
     parked_workers: AtomicUsize,
-    // Isolate hot 12-core contended atomics on dedicated 64B cache lines from read-mostly dispatch fields.
     next_item: CachePadded<AtomicUsize>,
     done: CachePadded<AtomicUsize>,
     mu: Mutex<()>,
@@ -3642,9 +3879,6 @@ impl Dsv41CpuPool {
                     let g_ready = s.gen.load(Ordering::Acquire) != seen_g;
                     let bg_ready = tid == leader_tid && s.bg_gen.load(Ordering::Acquire) != seen_bg;
                     if !g_ready && !bg_ready {
-                        // Execute at most ONE tiny 32-row (~12-18 us) async `_R4` repack chunk
-                        // while idle between GPU layers (zero extra OS threads, zero contention
-                        // during `moe_cpu_tail`, immediate yield back to `g_ready`/`bg_ready`).
                         if repack_r4::has_idle_repack_work()
                             && repack_r4::run_one_idle_repack_chunk()
                         {
@@ -3742,12 +3976,6 @@ impl Dsv41CpuPool {
         );
     }
 
-    /// Execute `func(PoolRef, ctx_addr)` asynchronously on worker cores (`1..n_threads-1`)
-    /// so core `0` stays free to drive PCIe + GPU work. Caller must invoke [`wait_bg`] before
-    /// reading outputs or scheduling another `parallel_for` / `spawn_bg`.
-    ///
-    /// # Safety
-    /// `ctx_addr` must remain valid until [`wait_bg`] completes.
     pub unsafe fn spawn_bg(&self, func: fn(&PoolRef, usize), ctx_addr: usize) {
         if self.sh.n_threads <= 1 {
             let r = PoolRef {
@@ -3791,6 +4019,41 @@ impl Dsv41CpuPool {
     pub fn wake_idle_workers(&self) {
         self.sh.wake_workers_if_parked();
     }
+
+    pub fn run_bg_and_fg_iota_test(&self, len: usize) -> (Vec<usize>, Vec<usize>) {
+        let mut out = vec![0usize; len];
+        struct BgCtx {
+            ptr: usize,
+            len: usize,
+        }
+        fn bg_driver(pr: &PoolRef, ca: usize) {
+            // SAFETY: BgCtx stays alive on caller's stack until wait_bg() completes.
+            let c = unsafe { &*(ca as *const BgCtx) };
+            pr.parallel_for_workers(c.len, c, |ctx, i| {
+                // SAFETY: Each index i in 0..ctx.len is uniquely claimed by one worker thread.
+                unsafe {
+                    *(ctx.ptr as *mut usize).add(i) = i * 3 + 7;
+                }
+            });
+        }
+        let ctx = BgCtx {
+            ptr: out.as_mut_ptr() as usize,
+            len: out.len(),
+        };
+        // SAFETY: ctx and out remain alive and unaliased until self.wait_bg() returns below.
+        unsafe {
+            self.spawn_bg(bg_driver, (&ctx as *const BgCtx) as usize);
+        }
+        self.wait_bg();
+        let after_bg = out.clone();
+        self.parallel_for(out.len(), &ctx, |c, i| {
+            // SAFETY: Each index i in 0..c.len is uniquely claimed by one worker thread.
+            unsafe {
+                *(c.ptr as *mut usize).add(i) += 1;
+            }
+        });
+        (after_bg, out)
+    }
 }
 
 #[derive(Clone)]
@@ -3809,7 +4072,6 @@ impl PoolRef {
         self.sh.wake_workers_if_parked();
     }
 
-    /// Execute `items` across worker cores (`1..=workers`, leaving core `0` untouched).
     pub fn parallel_for_workers<C: Sync>(&self, items: usize, ctx: &C, func: fn(&C, usize)) {
         if items == 0 {
             return;
@@ -3852,8 +4114,6 @@ impl Drop for Dsv41CpuPool {
     }
 }
 
-/// Evaluate one routed expert (`gate + up -> clamped SwiGLU -> down`) across `M=1..8` tokens
-/// (`inputs[m]`: slice of `n_embd` f32s; `out[m]` accumulates `weights[m] * expert_out[m]`).
 pub fn eval_routed_expert_mt(
     pool: &Dsv41CpuPool,
     n_embd: usize,
@@ -3992,662 +4252,4 @@ pub fn eval_routed_expert_mt(
         }
     });
     let _ = (nb_in, QK_K);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::quants::quantize_row_q8_k;
-
-    #[test]
-    fn avx512_matches_scalar_if_available() {
-        let nb = 4usize; // 1024 cols
-        let n = nb * QK_K;
-        let mut y_vecs = Vec::new();
-        for t in 0..4 {
-            let mut x = vec![0.0f32; n];
-            for (i, v) in x.iter_mut().enumerate() {
-                *v = (((i + t * 17) as f32) * 0.073).sin() * 1.3;
-            }
-            let mut q = vec![BlockQ8K::default(); nb];
-            quantize_row_q8_k(&x, &mut q);
-            y_vecs.push(q);
-        }
-        let y_refs: Vec<&[BlockQ8K]> = y_vecs.iter().map(|v| v.as_slice()).collect();
-
-        // Test IQ2_XXS
-        let mut w_xxs = vec![0u8; nb * 66];
-        for i in 0..nb {
-            w_xxs[i * 66..i * 66 + 2].copy_from_slice(&0x3a00u16.to_le_bytes());
-            for k in 2..66 {
-                w_xxs[i * 66 + k] = ((i * 19 + k * 41) & 0xff) as u8;
-            }
-        }
-        let mut mt_out = [0.0f32; 4];
-        dot_row_mt(GgmlType::IQ2_XXS, &w_xxs, &y_refs, &mut mt_out);
-        for t in 0..4 {
-            let sc = dot_iq2_xxs_q8_k_scalar(&w_xxs, y_refs[t]);
-            assert!((mt_out[t] - sc).abs() < 1e-3, "iq2_xxs tok {t}: {} vs {sc}", mt_out[t]);
-        }
-
-        // Test IQ2_XS
-        let mut w_xs = vec![0u8; nb * 74];
-        for i in 0..nb {
-            w_xs[i * 74..i * 74 + 2].copy_from_slice(&0x3b00u16.to_le_bytes());
-            for k in 2..74 {
-                w_xs[i * 74 + k] = ((i * 23 + k * 37) & 0xff) as u8;
-            }
-        }
-        dot_row_mt(GgmlType::IQ2_XS, &w_xs, &y_refs, &mut mt_out);
-        for t in 0..4 {
-            let sc = dot_iq2_xs_q8_k_scalar(&w_xs, y_refs[t]);
-            assert!((mt_out[t] - sc).abs() < 1e-3, "iq2_xs tok {t}: {} vs {sc}", mt_out[t]);
-        }
-
-        // Test IQ1_M
-        let mut w_iq1 = vec![0u8; nb * 56];
-        for i in 0..nb {
-            for k in 0..56 {
-                w_iq1[i * 56 + k] = ((i * 31 + k * 59) & 0xff) as u8;
-            }
-            for s in 0..4 {
-                w_iq1[i * 56 + 48 + s * 2 + 1] = 0x3c;
-            }
-        }
-        dot_row_mt(GgmlType::IQ1_M, &w_iq1, &y_refs, &mut mt_out);
-        for t in 0..4 {
-            let sc = dot_iq1_m_q8_k_scalar(&w_iq1, y_refs[t]);
-            assert!((mt_out[t] - sc).abs() < 1e-3, "iq1_m tok {t}: {} vs {sc}", mt_out[t]);
-        }
-
-        // Verify block-major packed matmul across m=7 (exercises 4-token unrolled + 3-token tail)
-        let m_pack = 7usize;
-        let mut y_pvecs = Vec::new();
-        for t in 0..m_pack {
-            let mut x = vec![0.0f32; n];
-            for (i, v) in x.iter_mut().enumerate() {
-                *v = (((i + t * 23) as f32) * 0.061).cos() * 1.4;
-            }
-            let mut q = vec![BlockQ8K::default(); nb];
-            quantize_row_q8_k(&x, &mut q);
-            y_pvecs.push(q);
-        }
-        let mut packed = vec![BlockQ8K::default(); nb * m_pack];
-        for i in 0..nb {
-            for t in 0..m_pack {
-                packed[i * m_pack + t] = y_pvecs[t][i];
-            }
-        }
-        let y_prefs: Vec<&[BlockQ8K]> = y_pvecs.iter().map(|v| v.as_slice()).collect();
-        for (ty, row_b) in [
-            (GgmlType::IQ2_XXS, &w_xxs),
-            (GgmlType::IQ2_XS, &w_xs),
-            (GgmlType::IQ1_M, &w_iq1),
-        ] {
-            let mut mat = Vec::with_capacity(row_b.len() * 3);
-            for _ in 0..3 {
-                mat.extend_from_slice(row_b);
-            }
-            let mut out_ref = vec![0.0f32; m_pack * 3];
-            let mut out_pack = vec![0.0f32; m_pack * 3];
-            unsafe {
-                matmul_rows_mt_ptr(ty, &mat, row_b.len(), 0, 3, &y_prefs, out_ref.as_mut_ptr(), 3);
-                matmul_rows_packed_ptr(ty, &mat, row_b.len(), 0, 3, packed.as_ptr(), nb, m_pack, out_pack.as_mut_ptr(), 3);
-            }
-            for i in 0..out_ref.len() {
-                assert!((out_ref[i] - out_pack[i]).abs() < 1e-4, "{ty:?} packed[{i}]: {} vs {}", out_pack[i], out_ref[i]);
-            }
-            // On x86_64 AVX-512, also explicitly verify GATHER=true matches GATHER=false bit-for-bit!
-            #[cfg(target_arch = "x86_64")]
-            if has_cascadelake_vnni() {
-                let mut out_g1 = vec![0.0f32; 3];
-                let mut out_s1 = vec![0.0f32; 3];
-                let mut out_gp = vec![0.0f32; m_pack * 3];
-                unsafe {
-                    match ty {
-                        GgmlType::IQ2_XXS => {
-                            avx512::matmul_iq2_xxs_m1_2rows::<true>(&mat, row_b.len(), 0, 3, &y_pvecs[0], out_g1.as_mut_ptr());
-                            avx512::matmul_iq2_xxs_m1_2rows::<false>(&mat, row_b.len(), 0, 3, &y_pvecs[0], out_s1.as_mut_ptr());
-                            avx512::matmul_iq2_xxs_packed::<true>(&mat, row_b.len(), 0, 3, packed.as_ptr(), nb, m_pack, out_gp.as_mut_ptr(), 3);
-                        }
-                        GgmlType::IQ2_XS => {
-                            avx512::matmul_iq2_xs_m1_2rows::<true>(&mat, row_b.len(), 0, 3, &y_pvecs[0], out_g1.as_mut_ptr());
-                            avx512::matmul_iq2_xs_m1_2rows::<false>(&mat, row_b.len(), 0, 3, &y_pvecs[0], out_s1.as_mut_ptr());
-                            avx512::matmul_iq2_xs_packed::<true>(&mat, row_b.len(), 0, 3, packed.as_ptr(), nb, m_pack, out_gp.as_mut_ptr(), 3);
-                        }
-                        GgmlType::IQ1_M => {
-                            avx512::matmul_iq1_m_m1_2rows::<true>(&mat, row_b.len(), 0, 3, &y_pvecs[0], out_g1.as_mut_ptr());
-                            avx512::matmul_iq1_m_m1_2rows::<false>(&mat, row_b.len(), 0, 3, &y_pvecs[0], out_s1.as_mut_ptr());
-                            avx512::matmul_iq1_m_packed::<true>(&mat, row_b.len(), 0, 3, packed.as_ptr(), nb, m_pack, out_gp.as_mut_ptr(), 3);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                for r in 0..3 {
-                    assert_eq!(out_g1[r].to_bits(), out_s1[r].to_bits(), "{ty:?} gather m1 bit mismatch row {r}");
-                }
-                for i in 0..out_ref.len() {
-                    assert!((out_ref[i] - out_gp[i]).abs() < 1e-4, "{ty:?} gather packed[{i}]: {} vs {}", out_gp[i], out_ref[i]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cpu_pool_bg_workers_and_fg_parallel_for() {
-        let pool = Dsv41CpuPool::new(4);
-        let mut out = vec![0usize; 64];
-        struct BgCtx {
-            ptr: usize,
-            len: usize,
-        }
-        fn bg_driver(pr: &PoolRef, ca: usize) {
-            let c = unsafe { &*(ca as *const BgCtx) };
-            pr.parallel_for_workers(c.len, c, |ctx, i| unsafe {
-                *(ctx.ptr as *mut usize).add(i) = i * 3 + 7;
-            });
-        }
-        let ctx = BgCtx {
-            ptr: out.as_mut_ptr() as usize,
-            len: out.len(),
-        };
-        unsafe {
-            pool.spawn_bg(bg_driver, (&ctx as *const BgCtx) as usize);
-        }
-        pool.wait_bg();
-        for (i, &v) in out.iter().enumerate() {
-            assert_eq!(v, i * 3 + 7);
-        }
-
-        pool.parallel_for(out.len(), &ctx, |c, i| unsafe {
-            *(c.ptr as *mut usize).add(i) += 1;
-        });
-        for (i, &v) in out.iter().enumerate() {
-            assert_eq!(v, i * 3 + 8);
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn swar_parity_signs_matches_ksigns_table() {
-        use crate::tables::KSIGNS_IQ2XS;
-        for base in (0..128usize).step_by(8) {
-            let mut lo7 = 0u64;
-            for j in 0..8 {
-                lo7 |= ((base + j) as u64) << (j * 8);
-            }
-            let got = avx512::parity_signs_u64(lo7).to_le_bytes();
-            for j in 0..8 {
-                assert_eq!(got[j], KSIGNS_IQ2XS[base + j], "mismatch at idx={}", base + j);
-            }
-        }
-    }
-
-    fn make_raw_mat(ty: GgmlType, nrows: usize, nb: usize) -> (Vec<u8>, usize) {
-        let rb = ty.nbytes(nb * QK_K).unwrap();
-        let mut raw = vec![0u8; nrows * rb];
-        let bsz = rb / nb;
-        for r in 0..nrows {
-            for i in 0..nb {
-                let off = r * rb + i * bsz;
-                match ty {
-                    GgmlType::IQ2_XXS => {
-                        // Realistic f16 super-scale (~0.015..0.03) matching DeepSeek-V4.1 weights
-                        let d16 = 0x2200u16.wrapping_add(((r * 13 + i * 7) & 0x03ff) as u16);
-                        raw[off..off + 2].copy_from_slice(&d16.to_le_bytes());
-                        for k in 2..66 {
-                            raw[off + k] = ((r * 41 + i * 19 + k * 29 + 7) & 0xff) as u8;
-                        }
-                    }
-                    GgmlType::IQ2_XS => {
-                        let d16 = 0x2200u16.wrapping_add(((r * 17 + i * 11) & 0x03ff) as u16);
-                        raw[off..off + 2].copy_from_slice(&d16.to_le_bytes());
-                        for k in 2..74 {
-                            raw[off + k] = ((r * 53 + i * 23 + k * 37 + 11) & 0xff) as u8;
-                        }
-                    }
-                    GgmlType::IQ1_M => {
-                        for k in 0..56 {
-                            raw[off + k] = ((r * 31 + i * 17 + k * 59 + 5) & 0xff) as u8;
-                        }
-                        // Realistic finite f16 super-scale across upper nibbles of sc[0..4] (0x2222)
-                        for s in 0..4 {
-                            raw[off + 48 + s * 2 + 1] = (raw[off + 48 + s * 2 + 1] & 0x0f) | 0x20;
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        }
-        (raw, rb)
-    }
-
-    #[test]
-    fn r4_matches_scalar_across_formats_m1_to_m16_and_non_mult4_rows() {
-        let nb = 4usize; // 1024 cols
-        let n = nb * QK_K;
-        let max_m = 16usize;
-        let mut y_vecs = Vec::with_capacity(max_m);
-        for t in 0..max_m {
-            let mut x = vec![0.0f32; n];
-            for (i, v) in x.iter_mut().enumerate() {
-                *v = (((i * 7 + t * 23) as f32) * 0.057).sin() * 1.35;
-            }
-            let mut q = vec![BlockQ8K::default(); nb];
-            quantize_row_q8_k(&x, &mut q);
-            y_vecs.push(q);
-        }
-
-        // Test multiple non-multiple-of-4 row counts and multiple-of-4 row counts
-        for ty in [GgmlType::IQ1_M, GgmlType::IQ2_XXS, GgmlType::IQ2_XS] {
-            for nrows in [1usize, 3, 5, 13, 16] {
-                let (raw, rb) = make_raw_mat(ty, nrows, nb);
-                let r4 = repack_r4::AlignedR4Buf::from_raw(ty, &raw, nrows, nb);
-
-                // Scalar reference on every (tok, row)
-                let mut ref_all = vec![0.0f32; max_m * nrows];
-                for t in 0..max_m {
-                    for r in 0..nrows {
-                        let row = &raw[r * rb..(r + 1) * rb];
-                        ref_all[t * nrows + r] = match ty {
-                            GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
-                            GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
-                            GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
-                            _ => unreachable!(),
-                        };
-                    }
-                }
-
-                // Verify matmul_r4_m1_slice on full range AND unaligned sub-slice
-                let mut out_m1 = vec![99.0f32; nrows];
-                let mut out_m1_sc = vec![0.0f32; nrows];
-                unsafe {
-                    matmul_r4_m1_slice(ty, r4.as_ptr(), nb, 0, nrows, &y_vecs[0], &mut out_m1);
-                    match ty {
-                        GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, y_vecs[0].as_ptr(), 1, out_m1_sc.as_mut_ptr(), nrows),
-                        GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, y_vecs[0].as_ptr(), 1, out_m1_sc.as_mut_ptr(), nrows),
-                        GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, y_vecs[0].as_ptr(), 1, out_m1_sc.as_mut_ptr(), nrows),
-                        _ => unreachable!(),
-                    }
-                }
-                for r in 0..nrows {
-                    assert_eq!(
-                        out_m1[r].to_bits(),
-                        out_m1_sc[r].to_bits(),
-                        "{ty:?} nrows={nrows} m1_slice r={r} bit mismatch vs R4 scalar: {} vs {}",
-                        out_m1[r],
-                        out_m1_sc[r]
-                    );
-                    let err = (out_m1[r] - ref_all[r]).abs();
-                    let tol = 1e-5f32 * ref_all[r].abs().max(1.0);
-                    assert!(
-                        err < tol,
-                        "{ty:?} nrows={nrows} m1_slice r={r}: got {} vs ref {} (err={err:.2e}, tol={tol:.2e})",
-                        out_m1[r],
-                        ref_all[r]
-                    );
-                }
-                if nrows >= 5 {
-                    let r0 = 1usize;
-                    let r1 = nrows - 1;
-                    let mut sub = vec![-77.0f32; r1 - r0];
-                    unsafe {
-                        matmul_r4_m1_slice(ty, r4.as_ptr(), nb, r0, r1, &y_vecs[0], &mut sub);
-                    }
-                    for r in r0..r1 {
-                        assert_eq!(sub[r - r0].to_bits(), out_m1_sc[r].to_bits());
-                        let err = (sub[r - r0] - ref_all[r]).abs();
-                        let tol = 1e-5f32 * ref_all[r].abs().max(1.0);
-                        assert!(
-                            err < tol,
-                            "{ty:?} nrows={nrows} sub_slice r={r}: got {} vs ref {} (err={err:.2e})",
-                            sub[r - r0],
-                            ref_all[r]
-                        );
-                    }
-                }
-
-                // Verify M = 1, 2, 3, 4, 6, 8 (and 5, 7, 9, 12, 16 on nrows=13)
-                let ms: &[usize] = if nrows == 13 {
-                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16]
-                } else {
-                    &[1, 2, 3, 4, 6, 8]
-                };
-                for &m in ms {
-                    let mut packed = vec![BlockQ8K::default(); nb * m];
-                    for i in 0..nb {
-                        for t in 0..m {
-                            packed[i * m + t] = y_vecs[t][i];
-                        }
-                    }
-                    let mut out = vec![-123.0f32; m * nrows];
-                    let mut out_sc = vec![0.0f32; m * nrows];
-                    unsafe {
-                        matmul_r4_packed_ptr(
-                            ty,
-                            r4.as_ptr(),
-                            nb,
-                            0,
-                            nrows,
-                            packed.as_ptr(),
-                            m,
-                            out.as_mut_ptr(),
-                            nrows,
-                        );
-                        match ty {
-                            GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_sc.as_mut_ptr(), nrows),
-                            GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_sc.as_mut_ptr(), nrows),
-                            GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_sc.as_mut_ptr(), nrows),
-                            _ => unreachable!(),
-                        }
-                    }
-                    for t in 0..m {
-                        for r in 0..nrows {
-                            let got = out[t * nrows + r];
-                            let sc = out_sc[t * nrows + r];
-                            let exp = ref_all[t * nrows + r];
-                            // Bit-exact against block-int FMA R4 scalar across ALL M = 1..=16!
-                            assert_eq!(
-                                got.to_bits(),
-                                sc.to_bits(),
-                                "{ty:?} nrows={nrows} M={m} t={t} r={r}: bit mismatch {got} vs {sc}"
-                            );
-                            let err = (got - exp).abs();
-                            let tol = 1e-5f32 * exp.abs().max(1.0);
-                            assert!(
-                                err < tol,
-                                "{ty:?} nrows={nrows} M={m} t={t} r={r}: got {got} vs ref {exp} (err={err:.2e}, tol={tol:.2e})"
-                            );
-                        }
-                    }
-
-                    // Also test sub-range slicing (row_start not multiple of 4, row_end not multiple of 4)
-                    if nrows == 13 && (m == 1 || m == 4 || m == 6 || m == 12) {
-                        let mut out_sub = vec![-999.0f32; m * nrows];
-                        unsafe {
-                            matmul_r4_packed_ptr(
-                                ty,
-                                r4.as_ptr(),
-                                nb,
-                                3,
-                                11,
-                                packed.as_ptr(),
-                                m,
-                                out_sub.as_mut_ptr(),
-                                nrows,
-                            );
-                        }
-                        for t in 0..m {
-                            for r in 0..nrows {
-                                if (3..11).contains(&r) {
-                                    let exp = ref_all[t * nrows + r];
-                                    let err = (out_sub[t * nrows + r] - exp).abs();
-                                    let tol = 1e-5f32 * exp.abs().max(1.0);
-                                    assert!(err < tol, "{ty:?} sub M={m} t={t} r={r}: err={err:.2e}");
-                                } else {
-                                    assert_eq!(out_sub[t * nrows + r], -999.0, "out-of-range clobber at t={t} r={r}");
-                                }
-                            }
-                        }
-                    }
-
-                    // On x86_64 Cascade Lake-SP, verify GATHER=true and GATHER=false are 100% bit-exact!
-                    #[cfg(target_arch = "x86_64")]
-                    if has_cascadelake_vnni() && nrows == 13 {
-                        let mut out_g = vec![0.0f32; m * nrows];
-                        let mut out_s = vec![0.0f32; m * nrows];
-                        unsafe {
-                            match ty {
-                                GgmlType::IQ1_M => {
-                                    avx512::dispatch_iq1_m_r4::<true>(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
-                                    avx512::dispatch_iq1_m_r4::<false>(r4.as_ptr() as *const BlockIq1MR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
-                                }
-                                GgmlType::IQ2_XXS => {
-                                    avx512::dispatch_iq2_xxs_r4::<true>(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
-                                    avx512::dispatch_iq2_xxs_r4::<false>(r4.as_ptr() as *const BlockIq2XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
-                                }
-                                GgmlType::IQ2_XS => {
-                                    avx512::dispatch_iq2_xs_r4::<true>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
-                                    avx512::dispatch_iq2_xs_r4::<false>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        for i in 0..out_g.len() {
-                            assert_eq!(
-                                out_g[i].to_bits(),
-                                out_s[i].to_bits(),
-                                "{ty:?} M={m} idx={i}: gather={} vs scalar_lut={}",
-                                out_g[i],
-                                out_s[i]
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn r4_expert_cache_lazy_concurrent_and_eager() {
-        let d = 512usize;
-        let ff = 256usize;
-        let n_exp = 8usize;
-        let nb_x = d / QK_K;
-        let nb_ff = ff / QK_K;
-        let (g_one, g_rb) = make_raw_mat(GgmlType::IQ1_M, ff, nb_x);
-        let (u_one, u_rb) = make_raw_mat(GgmlType::IQ2_XXS, ff, nb_x);
-        let (d_one, d_rb) = make_raw_mat(GgmlType::IQ2_XS, d, nb_ff);
-        let mut g_all = Vec::with_capacity(n_exp * g_one.len());
-        let mut u_all = Vec::with_capacity(n_exp * u_one.len());
-        let mut d_all = Vec::with_capacity(n_exp * d_one.len());
-        for _ in 0..n_exp {
-            g_all.extend_from_slice(&g_one);
-            u_all.extend_from_slice(&u_one);
-            d_all.extend_from_slice(&d_one);
-        }
-        let desc = repack_r4::RawLayerDesc {
-            gate_ptr: g_all.as_ptr(),
-            gate_ty: GgmlType::IQ1_M,
-            gate_mat_bytes: ff * g_rb,
-            up_ptr: u_all.as_ptr(),
-            up_ty: GgmlType::IQ2_XXS,
-            up_mat_bytes: ff * u_rb,
-            down_ptr: d_all.as_ptr(),
-            down_ty: GgmlType::IQ2_XS,
-            down_mat_bytes: d * d_rb,
-        };
-
-        // 1) Lazy concurrent race: 8 threads simultaneously requesting experts 0..4
-        let cache = Arc::new(repack_r4::R4ExpertCache::new(1, n_exp, d, ff));
-        assert_eq!(cache.arena_bytes(), 0);
-        assert_eq!(cache.repacked_experts(), 0);
-
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let c = Arc::clone(&cache);
-            handles.push(thread::spawn(move || {
-                let mut ptrs = Vec::new();
-                for eid in 0..4 {
-                    let p = unsafe { c.get_or_repack(0, eid, desc) };
-                    ptrs.push((p.gate_ptr as usize, p.up_ptr as usize, p.down_ptr as usize));
-                }
-                ptrs
-            }));
-        }
-        let results: Vec<Vec<(usize, usize, usize)>> =
-            handles.into_iter().map(|h| h.join().unwrap()).collect();
-        for r in &results[1..] {
-            assert_eq!(r, &results[0], "concurrent threads must see identical repacked pointers");
-        }
-        assert_eq!(cache.repacked_experts(), 4);
-        assert!(cache.arena_bytes() > 0);
-        for eid in 4..n_exp {
-            assert!(!cache.is_ready(0, eid));
-        }
-
-        // 2) Eager full repack finishes remaining 4 experts
-        unsafe { cache.repack_all_eager(&[desc]) };
-        assert_eq!(cache.repacked_experts(), n_exp);
-        for eid in 0..n_exp {
-            assert!(cache.is_ready(0, eid));
-        }
-
-        // 3) Bounded concurrent race: 8 threads competing for 8 experts with budget for only 3
-        let exp_bytes = cache.expert_r4_bytes(&desc).unwrap();
-        let cap3 = exp_bytes * 3;
-        let bounded = Arc::new(repack_r4::R4ExpertCache::with_limits(
-            1, n_exp, d, ff, cap3, 1, 8,
-        ));
-        let mut b_handles = Vec::new();
-        for tid in 0..8usize {
-            let c = Arc::clone(&bounded);
-            b_handles.push(thread::spawn(move || {
-                for step in 0..n_exp {
-                    let eid = (tid + step) % n_exp;
-                    let _ = unsafe { c.try_get_or_repack(0, eid, desc) };
-                }
-            }));
-        }
-        for h in b_handles {
-            h.join().unwrap();
-        }
-        assert_eq!(bounded.repacked_experts(), 3);
-        assert!(bounded.arena_bytes() <= cap3);
-    }
-
-    #[test]
-    fn r4_nolut_matches_compact_and_scalar_m1_to_m16() {
-        assert_eq!(core::mem::size_of::<BlockIq1MR4Nolut>(), 312);
-        let nb = 4usize;
-        let mut q_toks = vec![vec![BlockQ8K::default(); nb]; 16];
-        for t in 0..16 {
-            let mut x = vec![0.0f32; nb * QK_K];
-            for (j, v) in x.iter_mut().enumerate() {
-                *v = (((j * 17 + t * 23) as f32) * 0.041).sin() * 1.3;
-            }
-            quantize_row_q8_k(&x, &mut q_toks[t]);
-        }
-
-        for nrows in [1usize, 3, 5, 13, 16] {
-            let (raw, rb) = make_raw_mat(GgmlType::IQ1_M, nrows, nb);
-            let r4_compact =
-                repack_r4::AlignedR4Buf::from_raw_ext(GgmlType::IQ1_M, &raw, nrows, nb, false);
-            let r4_nolut =
-                repack_r4::AlignedR4Buf::from_raw_ext(GgmlType::IQ1_M, &raw, nrows, nb, true);
-
-            for m in 1..=16 {
-                let mut packed = vec![BlockQ8K::default(); nb * m];
-                for i in 0..nb {
-                    for t in 0..m {
-                        packed[i * m + t] = q_toks[t][i];
-                    }
-                }
-                let mut out_compact = vec![0.0f32; m * nrows];
-                let mut out_nolut = vec![0.0f32; m * nrows];
-                unsafe {
-                    matmul_r4_packed_ptr_ext(
-                        GgmlType::IQ1_M,
-                        r4_compact.as_ptr(),
-                        nb,
-                        0,
-                        nrows,
-                        packed.as_ptr(),
-                        m,
-                        out_compact.as_mut_ptr(),
-                        nrows,
-                        false,
-                    );
-                    matmul_r4_packed_ptr_ext(
-                        GgmlType::IQ1_M,
-                        r4_nolut.as_ptr(),
-                        nb,
-                        0,
-                        nrows,
-                        packed.as_ptr(),
-                        m,
-                        out_nolut.as_mut_ptr(),
-                        nrows,
-                        true,
-                    );
-                }
-
-                for t in 0..m {
-                    for r in 0..nrows {
-                        let exp = dot_iq1_m_q8_k_scalar(&raw[r * rb..(r + 1) * rb], &q_toks[t]);
-                        let got = out_nolut[t * nrows + r];
-                        let cmp = out_compact[t * nrows + r];
-                        let tol = 1e-5f32 * exp.abs().max(1.0);
-                        assert!(
-                            (got - exp).abs() < tol,
-                            "IQ1_M_R4_NOLUT nrows={nrows} M={m} t={t} r={r}: got={got} vs scalar={exp}"
-                        );
-                        assert_eq!(
-                            got.to_bits(),
-                            cmp.to_bits(),
-                            "IQ1_M_R4_NOLUT must be bit-exact with COMPACT at nrows={nrows} M={m} t={t} r={r}: nolut={got} vs compact={cmp}"
-                        );
-                    }
-                }
-
-                if m == 1 {
-                    let mut out_m1 = vec![0.0f32; nrows];
-                    unsafe {
-                        matmul_r4_m1_slice_ext(
-                            GgmlType::IQ1_M,
-                            r4_nolut.as_ptr(),
-                            nb,
-                            0,
-                            nrows,
-                            &q_toks[0],
-                            &mut out_m1,
-                            true,
-                        );
-                    }
-                    for r in 0..nrows {
-                        assert_eq!(
-                            out_m1[r].to_bits(),
-                            out_nolut[r].to_bits(),
-                            "IQ1_M_R4_NOLUT m1_slice mismatch at nrows={nrows} r={r}"
-                        );
-                    }
-                }
-
-                if nrows == 13 {
-                    let mut out_sub = vec![-999.0f32; m * nrows];
-                    unsafe {
-                        matmul_r4_packed_ptr_ext(
-                            GgmlType::IQ1_M,
-                            r4_nolut.as_ptr(),
-                            nb,
-                            3,
-                            11,
-                            packed.as_ptr(),
-                            m,
-                            out_sub.as_mut_ptr(),
-                            nrows,
-                            true,
-                        );
-                    }
-                    for t in 0..m {
-                        for r in 0..nrows {
-                            if (3..11).contains(&r) {
-                                assert_eq!(
-                                    out_sub[t * nrows + r].to_bits(),
-                                    out_nolut[t * nrows + r].to_bits(),
-                                    "NOLUT subrange mismatch M={m} t={t} r={r}"
-                                );
-                            } else {
-                                assert_eq!(
-                                    out_sub[t * nrows + r],
-                                    -999.0,
-                                    "NOLUT out-of-range clobber M={m} t={t} r={r}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }

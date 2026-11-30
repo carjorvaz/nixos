@@ -1,6 +1,3 @@
-// Phase 2 `sm_75` (RTX 2080 Ti, TU102) `__dp4a` trunk GEMV/GEMM kernels for Hy4-Flash.
-// Strictly sm_75 compatible: zero m16n8k16, zero bf16, zero cp.async, SMEM <= 17.5 KiB/CTA.
-
 #include <cuda_fp16.h>
 #include <stdint.h>
 
@@ -36,9 +33,6 @@ __device__ __forceinline__ int warp_reduce_sum_i32(int v) {
     return v;
 }
 
-// Quantize X [M, K] (K % 64 == 0) into Q8_1_G64 blocks + optional second residual term (hi=1).
-// Grid: (K / 64, M), Block: 32 (1 warp per 64-element block: 2 elements per lane).
-// qs layout: [M, K / 4] packed int32_t (int8x4); d/s layout: [M, K / 64].
 extern "C" __global__ void k_quantize_q8_1_g64(
     const float* __restrict__ X,
     int32_t* __restrict__ qs1,
@@ -69,7 +63,6 @@ extern "C" __global__ void k_quantize_q8_1_g64(
     int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
     int qsum = warp_reduce_sum_i32(q0 + q1);
 
-    // Pack pairs across even/odd lanes: lane 2k has (q0, q1), lane 2k+1 has (q2, q3)
     int pair_lo = (q0 & 0xFF) | ((q1 & 0xFF) << 8);
     int pair_hi = __shfl_down_sync(0xFFFFFFFFu, pair_lo, 1);
     if ((lane & 1) == 0) {
@@ -112,8 +105,6 @@ __device__ __forceinline__ int unpack_2nibbles_to_i8x4(uint32_t p2) {
                | ((p2 & 0xF000u) << 12));
 }
 
-// 4 warps (128 threads) per block, 1 warp per output row. Grid: ((N + 3) / 4, 1).
-// Handles M <= 8 simultaneously in registers to amortize weight reads across batch tokens.
 template <int CODE>
 __device__ __forceinline__ void sk_gemv_row_warp(
     const uint8_t* __restrict__ W,
@@ -149,8 +140,8 @@ __device__ __forceinline__ void sk_gemv_row_warp(
                           : 0.0f;
 
     const uint8_t* row_ptr = W + (size_t)row * n_sb * sb_bytes;
-    const int g = lane >> 3;      // 0..3 sub-group of 64 weights
-    const int l = lane & 7;       // 0..7 -> 8 weights (2 x int32_t)
+    const int g = lane >> 3;
+    const int l = lane & 7;
 
     float acc[8];
 #pragma unroll
@@ -301,7 +292,6 @@ extern "C" __global__ __launch_bounds__(128) void k_gemv_s8k_dp4a(
     sk_gemv_row_warp<8>(W, qs1, d1, s1, qs2, d2, s2, Y, N, K, M, hi);
 }
 
-// Q8_ROW GEMV: W = [N * f32 scales] | [N * K * int8], K % 64 == 0, uses Q8_1_G64 quantized activations.
 extern "C" __global__ __launch_bounds__(128) void k_gemv_q8row_dp4a(
     const uint8_t* __restrict__ W,
     const int32_t* __restrict__ qs1,
@@ -357,7 +347,6 @@ extern "C" __global__ __launch_bounds__(128) void k_gemv_q8row_dp4a(
     }
 }
 
-// F32 GEMV for small dense matrices (router gate.weight [512, 3072], head_weight_projection [16, 3072]).
 extern "C" __global__ __launch_bounds__(128) void k_gemv_f32_row(
     const float* __restrict__ W,
     const float* __restrict__ X,

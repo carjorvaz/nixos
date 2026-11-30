@@ -1,7 +1,3 @@
-//! Single-barrier CPU routed MoE execution (`IQ1_M` / `IQ2_XXS` / `IQ2_XS`) over 12 Cascade Lake
-//! cores with lazy thread-safe per-expert compact `_R4` repacking into a 2 MiB THP arena and
-//! inline parallel `Q8_K` quantization across all `n_cpu >= 1`.
-
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -9,7 +5,7 @@ use std::sync::OnceLock;
 
 use ti_format::gguf::{GgmlType, GgufModel};
 
-use crate::config::Dsv41Config;
+use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
     r4_supported, use_cpu_r4, use_r4_eager, R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
 };
@@ -21,7 +17,7 @@ use crate::quants::{quantize_row_q8_k, BlockQ8K, QK_K};
 
 fn use_fused_cpu_m1() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("TI_DSV41_FUSED_CPU_M1").ok().as_deref() != Some("0"))
+    *ENABLED.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().fused_cpu_m1)
 }
 
 #[derive(Clone, Copy)]
@@ -119,8 +115,115 @@ impl LayerMoERef {
     }
 }
 
+// SAFETY: LayerMoERef holds immutable weight pointers whose backing GGUF mmap or OwnedCpuMoe buffers outlive use.
 unsafe impl Send for LayerMoERef {}
+// SAFETY: LayerMoERef pointers are strictly read-only and safe to share across CPU worker threads.
 unsafe impl Sync for LayerMoERef {}
+
+pub struct OwnedCpuMoe {
+    pub moe: CpuMoeExperts,
+    _gate: Box<[u8]>,
+    _up: Box<[u8]>,
+    _down: Box<[u8]>,
+}
+
+impl OwnedCpuMoe {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_synthetic_layer(
+        d: usize,
+        ff: usize,
+        n_exp: usize,
+        g_ty: GgmlType,
+        g_buf: Vec<u8>,
+        u_ty: GgmlType,
+        u_buf: Vec<u8>,
+        d_ty: GgmlType,
+        d_buf: Vec<u8>,
+        use_r4: bool,
+    ) -> Result<Self, String> {
+        if d == 0 || ff == 0 || n_exp == 0 || d % QK_K != 0 || ff % QK_K != 0 {
+            return Err(format!(
+                "invalid synthetic MoE dimensions d={d} ff={ff} n_exp={n_exp}"
+            ));
+        }
+        let gate_rb = g_ty.nbytes(d).map_err(|e| e.to_string())?;
+        let up_rb = u_ty.nbytes(d).map_err(|e| e.to_string())?;
+        let down_rb = d_ty.nbytes(ff).map_err(|e| e.to_string())?;
+        let gate_mat_bytes = ff.checked_mul(gate_rb).ok_or("gate_mat overflow")?;
+        let up_mat_bytes = ff.checked_mul(up_rb).ok_or("up_mat overflow")?;
+        let down_mat_bytes = d.checked_mul(down_rb).ok_or("down_mat overflow")?;
+        let need_g = n_exp.checked_mul(gate_mat_bytes).ok_or("gate_buf overflow")?;
+        let need_u = n_exp.checked_mul(up_mat_bytes).ok_or("up_buf overflow")?;
+        let need_d = n_exp.checked_mul(down_mat_bytes).ok_or("down_buf overflow")?;
+        if g_buf.len() < need_g || u_buf.len() < need_u || d_buf.len() < need_d {
+            return Err(format!(
+                "synthetic MoE buffer too small: g={}/{need_g} u={}/{need_u} d={}/{need_d}",
+                g_buf.len(),
+                u_buf.len(),
+                d_buf.len()
+            ));
+        }
+        let gate_box = g_buf.into_boxed_slice();
+        let up_box = u_buf.into_boxed_slice();
+        let down_box = d_buf.into_boxed_slice();
+        let r4_cache = if use_r4 {
+            Some(R4ExpertCache::with_limits(1, n_exp, d, ff, usize::MAX, 1, 8))
+        } else {
+            None
+        };
+        let moe = CpuMoeExperts {
+            layers: vec![LayerMoERef {
+                gate_ptr: gate_box.as_ptr(),
+                gate_ty: g_ty,
+                gate_mat_bytes,
+                up_ptr: up_box.as_ptr(),
+                up_ty: u_ty,
+                up_mat_bytes,
+                down_ptr: down_box.as_ptr(),
+                down_ty: d_ty,
+                down_mat_bytes,
+            }],
+            n_embd: d,
+            n_ff_exp: ff,
+            top_k: 6,
+            n_expert: n_exp,
+            use_r4,
+            r4_cache,
+            r4_reqs: Vec::new(),
+            r4_ptrs: Vec::new(),
+            r4_async_candidates: Vec::new(),
+            q8_x: vec![BlockQ8K::default(); d / QK_K],
+            q8_x_packed: Vec::new(),
+            q8_mid: vec![BlockQ8K::default(); 6 * (ff / QK_K)],
+            gate_buf: vec![0.0; 6 * ff],
+            up_buf: vec![0.0; 6 * ff],
+            down_buf: vec![0.0; 6 * d],
+            flat_pairs: Vec::new(),
+            sub_batches: Vec::new(),
+            slot_meta: Vec::new(),
+            ys_addrs: Vec::new(),
+            bg_args: Box::new(BgMoeArgs {
+                moe_ptr: 0,
+                il: 0,
+                cur_ptr: 0,
+                cur_len: 0,
+                nt: 0,
+                jobs_ptr: 0,
+                jobs_len: 0,
+                clamp: 0.0,
+                out_ptr: 0,
+                out_len: 0,
+            }),
+            bg_in_flight: false,
+        };
+        Ok(Self {
+            moe,
+            _gate: gate_box,
+            _up: up_box,
+            _down: down_box,
+        })
+    }
+}
 
 pub struct CpuMoeExperts {
     pub layers: Vec<LayerMoERef>,
@@ -130,7 +233,7 @@ pub struct CpuMoeExperts {
     n_expert: usize,
     use_r4: bool,
     r4_cache: Option<R4ExpertCache>,
-    r4_reqs: Vec<(usize, usize)>, // (eid, m_tok)
+    r4_reqs: Vec<(usize, usize)>,
     r4_ptrs: Vec<R4ExpertPtrs>,
     r4_async_candidates: Vec<usize>,
     q8_x: Vec<BlockQ8K>,
@@ -141,7 +244,7 @@ pub struct CpuMoeExperts {
     down_buf: Vec<f32>,
     flat_pairs: Vec<(usize, f32)>,
     sub_batches: Vec<SubBatch>,
-    slot_meta: Vec<(usize, usize, usize)>, // (mid_off, m, local_t)
+    slot_meta: Vec<(usize, usize, usize)>,
     ys_addrs: Vec<(usize, usize)>,
     bg_args: Box<BgMoeArgs>,
     bg_in_flight: bool,
@@ -230,7 +333,6 @@ impl CpuMoeExperts {
         })
     }
 
-    /// Programmatically toggle `_R4` repacked execution (for in-process A/B/A benchmarking & tests).
     pub fn set_use_r4(&mut self, enabled: bool) {
         self.use_r4 = enabled;
         if enabled && self.r4_cache.is_none() {
@@ -243,8 +345,6 @@ impl CpuMoeExperts {
         }
     }
 
-    /// Programmatically override `_R4` residency limits (budget, decode hit threshold, prefill `nt`
-    /// gate) by resetting the cache in deterministic sync mode; intended for benchmarks and tests.
     pub fn set_r4_limits(&mut self, max_bytes: usize, min_hits: u32, max_repack_nt: usize) {
         self.set_r4_limits_mode(max_bytes, min_hits, max_repack_nt, false);
     }
@@ -311,15 +411,21 @@ impl CpuMoeExperts {
         self.r4_cache.as_ref().map_or((0, 0, 0), R4ExpertCache::hit_stats)
     }
 
-    /// Populate `self.r4_ptrs` for every `(eid, m_tok)` in `self.r4_reqs`.
-    /// - In async mode (default when `exec_pool.has_bg_workers()`): NEVER blocks the decode
-    ///   critical path to repack! Warm misses (`nt <= max_repack_nt`, `hits >= min_hits`, within
-    ///   budget) are recorded in `self.r4_async_candidates` and staged from hot L3 right after
-    ///   the raw matmul finishes (`~40 us`), then repacked for free on idle `Dsv41CpuPool` workers
-    ///   during the GPU non-MoE phase.
-    /// - In sync mode (`TI_DSV41_R4_ASYNC=0` or 1-thread pool): repacks eligible warm misses
-    ///   synchronously across `exec_pool`.
-    /// Returns `true` if at least one expert in `self.r4_ptrs` is `_R4`-ready.
+    #[inline]
+    pub fn r4_slot_hits(&self, il: usize, eid: usize) -> u32 {
+        if il >= self.layers.len() || eid >= self.n_expert {
+            return 0;
+        }
+        self.r4_cache.as_ref().map_or(0, |c| c.slot_hits(il, eid))
+    }
+
+    #[inline]
+    pub fn r4_expert_bytes(&self, il: usize) -> Option<usize> {
+        let lr = self.layers.get(il)?;
+        let desc = lr.as_raw_desc();
+        self.r4_cache.as_ref()?.expert_r4_bytes(&desc)
+    }
+
     fn prepare_r4_for_reqs(&mut self, il: usize, nt: usize, exec_pool: ExecPool<'_>) -> bool {
         self.r4_async_candidates.clear();
         if !self.use_r4 || !self.layers[il].supports_r4() {
@@ -335,7 +441,6 @@ impl CpuMoeExperts {
             return false;
         }
 
-        // Zero-lock fast path: every requested expert is already `_R4`-ready.
         let all_ready = self.r4_reqs.iter().all(|&(eid, _)| cache.is_ready(il, eid));
         if all_ready {
             self.r4_ptrs.clear();
@@ -399,8 +504,6 @@ impl CpuMoeExperts {
         any_r4
     }
 
-    /// Stage promoted raw experts from hot L3 cache into owned reusable buffers (`~40 us` across
-    /// all workers) and enqueue their 32-row repack chunks onto the `Dsv41CpuPool` idle loop.
     fn stage_async_r4_candidates(&mut self, il: usize, exec_pool: ExecPool<'_>) {
         if self.r4_async_candidates.is_empty() {
             return;
@@ -451,8 +554,6 @@ impl CpuMoeExperts {
         self.eval_cpu_jobs(il, cur_f32, nt, &jobs, clamp, out_f32, pool);
     }
 
-    /// Evaluate a subset of CPU-assigned experts `(expert_id, [(tok_idx, router_weight)])`
-    /// synchronously across all cores in `pool`.
     pub fn eval_cpu_jobs(
         &mut self,
         il: usize,
@@ -464,6 +565,9 @@ impl CpuMoeExperts {
         pool: &Dsv41CpuPool,
     ) {
         assert!(!self.bg_in_flight, "bg CPU MoE still in flight");
+        assert!(il < self.layers.len());
+        assert_eq!(cur_f32.len(), nt * self.n_embd);
+        assert_eq!(out_f32.len(), nt * self.n_embd);
         self.eval_cpu_jobs_exec(
             il,
             cur_f32,
@@ -475,11 +579,50 @@ impl CpuMoeExperts {
         );
     }
 
-    /// Launch `eval_cpu_jobs` asynchronously on worker cores `1..11` while core `0` drives GPU/PCIe.
-    ///
-    /// # Safety
-    /// Caller guarantees `cur_f32`, `cpu_jobs`, and `out_f32` stay alive and unaliased until
-    /// [`wait_cpu_jobs_bg`] returns.
+    pub fn eval_cpu_jobs_m1_fused_fg(
+        &mut self,
+        il: usize,
+        cur: &[f32],
+        jobs: &[(usize, Vec<(usize, f32)>)],
+        clamp: f32,
+        out: &mut [f32],
+        pool: &Dsv41CpuPool,
+    ) {
+        assert!(!self.bg_in_flight, "bg CPU MoE still in flight");
+        assert!(il < self.layers.len());
+        assert_eq!(cur.len(), self.n_embd);
+        assert_eq!(out.len(), self.n_embd);
+        assert!(!jobs.is_empty() && jobs.len() <= 16);
+        assert!(jobs
+            .iter()
+            .all(|(eid, p)| *eid < self.n_expert && p.len() == 1 && p[0].0 == 0));
+        self.eval_cpu_jobs_m1_fused(il, cur, jobs, clamp, out, ExecPool::Fg(pool));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cpu_jobs_bg_sync(
+        &mut self,
+        il: usize,
+        cur: &[f32],
+        nt: usize,
+        jobs: &[(usize, Vec<(usize, f32)>)],
+        clamp: f32,
+        out: &mut [f32],
+        pool: &Dsv41CpuPool,
+    ) {
+        assert!(il < self.layers.len());
+        assert_eq!(cur.len(), nt * self.n_embd);
+        assert_eq!(out.len(), nt * self.n_embd);
+        assert!(jobs.iter().all(|(eid, pairs)| {
+            *eid < self.n_expert && pairs.iter().all(|&(t, _)| t < nt)
+        }));
+        // SAFETY: cur, jobs, and out remain borrowed and unaliased until wait_cpu_jobs_bg completes.
+        unsafe {
+            self.eval_cpu_jobs_bg(il, cur, nt, jobs, clamp, out, pool);
+        }
+        self.wait_cpu_jobs_bg(pool);
+    }
+
     pub unsafe fn eval_cpu_jobs_bg(
         &mut self,
         il: usize,
@@ -593,7 +736,6 @@ impl CpuMoeExperts {
             }
         }
 
-        // Flatten each (expert, <=32-token sub-batch) into an independent work item.
         self.flat_pairs.clear();
         self.sub_batches.clear();
         self.slot_meta.clear();
@@ -631,7 +773,6 @@ impl CpuMoeExperts {
             self.q8_x_packed.resize(slot_toks * nb_x, BlockQ8K::default());
         }
 
-        // Bounded, hit-gated per-expert `_R4` preparation (skips repacking when `nt > max_repack_nt`).
         let use_r4_layer = self.prepare_r4_for_reqs(il, nt, exec_pool);
 
         if has_mt {
@@ -801,7 +942,6 @@ impl CpuMoeExperts {
             }
         });
 
-        // Clamped SwiGLU + Q8_K requantization directly into block-major q8_mid[mid_off * nb_ff + i * m + local_t].
         if slot_toks >= 4 {
             let swi_chunk = if slot_toks >= 16 { 4usize } else { 1usize };
             let n_swi_items = (slot_toks + swi_chunk - 1) / swi_chunk;
@@ -1035,13 +1175,6 @@ impl CpuMoeExperts {
         self.stage_async_r4_candidates(il, exec_pool);
     }
 
-    /// Fused `M == 1` CPU MoE path:
-    /// - Barrier 1: fused `Gate + Up + SwiGLU + inline parallel Q8_K quantization` for ALL
-    ///   `n_cpu >= 1` (256-row stack-only path when `n_cpu * nb_ff` divides cleanly across workers,
-    ///   otherwise 64-row balanced chunks with atomic 4-subchunk completion countdown triggering
-    ///   immediate inline `quantize_row_q8_k` inside Barrier 1!).
-    /// - Barrier 2: fused `Down + Weighted Accum` writing directly into `out_f32` (zero `out_f32.fill`,
-    ///   zero `down_buf` traffic, zero post-barrier scatter).
     fn eval_cpu_jobs_m1_fused(
         &mut self,
         il: usize,
@@ -1172,11 +1305,8 @@ impl CpuMoeExperts {
                 quantize_row_q8_k(&g_tmp, core::slice::from_mut(q_dst));
             });
         } else {
-            // Balanced 64-row chunks across ALL `n_cpu >= 1` (`36` chunks for `n_cpu=1`, `72` for
-            // `n_cpu=2`, etc.) with inline parallel `Q8_K` quantization triggered by the 4th and
-            // final 64-row sub-chunk of each 256-row block — zero post-barrier serial loop!
             const CHUNK_GU: usize = 64;
-            const SUB_PER_BLK: usize = QK_K / CHUNK_GU; // 4
+            const SUB_PER_BLK: usize = QK_K / CHUNK_GU;
             debug_assert_eq!(ff % QK_K, 0);
 
             let stack_done: [AtomicU8; 256] = core::array::from_fn(|_| AtomicU8::new(0));
@@ -1276,8 +1406,6 @@ impl CpuMoeExperts {
                     let u = u_tmp[k].clamp(-c.clamp, c.clamp);
                     *dst.add(k) = silu * u;
                 }
-                // AcqRel release-sequence ensures all 4 disjoint 64-float writes in this 256-row
-                // block are visible to the 4th worker before inline Q8_K quantization.
                 if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
                     let blk_sl = core::slice::from_raw_parts(
                         (c.gate_ptr as *const f32).add(j * c.ff + blk * QK_K),
@@ -1373,420 +1501,5 @@ impl CpuMoeExperts {
         });
 
         self.stage_async_r4_candidates(il, exec_pool);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_synthetic_moe(
-        d: usize,
-        ff: usize,
-        n_exp: usize,
-        use_r4: bool,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, CpuMoeExperts) {
-        let gate_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
-        let up_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
-        let down_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
-        let mut g_all = vec![0u8; n_exp * ff * gate_rb];
-        let mut u_all = vec![0u8; n_exp * ff * up_rb];
-        let mut d_all = vec![0u8; n_exp * d * down_rb];
-        for (i, b) in g_all.iter_mut().enumerate() {
-            *b = if i % 66 < 2 {
-                [0x00, 0x3a][i % 66]
-            } else {
-                ((i * 37 + 13) & 0xff) as u8
-            };
-        }
-        for (i, b) in u_all.iter_mut().enumerate() {
-            *b = if i % 74 < 2 {
-                [0x00, 0x3b][i % 74]
-            } else {
-                ((i * 53 + 7) & 0xff) as u8
-            };
-        }
-        for (i, b) in d_all.iter_mut().enumerate() {
-            let rem = i % 56;
-            *b = if rem >= 48 && (rem & 1) == 1 {
-                0x3c
-            } else {
-                ((i * 29 + 5) & 0xff) as u8
-            };
-        }
-        let r4_cache = if use_r4 {
-            Some(R4ExpertCache::with_limits(1, n_exp, d, ff, usize::MAX, 1, 8))
-        } else {
-            None
-        };
-        let moe = CpuMoeExperts {
-            layers: vec![LayerMoERef {
-                gate_ptr: g_all.as_ptr(),
-                gate_ty: GgmlType::IQ2_XXS,
-                gate_mat_bytes: ff * gate_rb,
-                up_ptr: u_all.as_ptr(),
-                up_ty: GgmlType::IQ2_XS,
-                up_mat_bytes: ff * up_rb,
-                down_ptr: d_all.as_ptr(),
-                down_ty: GgmlType::IQ1_M,
-                down_mat_bytes: d * down_rb,
-            }],
-            n_embd: d,
-            n_ff_exp: ff,
-            top_k: 6,
-            n_expert: n_exp,
-            use_r4,
-            r4_cache,
-            r4_reqs: Vec::new(),
-            r4_ptrs: Vec::new(),
-            r4_async_candidates: Vec::new(),
-            q8_x: vec![BlockQ8K::default(); d / QK_K],
-            q8_x_packed: Vec::new(),
-            q8_mid: vec![BlockQ8K::default(); 6 * (ff / QK_K)],
-            gate_buf: vec![0.0; 6 * ff],
-            up_buf: vec![0.0; 6 * ff],
-            down_buf: vec![0.0; 6 * d],
-            flat_pairs: Vec::new(),
-            sub_batches: Vec::new(),
-            slot_meta: Vec::new(),
-            ys_addrs: Vec::new(),
-            bg_args: Box::new(BgMoeArgs {
-                moe_ptr: 0,
-                il: 0,
-                cur_ptr: 0,
-                cur_len: 0,
-                nt: 0,
-                jobs_ptr: 0,
-                jobs_len: 0,
-                clamp: 0.0,
-                out_ptr: 0,
-                out_len: 0,
-            }),
-            bg_in_flight: false,
-        };
-        (g_all, u_all, d_all, moe)
-    }
-
-    #[test]
-    fn fused_m1_matches_general_path() {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 6usize;
-        let (_g, _u, _d, mut moe_raw) = make_synthetic_moe(d, ff, n_exp, false);
-        let (_g2, _u2, _d2, mut moe_r4) = make_synthetic_moe(d, ff, n_exp, true);
-        let cur: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.071).sin() * 1.4).collect();
-        let pool = Dsv41CpuPool::new(4);
-
-        // Verify lazy zero-startup allocation
-        assert_eq!(moe_r4.r4_repacked_experts(), 0);
-        assert_eq!(moe_r4.r4_arena_bytes(), 0);
-
-        for n_cpu in [1usize, 2, 3, 4, 5, 6] {
-            let jobs: Vec<(usize, Vec<(usize, f32)>)> = (0..n_cpu)
-                .map(|j| (j, vec![(0usize, 0.1 + 0.07 * (j as f32))]))
-                .collect();
-            let mut out_fused_raw = vec![999.0f32; d];
-            moe_raw.eval_cpu_jobs_m1_fused(0, &cur, &jobs, 7.0, &mut out_fused_raw, ExecPool::Fg(&pool));
-
-            let mut out_fused_r4 = vec![888.0f32; d];
-            moe_r4.eval_cpu_jobs_m1_fused(0, &cur, &jobs, 7.0, &mut out_fused_r4, ExecPool::Fg(&pool));
-            assert_eq!(moe_r4.r4_repacked_experts(), n_cpu);
-
-            // Also verify async bg path matches bit-for-bit!
-            let mut out_bg_r4 = vec![777.0f32; d];
-            unsafe {
-                moe_r4.eval_cpu_jobs_bg(0, &cur, 1, &jobs, 7.0, &mut out_bg_r4, &pool);
-            }
-            moe_r4.wait_cpu_jobs_bg(&pool);
-
-            // Compare against general path by evaluating nt=2 where tok0 has jobs and tok1 is unused
-            let mut cur2 = Vec::with_capacity(2 * d);
-            cur2.extend_from_slice(&cur);
-            cur2.extend_from_slice(&cur);
-            let mut out_gen = vec![0.0f32; 2 * d];
-            moe_raw.eval_cpu_jobs(0, &cur2, 2, &jobs, 7.0, &mut out_gen, &pool);
-
-            for i in 0..d {
-                let tol = 1e-5f32 * out_gen[i].abs().max(1.0);
-                let d_raw = (out_fused_raw[i] - out_gen[i]).abs();
-                let d_r4 = (out_fused_r4[i] - out_gen[i]).abs();
-                let d_bg = (out_bg_r4[i] - out_fused_r4[i]).abs();
-                assert!(d_raw < tol, "n_cpu={n_cpu} idx={i}: fused_raw={} vs gen={}", out_fused_raw[i], out_gen[i]);
-                assert!(d_r4 < tol, "n_cpu={n_cpu} idx={i}: fused_r4={} vs gen={}", out_fused_r4[i], out_gen[i]);
-                assert_eq!(d_bg, 0.0, "n_cpu={n_cpu} idx={i}: bg_r4={} vs fg_r4={}", out_bg_r4[i], out_fused_r4[i]);
-            }
-        }
-    }
-
-    #[test]
-    fn moe_r4_batch_m1_to_m8_and_bg_match_raw() {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 6usize;
-        let (_g, _u, _d, mut moe_raw) = make_synthetic_moe(d, ff, n_exp, false);
-        let (_g2, _u2, _d2, mut moe_r4) = make_synthetic_moe(d, ff, n_exp, true);
-        let pool = Dsv41CpuPool::new(4);
-
-        for m_tok in [1usize, 2, 3, 4, 6, 8, 12] {
-            let mut cur = vec![0.0f32; m_tok * d];
-            for t in 0..m_tok {
-                for i in 0..d {
-                    cur[t * d + i] = (((i * 11 + t * 19) as f32) * 0.053).sin() * 1.2;
-                }
-            }
-            // Build multi-expert routing where expert 0 sees all m_tok tokens, expert 1 sees half, expert 2 sees 1
-            let mut jobs = Vec::new();
-            jobs.push((0usize, (0..m_tok).map(|t| (t, 0.25 + 0.03 * (t as f32))).collect()));
-            if m_tok >= 2 {
-                jobs.push((1usize, (0..m_tok).step_by(2).map(|t| (t, 0.4)).collect()));
-                jobs.push((2usize, vec![(m_tok - 1, 0.35)]));
-            }
-
-            let mut out_raw = vec![0.0f32; m_tok * d];
-            let mut out_r4_fg = vec![0.0f32; m_tok * d];
-            let mut out_r4_bg = vec![0.0f32; m_tok * d];
-
-            moe_raw.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
-            moe_r4.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_r4_fg, &pool);
-            unsafe {
-                moe_r4.eval_cpu_jobs_bg(0, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
-            }
-            moe_r4.wait_cpu_jobs_bg(&pool);
-
-            let mut max_rel = 0.0f32;
-            for i in 0..out_raw.len() {
-                let denom = out_raw[i].abs().max(1.0);
-                max_rel = max_rel.max((out_raw[i] - out_r4_fg[i]).abs() / denom);
-                assert_eq!(
-                    out_r4_fg[i].to_bits(),
-                    out_r4_bg[i].to_bits(),
-                    "M={m_tok} idx={i}: fg={} vs bg={}",
-                    out_r4_fg[i],
-                    out_r4_bg[i]
-                );
-            }
-            assert!(
-                max_rel < 1e-5,
-                "M={m_tok}: max_rel={max_rel:.3e} between raw and _R4 MoE"
-            );
-        }
-    }
-
-    #[test]
-    fn moe_r4_bounded_residency_hit_gate_and_prefill_skip() {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 6usize;
-        let (_g, _u, _d, mut moe_raw) = make_synthetic_moe(d, ff, n_exp, false);
-        let (_g2, _u2, _d2, mut moe_r4) = make_synthetic_moe(d, ff, n_exp, true);
-        let pool = Dsv41CpuPool::new(4);
-
-        // Compute exact per-expert `_R4` size and cap budget to strictly 2 experts,
-        // with default-like `min_hits = 2`, `max_repack_nt = 8`.
-        let desc = moe_r4.layers[0].as_raw_desc();
-        let exp_bytes = moe_r4
-            .r4_cache
-            .as_ref()
-            .unwrap()
-            .expert_r4_bytes(&desc)
-            .unwrap();
-        let budget = exp_bytes * 2;
-        moe_r4.set_r4_limits(budget, 2, 8);
-        assert_eq!(crate::cpu_iq::repack_r4::DEFAULT_R4_MAX_MIB, 20_480);
-        assert_eq!(moe_r4.r4_repacked_experts(), 0);
-        assert_eq!(moe_r4.r4_arena_bytes(), 0);
-        assert_eq!(moe_r4.r4_budget_bytes(), budget);
-
-        let cur1: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.061).sin() * 1.1).collect();
-        let mut out_raw = vec![0.0f32; d];
-        let mut out_r4 = vec![0.0f32; d];
-
-        // 0) Cold prefill (nt=12 > max_repack_nt=8, repacked==0): fast-path returns false cleanly.
-        let cur12_cold: Vec<f32> = (0..12 * d)
-            .map(|i| ((i as f32) * 0.029).sin() * 0.8)
-            .collect();
-        let cold_pf_jobs = vec![(0usize, (0..12).map(|t| (t, 0.25f32)).collect())];
-        let mut out_raw_pf = vec![0.0f32; 12 * d];
-        let mut out_r4_pf = vec![0.0f32; 12 * d];
-        moe_raw.eval_cpu_jobs(0, &cur12_cold, 12, &cold_pf_jobs, 7.0, &mut out_raw_pf, &pool);
-        moe_r4.eval_cpu_jobs(0, &cur12_cold, 12, &cold_pf_jobs, 7.0, &mut out_r4_pf, &pool);
-        assert_eq!(moe_r4.r4_repacked_experts(), 0);
-        assert_eq!(moe_r4.r4_cache.as_ref().unwrap().slot_hits(0, 0), 0);
-        assert_eq!(out_raw_pf, out_r4_pf);
-        assert_eq!(moe_r4.r4_hit_stats(), (0, 1, 0));
-
-        // 1) M=1 1st touch on expert 0 -> hits=1 < 2 -> stays raw (0 repacks, 0 arena).
-        let job0 = vec![(0usize, vec![(0usize, 0.75f32)])];
-        moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, &pool);
-        moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
-        assert_eq!(moe_r4.r4_repacked_experts(), 0);
-        assert_eq!(moe_r4.r4_arena_bytes(), 0);
-        assert_eq!(moe_r4.r4_hit_stats(), (0, 2, 0));
-
-        // 2) M=1 2nd touch on expert 0 -> hits=2 >= 2 -> repacks expert 0!
-        moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
-        assert_eq!(moe_r4.r4_repacked_experts(), 1);
-        assert_eq!(moe_r4.r4_arena_bytes(), exp_bytes);
-        assert_eq!(moe_r4.r4_hit_stats(), (1, 2, 0));
-        for i in 0..d {
-            let tol = 1e-5f32 * out_raw[i].abs().max(1.0);
-            assert!((out_raw[i] - out_r4[i]).abs() < tol);
-        }
-
-        // 3) Large prefill (nt=12 > max_repack_nt=8) touching all 6 experts:
-        //    - MUST NOT repack any new experts (still 1 repacked)
-        //    - MUST NOT pollute hit counters of cold experts 1..6
-        //    - MUST still use already-repacked expert 0 via `_R4` while 1..6 use raw!
-        let cur12: Vec<f32> = (0..12 * d)
-            .map(|i| ((i as f32) * 0.037).cos() * 0.9)
-            .collect();
-        let prefill_jobs: Vec<(usize, Vec<(usize, f32)>)> = (0..n_exp)
-            .map(|e| (e, vec![(e * 2, 0.4), (e * 2 + 1, 0.3)]))
-            .collect();
-        let mut out_raw12 = vec![0.0f32; 12 * d];
-        let mut out_r4_12 = vec![0.0f32; 12 * d];
-        moe_raw.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_raw12, &pool);
-        moe_r4.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_r4_12, &pool);
-        assert_eq!(moe_r4.r4_repacked_experts(), 1, "prefill nt=12 must not repack");
-        assert_eq!(moe_r4.r4_cache.as_ref().unwrap().slot_hits(0, 1), 0, "prefill must not pollute hits");
-        for i in 0..out_raw12.len() {
-            let tol = 1e-5f32 * out_raw12[i].abs().max(1.0);
-            assert!((out_raw12[i] - out_r4_12[i]).abs() < tol);
-        }
-
-        // 4) Batched decode M=3 (nt=3 <= 8): expert 1 gets m=2 tokens -> hits=2 >= 2 on 1st touch -> repacks immediately!
-        //    Expert 2 gets m=1 token -> hits=1 < 2 -> stays raw.
-        let cur3 = &cur12[..3 * d];
-        let jobs_m3 = vec![
-            (1usize, vec![(0usize, 0.5), (1usize, 0.3)]),
-            (2usize, vec![(2usize, 0.6)]),
-        ];
-        let mut out_raw3 = vec![0.0f32; 3 * d];
-        let mut out_r4_3 = vec![0.0f32; 3 * d];
-        moe_raw.eval_cpu_jobs(0, cur3, 3, &jobs_m3, 7.0, &mut out_raw3, &pool);
-        moe_r4.eval_cpu_jobs(0, cur3, 3, &jobs_m3, 7.0, &mut out_r4_3, &pool);
-        assert_eq!(moe_r4.r4_repacked_experts(), 2, "M>=2 expert repacks on 1st touch, M=1 tail stays cold");
-        assert_eq!(moe_r4.r4_arena_bytes(), budget);
-        for i in 0..out_raw3.len() {
-            let tol = 1e-5f32 * out_raw3[i].abs().max(1.0);
-            assert!((out_raw3[i] - out_r4_3[i]).abs() < tol);
-        }
-
-        // 5) Budget full (2/2 experts): expert 2 gets its 2nd touch alongside ready expert 0 & 1
-        //    in fused M=1 (and bg) -> MUST NOT exceed budget, MUST cleanly fall back to raw for expert 2
-        //    while running experts 0 & 1 on `_R4` in the exact same call!
-        let mixed_jobs = vec![
-            (0usize, vec![(0usize, 0.35)]),
-            (1usize, vec![(0usize, 0.40)]),
-            (2usize, vec![(0usize, 0.25)]),
-        ];
-        moe_raw.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_raw, &pool);
-        moe_r4.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4, &pool);
-        let mut out_r4_bg = vec![0.0f32; d];
-        unsafe {
-            moe_r4.eval_cpu_jobs_bg(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4_bg, &pool);
-        }
-        moe_r4.wait_cpu_jobs_bg(&pool);
-
-        assert_eq!(moe_r4.r4_repacked_experts(), 2, "budget cap must never be exceeded");
-        assert!(moe_r4.r4_arena_bytes() <= budget);
-        let (_hits, _cold, bud_raw) = moe_r4.r4_hit_stats();
-        assert!(bud_raw >= 2, "overflow expert 2 must record budget fallback (got {bud_raw})");
-        for i in 0..d {
-            let tol = 1e-5f32 * out_raw[i].abs().max(1.0);
-            assert!((out_raw[i] - out_r4[i]).abs() < tol);
-            assert_eq!(out_r4[i].to_bits(), out_r4_bg[i].to_bits());
-        }
-    }
-
-    #[test]
-    fn moe_r4_async_idle_pool_repack_end_to_end() {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 4usize;
-        let (_g, _u, _d, mut moe_raw) = make_synthetic_moe(d, ff, n_exp, false);
-        let (_g2, _u2, _d2, mut moe_r4) = make_synthetic_moe(d, ff, n_exp, true);
-        moe_r4.set_r4_limits_mode(16 * 1024 * 1024, 2, 8, true);
-        let pool = Dsv41CpuPool::new(4);
-
-        let cur: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.083).sin() * 1.1).collect();
-        let job0 = vec![(0usize, vec![(0usize, 0.8f32)])];
-        let mut out_raw = vec![0.0f32; d];
-        let mut out_r4 = vec![0.0f32; d];
-        moe_raw.eval_cpu_jobs(0, &cur, 1, &job0, 7.0, &mut out_raw, &pool);
-
-        // Hit 1: cold -> raw, nothing staged
-        moe_r4.eval_cpu_jobs(0, &cur, 1, &job0, 7.0, &mut out_r4, &pool);
-        assert_eq!(moe_r4.r4_repacked_experts(), 0);
-
-        // Hit 2: crosses min_hits=2 -> stages owned copy & enqueues to Dsv41CpuPool idle workers
-        moe_r4.eval_cpu_jobs(0, &cur, 1, &job0, 7.0, &mut out_r4, &pool);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while moe_r4.r4_repacked_experts() < 1 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "idle pool workers did not finish async _R4 repack in time"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        // Hit 3: served directly from `_R4` with < 1e-5 parity!
-        moe_r4.eval_cpu_jobs(0, &cur, 1, &job0, 7.0, &mut out_r4, &pool);
-        let (hits, _, _) = moe_r4.r4_hit_stats();
-        assert!(hits >= 1, "expected at least 1 _R4 hit after async repack");
-        for i in 0..d {
-            let tol = 1e-5f32 * out_raw[i].abs().max(1.0);
-            assert!((out_raw[i] - out_r4[i]).abs() < tol);
-        }
-    }
-
-    #[test]
-    fn moe_r4_nolut_matches_compact_and_raw() {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 4usize;
-        let (_g, _u, _d, mut moe_raw) = make_synthetic_moe(d, ff, n_exp, false);
-        let (_g2, _u2, _d2, mut moe_cmp) = make_synthetic_moe(d, ff, n_exp, true);
-        let (_g3, _u3, _d3, mut moe_nl) = make_synthetic_moe(d, ff, n_exp, true);
-        moe_cmp.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, false);
-        moe_nl.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, true);
-        assert!(!moe_cmp.r4_iq1m_nolut());
-        assert!(moe_nl.r4_iq1m_nolut());
-
-        let pool = Dsv41CpuPool::new(4);
-        for m_tok in [1usize, 2, 4, 8] {
-            let mut cur = vec![0.0f32; m_tok * d];
-            for t in 0..m_tok {
-                for i in 0..d {
-                    cur[t * d + i] = (((i * 13 + t * 17) as f32) * 0.047).sin() * 1.25;
-                }
-            }
-            let jobs: Vec<(usize, Vec<(usize, f32)>)> = if m_tok == 1 {
-                vec![(0, vec![(0, 0.6)]), (1, vec![(0, 0.4)])]
-            } else {
-                vec![
-                    (0, (0..m_tok).map(|t| (t, 0.3 + 0.02 * (t as f32))).collect()),
-                    (1, (0..m_tok).step_by(2).map(|t| (t, 0.5)).collect()),
-                ]
-            };
-            let mut out_raw = vec![0.0f32; m_tok * d];
-            let mut out_cmp = vec![0.0f32; m_tok * d];
-            let mut out_nl = vec![0.0f32; m_tok * d];
-            let mut out_nl_bg = vec![0.0f32; m_tok * d];
-            moe_raw.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
-            moe_cmp.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_cmp, &pool);
-            moe_nl.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_nl, &pool);
-            unsafe {
-                moe_nl.eval_cpu_jobs_bg(0, &cur, m_tok, &jobs, 7.0, &mut out_nl_bg, &pool);
-            }
-            moe_nl.wait_cpu_jobs_bg(&pool);
-
-            for i in 0..out_raw.len() {
-                let tol = 1e-5f32 * out_raw[i].abs().max(1.0);
-                assert!((out_raw[i] - out_nl[i]).abs() < tol);
-                assert_eq!(out_cmp[i].to_bits(), out_nl[i].to_bits(), "M={m_tok} idx={i}: compact vs nolut");
-                assert_eq!(out_nl[i].to_bits(), out_nl_bg[i].to_bits(), "M={m_tok} idx={i}: fg vs bg");
-            }
-        }
     }
 }

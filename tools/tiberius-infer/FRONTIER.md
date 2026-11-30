@@ -1,0 +1,76 @@
+# Tiberius-Infer Performance Frontier
+
+Generated from [`FRONTIER.jsonl`](FRONTIER.jsonl) via `./scripts/frontier.py render`.
+Monotonic non-regression is enforced by `./scripts/frontier.py check` across all `baseline` and `accepted` entries per track.
+
+## Reward Functions
+
+- **Hy4-Flash (`hy4-*`)**: `score = 0.45*c1 + 0.25*c4 + 0.15*c8 + 0.15*(0.5*(p4k/20) + 0.5*(p32k/20))`
+- **DeepSeek-V4.1-Flash (`dsv41-*`)**: `score = 0.50*c1 + 0.30*c4 + 0.20*(0.5*(p4k/20) + 0.5*(p32k/20))`
+- **Hard Watchdog Caps** (`accepted` runs): `peak_vram_mib <= 21504 MiB`, `peak_sys_ram_gib <= 145.0 GiB`, `optane_max_media_c < 78 C`, `gates_ok == true`.
+
+## Current Frontier Summary
+
+| Track | Best Run | Commit | Score | % Ceiling | c=1 (tok/s) | c=4 agg | c=8 agg | 4K prefill | 32K prefill | VRAM (MiB) | SysRAM (GiB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hy4-sq128-off` | `qual-nix-sq128-off` | `7a870a9` | **19.149** | 44.8% | 14.41 | 21.08 | 25.04 | 518.9 | 451.3 | 21152 | 139.22 |
+| `hy4-sq128-dfly2` | `qual-nix-sq128-dfly2` | `7a870a9` | **18.943** | 44.3% | 14.65 | 20.17 | 24.80 | 512.4 | 444.5 | 21164 | 134.18 |
+| `hy4-sq96-off` | `qual-nix-sq96-off` | `7a870a9` | **21.830** | 40.0% | 16.04 | 25.71 | 30.15 | 520.2 | 456.3 | 21110 | 108.89 |
+| `hy4-sq96-dfly2` | `qual-nix-sq96-dfly2` | `7a870a9` | **22.022** | 40.3% | 17.19 | 24.80 | 29.53 | 519.9 | 455.4 | 21124 | 102.22 |
+| `dsv41-iq2xxs` | `ti-dsv41-r4-round2-gen134` | `6bdc4ee` | **35.834** | 65.8% | 29.59 | 54.23 | 64.03 | 494.4 | 459.6 | - | - |
+
+## Track History
+
+### `hy4-sq128-off` — Hy4-Flash SQ-128 (draft=off)
+Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (RTX 2080 Ti + 5-ch DDR4))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-11-26 | `strata-hy4-plain` | `baseline` | `baseline` | 3.591 | base | 7.98 | - | - | - | - | PASS | Upstream strata-hy4 reference binary (no batching) |
+| 2 | 2026-11-27 | `phase3-baseline` | `79f55c3` | `accepted` | 8.892 | +5.301 | 8.49 | 11.54 | 14.10 | 19.1 | - | PASS | Phase 3 initial ti-server + AVX-512 + sm_75 baseline |
+| 3 | 2026-11-27 | `phase3b-b2-l1l2` | `5b6ec91` | `accepted` | 10.297 | +1.405 | 10.17 | 12.83 | 15.81 | 37.7 | - | PASS | L1+L2 dynamic GPU expert cache + AVX-512 dispatch |
+| 4 | 2026-11-27 | `phase3b-b3-l1l2l3` | `5b6ec91` | `accepted` | 11.730 | +1.433 | 11.54 | 14.61 | 17.82 | 56.4 | - | PASS | L1+L2+L3 W-TinyLFU expert residency + CPU/GPU overlap |
+| 5 | 2026-11-27 | `phase3c-b2-l4` | `c1901c1` | `accepted` | 12.929 | +1.199 | 11.27 | 15.07 | 18.37 | 187.0 | 168.9 | PASS | L4 chunked cuBLAS Tensor Core prefill (+231% 4K prefill) |
+| 6 | 2026-11-27 | `phase3d-b2-l6l7` | `6501758` | `accepted` | 14.159 | +1.230 | 12.04 | 16.95 | 19.33 | 205.3 | 222.5 | PASS | L6+L7 full GPU dense trunk + expanded VRAM expert pool |
+| 7 | 2026-11-27 | `l9d2-off` | `21e2686` | `accepted` | 19.034 | +4.875 | 14.34 | 20.60 | 25.29 | 517.8 | 452.3 | PASS | L9d2 fused GPU trunk + PCIe prefill pipelining |
+| 8 | 2026-11-28 | `qual-nix-sq128-off` | `7a870a9` | `accepted` | 19.149 | +0.115 | 14.41 | 21.08 | 25.04 | 518.9 | 451.3 | PASS | Clean Nix build; all 6 gates + 32K 3/3 needles + exact greedy repeat PASS |
+
+### `hy4-sq128-dfly2` — Hy4-Flash SQ-128 (dfly2 spec)
+Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (base ceiling; spec lifts c1))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-11-26 | `strata-hy4-dfly2` | `baseline` | `baseline` | 4.203 | base | 9.34 | - | - | - | - | PASS | Upstream strata-hy4 reference binary with dragonfly-2 |
+| 2 | 2026-11-27 | `phase3c-b3-l4l5` | `c1901c1` | `accepted` | 12.127 | +7.924 | 11.13 | 14.84 | 18.18 | 181.7 | - | PASS | L4+L5 chunked prefill + initial dfly2 speculative decode |
+| 3 | 2026-11-27 | `phase3d-b3-l6l7l8` | `6501758` | `accepted` | 13.468 | +1.341 | 13.36 | 15.51 | 18.83 | 201.0 | - | PASS | L6+L7+L8 multi-step dfly2 verification |
+| 4 | 2026-11-27 | `l9d2-dfly2` | `21e2686` | `accepted` | 18.914 | +5.446 | 14.29 | 20.42 | 25.00 | 516.9 | 450.7 | PASS | L9d2 fused GPU trunk + dfly2 spec |
+| 5 | 2026-11-28 | `qual-nix-sq128-dfly2` | `7a870a9` | `accepted` | 18.943 | +0.029 | 14.65 | 20.17 | 24.80 | 512.4 | 444.5 | PASS | Clean Nix build; all 6 gates + exact greedy repeat PASS |
+
+### `hy4-sq96-off` — Hy4-Flash SQ-96 (draft=off)
+Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (RTX 2080 Ti + 5-ch DDR4))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-11-28 | `sq96-c0-off` | `b37a34e` | `baseline` | 21.559 | base | 16.18 | 25.05 | 29.86 | 518.0 | 425.0 | PASS | SQ-96 initial qualification baseline (draft=off) |
+| 2 | 2026-11-28 | `best-sq96-off-tools-fail` | `b37a34e` | `rejected` | 21.814 | +0.255 | 16.07 | 25.65 | 30.06 | 519.8 | 456.4 | FAIL | Rejected: GATE_TOOLS_FAIL before tool-call parser normalization |
+| 3 | 2026-11-28 | `qual-nix-sq96-off` | `7a870a9` | `accepted` | 21.830 | +0.271 | 16.04 | 25.71 | 30.15 | 520.2 | 456.3 | PASS | Clean Nix build; 1338 vcache slots; all 6 gates PASS |
+
+### `hy4-sq96-dfly2` — Hy4-Flash SQ-96 (dfly2 spec)
+Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (base ceiling; spec lifts c1))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-11-28 | `sq96-c0-dfly2` | `b37a34e` | `baseline` | 21.619 | base | 16.54 | 24.94 | 29.46 | 515.8 | 423.3 | PASS | SQ-96 initial dfly2 baseline |
+| 2 | 2026-11-28 | `qual-nix-sq96-dfly2` | `7a870a9` | `accepted` | 22.022 | +0.403 | 17.19 | 24.80 | 29.53 | 519.9 | 455.4 | PASS | Clean Nix build; 1297 vcache slots; all 6 gates PASS |
+
+### `dsv41-iq2xxs` — DeepSeek-V4.1-Flash IQ2_XXS (763B)
+Physical ceiling score: **54.500** (c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-11-28 | `tandem-iq2xxs-cold` | `a7d18d1` | `baseline` | 12.479 | base | 18.26 | - | - | 277.7 | 392.1 | PASS | Stage 1 tandem.cpp reference baseline (cold Optane -> DDR4 load) |
+| 2 | 2026-11-28 | `tandem-iq2xxs-warm` | `a7d18d1` | `accepted` | 18.050 | +5.571 | 18.49 | 18.23 | - | 276.2 | 390.9 | PASS | Stage 1 tandem.cpp warm + np4 batched reference |
+| 3 | 2026-11-28 | `ti-dsv41-stage2-r1` | `40d8891` | `accepted` | 26.294 | +8.244 | 23.40 | 33.60 | - | 468.1 | 434.6 | PASS | Stage 2 native Rust ti-dsv41 + sm_75 + zero-VBMI AVX-512 (138x faster startup) |
+| 4 | 2026-11-28 | `ti-dsv41-vpgather-4way` | `2273529` | `accepted` | 28.209 | +1.915 | 24.83 | 36.59 | - | 500.5 | 462.9 | PASS | 4-way AVX-512 vpgatherdd IQ1_M/IQ2_XXS/IQ2_XS LUT decode |
+| 5 | 2026-11-28 | `ti-dsv41-infer-tuned-gen133` | `fc271c5` | `accepted` | 30.726 | +2.517 | 29.94 | 36.62 | - | 494.4 | 459.6 | PASS | Regime A tuned ti-dsv41 + CUDA Graph + Q8_1 trunk + fused attn/MoE |
+| 6 | 2026-11-29 | `ti-dsv41-r4-round2-gen134` | `6bdc4ee` | `accepted` | 35.834 | +5.108 | 29.59 | 54.23 | 64.03 | 494.4 | 459.6 | PASS | Regime B _R4 4-row interleaved CPU MoE + Round-2 sm_75 + global W-TinyLFU vcache + lossless suffix/dspark spec |

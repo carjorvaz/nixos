@@ -1,6 +1,3 @@
-//! CPU micro-benchmark & real-shard parity verifier for `DeepSeek-V4.1-Flash IQ2_XXS`
-//! (`IQ1_M`, `IQ2_XXS`, `IQ2_XS` raw & compact `_R4`, 12-thread pool, and `fsdax` Optane Engram gather).
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -25,7 +22,6 @@ use ti_dsv41::quants::{
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 
-/// Zone-A (`<128 GiB` PA) 2 MiB THP slab allocator for noise-free cold DDR4 benchmarking on `tiberius`.
 struct ZoneABuf {
     #[cfg(target_os = "linux")]
     raw_ptr: *mut u8,
@@ -208,7 +204,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         active_isa_label()
     );
 
-    // Find one layer for each quant format among routed experts.
     let mut pick: [(GgmlType, Option<(usize, String)>); 3] = [
         (GgmlType::IQ1_M, None),
         (GgmlType::IQ2_XXS, None),
@@ -225,7 +220,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let pool = Dsv41CpuPool::global(12);
-    // Spin up all 12 physical cores and wake CPU P-states before first micro-benchmark.
     pool.parallel_for(12, &0usize, |_, _| {
         let mut x = 1.0f64;
         for _ in 0..200_000 {
@@ -251,12 +245,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let exp_bytes = m.tensor_bytes(name).unwrap();
             let rb = ty.nbytes(n_embd)?;
             let mat_bytes_len = n_ff * rb;
-            // Take expert 17
             let src = &exp_bytes[17 * mat_bytes_len..18 * mat_bytes_len];
-            // Materialize in anonymous RAM once to benchmark pure DDR4 bandwidth (avoiding cold file fault noise).
             let mat = src.to_vec();
 
-            // Verify parity against scalar reference on first 16 rows
             let mut check_out = vec![0.0f32; n_ff];
             let y1 = [q_toks[0].as_slice()];
             matmul_rows_mt(*ty, &mat, rb, 0, 16, &y1, &mut check_out, n_ff);
@@ -331,9 +322,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // =========================================================================
-    // Compact `_R4` Real-Shard Parity Verification + Cold DDR4 Zone-A M=1..8 A/B
-    // =========================================================================
     println!("\n=== COMPACT `_R4` REAL-SHARD PARITY & COLD DDR4 ZONE-A BENCHMARK (48 exps >> L3, 12C) ===");
     for (ty, found) in [
         (GgmlType::IQ1_M, "blk.0.ffn_gate_exps.weight"),
@@ -345,7 +333,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let raw_mat_len = n_ff * rb;
         let r4_mat_len = r4_matrix_bytes(ty, n_ff, nb).unwrap();
 
-        // 1) Real-shard parity on expert 17 across M = 1, 2, 3, 4, 6, 8 and non-multiple-of-4 slices
         let src_e17 = &exp_bytes[17 * raw_mat_len..18 * raw_mat_len];
         let r4_e17 = AlignedR4Buf::from_raw(ty, src_e17, n_ff, nb);
         let mut worst_err = 0.0f32;
@@ -363,7 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     r4_e17.as_ptr(),
                     nb,
                     0,
-                    29, // non-multiple-of-4 row range
+                    29,
                     packed.as_ptr(),
                     m_tok,
                     out_r4.as_mut_ptr(),
@@ -394,7 +381,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "\n[{ty:?}] {found} parity PASS across M=1,2,3,4,6,8 (non-mult4 29r): max_err={worst_err:.2e}  size={raw_mat_len} -> {r4_mat_len} B ({bloat_pct:+.2}%)"
         );
 
-        // 2) Cold DDR4 Zone-A A/B slab (`48` experts ~ 125-172 MiB >> 24.75 MiB L3)
         let n_exps = 48usize;
         let mut raw_za = ZoneABuf::alloc(n_exps * raw_mat_len);
         let mut r4_za = ZoneABuf::alloc(n_exps * r4_mat_len);
@@ -405,7 +391,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 n_exps * raw_mat_len,
             );
         }
-        // Time parallel repack of 1 expert across 12C, then repack all 48 experts into r4_za
         let ng_ff = r4_n_groups(n_ff);
         let t_rp = Instant::now();
         {
@@ -437,7 +422,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         let rp_one_us = t_rp.elapsed().as_secs_f64() * 1e6;
-        // Repack remaining 47 experts in parallel
         {
             struct RpAllCtx {
                 ty: GgmlType,
@@ -489,7 +473,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut out = vec![0.0f32; m_tok * n_ff];
             let reps = if m_tok <= 2 { 3usize } else { 2usize };
 
-            // BEFORE: Raw GGUF packed kernel sweeping all 48 cold experts (1 barrier/48 exps)
             struct RawColdCtx {
                 ty: GgmlType,
                 slab_ptr: usize,
@@ -557,7 +540,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let raw_us = (best_raw * 1e6) / (n_exps as f64);
             let raw_gbps = ((raw_mat_len * n_exps) as f64) / best_raw / 1e9;
 
-            // AFTER: Compact `_R4` kernel sweeping all 48 cold experts (1 barrier/48 exps)
             struct R4ColdCtx {
                 ty: GgmlType,
                 slab_ptr: usize,
@@ -625,7 +607,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        // 3) For IQ1_M, also run Cold DDR4 Zone-A A/B of `IQ1_M_R4_NOLUT (312B)` vs COMPACT (232B)
         if ty == GgmlType::IQ1_M {
             let nolut_mat_len = r4_matrix_bytes_ext(ty, n_ff, nb, true).unwrap();
             let r4_nolut_e17 = AlignedR4Buf::from_raw_ext(ty, src_e17, n_ff, nb, true);
@@ -836,12 +817,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // End-to-end CpuMoeExperts A/B parity & latency check (lazy repack + inline Q8_K for n_cpu=1,2,4 and M=4)
     {
         println!("\n=== CpuMoeExperts END-TO-END PARITY & SPEEDUP (Layer 0 IQ1_M, 12C) ===");
         let mut moe = CpuMoeExperts::from_gguf(&m, &cfg, 8)?;
         let default_budget_mib = moe.r4_budget_bytes() / (1024 * 1024);
-        // Use min_hits=1 here so the first call measures lazy repack latency directly.
         moe.set_r4_limits(moe.r4_budget_bytes().max(64 * 1024 * 1024), 1, 8);
         let cur_m4: Vec<f32> = (0..4 * n_embd)
             .map(|i| ((i as f32) * 0.043).sin() * 1.1)
@@ -886,7 +865,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        // M=4 batch check
         let jobs_m4: Vec<(usize, Vec<(usize, f32)>)> = (0..4usize)
             .map(|j| {
                 (
@@ -924,7 +902,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0)
         );
 
-        // NOLUT vs COMPACT end-to-end CpuMoeExperts check on Layer 0 (IQ1_M)
         moe.set_r4_limits_mode_ext(moe.r4_budget_bytes().max(64 * 1024 * 1024), 1, 8, false, true);
         let mut out_nl_m1 = vec![0.0f32; n_embd];
         let jobs_m1_2: Vec<(usize, Vec<(usize, f32)>)> = (0..2usize)
@@ -957,7 +934,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Benchmark fsdax Optane Engram gather + hash
     if !r4_only {
         if let Some(tbl) = m.tensor_bytes("per_layer_token_embd.weight") {
             let tokens: Vec<i32> = (0..128).map(|i| 100 + (i * 97) % 50000).collect();

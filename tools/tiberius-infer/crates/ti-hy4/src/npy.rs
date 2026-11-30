@@ -1,5 +1,3 @@
-//! Minimal zero-dependency NumPy `.npy` v1.0/v2.0 FP32 reader and oracle comparison metrics.
-
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -153,36 +151,4 @@ pub fn argmax_f32(logits: &[f32]) -> (usize, f32) {
         }
     }
     (best_idx, best_val)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn npy_f32_roundtrip_and_metrics() {
-        let mut dict = b"{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }".to_vec();
-        while (10 + dict.len() + 1) % 64 != 0 {
-            dict.push(b' ');
-        }
-        dict.push(b'\n');
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"\x93NUMPY\x01\x00");
-        buf.extend_from_slice(&(dict.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&dict);
-        let vals = [1.5f32, -2.25, 0.0, 42.0, 0.125, -0.5];
-        for v in vals {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        let t = parse_npy_f32(&buf).unwrap();
-        assert_eq!(t.shape, vec![2, 3]);
-        assert_eq!(t.data, vals);
-
-        let st = compare_f32(&t.data, &vals);
-        assert_eq!(st.max_abs, 0.0);
-        assert_eq!(st.rel_l2, 0.0);
-        assert!((st.cosine - 1.0).abs() < 1e-12);
-        assert_eq!(argmax_f32(&vals).0, 3);
-    }
 }

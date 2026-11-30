@@ -1,17 +1,3 @@
-//! Compact `_R4` (4-row interleaved SoA) weight repacking, 2 MiB THP (`MADV_HUGEPAGE`) arena,
-//! and lazy thread-safe per-expert cache for `DeepSeek-V4.1-Flash` routed MoE experts
-//! (`IQ1_M`, `IQ2_XXS`, `IQ2_XS`).
-//!
-//! Layout footprints vs raw GGUF (4 rows × 256 weights):
-//! - `BlockIq1MR4`:   232 B vs 224 B (`+3.57%`)
-//! - `BlockIq2XxsR4`: 280 B vs 264 B (`+6.06%`)
-//! - `BlockIq2XsR4`:  312 B vs 296 B (`+5.41%`)
-//!
-//! Across the full 40-layer × 384-expert `IQ2_XXS` model (`123.0 GiB` raw routed weights),
-//! worst-case full `_R4` bloat is `+5.5 GiB`, while lazy per-expert repacking on first CPU
-//! miss keeps startup overhead at `0.00s` and active decode RSS well inside DDR4 Zone-A
-//! (`< 129 GiB` PA).
-
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -19,144 +5,77 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ti_format::gguf::GgmlType;
 
+use crate::config::Dsv41RuntimeConfig;
+#[cfg(target_os = "linux")]
+use crate::config::NumaNode0Policy;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 
-/// Default hard cap for anonymous `_R4` THP arena (`20 GiB`).
-/// On `tiberius` (`156 GiB` usable Linux RAM, `~112–114 GiB` full raw GGUF page cache during 4K
-/// prefill / multi-workload suites + `~16–17 GiB` OS/ZFS ARC), capping `_R4` at `20 GiB` keeps
-/// even full multi-workload Suffix/Hybrid `Final SysRSS <= 135 GiB` cleanly inside Zone-A
-/// headroom with zero reclaim pressure or ZFS disk faults while still holding all hot decode
-/// experts (`c1` uses `~14.2 GiB` compact / `~16.9 GiB` NOLUT).
 pub const DEFAULT_R4_MAX_MIB: usize = 20_480;
 
-/// Default minimum decode token-routings before lazily repacking a CPU-missed expert.
-/// With `hits += m_tok` (only counted when `nt <= max_repack_nt`):
-/// - `M == 1` (`m_tok == 1`): 1-shot cold experts stay on raw AVX-512 (0 repack latency, 0 RAM);
-///   repacks on the 2nd decode touch.
-/// - `2 <= M <= 8` (`m_tok >= 2`): shared batch experts reach `hits >= 2` on their 1st touch and
-///   repack immediately where `_R4` batch kernels pay off right away.
 pub const DEFAULT_R4_MIN_HITS: u32 = 2;
 
-/// Default maximum batch `nt` eligible to count decode hits and trigger lazy `_R4` repacking.
-/// Prefill chunks (`nt > 8`) still reuse already-resident `_R4` experts for free, but never
-/// repack cold experts or pollute decode warm-expert statistics.
 pub const DEFAULT_R4_MAX_REPACK_NT: usize = 8;
 
-/// Runtime toggle for `_R4` CPU MoE kernels (`TI_DSV41_CPU_R4=0` disables for A/B/A; default ON).
 #[inline]
 pub fn use_cpu_r4() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("TI_DSV41_CPU_R4").ok().as_deref(),
-            Some("0") | Some("false") | Some("off")
-        )
-    })
+    *ENABLED.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().cpu_r4)
 }
 
-/// Optional eager `_R4` repack at startup (`TI_DSV41_R4_EAGER=1`; default lazy, respects `TI_DSV41_R4_MAX_MIB`).
 #[inline]
 pub fn use_r4_eager() -> bool {
     static EAGER: OnceLock<bool> = OnceLock::new();
-    *EAGER.get_or_init(|| {
-        matches!(
-            std::env::var("TI_DSV41_R4_EAGER").ok().as_deref(),
-            Some("1") | Some("true") | Some("on")
-        )
-    })
+    *EAGER.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_eager)
 }
 
-/// Maximum anonymous `_R4` THP arena budget in bytes (`TI_DSV41_R4_MAX_MIB`, default `22528` MiB).
-/// Setting `0` disables new repacks (clean raw AVX-512 fallback).
 #[inline]
 pub fn r4_max_bytes() -> usize {
     static MAX_BYTES: OnceLock<usize> = OnceLock::new();
     *MAX_BYTES.get_or_init(|| {
-        let mib = std::env::var("TI_DSV41_R4_MAX_MIB")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_R4_MAX_MIB);
-        mib.saturating_mul(1024 * 1024)
+        Dsv41RuntimeConfig::from_env_or_default()
+            .r4_max_mib
+            .saturating_mul(1024 * 1024)
     })
 }
 
-/// Minimum decode token-routings before repacking an expert (`TI_DSV41_R4_MIN_HITS`, default `2`).
 #[inline]
 pub fn r4_min_hits() -> u32 {
     static MIN_HITS: OnceLock<u32> = OnceLock::new();
-    *MIN_HITS.get_or_init(|| {
-        std::env::var("TI_DSV41_R4_MIN_HITS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(DEFAULT_R4_MIN_HITS)
-            .max(1)
-    })
+    *MIN_HITS.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_min_hits.max(1))
 }
 
-/// Maximum batch `nt` that counts hits / triggers lazy repacking (`TI_DSV41_R4_MAX_REPACK_NT`, default `8`).
 #[inline]
 pub fn r4_max_repack_nt() -> usize {
     static MAX_NT: OnceLock<usize> = OnceLock::new();
-    *MAX_NT.get_or_init(|| {
-        std::env::var("TI_DSV41_R4_MAX_REPACK_NT")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_R4_MAX_REPACK_NT)
-    })
+    *MAX_NT.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_max_repack_nt)
 }
 
-/// Optional stderr summary printed on `R4ExpertCache` drop (`TI_DSV41_R4_STATS=1`).
 #[inline]
 pub fn r4_stats_enabled() -> bool {
     static STATS: OnceLock<bool> = OnceLock::new();
-    *STATS.get_or_init(|| {
-        matches!(
-            std::env::var("TI_DSV41_R4_STATS").ok().as_deref(),
-            Some("1") | Some("true") | Some("on")
-        )
-    })
+    *STATS.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_stats)
 }
 
-/// Enable zero-stall idle-time asynchronous `_R4` repacking on `Dsv41CpuPool` worker spin loops
-/// (`TI_DSV41_R4_ASYNC=0` forces synchronous critical-path repacking; default ON).
 #[inline]
 pub fn use_r4_async() -> bool {
     static ASYNC_ON: OnceLock<bool> = OnceLock::new();
-    *ASYNC_ON.get_or_init(|| {
-        !matches!(
-            std::env::var("TI_DSV41_R4_ASYNC").ok().as_deref(),
-            Some("0") | Some("false") | Some("off")
-        )
-    })
+    *ASYNC_ON.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_async)
 }
 
-/// Enable zero-LUT `IQ1_M_R4_NOLUT` (`312 B/4r` vs `232 B/4r` compact; eliminates all 32
-/// `IQ1S_GRID` LUT gathers per 256 weights). Gated by `TI_DSV41_R4_IQ1M_NOLUT=1|0`.
 #[inline]
 pub fn use_r4_iq1m_nolut() -> bool {
     static NOLUT: OnceLock<bool> = OnceLock::new();
-    *NOLUT.get_or_init(|| {
-        matches!(
-            std::env::var("TI_DSV41_R4_IQ1M_NOLUT").ok().as_deref(),
-            Some("1") | Some("true") | Some("on")
-        )
-    })
+    *NOLUT.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_iq1m_nolut)
 }
 
-/// Detect whether Linux NUMA emulation / multi-node topology exposes NUMA Node 1 (e.g., `tiberius`
-/// `CONFIG_NUMA_EMU=y` splitting 4-ch Zone-A `<129 GiB` PA as Node 0 and 1-ch Zone-B as Node 1).
-/// Automatically `false` on 1-node Linux systems, non-Linux hosts, or when `TI_DSV41_NUMA_NODE0=0`.
 #[inline]
 pub fn numa_zone_a_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         static AVAIL: OnceLock<bool> = OnceLock::new();
         *AVAIL.get_or_init(|| {
-            if matches!(
-                std::env::var("TI_DSV41_NUMA_NODE0").ok().as_deref(),
-                Some("0") | Some("false") | Some("off")
-            ) {
+            if Dsv41RuntimeConfig::from_env_or_default().numa_node0 == NumaNode0Policy::Off {
                 return false;
             }
             std::path::Path::new("/sys/devices/system/node/node1").exists()
@@ -168,18 +87,6 @@ pub fn numa_zone_a_available() -> bool {
     }
 }
 
-/// Bind anonymous memory `[ptr, ptr + len)` to NUMA Node 0 (4-channel Zone-A `<129 GiB` PA)
-/// via direct `SYS_mbind` when `/sys/devices/system/node/node1` exists.
-///
-/// Uses `MPOL_BIND` (`mode = 2`, default) rather than `MPOL_PREFERRED` (`mode = 1`) for bounded
-/// `ThpArena` slabs (`<= 25 GiB << 127.65 GiB` Node 0): with `vm.zone_reclaim_mode=0` and a warm
-/// `127 GiB` GGUF page cache filling Node 0, `MPOL_PREFERRED` spills fresh slabs into Node 1
-/// (1-channel Zone-B) instead of reclaiming clean page cache from Node 0, whereas `MPOL_BIND`
-/// forces 100.0% Zone-A placement while letting the GGUF mmap (default policy) overflow cleanly
-/// into Node 1 (`32 GiB`). Override with `TI_DSV41_NUMA_NODE0=preferred|bind|0`.
-///
-/// Zero external crate dependencies; graceful no-op on 1-node Linux, non-Linux, or if `mbind`
-/// returns an error. Call immediately after `mmap` and BEFORE first touch.
 #[inline]
 pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -197,12 +104,8 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
 
         static MODE: OnceLock<i32> = OnceLock::new();
         let mode = *MODE.get_or_init(|| {
-            match std::env::var("TI_DSV41_NUMA_NODE0")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-            {
-                Some("preferred") | Some("prefer") => MPOL_PREFERRED,
+            match Dsv41RuntimeConfig::from_env_or_default().numa_node0 {
+                NumaNode0Policy::Preferred => MPOL_PREFERRED,
                 _ => MPOL_BIND,
             }
         });
@@ -219,7 +122,7 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
         if end <= start {
             return false;
         }
-        let nodemask: usize = 1usize; // bit 0 = NUMA Node 0 (4-channel DDR4 Zone-A)
+        let nodemask: usize = 1usize;
         let maxnode: usize = 64;
         let flags: u32 = 0;
         let rc = unsafe {
@@ -236,7 +139,6 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
         if rc == 0 {
             true
         } else if mode == MPOL_BIND {
-            // Graceful fallback to MPOL_PREFERRED if MPOL_BIND is disallowed by container policy.
             let rc2 = unsafe {
                 syscall(
                     SYS_MBIND,
@@ -260,7 +162,6 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
     }
 }
 
-/// Issue `madvise(MADV_WILLNEED)` on page-aligned `[ptr, ptr + len)` (no-op on non-Linux).
 #[inline]
 pub fn madvise_willneed(ptr: *const u8, len: usize) {
     #[cfg(target_os = "linux")]
@@ -291,65 +192,40 @@ pub const fn r4_supported(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
 }
 
-/// Compact 4-row interleaved `IQ1_M` superblock (`232 B` = `+3.57%` vs `4 × 56 = 224 B`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIq1MR4 {
     pub qs: [[u8; 32]; 4],
     pub qh: [[u8; 16]; 4],
-    /// 16 × 4-bit odd scales `2*s + 1` in `1..=15`, packed 2 per byte (`lo = l[2j]`, `hi = l[2j+1]`).
     pub sc4: [[u8; 8]; 4],
-    /// Pre-extracted IEEE-754 f16 super-scales for the 4 rows.
     pub d: [u16; 4],
 }
 
-/// Zero-LUT 4-row interleaved `IQ1_M` superblock (`312 B` = `+39.29%` vs `4 × 56 = 224 B`).
-///
-/// Pre-expands `IQ1S_GRID` values `gv in {-1, 0, +1}` into 2-bit `(gv + 1) in {0, 1, 2}` packed
-/// across 4 × 64-weight quarters so 1 single 64B ZMM load + 12 shift/mask/or instructions decode
-/// all 256 weights with **0 LUT loads, 0 gathers, 0 VBMI, 0 `vpmulld`, 0 ZMM FP32**.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIq1MR4Nolut {
-    /// Quarter-striped 2-bit `(gv + 1) in {0, 1, 2}`: byte `j in 0..64` holds
-    /// `0*64+j` (bits 1..0), `1*64+j` (bits 3..2), `2*64+j` (bits 5..4), `3*64+j` (bits 7..6).
     pub q2: [[u8; 64]; 4],
-    /// 32 positive-delta bits per row (`pos_delta[k][p]` bit `g` is 1 iff 8-weight sub-group
-    /// `p*8 + g` has `delta == +1`, i.e., raw `qh` delta bit == 0).
     pub pos_delta: [[u8; 4]; 4],
-    /// 16 × 4-bit odd scales `2*s + 1` in `1..=15`, packed 2 per byte (`lo = l[2j]`, `hi = l[2j+1]`).
     pub sc4: [[u8; 8]; 4],
-    /// Pre-extracted IEEE-754 f16 super-scales for the 4 rows.
     pub d: [u16; 4],
 }
 
-/// Compact 4-row interleaved `IQ2_XXS` superblock (`280 B` = `+6.06%` vs `4 × 66 = 264 B`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIq2XxsR4 {
-    /// 32 grid indices in `0..256` per row.
     pub gidx: [[u8; 32]; 4],
-    /// 32 pre-expanded even-parity sign bytes (direct 64-bit `__mmask64` per 8 bytes).
     pub signs: [[u8; 32]; 4],
-    /// 8 × 4-bit raw scale nibbles `s` in `0..=15` (`2*s + 1` computed in SIMD).
     pub sc4: [[u8; 4]; 4],
-    /// IEEE-754 f16 super-scales for the 4 rows.
     pub d: [u16; 4],
 }
 
-/// Compact 4-row interleaved `IQ2_XS` superblock (`312 B` = `+5.41%` vs `4 × 74 = 296 B`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockIq2XsR4 {
-    /// Low 8 bits of each 9-bit grid index (`0..512`).
     pub idx_lo: [[u8; 32]; 4],
-    /// Bit `g` holds the 9th bit (`0x100`) of grid index `g` (`0..32`).
     pub idx_hi: [u32; 4],
-    /// 32 pre-expanded even-parity sign bytes (direct 64-bit `__mmask64` per 8 bytes).
     pub signs: [[u8; 32]; 4],
-    /// 16 × 4-bit raw scale nibbles `s` in `0..=15` (copied directly from raw `blk[66..74]`).
     pub sc: [[u8; 8]; 4],
-    /// IEEE-754 f16 super-scales for the 4 rows.
     pub d: [u16; 4],
 }
 
@@ -447,12 +323,6 @@ pub const fn r4_matrix_bytes(ty: GgmlType, nrows: usize, nb: usize) -> Option<us
     r4_matrix_bytes_ext(ty, nrows, nb, false)
 }
 
-/// Repack 4-row groups `rg_start..rg_end` of a raw `IQ1_M` matrix (`nrows × (nb * 56)` bytes)
-/// into `dst` (at least `r4_n_groups(nrows) * nb` blocks). Tail lanes `r >= nrows` are zero-padded.
-///
-/// # Safety
-/// `dst` must point to at least `rg_end * nb` valid writable `BlockIq1MR4` slots, unaliased for
-/// `rg_start * nb .. rg_end * nb`.
 pub unsafe fn repack_iq1_m_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -499,12 +369,6 @@ pub unsafe fn repack_iq1_m_r4_range(
     }
 }
 
-/// Repack 4-row groups `rg_start..rg_end` of a raw `IQ1_M` matrix (`nrows × (nb * 56)` bytes)
-/// into zero-LUT `BlockIq1MR4Nolut` (`312 B/4r`) slots. Tail lanes `r >= nrows` are zero-padded.
-///
-/// # Safety
-/// `dst` must point to at least `rg_end * nb` valid writable `BlockIq1MR4Nolut` slots, unaliased
-/// for `rg_start * nb .. rg_end * nb`.
 pub unsafe fn repack_iq1_m_r4_nolut_range(
     raw: &[u8],
     nrows: usize,
@@ -570,11 +434,6 @@ pub unsafe fn repack_iq1_m_r4_nolut_range(
     }
 }
 
-/// Repack 4-row groups `rg_start..rg_end` of a raw `IQ2_XXS` matrix (`nrows × (nb * 66)` bytes).
-///
-/// # Safety
-/// `dst` must point to at least `rg_end * nb` valid writable `BlockIq2XxsR4` slots, unaliased for
-/// `rg_start * nb .. rg_end * nb`.
 pub unsafe fn repack_iq2_xxs_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -616,11 +475,6 @@ pub unsafe fn repack_iq2_xxs_r4_range(
     }
 }
 
-/// Repack 4-row groups `rg_start..rg_end` of a raw `IQ2_XS` matrix (`nrows × (nb * 74)` bytes).
-///
-/// # Safety
-/// `dst` must point to at least `rg_end * nb` valid writable `BlockIq2XsR4` slots, unaliased for
-/// `rg_start * nb .. rg_end * nb`.
 pub unsafe fn repack_iq2_xs_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -660,11 +514,6 @@ pub unsafe fn repack_iq2_xs_r4_range(
     }
 }
 
-/// Dispatch `_R4` repacking for row groups `rg_start..rg_end` into raw byte destination `dst_bytes`.
-///
-/// # Safety
-/// `dst_bytes` must be properly aligned (>= 4 B) and large enough for
-/// `r4_matrix_bytes_ext(ty, nrows, nb, iq1m_nolut)`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn repack_matrix_r4_range_ext(
     ty: GgmlType,
@@ -722,10 +571,6 @@ pub unsafe fn repack_matrix_r4_range_ext(
     }
 }
 
-/// Dispatch compact `_R4` repacking for row groups `rg_start..rg_end` into raw byte destination `dst_bytes`.
-///
-/// # Safety
-/// `dst_bytes` must be properly aligned (>= 4 B) and large enough for `r4_matrix_bytes(ty, nrows, nb)`.
 pub unsafe fn repack_matrix_r4_range(
     ty: GgmlType,
     raw: &[u8],
@@ -738,7 +583,6 @@ pub unsafe fn repack_matrix_r4_range(
     repack_matrix_r4_range_ext(ty, raw, nrows, nb, dst_bytes, rg_start, rg_end, false);
 }
 
-/// Safe convenience helper returning a freshly repacked 64-byte-aligned `_R4` buffer.
 pub struct AlignedR4Buf {
     ptr: *mut u8,
     len: usize,
@@ -795,10 +639,6 @@ impl Drop for AlignedR4Buf {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2 MiB THP (`MADV_HUGEPAGE`) Bump Arena
-// ---------------------------------------------------------------------------
-
 #[inline]
 const fn align_up(v: usize, align: usize) -> usize {
     v.saturating_add(align - 1) & !(align - 1)
@@ -848,8 +688,6 @@ mod os_slab {
                 .min(max_cap)
                 .max(min_bytes);
             let cap = align_up(target, THP_SIZE);
-            // Over-allocate virtual address space by 2 MiB so `base` is strictly 2 MiB aligned
-            // for transparent hugepages; untouched head/tail pages consume 0 physical RSS.
             let raw_len = cap + THP_SIZE;
             let raw_ptr = unsafe {
                 mmap(
@@ -867,16 +705,7 @@ mod os_slab {
                 "ThpArena mmap failed for {raw_len} bytes"
             );
             let base = align_up(raw_ptr as usize, THP_SIZE) as *mut u8;
-            // Pin fresh anonymous slabs to NUMA Node 0 (4-channel Zone-A <129 GiB PA) BEFORE
-            // first write whenever Linux exposes Node 1 (`CONFIG_NUMA_EMU=y`), eliminating the
-            // 4.0x Zone-B bandwidth cliff with zero page-migration overhead (no-op on 1-node).
             let _ = super::mbind_prefer_node0(base, cap);
-            // NOTE: Defer `MADV_HUGEPAGE` until after the slab is filled (`advise_hugepage`).
-            // Under Linux `transparent_hugepage/defrag=defer+madvise`, setting `MADV_HUGEPAGE`
-            // *before* first write triggers synchronous direct compaction (`compact_stall`) across
-            // the 100 GiB GGUF page cache (~2-3 ms stall per expert). Advising after write keeps
-            // first-write latency at 0 compaction stalls while allowing `khugepaged` to collapse
-            // completed 2 MiB-aligned slabs asynchronously off the critical path.
             Self {
                 raw_ptr,
                 raw_len,
@@ -949,8 +778,6 @@ mod os_slab {
     }
 }
 
-/// Thread-safe bounded append-only bump arena backed by 2 MiB `MADV_HUGEPAGE` slabs on Linux.
-/// Returned pointers remain valid for the entire lifetime of the arena.
 pub struct ThpArena {
     slabs: Mutex<Vec<os_slab::Slab>>,
     allocated_bytes: AtomicUsize,
@@ -973,8 +800,6 @@ impl ThpArena {
         }
     }
 
-    /// Try to allocate `bytes` with 64-byte alignment without exceeding `self.max_bytes`.
-    /// Returns `None` cleanly (with zero allocation) if the budget would be exceeded.
     pub fn try_alloc_aligned64(&self, bytes: usize) -> Option<*mut u8> {
         let req = align_up(bytes.max(64), 64);
         if self.allocated_bytes.load(Ordering::Relaxed).saturating_add(req) > self.max_bytes {
@@ -992,7 +817,6 @@ impl ThpArena {
                 self.allocated_bytes.store(used_total + req, Ordering::Relaxed);
                 return Some(ptr);
             }
-            // Mark the completed slab for background `khugepaged` 2 MiB THP promotion (0 stall).
             last.advise_hugepage();
         }
         let remaining = self.max_bytes - used_total;
@@ -1004,7 +828,6 @@ impl ThpArena {
         Some(ptr)
     }
 
-    /// Allocate `bytes` with 64-byte alignment, panicking if the arena budget is exhausted.
     pub fn alloc_aligned64(&self, bytes: usize) -> *mut u8 {
         self.try_alloc_aligned64(bytes)
             .expect("ThpArena budget exhausted")
@@ -1024,7 +847,6 @@ impl ThpArena {
         self.slabs.lock().unwrap().len()
     }
 
-    /// Advise `MADV_HUGEPAGE` on all slabs (including the active tail slab) after bulk filling.
     pub fn finalize_hugepages(&self) {
         let slabs = self.slabs.lock().unwrap();
         for slab in slabs.iter() {
@@ -1039,10 +861,6 @@ impl Default for ThpArena {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Lazy Thread-Safe Bounded Per-Expert `_R4` Cache
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug)]
 pub struct RawLayerDesc {
     pub gate_ptr: *const u8,
@@ -1056,7 +874,22 @@ pub struct RawLayerDesc {
     pub down_mat_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RawLayerSlices<'a> {
+    pub gate: &'a [u8],
+    pub gate_ty: GgmlType,
+    pub gate_mat_bytes: usize,
+    pub up: &'a [u8],
+    pub up_ty: GgmlType,
+    pub up_mat_bytes: usize,
+    pub down: &'a [u8],
+    pub down_ty: GgmlType,
+    pub down_mat_bytes: usize,
+}
+
+// SAFETY: RawLayerDesc points into read-only GGUF mmap or pinned immutable test buffers outliving repack calls.
 unsafe impl Send for RawLayerDesc {}
+// SAFETY: RawLayerDesc only exposes immutable raw weight pointers shared across read-only worker threads.
 unsafe impl Sync for RawLayerDesc {}
 
 #[derive(Clone, Copy, Debug)]
@@ -1115,9 +948,6 @@ impl R4ExpertSlot {
     }
 }
 
-/// Chunked parallel repack plan for newly claimed `(il, eid)` experts.
-/// Panic-safe: if dropped without [`R4ExpertCache::publish_batch`], all claimed slots revert to
-/// `SLOT_EMPTY` and waiting threads are woken so deadlocks cannot occur.
 pub struct R4RepackBatch<'a> {
     cache: &'a R4ExpertCache,
     il: usize,
@@ -1158,10 +988,6 @@ impl<'a> R4RepackBatch<'a> {
         self.claimed.is_empty()
     }
 
-    /// Execute one disjoint repack chunk (safe to invoke in parallel across worker threads).
-    ///
-    /// # Safety
-    /// Each `item_idx` in `0..self.total_items()` must be executed at most once.
     pub unsafe fn run_item(&self, item_idx: usize) {
         let ch = self.chunks[item_idx];
         let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
@@ -1177,7 +1003,6 @@ impl<'a> R4RepackBatch<'a> {
         );
     }
 
-    /// Execute all chunks sequentially on the current thread.
     pub fn run_all_serial(&self) {
         for idx in 0..self.chunks.len() {
             unsafe { self.run_item(idx) };
@@ -1198,8 +1023,6 @@ impl Drop for R4RepackBatch<'_> {
     }
 }
 
-/// Shared slot table held by `Arc` so idle-time background repack chunks remain 100% sound
-/// even if `R4ExpertCache` is dropped while a chunk is in flight.
 struct R4SlotTable {
     n_layers: usize,
     n_expert: usize,
@@ -1235,10 +1058,6 @@ impl R4SlotTable {
         unsafe { self.slots.get_unchecked(il * self.n_expert + eid) }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Zero-Stall Idle-Time Async `_R4` Repack Queue (executed by idle `Dsv41CpuPool` workers)
-// ---------------------------------------------------------------------------
 
 const MAX_ASYNC_IN_FLIGHT: usize = 4;
 
@@ -1298,8 +1117,6 @@ impl AsyncRepackJob {
             }
             slot.state.store(SLOT_READY, Ordering::Release);
             self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
-            // Recycle the pre-faulted staging buffer back to the pool (exclusive access guaranteed
-            // by the AcqRel release sequence of `remaining_chunks == 1`).
             let recycled = unsafe { core::mem::take(&mut *self.raw_buf.get()) };
             if !recycled.is_empty() {
                 let mut pool = self.staging_pool.lock().unwrap();
@@ -1335,14 +1152,11 @@ fn idle_queue() -> &'static Mutex<VecDeque<Arc<AsyncRepackJob>>> {
     Q.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-/// Fast lock-free check (`1 Relaxed load`) used inside `Dsv41CpuPool` worker idle spin loops.
 #[inline]
 pub fn has_idle_repack_work() -> bool {
     IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0
 }
 
-/// Execute at most ONE tiny 32-row (`~12-18 us`) async `_R4` repack chunk on an idle pool worker.
-/// Returns `true` if a chunk was executed, `false` if the idle queue is empty.
 pub fn run_one_idle_repack_chunk() -> bool {
     if IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) == 0 {
         return false;
@@ -1371,7 +1185,6 @@ pub fn run_one_idle_repack_chunk() -> bool {
     true
 }
 
-/// Parallel hot-L3 staging copy descriptor (`~40 us` across 12 cores) for one newly promoted expert.
 pub struct AsyncStagePlan {
     job: Option<AsyncRepackJob>,
     gate_src: usize,
@@ -1393,11 +1206,6 @@ impl AsyncStagePlan {
         self.n_copy_items
     }
 
-    /// Copy one disjoint raw slice from hot L3 cache into the owned staging buffer.
-    ///
-    /// # Safety
-    /// Source raw slices (`gate`, `up`, `down`) must remain valid during copy, and each `idx` in
-    /// `0..self.copy_items()` must execute at most once.
     pub unsafe fn run_copy_item(&self, idx: usize) {
         let Some(ref job) = self.job else { return; };
         let dst_base = (*job.raw_buf.get()).as_mut_ptr();
@@ -1436,7 +1244,6 @@ impl AsyncStagePlan {
         }
     }
 
-    /// Submit the owned staging job to the global idle-worker queue (`0` pointers to `mmap` remain).
     pub fn enqueue(mut self) {
         if let Some(job) = self.job.take() {
             let n_chunks = job.chunks.len();
@@ -1450,7 +1257,6 @@ impl AsyncStagePlan {
     }
 }
 
-/// Lock-free hot-path lazy bounded per-expert `_R4` weight cache backed by [`ThpArena`].
 pub struct R4ExpertCache {
     n_embd: usize,
     n_ff_exp: usize,
@@ -1603,7 +1409,6 @@ impl R4ExpertCache {
         self.async_in_flight.load(Ordering::Acquire)
     }
 
-    /// Lock-free hot-path lookup (`1 Acquire load`).
     #[inline]
     pub fn get_ready(&self, il: usize, eid: usize) -> Option<R4ExpertPtrs> {
         let slot = self.slot(il, eid);
@@ -1676,8 +1481,6 @@ impl R4ExpertCache {
         self.table.n_expert
     }
 
-    /// Record decode hits (`+= m_tok`) for an un-repacked expert when `nt <= max_repack_nt` and
-    /// return `true` if it is eligible for async staging (warm, `SLOT_EMPTY`, and within budget).
     #[inline]
     pub fn record_hit_and_check_async_eligible(
         &self,
@@ -1706,15 +1509,11 @@ impl R4ExpertCache {
         self.arena.allocated_bytes().saturating_add(need_bytes) <= self.arena.max_bytes()
     }
 
-    /// Claim `(il, eid)` and prepare a parallel hot-L3 staging copy into an owned pooled `Vec<u8>`.
-    /// Returns `None` without blocking if the slot is already taken, staging slots are full, or
-    /// the arena budget is exhausted.
     pub fn prepare_async_stage(&self, il: usize, eid: usize, lr: RawLayerDesc) -> Option<AsyncStagePlan> {
         let need_bytes = self.expert_r4_bytes(&lr)?;
         if self.arena.allocated_bytes().saturating_add(need_bytes) > self.arena.max_bytes() {
             return None;
         }
-        // Atomically reserve an in-flight staging slot (cap = MAX_ASYNC_IN_FLIGHT).
         loop {
             let cur = self.async_in_flight.load(Ordering::Relaxed);
             if cur >= MAX_ASYNC_IN_FLIGHT {
@@ -1761,7 +1560,7 @@ impl R4ExpertCache {
             raw_buf.resize(raw_total, 0u8);
         }
 
-        const ASYNC_RG_CHUNK: usize = 8; // 32 rows (~12-18 us/chunk) for sub-20us MoE wakeup!
+        const ASYNC_RG_CHUNK: usize = 8;
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
         let ng_ff = r4_n_groups(self.n_ff_exp);
@@ -1820,7 +1619,6 @@ impl R4ExpertCache {
         })
     }
 
-    /// Aligned arena byte footprint required for one `(gate, up, down)` expert in layer `lr`.
     #[inline]
     pub fn expert_r4_bytes(&self, lr: &RawLayerDesc) -> Option<usize> {
         let nb_x = self.n_embd / 256;
@@ -1840,8 +1638,6 @@ impl R4ExpertCache {
         let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
         let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
 
-        // Pack gate + up + down contiguously (each 64-byte aligned) inside one arena allocation
-        // for optimal THP spatial locality per expert.
         let gate_stride = align_up(gate_bytes, 64);
         let up_stride = align_up(up_bytes, 64);
         let total = gate_stride + up_stride + align_up(down_bytes, 64);
@@ -1860,7 +1656,7 @@ impl R4ExpertCache {
     }
 
     fn push_expert_chunks(&self, eid: usize, lr: &RawLayerDesc, ptrs: &R4ExpertPtrs, out: &mut Vec<RepackChunk>) {
-        const RG_CHUNK: usize = 16; // 64 rows per repack chunk
+        const RG_CHUNK: usize = 16;
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
         let ng_ff = r4_n_groups(self.n_ff_exp);
@@ -1891,11 +1687,6 @@ impl R4ExpertCache {
         }
     }
 
-    /// Thread-safe single-expert get-or-repack respecting the arena budget (bypasses `min_hits`).
-    /// Returns `None` if the arena budget is exhausted or the layer quant type is unsupported.
-    ///
-    /// # Safety
-    /// Raw pointers in `lr` must stay valid for the duration of this call.
     pub unsafe fn try_get_or_repack(&self, il: usize, eid: usize, lr: RawLayerDesc) -> Option<R4ExpertPtrs> {
         if let Some(p) = self.get_ready(il, eid) {
             return Some(p);
@@ -1908,25 +1699,16 @@ impl R4ExpertCache {
         self.get_ready(il, eid)
     }
 
-    /// Thread-safe single-expert get-or-repack (panics only if arena budget is exhausted).
-    ///
-    /// # Safety
-    /// Raw pointers in `lr` must stay valid for the duration of this call.
     pub unsafe fn get_or_repack(&self, il: usize, eid: usize, lr: RawLayerDesc) -> R4ExpertPtrs {
         self.try_get_or_repack(il, eid, lr)
             .expect("expert ready after publish (check R4 budget)")
     }
 
-    /// Unconditionally claim un-repacked experts in `eids` (respecting `self.arena.max_bytes()`).
     pub fn claim_batch(&self, il: usize, eids: &[usize], lr: RawLayerDesc) -> R4RepackBatch<'_> {
         let reqs: Vec<(usize, usize)> = eids.iter().map(|&eid| (eid, 1usize)).collect();
         self.claim_batch_inner(il, &reqs, lr, false)
     }
 
-    /// Hit-gated and budget-bounded batch claim for `reqs: &[(eid, m_tok)]`:
-    /// - Skips hit-counting and repacking entirely when `nt > self.max_repack_nt` (large prefill).
-    /// - For `nt <= self.max_repack_nt`, adds `m_tok` to each un-repacked slot's hit counter and
-    ///   only repacks experts reaching `hits >= self.min_hits` within `self.arena.max_bytes()`.
     pub fn claim_batch_gated(
         &self,
         il: usize,
@@ -1987,7 +1769,6 @@ impl R4ExpertCache {
                     continue;
                 }
             }
-            // Lock-free budget fast-check before competing for SLOT_BUILDING.
             if self.arena.allocated_bytes().saturating_add(need_bytes) > self.arena.max_bytes() {
                 continue;
             }
@@ -2002,7 +1783,6 @@ impl R4ExpertCache {
                         self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
                         claimed.push(ClaimedExpert { eid, ptrs });
                     } else {
-                        // Lost final-slot budget race to another thread; release slot cleanly.
                         slot.state.store(SLOT_EMPTY, Ordering::Release);
                         let _lk = self.table.wait_mu.lock().unwrap();
                         self.table.wait_cv.notify_all();
@@ -2016,7 +1796,6 @@ impl R4ExpertCache {
             }
         }
 
-        // Wait for any peer thread that concurrently claimed one of our requested experts.
         if !wait_eids.is_empty() {
             let mut lk = self.table.wait_mu.lock().unwrap();
             loop {
@@ -2032,7 +1811,6 @@ impl R4ExpertCache {
                             still_waiting = true;
                         }
                         SLOT_EMPTY => {
-                            // Peer aborted or budget exhausted; only retry if budget still permits.
                             if self.arena.allocated_bytes().saturating_add(need_bytes)
                                 > self.arena.max_bytes()
                             {
@@ -2078,7 +1856,6 @@ impl R4ExpertCache {
         }
     }
 
-    /// Publish all experts claimed in `batch` with `Release` visibility.
     pub fn publish_batch(&self, mut batch: R4RepackBatch<'_>) {
         if batch.claimed.is_empty() {
             batch.published = true;
@@ -2098,11 +1875,6 @@ impl R4ExpertCache {
         self.table.wait_cv.notify_all();
     }
 
-    /// Eagerly repack experts across all layers up to `self.arena.max_bytes()` using a temporary
-    /// scoped thread pool (does not touch `Dsv41CpuPool::global`).
-    ///
-    /// # Safety
-    /// All pointers in `layers` must remain valid for the duration of this call.
     pub unsafe fn repack_all_eager(&self, layers: &[RawLayerDesc]) {
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 12))
@@ -2132,18 +1904,115 @@ impl R4ExpertCache {
             self.publish_batch(batch);
         }
     }
+
+    fn validate_layer_slices(&self, s: &RawLayerSlices<'_>) -> Result<RawLayerDesc, String> {
+        let nb_x = self.n_embd / 256;
+        let nb_ff = self.n_ff_exp / 256;
+        if self.n_embd % 256 != 0 || self.n_ff_exp % 256 != 0 || nb_x == 0 || nb_ff == 0 {
+            return Err(format!(
+                "invalid R4 dims n_embd={} n_ff_exp={}",
+                self.n_embd, self.n_ff_exp
+            ));
+        }
+        let gate_rb = s.gate_ty.nbytes(self.n_embd).map_err(|e| e.to_string())?;
+        let up_rb = s.up_ty.nbytes(self.n_embd).map_err(|e| e.to_string())?;
+        let down_rb = s.down_ty.nbytes(self.n_ff_exp).map_err(|e| e.to_string())?;
+        let min_gate_mat = self.n_ff_exp.checked_mul(gate_rb).ok_or("gate_mat overflow")?;
+        let min_up_mat = self.n_ff_exp.checked_mul(up_rb).ok_or("up_mat overflow")?;
+        let min_down_mat = self.n_embd.checked_mul(down_rb).ok_or("down_mat overflow")?;
+        if s.gate_mat_bytes < min_gate_mat
+            || s.up_mat_bytes < min_up_mat
+            || s.down_mat_bytes < min_down_mat
+        {
+            return Err("RawLayerSlices mat_bytes smaller than matrix dimensions".to_string());
+        }
+        let n_exp = self.table.n_expert;
+        let need_gate = n_exp.checked_mul(s.gate_mat_bytes).ok_or("gate slice overflow")?;
+        let need_up = n_exp.checked_mul(s.up_mat_bytes).ok_or("up slice overflow")?;
+        let need_down = n_exp.checked_mul(s.down_mat_bytes).ok_or("down slice overflow")?;
+        if s.gate.len() < need_gate || s.up.len() < need_up || s.down.len() < need_down {
+            return Err(format!(
+                "RawLayerSlices buffer too small: gate={}/{} up={}/{} down={}/{}",
+                s.gate.len(),
+                need_gate,
+                s.up.len(),
+                need_up,
+                s.down.len(),
+                need_down
+            ));
+        }
+        Ok(RawLayerDesc {
+            gate_ptr: s.gate.as_ptr(),
+            gate_ty: s.gate_ty,
+            gate_mat_bytes: s.gate_mat_bytes,
+            up_ptr: s.up.as_ptr(),
+            up_ty: s.up_ty,
+            up_mat_bytes: s.up_mat_bytes,
+            down_ptr: s.down.as_ptr(),
+            down_ty: s.down_ty,
+            down_mat_bytes: s.down_mat_bytes,
+        })
+    }
+
+    pub fn get_or_repack_checked(
+        &self,
+        il: usize,
+        eid: usize,
+        s: &RawLayerSlices<'_>,
+    ) -> Result<(usize, usize, usize), String> {
+        if il >= self.table.n_layers || eid >= self.table.n_expert {
+            return Err(format!(
+                "get_or_repack_checked index out of range: il={il}/{} eid={eid}/{}",
+                self.table.n_layers, self.table.n_expert
+            ));
+        }
+        let desc = self.validate_layer_slices(s)?;
+        // SAFETY: validate_layer_slices verified slice lengths and desc stays valid for this synchronous call.
+        let p = unsafe { self.try_get_or_repack(il, eid, desc) }
+            .ok_or_else(|| "R4 arena budget exhausted or unsupported quant type".to_string())?;
+        Ok((p.gate_ptr as usize, p.up_ptr as usize, p.down_ptr as usize))
+    }
+
+    pub fn try_get_or_repack_checked(
+        &self,
+        il: usize,
+        eid: usize,
+        s: &RawLayerSlices<'_>,
+    ) -> Result<bool, String> {
+        if il >= self.table.n_layers || eid >= self.table.n_expert {
+            return Err(format!(
+                "try_get_or_repack_checked index out of range: il={il}/{} eid={eid}/{}",
+                self.table.n_layers, self.table.n_expert
+            ));
+        }
+        let desc = self.validate_layer_slices(s)?;
+        // SAFETY: validate_layer_slices verified slice lengths and desc stays valid for this synchronous call.
+        Ok(unsafe { self.try_get_or_repack(il, eid, desc) }.is_some())
+    }
+
+    pub fn repack_all_eager_checked(&self, layers: &[RawLayerSlices<'_>]) -> Result<(), String> {
+        if layers.len() > self.table.n_layers {
+            return Err(format!(
+                "repack_all_eager_checked layers len {} > {}",
+                layers.len(),
+                self.table.n_layers
+            ));
+        }
+        let mut descs = Vec::with_capacity(layers.len());
+        for s in layers {
+            descs.push(self.validate_layer_slices(s)?);
+        }
+        // SAFETY: All layer slice bounds were validated and slices outlive repack_all_eager's scoped threads.
+        unsafe { self.repack_all_eager(&descs) };
+        Ok(())
+    }
+
+    pub fn expert_r4_bytes_checked(&self, s: &RawLayerSlices<'_>) -> Option<usize> {
+        let desc = self.validate_layer_slices(s).ok()?;
+        self.expert_r4_bytes(&desc)
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Portable Scalar `_R4` Reference Evaluators (non-x86_64 fallback + parity check)
-// ---------------------------------------------------------------------------
-
-/// Evaluate `IQ1_M_R4` rows `row_start..row_end` for `m_tok` tokens in block-major `packed` layout
-/// (`packed[i * m_tok + t]`), writing `out_ptr[t * out_stride + r]`.
-///
-/// # Safety
-/// Caller must ensure `mat` has at least `r4_n_groups(row_end) * nb` blocks, `packed` has `nb * m_tok`
-/// blocks, and `out_ptr` is writable at `t * out_stride + r` for `t in 0..m_tok`, `r in row_start..row_end`.
 pub unsafe fn matmul_iq1_m_r4_scalar(
     mat: *const BlockIq1MR4,
     nb: usize,
@@ -2216,10 +2085,6 @@ pub unsafe fn matmul_iq1_m_r4_scalar(
     }
 }
 
-/// Portable scalar evaluator for zero-LUT `IQ1_M_R4_NOLUT` (`BlockIq1MR4Nolut`, bit-exact vs `IQ1_M_R4`).
-///
-/// # Safety
-/// Same invariants as [`matmul_iq1_m_r4_scalar`].
 pub unsafe fn matmul_iq1_m_r4_nolut_scalar(
     mat: *const BlockIq1MR4Nolut,
     nb: usize,
@@ -2287,10 +2152,6 @@ pub unsafe fn matmul_iq1_m_r4_nolut_scalar(
     }
 }
 
-/// Portable scalar evaluator for `IQ2_XXS_R4`.
-///
-/// # Safety
-/// Same invariants as [`matmul_iq1_m_r4_scalar`].
 pub unsafe fn matmul_iq2_xxs_r4_scalar(
     mat: *const BlockIq2XxsR4,
     nb: usize,
@@ -2357,10 +2218,6 @@ pub unsafe fn matmul_iq2_xxs_r4_scalar(
     }
 }
 
-/// Portable scalar evaluator for `IQ2_XS_R4`.
-///
-/// # Safety
-/// Same invariants as [`matmul_iq1_m_r4_scalar`].
 pub unsafe fn matmul_iq2_xs_r4_scalar(
     mat: *const BlockIq2XsR4,
     nb: usize,

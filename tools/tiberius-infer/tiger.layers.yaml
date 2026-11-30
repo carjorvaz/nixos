@@ -1,0 +1,62 @@
+schema_version: 1
+workspace: tiberius-infer
+
+layers:
+  deterministic_core:
+    crates:
+      - ti-kv
+      - ti-sched
+      - ti-format
+      - ti-engram
+    allowed_deps:
+      - deterministic_core
+    banned_tokens_lib:
+      - HashMap
+      - HashSet
+      - SystemTime
+      - Instant::now
+      - thread::spawn
+
+  engine_runtime:
+    crates:
+      - ti-cpu
+      - ti-cuda
+      - ti-hy4
+      - ti-dsv41
+      - ti-roofline
+    allowed_deps:
+      - deterministic_core
+      - engine_runtime
+    banned_tokens_src:
+      - HashMap
+      - HashSet
+
+  edge_server:
+    crates:
+      - ti-server
+    allowed_deps:
+      - deterministic_core
+      - engine_runtime
+      - edge_server
+    banned_tokens_src:
+      - HashMap
+      - HashSet
+
+  verification:
+    crates:
+      - ti-sim
+    allowed_deps:
+      - deterministic_core
+      - engine_runtime
+      - edge_server
+      - verification
+    allow_unit_tests: true
+
+rules:
+  TS-L01: Zero external Cargo dependencies in Cargo.lock (workspace members only)
+  TS-L02: Zero prose comments in crates/**/*.{rs,cu} (only single-line // SAFETY: <reason>)
+  TS-L03: Zero #[cfg(test)] or #[test] in production crates (all tests live in crates/ti-sim)
+  TS-L04: Zero non-determinism primitives in deterministic_core lib and zero HashMap/HashSet in production crates; strict layer dependency direction
+  TS-L05: Zero hardcoded /nix/store/ paths in crates/ or configs/
+  TS-L06: Zero forbidden sm_80+ PTX opcodes (m16n8k16, cp.async, .bf16) in crates/**/*.cu
+  TS-L07: Required swarm operational files exist and zero stale narrative docs remain

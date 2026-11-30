@@ -4,10 +4,6 @@
 
 extern "C" {
 
-// -----------------------------------------------------------------------------
-// Quantization / Format Helpers (strictly sm_75, zero sm_80/bf16 opcodes)
-// -----------------------------------------------------------------------------
-
 __device__ __forceinline__ float bf16_to_f32(uint16_t v) {
     return __uint_as_float(((uint32_t)v) << 16);
 }
@@ -60,12 +56,6 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
     return val;
 }
 
-// -----------------------------------------------------------------------------
-// Quantized GEMV (4 warps/block = 128 threads) & FP16 Dequant for cuBLAS
-// -----------------------------------------------------------------------------
-
-// block_q5_K: 2B d, 2B dmin, 12B scales, 32B qh, 128B qs = 176 B / 256 elems.
-// Grid: (div_ceil(N, 4), M), Block: 128.
 __global__ void k_gemv_q5_k_f32(
     const uint8_t* __restrict__ W,
     const float* __restrict__ X,
@@ -78,7 +68,7 @@ __global__ void k_gemv_q5_k_f32(
     const int m = blockIdx.y;
     if (n >= N || m >= M) return;
 
-    const int nb = K >> 8; // K / 256
+    const int nb = K >> 8;
     const size_t row_bytes = (size_t)nb * 176;
     const uint8_t* w_row = W + (size_t)n * row_bytes;
     const float* x_row = X + (size_t)m * K;
@@ -95,8 +85,6 @@ __global__ void k_gemv_q5_k_f32(
         const uint8_t* qs = blk + 48;
 
         const float* xb = x_row + b * 256;
-        // 256 elements = 4 chunks of 64 elements (8 sub-blocks of 32).
-        // Each lane handles 1 element in each 32-element sub-block = 8 elements/block.
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             uint8_t sc0, m0, sc1, m1;
@@ -187,7 +175,6 @@ __global__ void k_grouped_gemv_q5_k_f32(
     }
 }
 
-// Grid: ((N * nb + 7) / 8), Block: 256 (8 warps/block, each warp dequantizes one 256-elem block).
 __global__ void k_dequant_q5_k_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -236,8 +223,6 @@ __global__ void k_dequant_q5_k_f16(
     }
 }
 
-// block_q8_0: 2B d (f16), 32B qs (i8) = 34 B / 32 elems.
-// Grid: (div_ceil(N, 4), M), Block: 128.
 __global__ void k_gemv_q8_0_f32(
     const uint8_t* __restrict__ W,
     const float* __restrict__ X,
@@ -250,7 +235,7 @@ __global__ void k_gemv_q8_0_f32(
     const int m = blockIdx.y;
     if (n >= N || m >= M) return;
 
-    const int nb = K >> 5; // K / 32
+    const int nb = K >> 5;
     const uint8_t* w_row = W + (size_t)n * (size_t)nb * 34;
     const float* x_row = X + (size_t)m * K;
 
@@ -268,7 +253,6 @@ __global__ void k_gemv_q8_0_f32(
     }
 }
 
-// Grid: ((N * nb + 7) / 8), Block: 256 (8 warps/block).
 __global__ void k_dequant_q8_0_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -286,7 +270,6 @@ __global__ void k_dequant_q8_0_f16(
     dst[(size_t)blk_idx * 32 + lane] = __float2half(d * (float)q);
 }
 
-// BF16 weights stored raw as uint16_t. Grid: (div_ceil(N, 4), M), Block: 128.
 __global__ void k_gemv_bf16_f32(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
@@ -312,15 +295,13 @@ __global__ void k_gemv_bf16_f32(
     }
 }
 
-// Vectorized uint4 split-K BF16 GEMV for M <= 8, K % 8 == 0 (4 warps/row x 2 rows/block = 256 threads).
-// Grid: (div_ceil(N, 2), 1, 1), Block: 256.
 __global__ void k_gemv_bf16_f32_vec(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ Y,
     int M, int N, int K
 ) {
-    __shared__ float smem[2][8][4]; // [row_in_blk][m][w_in_row]
+    __shared__ float smem[2][8][4];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row_in_blk = warp >> 2;
@@ -382,8 +363,6 @@ __global__ void k_gemv_bf16_f32_vec(
     }
 }
 
-// Specialized zero-spill M == 1 vectorized uint4 split-K BF16 GEMV (4 warps/row x 2 rows/block, K % 8 == 0).
-// Grid: (div_ceil(N, 2), 1, 1), Block: 256.
 __global__ void k_gemv_bf16_f32_m1_vec(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
@@ -427,7 +406,6 @@ __global__ void k_gemv_bf16_f32_m1_vec(
     }
 }
 
-// Vectorized 4-elems/thread BF16 -> FP16. Grid: div_ceil(div_ceil(total_elems, 4), 256), Block: 256.
 __global__ void k_dequant_bf16_f16(
     const uint16_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -454,10 +432,6 @@ __global__ void k_dequant_bf16_f16(
     }
 }
 
-// Fused RMSNorm(no weight) + Split-K F32 GEMV for M == 1, small N (hc_attn_fn/hc_ffn_fn N=24, K=20480).
-// Eliminates separate k_rms_norm_f32(20480) + hc_flat R/W completely!
-// Grid: (N, splits, 1), Block: 256.
-// partials layout: [0..N*splits) = W.X partials, [N*splits..N*splits+splits) = sum(X^2) partials.
 __global__ void k_gemv_f32_f32_splitk4_rmsnorm(
     const float* __restrict__ W,
     const float* __restrict__ X,
@@ -529,7 +503,6 @@ __global__ void k_gemv_f32_f32_splitk4_rmsnorm(
     }
 }
 
-// Grid: (div_ceil(N, 32), 1, 1), Block: 32.
 __global__ void k_reduce_splitk_rmsnorm_f32(
     const float* __restrict__ partials,
     float* __restrict__ Y,
@@ -549,16 +522,13 @@ __global__ void k_reduce_splitk_rmsnorm_f32(
     Y[n] = s * scale;
 }
 
-// Fused reduce_splitk_rmsnorm + warp-parallel 4x4 Sinkhorn for M == 1, N == 24, hc == 4.
-// Kills 80 hc_mix_sinkhorn kernel launches/tok and parallelizes 20-iter 4x4 Sinkhorn across 16 lanes!
-// Grid: (1, 1, 1), Block: 32.
 __global__ void k_reduce_splitk_rmsnorm_hc_mix_m1(
-    const float* __restrict__ partials, // [24 * splits + splits]
-    const float* __restrict__ scale_w,  // [3]
-    const float* __restrict__ base_w,   // [24]
-    float* __restrict__ pre_out,        // [4]
-    float* __restrict__ post_out,       // [4]
-    float* __restrict__ comb_out,       // [16]
+    const float* __restrict__ partials,
+    const float* __restrict__ scale_w,
+    const float* __restrict__ base_w,
+    float* __restrict__ pre_out,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
     int K, int splits, float rms_eps, int sinkhorn_iters, float hc_eps
 ) {
     const int lane = threadIdx.x;
@@ -589,12 +559,10 @@ __global__ void k_reduce_splitk_rmsnorm_hc_mix_m1(
         post_out[lane - 4] = 2.0f / (1.0f + expf(-ao));
     }
 
-    // Shift mx[8..23] into lanes 0..15 via warp shuffle for 16-lane parallel 4x4 Sinkhorn.
     const float comb_in = __shfl_sync(0xffffffffu, mx_val, (lane < 16) ? (lane + 8) : 0);
     const float b_comb = (lane < 16) ? base_w[8 + lane] : 0.0f;
     float cv = comb_in * s_comb + b_comb;
 
-    // Row-wise softmax across dst = 0..3 (XOR 1, 2)
     float rmax = fmaxf(cv, __shfl_xor_sync(0xffffffffu, cv, 1));
     rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
     cv = expf(cv - rmax);
@@ -602,7 +570,6 @@ __global__ void k_reduce_splitk_rmsnorm_hc_mix_m1(
     rsum += __shfl_xor_sync(0xffffffffu, rsum, 2);
     cv = cv / rsum + hc_eps;
 
-    // Initial column normalization across src = 0..3 (XOR 4, 8)
     float csum = cv + __shfl_xor_sync(0xffffffffu, cv, 4);
     csum += __shfl_xor_sync(0xffffffffu, csum, 8);
     cv /= (csum + hc_eps);
@@ -622,17 +589,14 @@ __global__ void k_reduce_splitk_rmsnorm_hc_mix_m1(
     }
 }
 
-// Multi-token (M <= 8) fused RMSNorm(no weight) + Split-K F32 GEMV reusing W once across all M tokens!
-// Grid: (N, splits, 1), Block: 256.
-// partials layout per token m: base = m * ((N + 1) * splits); [0..N*splits) = W.X, [N*splits..(N+1)*splits) = sum(X^2).
 __global__ void k_gemv_f32_f32_splitk_rmsnorm_mt(
     const float* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ partials,
     int M, int N, int K
 ) {
-    __shared__ float smem[8][8];    // [m][warp]
-    __shared__ float smem_ss[8][8]; // [m][warp] (used when n == 0)
+    __shared__ float smem[8][8];
+    __shared__ float smem_ss[8][8];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x;
@@ -726,15 +690,13 @@ __global__ void k_gemv_f32_f32_splitk_rmsnorm_mt(
     }
 }
 
-// Multi-token (M <= 8) fused reduce_splitk_rmsnorm + warp-parallel 4x4 Sinkhorn for N == 24, hc == 4.
-// Grid: (M, 1, 1), Block: 32.
 __global__ void k_reduce_splitk_rmsnorm_hc_mix_mt(
-    const float* __restrict__ partials, // [M, 25 * splits]
-    const float* __restrict__ scale_w,  // [3]
-    const float* __restrict__ base_w,   // [24]
-    float* __restrict__ pre_out,        // [M, 4]
-    float* __restrict__ post_out,       // [M, 4]
-    float* __restrict__ comb_out,       // [M, 16]
+    const float* __restrict__ partials,
+    const float* __restrict__ scale_w,
+    const float* __restrict__ base_w,
+    float* __restrict__ pre_out,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
     int M, int K, int splits, float rms_eps, int sinkhorn_iters, float hc_eps
 ) {
     const int m = blockIdx.x;
@@ -795,7 +757,6 @@ __global__ void k_reduce_splitk_rmsnorm_hc_mix_mt(
     }
 }
 
-// 8-warp float4 split-K F32 GEMV for M <= 8, K % 4 == 0. Grid: (N, 1, 1), Block: 256.
 __global__ void k_gemv_f32_f32(
     const float* __restrict__ W,
     const float* __restrict__ X,
@@ -841,7 +802,6 @@ __global__ void k_gemv_f32_f32(
     }
 }
 
-// Batched fallback F32 GEMV for M > 8 (or non-divisible-by-4 K). Grid: (div_ceil(N, 4), M), Block: 128.
 __global__ void k_gemv_f32_f32_batched(
     const float* __restrict__ W,
     const float* __restrict__ X,
@@ -878,7 +838,6 @@ __global__ void k_gemv_f32_f32_batched(
     }
 }
 
-// Vectorized 4-elems/thread F32 -> FP16. Grid: div_ceil(div_ceil(n, 4), 256), Block: 256.
 __global__ void k_f32_to_f16(
     const float* __restrict__ src,
     __half* __restrict__ dst,
@@ -901,11 +860,6 @@ __global__ void k_f32_to_f16(
     }
 }
 
-// -----------------------------------------------------------------------------
-// RMSNorm, RoPE (YaRN NORM), mHC, Engram, SwiGLU-clamp, MoE Router
-// -----------------------------------------------------------------------------
-
-// Grid: (rows), Block: 128/256/512 (vectorized float4 FP32 tree reduction + single-pass register cache for dim <= 5*4*blockDim.x).
 __global__ void k_rms_norm_f32(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -1062,8 +1016,6 @@ __device__ __forceinline__ void dsv41_rope_cs(
     *out_s = sinf(theta) * mscale * sin_sign;
 }
 
-// LLAMA_ROPE_TYPE_NORM (interleaved consecutive pairs (2j, 2j+1)) starting at n_nope.
-// Grid: (n_heads, n_tokens), Block: 32 (one warp = n_rot/2 <= 32 pairs).
 __global__ void k_rope_dsv41(
     float* __restrict__ x,
     const int32_t* __restrict__ pos,
@@ -1107,13 +1059,11 @@ __global__ void k_rope_dsv41(
     ptr[1] = x0 * s + x1 * c;
 }
 
-// Fused apply_rope(Q) + apply_rope(KV) + kv_write_raw_f16 (replaces 3 launches in pre_attn with 1!).
-// Grid: (n_heads + 1, n_tokens, 1), Block: 256 (blockIdx.x < n_heads -> RoPE Q; blockIdx.x == n_heads -> RoPE KV + write FP16 raw ring).
 __global__ void k_rope_q_kv_write_raw_f16(
-    float* __restrict__ q,          // [nt, n_heads, head_dim]
-    float* __restrict__ kv,         // [nt, head_dim]
-    __half* __restrict__ ring,      // [raw_ring_size, head_dim]
-    const int32_t* __restrict__ pos,// [nt]
+    float* __restrict__ q,
+    float* __restrict__ kv,
+    __half* __restrict__ ring,
+    const int32_t* __restrict__ pos,
     int n_tokens, int n_heads, int head_dim, int n_nope, int n_rot, int raw_ring_size,
     float freq_base, float freq_scale, float ext_factor, float attn_factor,
     int n_ctx_orig, float beta_fast, float beta_slow
@@ -1192,14 +1142,13 @@ __global__ void k_hc_take0(
     out[idx] = x[((size_t)t * hc) * dim + d];
 }
 
-// 1 thread per token (nt <= few hundred); hc=4 fixed.
 __global__ void k_hc_mix_sinkhorn(
-    const float* __restrict__ mixes, // [nt, 24]
-    const float* __restrict__ scale, // [3]
-    const float* __restrict__ base,  // [24]
-    float* __restrict__ pre_out,     // [nt, 4]
-    float* __restrict__ post_out,    // [nt, 4]
-    float* __restrict__ comb_out,    // [nt, 16] (src * 4 + dst)
+    const float* __restrict__ mixes,
+    const float* __restrict__ scale,
+    const float* __restrict__ base,
+    float* __restrict__ pre_out,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
     int nt, int sinkhorn_iters, float hc_eps
 ) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1240,7 +1189,6 @@ __global__ void k_hc_mix_sinkhorn(
         }
     }
 
-    // Initial column normalization, then (iters - 1) alternating row/col normalizations
     for (int dst = 0; dst < 4; ++dst) {
         float col_sum = hc_eps;
         for (int src = 0; src < 4; ++src) col_sum += c[src * 4 + dst];
@@ -1269,9 +1217,9 @@ __global__ void k_hc_mix_sinkhorn(
 }
 
 __global__ void k_hc_pre(
-    const float* __restrict__ x,   // [nt, hc, dim]
-    const float* __restrict__ pre, // [nt, hc]
-    float* __restrict__ out,       // [nt, dim]
+    const float* __restrict__ x,
+    const float* __restrict__ pre,
+    float* __restrict__ out,
     int nt, int hc, int dim
 ) {
     const size_t total = (size_t)nt * dim;
@@ -1287,11 +1235,11 @@ __global__ void k_hc_pre(
 }
 
 __global__ void k_hc_post(
-    const float* __restrict__ cur,      // [nt, dim]
-    const float* __restrict__ residual, // [nt, hc, dim]
-    const float* __restrict__ post,     // [nt, hc]
-    const float* __restrict__ comb,     // [nt, hc, hc] (src * hc + dst)
-    float* __restrict__ out,            // [nt, hc, dim]
+    const float* __restrict__ cur,
+    const float* __restrict__ residual,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    float* __restrict__ out,
     int nt, int hc, int dim
 ) {
     const size_t total = (size_t)nt * hc * dim;
@@ -1309,13 +1257,11 @@ __global__ void k_hc_post(
     out[idx] = acc;
 }
 
-// Vectorized float4 in-place hc_post for hc == 4, dim % 4 == 0 (eliminates sub_inp_tmp + DtoD memcpy!).
-// Grid: (div_ceil(nt * (dim / 4), 256), 1, 1), Block: 256.
 __global__ void k_hc_post_inplace(
-    const float* __restrict__ cur,   // [nt, dim]
-    float* __restrict__ residual,    // [nt, 4, dim] (in-place!)
-    const float* __restrict__ post,  // [nt, 4]
-    const float* __restrict__ comb,  // [nt, 4, 4] (src * 4 + dst)
+    const float* __restrict__ cur,
+    float* __restrict__ residual,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
     int nt, int dim
 ) {
     const int dim4 = dim >> 2;
@@ -1350,8 +1296,6 @@ __global__ void k_hc_post_inplace(
     }
 }
 
-// Grid: (hc, nt), Block: 256 (vectorized float4 single-pass register cache for dim <= 5*4*blockDim.x).
-// x: [nt, hc, dim], kv_proj: [nt, (hc + 1) * dim], egate: [hc, dim].
 __global__ void k_engram_apply(
     float* __restrict__ x,
     const float* __restrict__ kv_proj,
@@ -1493,7 +1437,6 @@ __global__ void k_scale_inplace(float* __restrict__ dst, float s, int n) {
     if (i < n) dst[i] *= s;
 }
 
-// Grid: (nt), Block: 32 (one warp per token; n_exp <= 512).
 __global__ void k_moe_route(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
@@ -1558,8 +1501,6 @@ __global__ void k_moe_route(
     }
 }
 
-// Fast 128-thread register-resident MoE router (handles n_exp <= 512, top_k <= 16).
-// Grid: (nt, 1, 1), Block: 128 (4 warps; 3 experts/thread for n_exp=384, zero SMEM reads in top-k loop!).
 __global__ void k_moe_route_fast(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
@@ -1662,10 +1603,6 @@ __global__ void k_moe_route_fast(
     }
 }
 
-// -----------------------------------------------------------------------------
-// KV Cache, Compressor, Lightning Indexer, Candidate Pool & Sparse+SWA Attention
-// -----------------------------------------------------------------------------
-
 __global__ void k_kv_write_raw_f16(
     const float* __restrict__ kv,
     __half* __restrict__ ring,
@@ -1681,16 +1618,13 @@ __global__ void k_kv_write_raw_f16(
     ring[(size_t)slot * head_dim + d] = __float2half(kv[idx]);
 }
 
-// Reduce r=2 pending window pair or pass r=1, applying attn_comp_norm -> out_latent[n_out, head_dim].
-// out_pos[n_out] holds the starting token position of each completed block.
-// Grid: (n_out), Block: 256.
 __global__ void k_compress_r2_finish(
-    const float* __restrict__ state_kv,    // [2, head_dim] pending before chunk (ratio=2)
-    const float* __restrict__ state_score, // [2, head_dim]
-    const float* __restrict__ chunk_kv,    // [nt, head_dim]
-    const float* __restrict__ chunk_score, // [nt, head_dim]
-    const float* __restrict__ comp_norm,   // [head_dim]
-    float* __restrict__ out_latent,        // [n_out, head_dim]
+    const float* __restrict__ state_kv,
+    const float* __restrict__ state_score,
+    const float* __restrict__ chunk_kv,
+    const float* __restrict__ chunk_score,
+    const float* __restrict__ comp_norm,
+    float* __restrict__ out_latent,
     int start_pos, int nt, int head_dim, float rms_eps
 ) {
     __shared__ float s_sum[8];
@@ -1734,9 +1668,9 @@ __global__ void k_compress_r2_finish(
 }
 
 __global__ void k_pack_comp_cache_f16(
-    const float* __restrict__ comp, // [n_blocks, head_dim=512]
-    const float* __restrict__ ik,   // [n_blocks, idx_dim=128]
-    __half* __restrict__ comp_cache, // [max_rows, 640]
+    const float* __restrict__ comp,
+    const float* __restrict__ ik,
+    __half* __restrict__ comp_cache,
     int first_row, int n_blocks, int head_dim, int idx_dim, int stride
 ) {
     const int total = n_blocks * stride;
@@ -1750,17 +1684,14 @@ __global__ void k_pack_comp_cache_f16(
     comp_cache[(size_t)(first_row + b) * stride + col] = __float2half(v);
 }
 
-// Compute Lightning Indexer scores: scores[t, j] = sum_{h=0..n_ih-1} relu(dot(iq[t, h], ik[j])) * iw[t, h].
-// Loop-flipped shared-memory tiling for n_ih <= 32, idx_dim == 128 (reads ik ONCE per key row!).
-// Grid: (div_ceil(max_n_comp, 64), nt), Block: 64.
 __global__ void k_lightning_indexer_score(
-    const float* __restrict__ iq,         // [nt, n_ih, idx_dim]
-    const __half* __restrict__ comp_cache,// [max_rows, comp_stride], ik at +512
-    const float* __restrict__ iw,         // [nt, n_ih]
-    const int32_t* __restrict__ n_visible,// [nt]
-    const int32_t* __restrict__ cand_blocks, // [nt, n_cand_blocks] or nullptr
+    const float* __restrict__ iq,
+    const __half* __restrict__ comp_cache,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ cand_blocks,
     int n_cand_blocks, int cand_bs,
-    float* __restrict__ scores,           // [nt, max_n_comp]
+    float* __restrict__ scores,
     int nt, int max_n_comp, int n_ih, int idx_dim, int comp_stride, int head_dim
 ) {
     const int t = blockIdx.y;
@@ -1861,20 +1792,17 @@ __global__ void k_fill_neg_inf(float* __restrict__ dst, int n) {
     if (i < n) dst[i] = -INFINITY;
 }
 
-// Reduce Tensor-Core Lightning Indexer dot products [nt, n_ih, tile_n] -> scores[nt, max_n_comp] at c0..c0+tile_n.
-// Coalesced 128B reads across tile_n, skips causal invisible keys & non-candidate blocks via 256B SMEM bitmap.
-// Grid: (div_ceil(tile_n, 64), nt, 1), Block: 64.
 __global__ void k_indexer_reduce_relu_w(
-    const float* __restrict__ dots,          // [nt, n_ih, tile_n]
-    const float* __restrict__ iw,            // [nt, n_ih]
-    const int32_t* __restrict__ n_visible,   // [nt]
-    const int32_t* __restrict__ cand_blocks, // [nt, n_cand_blocks] or nullptr
+    const float* __restrict__ dots,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ cand_blocks,
     int n_cand_blocks, int cand_bs,
-    float* __restrict__ scores,              // [nt, max_n_comp]
+    float* __restrict__ scores,
     int nt, int max_n_comp, int n_ih, int c0, int tile_n
 ) {
     __shared__ float s_iw[32];
-    __shared__ uint32_t s_blk_mask[64]; // 2048 candidate block bits
+    __shared__ uint32_t s_blk_mask[64];
     const int t = blockIdx.y;
     if (t >= nt) return;
     if (threadIdx.x < 32) {
@@ -1932,17 +1860,14 @@ __global__ void k_indexer_reduce_relu_w(
     scores[(size_t)t * max_n_comp + j] = s;
 }
 
-// Sparse candidate-only Lightning Indexer score for layers 24..39 (16x fewer blocks at 32K!).
-// Caller first fills scores[0..nt*max_n_comp] with -INFINITY via k_fill_neg_inf.
-// Grid: (div_ceil(n_cand_blocks * cand_bs, 64), nt), Block: 64.
 __global__ void k_lightning_indexer_score_cand(
-    const float* __restrict__ iq,           // [nt, n_ih, idx_dim]
-    const __half* __restrict__ comp_cache,  // [max_rows, comp_stride], ik at +512
-    const float* __restrict__ iw,           // [nt, n_ih]
-    const int32_t* __restrict__ n_visible,  // [nt]
-    const int32_t* __restrict__ cand_blocks,// [nt, n_cand_blocks]
+    const float* __restrict__ iq,
+    const __half* __restrict__ comp_cache,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ cand_blocks,
     int n_cand_blocks, int cand_bs,
-    float* __restrict__ scores,             // [nt, max_n_comp]
+    float* __restrict__ scores,
     int nt, int max_n_comp, int n_ih, int idx_dim, int comp_stride, int head_dim
 ) {
     const int t = blockIdx.y;
@@ -2030,17 +1955,14 @@ __global__ void k_lightning_indexer_score_cand(
     scores[(size_t)t * max_n_comp + j] = s;
 }
 
-// Fast 1-warp-per-key Lightning Indexer score for decode/verify (nt <= 32, idx_dim == 128).
-// Coalesced uint2 (8B) load of 128 FP16 key dims in 1 instruction, 0 SMEM, full 68-SM occupancy!
-// Grid: (div_ceil(max_n_comp, 4), nt, 1), Block: 128 (4 warps = 4 keys/block).
 __global__ void k_lightning_indexer_score_fast(
-    const float* __restrict__ iq,            // [nt, n_ih, 128]
-    const __half* __restrict__ comp_cache,   // [max_rows, comp_stride], ik at +head_dim
-    const float* __restrict__ iw,            // [nt, n_ih]
-    const int32_t* __restrict__ n_visible,   // [nt]
-    const int32_t* __restrict__ cand_blocks, // [nt, n_cand_blocks] or nullptr
+    const float* __restrict__ iq,
+    const __half* __restrict__ comp_cache,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ cand_blocks,
     int n_cand_blocks, int cand_bs,
-    float* __restrict__ scores,              // [nt, max_n_comp]
+    float* __restrict__ scores,
     int nt, int max_n_comp, int n_ih, int comp_stride, int head_dim
 ) {
     const int t = blockIdx.y;
@@ -2087,16 +2009,14 @@ __global__ void k_lightning_indexer_score_fast(
     }
 }
 
-// Fast 1-warp-per-key candidate-only Lightning Indexer score for decode/verify (idx_dim == 128).
-// Grid: (div_ceil(n_cand_blocks * cand_bs, 4), nt, 1), Block: 128 (4 warps = 4 keys/block).
 __global__ void k_lightning_indexer_score_cand_fast(
-    const float* __restrict__ iq,           // [nt, n_ih, 128]
-    const __half* __restrict__ comp_cache,  // [max_rows, comp_stride], ik at +head_dim
-    const float* __restrict__ iw,           // [nt, n_ih]
-    const int32_t* __restrict__ n_visible,  // [nt]
-    const int32_t* __restrict__ cand_blocks,// [nt, n_cand_blocks]
+    const float* __restrict__ iq,
+    const __half* __restrict__ comp_cache,
+    const float* __restrict__ iw,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ cand_blocks,
     int n_cand_blocks, int cand_bs,
-    float* __restrict__ scores,             // [nt, max_n_comp]
+    float* __restrict__ scores,
     int nt, int max_n_comp, int n_ih, int comp_stride, int head_dim
 ) {
     const int t = blockIdx.y;
@@ -2140,12 +2060,10 @@ __device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
     return u ^ mask;
 }
 
-// Level-1 candidate block selection (layer 20): 256-thread 4-pass MSB radix select (O(N)).
-// Grid: (nt), Block: 256. Dynamic SMEM: n_blk_max * 4 bytes (for bmax[]).
 __global__ void k_cand_pool_topk(
-    const float* __restrict__ scores,    // [nt, max_n_comp]
+    const float* __restrict__ scores,
     const int32_t* __restrict__ n_visible,
-    int32_t* __restrict__ cand_blocks_out, // [nt, n_cand_out]
+    int32_t* __restrict__ cand_blocks_out,
     int nt, int max_n_comp, int bs, int top_k_blocks, int n_cand_out
 ) {
     const int t = blockIdx.x;
@@ -2176,7 +2094,7 @@ __global__ void k_cand_pool_topk(
                 m = fmaxf(m, scores[(size_t)t * max_n_comp + j]);
             }
             if (b == (nv - 1) / bs) {
-                m += 1e30f; // pin newest block (deepseek41.cpp:354)
+                m += 1e30f;
             }
             bmax[b] = m;
         }
@@ -2273,13 +2191,10 @@ __global__ void k_cand_pool_topk(
     }
 }
 
-// Select top-k sorted ascending per token from scores[t, 0..max_n_comp].
-// 256-thread 4-pass MSB radix select + 512-element parallel bitonic sort (O(nv)).
-// Grid: (nt), Block: 256.
 __global__ void k_indexer_topk_sort(
-    const float* __restrict__ scores,      // [nt, max_n_comp]
-    const int32_t* __restrict__ n_visible, // [nt]
-    int32_t* __restrict__ topk_out,        // [nt, top_k]
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ n_visible,
+    int32_t* __restrict__ topk_out,
     int nt, int max_n_comp, int top_k
 ) {
     const int t = blockIdx.x;
@@ -2387,7 +2302,6 @@ __global__ void k_indexer_topk_sort(
     }
     __syncthreads();
 
-    // Parallel bitonic sort of 512 slots (pad sentinels >= k_sel are 0x7fffffff).
     for (int size = 2; size <= 512; size <<= 1) {
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
             const int i = 2 * tid - (tid & (stride - 1));
@@ -2408,14 +2322,13 @@ __global__ void k_indexer_topk_sort(
     }
 }
 
-// Grid: (stride_k, B, 1), Block: 64 (each thread copies 1 uint4 = 8 FP16 = 16 B -> coalesced 1024 B/row for head_dim=512).
 __global__ void k_gather_attn_kv_f16(
-    const __half* __restrict__ raw_ring,   // [raw_ring_size, 512]
-    const __half* __restrict__ comp_cache, // [max_comp, comp_stride] or nullptr
-    const int32_t* __restrict__ topk_ids,  // [B, k_sel] or nullptr
-    const int32_t* __restrict__ n_visible, // [B] or nullptr
-    const int32_t* __restrict__ pos,       // [B]
-    __half* __restrict__ kv_dst,           // [B, stride_k, 512]
+    const __half* __restrict__ raw_ring,
+    const __half* __restrict__ comp_cache,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ pos,
+    __half* __restrict__ kv_dst,
     int B, int head_dim, int swa_window, int raw_ring_size,
     int comp_stride, int k_sel, int stride_k
 ) {
@@ -2444,7 +2357,7 @@ __global__ void k_gather_attn_kv_f16(
     }
 
     uint4* dst4 = reinterpret_cast<uint4*>(kv_dst + ((size_t)b * stride_k + j) * head_dim);
-    const int d8 = head_dim >> 3; // 512 / 8 = 64
+    const int d8 = head_dim >> 3;
     if (src != nullptr) {
         const uint4* src4 = reinterpret_cast<const uint4*>(src);
         for (int i = tid; i < d8; i += blockDim.x) {
@@ -2458,15 +2371,13 @@ __global__ void k_gather_attn_kv_f16(
     }
 }
 
-// Row-wise softmax with attn_sinks over [B, n_head, stride_k] FP32 scores -> FP16 probabilities.
-// Grid: (n_head, B, 1), Block: 128 (4 warps).
 __global__ void k_attn_softmax_sinks_f16(
-    const float* __restrict__ scores,      // [B, n_head, stride_k] (already scaled by kq_scale)
-    const float* __restrict__ attn_sinks,  // [n_head]
-    const int32_t* __restrict__ topk_ids,  // [B, k_sel] or nullptr
-    const int32_t* __restrict__ n_visible, // [B] or nullptr
-    const int32_t* __restrict__ pos,       // [B]
-    __half* __restrict__ probs_f16,        // [B, n_head, stride_k]
+    const float* __restrict__ scores,
+    const float* __restrict__ attn_sinks,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ pos,
+    __half* __restrict__ probs_f16,
     int B, int n_head, int swa_window, int k_sel, int stride_k, int has_comp
 ) {
     __shared__ float s_tmp[4];
@@ -2537,18 +2448,15 @@ __global__ void k_attn_softmax_sinks_f16(
     }
 }
 
-// Unified SWA + sparse compressed K==V attention with attn_sinks.
-// Adaptive 4 or 8 warps/block (128 or 256 threads) splitting SWA & sparse KV across warps.
-// Grid: (n_head, nt), Block: 128 or 256.
 __global__ void k_dsv41_attn_f16(
-    const float* __restrict__ q,          // [nt, n_head, 512]
-    const __half* __restrict__ raw_ring,  // [raw_ring_size, 512]
-    const __half* __restrict__ comp_cache,// [max_comp, 640] or nullptr
-    const int32_t* __restrict__ topk_ids, // [nt, k_sel] or nullptr
-    const int32_t* __restrict__ n_visible,// [nt] or nullptr
-    const int32_t* __restrict__ pos,      // [nt]
-    const float* __restrict__ attn_sinks, // [n_head]
-    float* __restrict__ out,              // [nt, n_head, 512]
+    const float* __restrict__ q,
+    const __half* __restrict__ raw_ring,
+    const __half* __restrict__ comp_cache,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ pos,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ out,
     int nt, int n_head, int head_dim, int swa_window, int raw_ring_size,
     int comp_stride, int k_sel, float kq_scale
 ) {
@@ -2665,12 +2573,8 @@ __global__ void k_dsv41_attn_f16(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Q8_1 Activation Quantizer & sm_75 __dp4a GEMV (Q5_K, Q8_0, IQ2_XXS, IQ2_XS, IQ1_M)
-// -----------------------------------------------------------------------------
-
 struct __align__(8) block_q8_1_dsv {
-    float2 ds; // ds.x = d, ds.y = s (= sum * d)
+    float2 ds;
     int8_t qs[32];
 };
 
@@ -2684,7 +2588,6 @@ __device__ __forceinline__ uint32_t load_u32_aligned2(const uint8_t* p) {
     return ((uint32_t)lo) | (((uint32_t)hi) << 16);
 }
 
-// Exact two's-complement byte negation for 4 packed positive bytes (all IQ2XXS/IQ2XS grid bytes are in {8, 25, 43} >= 1, so zero inter-byte carry).
 __device__ __forceinline__ int apply_sign4_i8(uint32_t g, uint32_t s4) {
     const uint32_t ones = (s4 * 0x00204081u) & 0x01010101u;
     const uint32_t msb = ones << 7;
@@ -2692,8 +2595,6 @@ __device__ __forceinline__ int apply_sign4_i8(uint32_t g, uint32_t s4) {
     return (int)((g ^ mask) + ones);
 }
 
-// Quantize F32 [rows, K] -> block_q8_1_dsv [rows, K/32].
-// Grid: (div_ceil(rows * (K / 32), 4), 1, 1), Block: 128.
 __global__ void k_quantize_q8_1(
     const float* __restrict__ x,
     uint8_t* __restrict__ q8_1_out,
@@ -2720,15 +2621,12 @@ __global__ void k_quantize_q8_1(
     }
 }
 
-// Fused hc_pre (or hc_take0 when take0 != 0) + RMSNorm + Q8_1 quantization for hc == 4, dim == 5120 (160 Q8_1 blocks).
-// Writes BOTH y_f32 (if non-null) and y_q8_1 (if non-null) in a single pass with 100% coalesced access and 0 spills.
-// Grid: (nt, 1, 1), Block: 512 (16 warps, 10 Q8_1 blocks/warp).
 __global__ void k_hc_pre_rms_norm_q8_1(
-    const float* __restrict__ x,      // [nt, 4, dim]
-    const float* __restrict__ pre,    // [nt, 4] (unused when take0 != 0)
-    const float* __restrict__ w,      // [dim]
-    float* __restrict__ y_f32,        // [nt, dim] (optional)
-    uint8_t* __restrict__ y_q8_1,     // [nt, dim / 32] block_q8_1_dsv (optional)
+    const float* __restrict__ x,
+    const float* __restrict__ pre,
+    const float* __restrict__ w,
+    float* __restrict__ y_f32,
+    uint8_t* __restrict__ y_q8_1,
     int nt, int dim, float eps, int take0
 ) {
     __shared__ float s_sum[16];
@@ -2738,7 +2636,7 @@ __global__ void k_hc_pre_rms_norm_q8_1(
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int nb32 = dim >> 5; // 160 for dim == 5120
+    const int nb32 = dim >> 5;
 
     const float* x0 = x + ((size_t)t * 4 + 0) * dim;
     const float* x1 = x0 + dim;
@@ -2805,9 +2703,6 @@ __global__ void k_hc_pre_rms_norm_q8_1(
     }
 }
 
-// Fused RMSNorm + Q8_1 quantization (e.g. qr dim == 1280 -> 40 Q8_1 blocks; supports dim <= 5 * 32 * 8 = 1280 with Block=256).
-// Writes BOTH y_f32 (in-place safe!) and y_q8_1 in a single pass.
-// Grid: (rows, 1, 1), Block: 256 (8 warps, 5 Q8_1 blocks/warp).
 __global__ void k_rms_norm_q8_1(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -2869,9 +2764,6 @@ __global__ void k_rms_norm_q8_1(
     }
 }
 
-// Fused apply_rope(attn_out, sin_sign) + quantize_q8_1 (eliminates attn_out R/W roundtrip for RoPE + Q8_1!).
-// Requires head_dim % 32 == 0 and n_nope % 32 == 0 (DSV41: head_dim=512, n_nope=448, n_rot=64).
-// Grid: (div_ceil(nt * n_heads * (head_dim / 32), 4), 1, 1), Block: 128.
 __global__ void k_rope_dsv41_to_q8_1(
     const float* __restrict__ x,
     const int32_t* __restrict__ pos,
@@ -2921,21 +2813,17 @@ __global__ void k_rope_dsv41_to_q8_1(
     }
 }
 
-// Multi-Head MQA Decode Attention (8 Q-heads per CTA sharing 1 KV tile in 8 KiB SMEM + split-K over KV).
-// Eliminates 8x redundant KV loads vs 1-head/CTA k_dsv41_attn_f16, doubles CTA parallelism for short/medium KV,
-// coalesced uint4 KV loads, 0 SMEM bank conflicts, 0 spills.
-// Grid: (div_ceil(n_head, 8), split_kv, nt), Block: 256 (8 warps, 4 CTAs/SM = 100% occ).
 __global__ void __launch_bounds__(256, 4) k_dsv41_attn_mqa_f16(
-    const float* __restrict__ q,          // [nt, n_head, 512]
-    const __half* __restrict__ raw_ring,  // [raw_ring_size, 512]
-    const __half* __restrict__ comp_cache,// [max_comp, 640] or nullptr
-    const int32_t* __restrict__ topk_ids, // [nt, k_sel] or nullptr
-    const int32_t* __restrict__ n_visible,// [nt] or nullptr
-    const int32_t* __restrict__ pos,      // [nt]
-    const float* __restrict__ attn_sinks, // [n_head]
-    float* __restrict__ part_acc,         // if split_kv > 1: [nt, n_head, split_kv, 512]; else out[nt, n_head, 512]
-    float* __restrict__ part_m,           // [nt, n_head, split_kv] (unused if split_kv == 1)
-    float* __restrict__ part_l,           // [nt, n_head, split_kv] (unused if split_kv == 1)
+    const float* __restrict__ q,
+    const __half* __restrict__ raw_ring,
+    const __half* __restrict__ comp_cache,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ pos,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ part_acc,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
     int nt, int n_head, int head_dim, int swa_window, int raw_ring_size,
     int comp_stride, int k_sel, float kq_scale, int split_kv
 ) {
@@ -2978,8 +2866,8 @@ __global__ void __launch_bounds__(256, 4) k_dsv41_attn_mqa_f16(
     float m = (split_id == 0 && h < n_head) ? attn_sinks[h] : -INFINITY;
     float l = (split_id == 0 && h < n_head) ? 1.0f : 0.0f;
 
-    const int load_r = warp; // 0..7 (1 warp per KV row)
-    const int load_c = lane; // 0..31 (each thread loads 2 uint4 = 16 FP16 -> 32 threads x 16 = 512 FP16)
+    const int load_r = warp;
+    const int load_c = lane;
 
     for (int k0 = k_begin; k0 < k_end; k0 += 8) {
         const int k_cnt = min(8, k_end - k0);
@@ -3054,16 +2942,13 @@ __global__ void __launch_bounds__(256, 4) k_dsv41_attn_mqa_f16(
     }
 }
 
-// Split-KV reduction for k_dsv41_attn_mqa_f16 with optional fused inverse RoPE + Q8_1 quantization!
-// When out_q8_1 != nullptr, writes quantized rotated attn_out directly to out_q8_1 (skipping attn_out F32 R/W + 2 launches!).
-// Grid: (n_head, nt, 1), Block: 256 (8 warps, 2 Q8_1 blocks of 32 per warp = 512 head_dim).
 __global__ void k_dsv41_attn_split_reduce(
-    const float* __restrict__ part_acc,   // [nt, n_head, split_kv, 512]
-    const float* __restrict__ part_m,     // [nt, n_head, split_kv]
-    const float* __restrict__ part_l,     // [nt, n_head, split_kv]
-    const int32_t* __restrict__ pos,      // [nt]
-    float* __restrict__ out_f32,          // [nt, n_head, 512] (used when out_q8_1 == nullptr)
-    uint8_t* __restrict__ out_q8_1,       // [nt, n_head, 16] block_q8_1_dsv (optional)
+    const float* __restrict__ part_acc,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const int32_t* __restrict__ pos,
+    float* __restrict__ out_f32,
+    uint8_t* __restrict__ out_q8_1,
     int nt, int n_head, int head_dim, int split_kv,
     int n_nope, int n_rot,
     float freq_base, float freq_scale, float ext_factor, float attn_factor,
@@ -3097,7 +2982,7 @@ __global__ void k_dsv41_attn_split_reduce(
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nope_blks = n_nope >> 5;
-    const int blks_per_head = head_dim >> 5; // 16
+    const int blks_per_head = head_dim >> 5;
     const int pos_t = (out_q8_1 != nullptr) ? pos[t] : 0;
 
     #pragma unroll
@@ -3144,8 +3029,6 @@ __global__ void k_dsv41_attn_split_reduce(
     }
 }
 
-// Multi-token (M <= 8) Q5_K x Q8_1 __dp4a GEMV (4 warps/block = 128 threads, 1 warp/row).
-// Grid: (div_ceil(N, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q5_k_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -3214,8 +3097,6 @@ __global__ void k_gemv_q5_k_q8_1(
     }
 }
 
-// Specialized zero-spill zero-shuffle M == 1 Q5_K x Q8_1 __dp4a GEMV (2 rows/warp, 8 rows/block).
-// Grid: (div_ceil(N, 8), 1, 1), Block: 128.
 __global__ void k_gemv_q5_k_q8_1_m1_2rows(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -3247,7 +3128,6 @@ __global__ void k_gemv_q5_k_q8_1_m1_2rows(
         const block_q8_1_dsv* y_lo = y_base + b * 8 + sb_lo;
         const block_q8_1_dsv* y_hi = y_base + b * 8 + sb_hi;
 
-        // Uniform __ldg(uint4*) header broadcast: ZERO __shfl_syncs!
         const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
         const uint32_t qs0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + 48) + lane);
         const uint32_t qh0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + 16) + q8_off);
@@ -3297,15 +3177,13 @@ __global__ void k_gemv_q5_k_q8_1_m1_2rows(
     }
 }
 
-// Contiguous half-K split 2-row Q5_K x Q8_1 GEMV for medium N (1024..=8192, kills 68-SM wave tail!).
-// 2 warps/row-pair x 2 row-pairs/block = 4 rows/block. Grid: (div_ceil(N, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q5_k_q8_1_m1_2rows_halfk(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
     float* __restrict__ Y,
     int N, int K
 ) {
-    __shared__ float smem[2][2][2]; // [pair_in_blk][w_in_pair][row_in_pair]
+    __shared__ float smem[2][2][2];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int pair_in_blk = warp >> 1;
@@ -3391,8 +3269,6 @@ __global__ void k_gemv_q5_k_q8_1_m1_2rows_halfk(
     }
 }
 
-// Fused M == 1 Q5_K gate + up + SwiGLU-clamp (contiguous half-K split, 2 warps/row x 2 rows/block -> kills 68-SM wave tail!).
-// Grid: (div_ceil(N, 2), 1, 1), Block: 128.
 __global__ void k_q5_k_gate_up_swiglu_m1(
     const uint8_t* __restrict__ Wg,
     const uint8_t* __restrict__ Wu,
@@ -3400,7 +3276,7 @@ __global__ void k_q5_k_gate_up_swiglu_m1(
     float* __restrict__ out,
     int N, int K, float clamp
 ) {
-    __shared__ float smem[2][2][2]; // [row_in_blk][w_in_row][0=g, 1=u]
+    __shared__ float smem[2][2][2];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row_in_blk = warp >> 1;
@@ -3486,9 +3362,6 @@ __global__ void k_q5_k_gate_up_swiglu_m1(
     }
 }
 
-// Fused M == 1..8 Q5_K gate + up + SwiGLU-clamp -> Q8_1 directly (eliminates shexp_gate, shexp_up, swiglu_clamp, quantize_q8_1!).
-// Chunked <= 4 tokens per block-y so only 8 float accumulators -> 0 spills!
-// Grid: (div_ceil(N, 32), div_ceil(M, 4), 1), Block: 512 (16 warps x 2 rows = 32 rows = 1 exact Q8_1 block).
 __global__ void k_q5_k_gate_up_swiglu_q8_mt(
     const uint8_t* __restrict__ Wg,
     const uint8_t* __restrict__ Wu,
@@ -3516,7 +3389,6 @@ __global__ void k_q5_k_gate_up_swiglu_q8_mt(
     const int sb_lo = 2 * j;
     const int sb_hi = 2 * j + 1;
 
-    // Process row 0 then row 1 sequentially so peak accumulators stay at 8 floats (0 spills!).
     #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int n = n0 + r;
@@ -3604,8 +3476,6 @@ __global__ void k_q5_k_gate_up_swiglu_q8_mt(
     }
 }
 
-// Specialized zero-spill M == 1 Q5_K x Q8_1 __dp4a GEMV (load-before-shuffle).
-// Grid: (div_ceil(N, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q5_k_q8_1_m1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -3667,8 +3537,6 @@ __global__ void k_gemv_q5_k_q8_1_m1(
     }
 }
 
-// 2 warps/row, 2 rows/block Q5_K x Q8_1 __dp4a GEMV for M == 1, small N (< 1024).
-// Grid: (div_ceil(N, 2), 1, 1), Block: 128.
 __global__ void k_gemv_q5_k_q8_1_m1_splitk(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -3733,8 +3601,6 @@ __global__ void k_gemv_q5_k_q8_1_m1_splitk(
     }
 }
 
-// 4-warp split-K Q5_K x Q8_1 __dp4a GEMV for small N (<= 2048), M <= 8.
-// Grid: (N, 1, 1), Block: 128.
 __global__ void k_gemv_q5_k_q8_1_splitk(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -3884,8 +3750,6 @@ __global__ void k_grouped_gemv_q5_k_q8_1(
     }
 }
 
-// 2 rows/warp grouped Q5_K x Q8_1 GEMV for M == 1 (load-before-shuffle, shared X_q8_1 per group).
-// Grid: (div_ceil(n_groups * ((out_per_group + 1) / 2), 4), 1, 1), Block: 128.
 __global__ void k_grouped_gemv_q5_k_q8_1_m1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -3972,7 +3836,6 @@ __global__ void k_grouped_gemv_q5_k_q8_1_m1(
     }
 }
 
-// Q8_0 x Q8_1 __dp4a GEMV (M <= 8). Grid: (div_ceil(N, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4015,8 +3878,6 @@ __global__ void k_gemv_q8_0_q8_1(
     }
 }
 
-// Specialized zero-spill M == 1 Q8_0 x Q8_1 __dp4a GEMV for large N (> 2048).
-// Grid: (div_ceil(N, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_q8_1_m1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4054,8 +3915,6 @@ __global__ void k_gemv_q8_0_q8_1_m1(
     }
 }
 
-// 2 rows/warp M == 1 Q8_0 x Q8_1 __dp4a GEMV (halves X_q8_1 traffic!).
-// Grid: (div_ceil(N, 8), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_q8_1_m1_2rows(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4106,8 +3965,6 @@ __global__ void k_gemv_q8_0_q8_1_m1_2rows(
     }
 }
 
-// Specialized zero-spill 4-warp split-K Q8_0 x Q8_1 GEMV for M == 1, N <= 2048.
-// Grid: (N, 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_q8_1_m1_splitk(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4151,8 +4008,6 @@ __global__ void k_gemv_q8_0_q8_1_m1_splitk(
     }
 }
 
-// 4-warp split-K Q8_0 x Q8_1 __dp4a GEMV for small N (<= 2048), M <= 8.
-// Grid: (N, 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_q8_1_splitk(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4206,8 +4061,6 @@ __global__ void k_gemv_q8_0_q8_1_splitk(
     }
 }
 
-// IQ2_XXS (66 B / 256 elems) x Q8_1 __dp4a GEMV (M <= 8, SMEM 32-bank LUTs, zero shuffles, zero stack).
-// Grid: (div_ceil(N, 8), 1, 1), Block: 256.
 __global__ void k_gemv_iq2_xxs_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4274,8 +4127,6 @@ __global__ void k_gemv_iq2_xxs_q8_1(
     }
 }
 
-// IQ2_XS (74 B / 256 elems) x Q8_1 __dp4a GEMV (M <= 8, SMEM 32-bank LUTs, zero shuffles).
-// Grid: (div_ceil(N, 8), 1, 1), Block: 256.
 __global__ void k_gemv_iq2_xs_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4346,16 +4197,12 @@ __device__ __forceinline__ uint32_t iq1m_scale8_u32(uint32_t g) {
     return (g << 3) & 0xf8f8f8f8u;
 }
 
-// Branchless bit-exact +/-1 delta on 4 packed bytes in {-8, 0, +8} ({0xf8, 0x00, 0x08}).
-// Produces {-7,+1,+9} when !neg_delta, or {-9,-1,+7} when neg_delta (zero inter-byte carry!).
 __device__ __forceinline__ int iq1m_g8_apply_delta(uint32_t g8, bool neg_delta) {
     const uint32_t pos = g8 | 0x01010101u;
     const uint32_t neg = (g8 ^ 0x0f0f0f0fu) + (((~g8) & 0x08080808u) * 30u);
     return (int)(neg_delta ? neg : pos);
 }
 
-// IQ1_M (56 B / 256 elems) x Q8_1 __dp4a GEMV (M <= 8, exact 16 KB SMEM 32-bank LUTs pre-scaled x8, Block=512 -> 100% occ).
-// Grid: (div_ceil(N, 16), 1, 1), Block: 512.
 __global__ void __launch_bounds__(512, 2) k_gemv_iq1_m_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -4428,10 +4275,6 @@ __global__ void __launch_bounds__(512, 2) k_gemv_iq1_m_q8_1(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Fused M=1 Multi-Expert GPU MoE Kernels (SMEM 32-Bank LUTs + __popc Parity + Pipelined 2D)
-// -----------------------------------------------------------------------------
-
 #define PICK6(h, p0, p1, p2, p3, p4, p5) \
     ((h) == 0 ? (p0) : (h) == 1 ? (p1) : (h) == 2 ? (p2) : (h) == 3 ? (p3) : (h) == 4 ? (p4) : (p5))
 
@@ -4478,7 +4321,6 @@ __device__ __forceinline__ float iq1m_dp_term(
     return (__half2float(__ushort_as_half(su16)) * dy) * (float)(ls * (8 * dp + dterm));
 }
 
-// Bit-exact IQ1_M dot term using SMEM grid pre-scaled by 8 (eliminates 8*dp+dterm shift/add via __dp4a acc!).
 __device__ __forceinline__ float iq1m_dp8_term(
     uint2 sc, uint8_t qh, uint32_t g8_lo, uint32_t g8_hi, bool sc_hi, int shift_sc, uint32_t delta_mask,
     int2 q8, int sum_q8, float dy
@@ -4491,7 +4333,6 @@ __device__ __forceinline__ float iq1m_dp8_term(
     return (__half2float(__ushort_as_half(su16)) * dy) * (float)(ls * dp8);
 }
 
-// Grid: (div_ceil(ff_exp, 8), n_hits, 1), Block: 256 (8 warps/block, 2KB SMEM LUT, __popc parity, 2-block pipeline).
 __global__ void k_moe6_iq2_xxs_gate_up_swiglu(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -4583,7 +4424,6 @@ __global__ void k_moe6_iq2_xxs_gate_up_swiglu(
     }
 }
 
-// Grid: (div_ceil(N, 16), n_hits, 1), Block: 256 (8 warps = 16 rows/block, 2KB SMEM LUT, __popc parity, 3-block Q8 pipeline).
 __global__ void k_moe6_iq2_xxs_down_add(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -4672,7 +4512,6 @@ __global__ void k_moe6_iq2_xxs_down_add(
     }
 }
 
-// Grid: (div_ceil(ff_exp, 8), n_hits, 1), Block: 256 (8 warps/block, 4KB SMEM LUT, __popc parity, 2-block pipeline).
 __global__ void k_moe6_iq2_xs_gate_up_swiglu(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -4767,7 +4606,6 @@ __global__ void k_moe6_iq2_xs_gate_up_swiglu(
     }
 }
 
-// Grid: (div_ceil(N, 16), n_hits, 1), Block: 256 (8 warps = 16 rows/block, 4KB SMEM LUT, __popc parity, 3-block Q8 pipeline).
 __global__ void k_moe6_iq2_xs_down_add(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -4858,7 +4696,6 @@ __global__ void k_moe6_iq2_xs_down_add(
     }
 }
 
-// Grid: (div_ceil(ff_exp, 32), n_hits, 1), Block: 512 (16 warps = 32 rows/block, exact 16KB SMEM LUT, 2 CTAs/SM = 100% occ).
 __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_gate_up_swiglu(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -4949,7 +4786,6 @@ __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_gate_up_swiglu(
     }
 }
 
-// Grid: (div_ceil(N, 32), n_hits, 1), Block: 512 (16 warps = 32 rows/block, exact 16KB SMEM LUT, 3-block Q8 pipeline).
 __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_down_add(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -5048,14 +4884,6 @@ __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_down_add(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Persistent M=1 IQ1_M MoE6 Overhaul: 136-CTA Block=512 (2 CTAs/SM, 16 KiB SMEM LUT loaded ONCE!)
-// -----------------------------------------------------------------------------
-
-// Persistent 136-CTA IQ1_M gate+up+SwiGLU -> Q8_1 directly (EXACT 16 KiB SMEM via saved_lo reuse -> 2 CTAs/SM = 100% occ!).
-// Eliminates mid_f32 global write+read, k_quantize_q8_1 launch, and 3.2x redundant 16 KiB SMEM LUT reloads!
-// Issues all 4 weight block loads (row0 gate/up + row1 gate/up) ahead of SMEM LUT + __dp4a compute.
-// Grid: (min(136, n_hits * (ff_exp / 32)), 1, 1), Block: 512.
 __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_gate_up_swiglu_q8(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -5171,9 +4999,6 @@ __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_gate_up_swiglu_q8(
     }
 }
 
-// Persistent 136-CTA IQ1_M down (4 rows/warp x 16 warps = 64 rows/tile: 4x Q8_1+sq reuse, atomic-free STG.128 to tmp_down[h, N]!).
-// Followed by k_moe6_reduce_add for 100% bit-exact deterministic h=0..n_hits-1 accumulation with zero L2 atomic contention.
-// Grid: (min(136, n_hits * div_ceil(N, 64)), 1, 1), Block: 512.
 __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_down_add_p4(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -5277,8 +5102,6 @@ __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_down_add_p4(
     }
 }
 
-// Deterministic float4 reduction: dst_cur[0..N] += sum_{h=0..n_hits-1} tmp_down[h, 0..N] (hot in L2, ~1.5 us/lyr).
-// Grid: (div_ceil(N / 4, 256), 1, 1), Block: 256.
 __global__ void k_moe6_reduce_add(
     float* __restrict__ dst_cur,
     const float* __restrict__ tmp_down,
@@ -5300,23 +5123,16 @@ __global__ void k_moe6_reduce_add(
     d4[idx] = acc;
 }
 
-// -----------------------------------------------------------------------------
-// Fused M=2..8 Grouped GPU MoE (2 Launches/Layer, Exact Weight Reuse Across Tokens)
-// -----------------------------------------------------------------------------
-
 struct __align__(16) MoeGroupDesc {
     uint64_t gate_ptr;
     uint64_t up_ptr;
     uint64_t down_ptr;
-    int32_t  m_cnt;      // 1..4 (experts with >4 tokens split into 2 descriptors)
-    int32_t  mid_base;   // starting slot in mid_q8_1
-    int32_t  tok_ids[4]; // token indices in 0..nt-1
-    float    weights[4]; // routing weights per token
+    int32_t  m_cnt;
+    int32_t  mid_base;
+    int32_t  tok_ids[4];
+    float    weights[4];
 };
 
-// Grouped IQ1_M gate+up+SwiGLU -> Q8_1 (68 persistent CTAs, Block=1024 -> 32 warps = 32 rows = 1 exact Q8_1 block!).
-// SMEM = 16 KiB LUT + 512 B s_mid[4][32] = 16.5 KiB < 32 KiB -> 1 CTA/SM = 100% occ, 64 KiB L1!
-// Grid: (min(68, n_descs * (ff_exp / 32)), 1, 1), Block: 1024.
 __global__ void __launch_bounds__(1024, 1) k_moe_grouped_iq1_m_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
@@ -5436,8 +5252,6 @@ __global__ void __launch_bounds__(1024, 1) k_moe_grouped_iq1_m_gate_up_swiglu_q8
     }
 }
 
-// Grouped IQ1_M down + scatter-add (136 persistent CTAs, Block=512, 1 row/warp -> 16 rows/tile, 0 syncs inside loop!).
-// Grid: (min(136, n_descs * div_ceil(N, 16)), 1, 1), Block: 512.
 __global__ void __launch_bounds__(512, 2) k_moe_grouped_iq1_m_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
@@ -5518,8 +5332,6 @@ __global__ void __launch_bounds__(512, 2) k_moe_grouped_iq1_m_down_scatter_add(
     }
 }
 
-// Grouped IQ2_XXS gate+up+SwiGLU -> Q8_1 (68 persistent CTAs, Block=1024 -> 32 warps = 32 rows = 1 Q8_1 block).
-// Grid: (min(68, n_descs * (ff_exp / 32)), 1, 1), Block: 1024.
 __global__ void __launch_bounds__(1024, 1) k_moe_grouped_iq2_xxs_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
@@ -5634,8 +5446,6 @@ __global__ void __launch_bounds__(1024, 1) k_moe_grouped_iq2_xxs_gate_up_swiglu_
     }
 }
 
-// Grouped IQ2_XXS down + scatter-add (272 persistent CTAs, Block=256, 1 row/warp -> 8 rows/tile, 0 syncs inside loop).
-// Grid: (min(272, n_descs * div_ceil(N, 8)), 1, 1), Block: 256.
 __global__ void k_moe_grouped_iq2_xxs_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
@@ -5710,8 +5520,6 @@ __global__ void k_moe_grouped_iq2_xxs_down_scatter_add(
     }
 }
 
-// Grouped IQ2_XS gate+up+SwiGLU -> Q8_1 (68 persistent CTAs, Block=1024 -> 32 warps = 32 rows = 1 Q8_1 block).
-// Grid: (min(68, n_descs * (ff_exp / 32)), 1, 1), Block: 1024.
 __global__ void __launch_bounds__(1024, 1) k_moe_grouped_iq2_xs_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
@@ -5825,8 +5633,6 @@ __global__ void __launch_bounds__(1024, 1) k_moe_grouped_iq2_xs_gate_up_swiglu_q
     }
 }
 
-// Grouped IQ2_XS down + scatter-add (272 persistent CTAs, Block=256, 1 row/warp -> 8 rows/tile, 0 syncs inside loop).
-// Grid: (min(272, n_descs * div_ceil(N, 8)), 1, 1), Block: 256.
 __global__ void k_moe_grouped_iq2_xs_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
@@ -5904,8 +5710,6 @@ __global__ void k_moe_grouped_iq2_xs_down_scatter_add(
 
 #undef PICK6
 
-// Dequant IQ2_XXS -> FP16 for cuBLAS batched prefill (8 warps/block, SMEM 32-bank LUTs, uint4 vectorized stores).
-// Grid: (div_ceil(N * nb, 8), 1, 1), Block: 256.
 __global__ void k_dequant_iq2_xxs_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -5948,7 +5752,6 @@ __global__ void k_dequant_iq2_xxs_f16(
     *reinterpret_cast<uint4*>(out) = *reinterpret_cast<const uint4*>(p);
 }
 
-// Grid: (div_ceil(N * nb, 8), 1, 1), Block: 256.
 __global__ void k_dequant_iq2_xs_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -5995,7 +5798,6 @@ __global__ void k_dequant_iq2_xs_f16(
     *reinterpret_cast<uint4*>(out) = *reinterpret_cast<const uint4*>(p);
 }
 
-// Grid: (div_ceil(N * nb, 16), 1, 1), Block: 512 (exact 16 KB SMEM -> 2 CTAs/SM = 32 warps/SM = 100% occ).
 __global__ void __launch_bounds__(512, 2) k_dequant_iq1_m_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -6047,7 +5849,6 @@ __global__ void __launch_bounds__(512, 2) k_dequant_iq1_m_f16(
     *reinterpret_cast<uint4*>(out) = *reinterpret_cast<const uint4*>(p);
 }
 
-// Vectorized float4 row gather (caller passes div_ceil(m * (dim / 4), 256) threads).
 __global__ void k_gather_rows_f32(
     const float* __restrict__ src,
     float* __restrict__ dst,
@@ -6065,7 +5866,6 @@ __global__ void k_gather_rows_f32(
     d4[idx] = __ldg(s4 + (size_t)row_idxs[row] * dim4 + col4);
 }
 
-// Vectorized float4 weighted scatter-add (caller passes div_ceil(m * (dim / 4), 256) threads).
 __global__ void k_weighted_add_rows(
     float* __restrict__ dst,
     const float* __restrict__ src,
@@ -6090,11 +5890,6 @@ __global__ void k_weighted_add_rows(
     *d4 = cur;
 }
 
-// =============================================================================
-// ROUND-2 sm_75 OPTIMIZATIONS (Wins #1-#5) + DSPARK-1017 PRIMITIVES
-// Strictly Turing sm_75 (m16n8k8 legal; 0 m16n8k16/cp.async/.bf16, 0 spills)
-// =============================================================================
-
 __device__ __forceinline__ uint32_t pack_f32x2_to_h2_u32(float a, float b) {
     const __half2 h2 = __floats2half2_rn(a, b);
     const uint16_t lo = __half_as_ushort(__low2half(h2));
@@ -6108,11 +5903,6 @@ __device__ __forceinline__ uint32_t pack_h16x2_to_u32(__half a, __half b) {
     return ((uint32_t)lo) | (((uint32_t)hi) << 16);
 }
 
-// -----------------------------------------------------------------------------
-// Win #5: Split-SoA Q8_0 (16B-aligned qs[N*nb*32] + half d[N*nb], 0 extra VRAM)
-// -----------------------------------------------------------------------------
-
-// Grid: (div_ceil(n_sub * nb, 8), 1, 1), Block: 256 (8 warps/block).
 __global__ void k_dequant_q8_0_soa_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
@@ -6133,7 +5923,6 @@ __global__ void k_dequant_q8_0_soa_f16(
     dst[(size_t)blk_idx * 32 + lane] = __float2half(d * (float)q);
 }
 
-// Exact F32 reference GEMV for Split-SoA Q8_0 (TRUNK_Q8_1=0). Grid: (div_ceil(N, 4), M), Block: 128.
 __global__ void k_gemv_q8_0_soa_f32(
     const uint8_t* __restrict__ W,
     const float* __restrict__ X,
@@ -6164,8 +5953,6 @@ __global__ void k_gemv_q8_0_soa_f32(
     }
 }
 
-// Split-SoA Q8_0 x Q8_1 M==1 GEMV using LDG.128 (int4 = 16 weights = 4x __dp4a per scale!).
-// 2 warps/row x 2 rows/block = 128 threads. Grid: (div_ceil(N, 2), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_soa_q8_1_m1_sk2(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -6187,8 +5974,8 @@ __global__ void k_gemv_q8_0_soa_q8_1_m1_sk2(
         const __half* d_row = reinterpret_cast<const __half*>(W + total_blks * 32) + (size_t)n * nb;
         const block_q8_1_dsv* y_base = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
 
-        const int b_off = lane >> 1;   // 0..15 (16 Q8_0 blocks per warp iteration!)
-        const int half_b = lane & 1;   // 0..1 (16 bytes = int4 per lane)
+        const int b_off = lane >> 1;
+        const int half_b = lane & 1;
         for (int b = w_in_row * 16 + b_off; b < nb; b += 32) {
             const int4 w16 = __ldg(qs_row4 + b * 2 + half_b);
             const float dw = __half2float(__ldg(d_row + b));
@@ -6209,8 +5996,6 @@ __global__ void k_gemv_q8_0_soa_q8_1_m1_sk2(
     }
 }
 
-// Split-SoA Q8_0 x Q8_1 M==1 GEMV for large N (> 2048): 2 rows/warp x 4 warps/block = 8 rows/block.
-// Grid: (div_ceil(N, 8), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_soa_q8_1_m1_2rows(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -6257,9 +6042,6 @@ __global__ void k_gemv_q8_0_soa_q8_1_m1_2rows(
     }
 }
 
-// Fused Split-SoA Q8_0 pair GEMV (wq_a [N1, K] + wkv [N2, K]) sharing cur_q8_1 in ONE launch!
-// 1 row/warp x 4 warps/block -> 448 CTAs for 1280+512=1792 rows (1 single wave, 0 barriers, LDG.128!).
-// Grid: (div_ceil(N1 + N2, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_soa_pair_m1(
     const uint8_t* __restrict__ W1,
     const uint8_t* __restrict__ W2,
@@ -6303,8 +6085,6 @@ __global__ void k_gemv_q8_0_soa_pair_m1(
     if (lane == 0) Y[n] = acc;
 }
 
-// Multi-token (M <= 8) Split-SoA Q8_0 x Q8_1 GEMV (LDG.128 weights reused across all M tokens!).
-// Grid: (div_ceil(N, 4), 1, 1), Block: 128.
 __global__ void k_gemv_q8_0_soa_q8_1_mt(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -6347,10 +6127,6 @@ __global__ void k_gemv_q8_0_soa_q8_1_mt(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Win #2: Wave-Quantized Q5_K GEMV (sk5/sk3/sk4) + L1-Direct Fused wo_a->Q8_1
-// -----------------------------------------------------------------------------
-
 __device__ __forceinline__ float q5k_dp_block_fast(
     uint4 hdr, uint32_t qs, uint32_t qh, int j, int q8_off,
     float2 ds_lo, float2 ds_hi, int q8_lo, int q8_hi
@@ -6391,9 +6167,6 @@ __device__ __forceinline__ float q5k_dp_block_fast(
     return res;
 }
 
-// shexp gate+up+SwiGLU M==1: 5-warp split-K (nb % 5 == 0, e.g. K=5120 -> nb=20 -> 4 blks/warp).
-// Block=160 (6 CTAs/SM = 408 CTAs/wave -> 2304/408 = 5.65 waves = 94.1% eff vs 70.6%!), pipelined gate+up loads!
-// Grid: (N, 1, 1), Block: 160.
 __global__ void __launch_bounds__(160, 6) k_q5_k_gate_up_swiglu_m1_sk5(
     const uint8_t* __restrict__ Wg,
     const uint8_t* __restrict__ Wu,
@@ -6428,7 +6201,6 @@ __global__ void __launch_bounds__(160, 6) k_q5_k_gate_up_swiglu_m1_sk5(
         const block_q8_1_dsv* y_lo = y_base + b * 8 + sb_lo;
         const block_q8_1_dsv* y_hi = y_base + b * 8 + sb_hi;
 
-        // Issue gate + up + X_q8_1 loads together for 2x MLP!
         const uint4 hdrg = __ldg(reinterpret_cast<const uint4*>(blkg));
         const uint32_t qsg = __ldg(reinterpret_cast<const uint32_t*>(blkg + 48) + lane);
         const uint32_t qhg = __ldg(reinterpret_cast<const uint32_t*>(blkg + 16) + q8_off);
@@ -6462,9 +6234,6 @@ __global__ void __launch_bounds__(160, 6) k_q5_k_gate_up_swiglu_m1_sk5(
     }
 }
 
-// shexp down M==1: 3-warp split-K x 2 row-pairs/block (nb % 3 == 0, e.g. K=2304 -> nb=9 -> exact 3,3,3!).
-// Block=192 (5 CTAs/SM = 340 CTAs/wave -> 1280/340 = 3.76 waves = 94.1% eff + 0 odd-nb imbalance!).
-// Grid: (div_ceil(N, 4), 1, 1), Block: 192.
 __global__ void __launch_bounds__(192, 5) k_gemv_q5_k_q8_1_m1_2rows_sk3(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -6532,9 +6301,6 @@ __global__ void __launch_bounds__(192, 5) k_gemv_q5_k_q8_1_m1_2rows_sk3(
     }
 }
 
-// wo_b M==1: 4-warp split-K x 1 row-pair/block (nb % 4 == 0, e.g. K=8192 -> nb=32 -> 8 blks/warp).
-// Block=128 (8 CTAs/SM = 544 CTAs/wave -> 2560/544 = 4.71 waves = 94.1% eff vs 78.4%!).
-// Grid: (div_ceil(N, 2), 1, 1), Block: 128.
 __global__ void __launch_bounds__(128, 8) k_gemv_q5_k_q8_1_m1_2rows_sk4(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -6599,10 +6365,6 @@ __global__ void __launch_bounds__(128, 8) k_gemv_q5_k_q8_1_m1_2rows_sk4(
     }
 }
 
-// Fused wo_a (grouped Q5_K) -> Q8_1 directly (L1-resident X_q8_1 via __ldg, 128B SMEM epilogue, 0 initial sync!).
-// Eliminates oa[8192] F32 write/read AND k_quantize_q8_1(8192) launch (40 launches/tok!).
-// Requires out_per_group % 32 == 0.
-// Grid: (n_groups * (out_per_group / 32), 1, 1) = 256 CTAs (1.88 waves = 94.1% eff!), Block: 512.
 __global__ void __launch_bounds__(512, 2) k_grouped_gemv_q5_k_q8_1_m1_q8out(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -6676,22 +6438,15 @@ __global__ void __launch_bounds__(512, 2) k_grouped_gemv_q5_k_q8_1_m1_q8out(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Win #3: Fused hc_post_inplace + hc_pre_rms_norm_q8_1 & 3-row BF16 Router
-// -----------------------------------------------------------------------------
-
-// Single-pass fused hc_post_inplace(attn) + hc_pre(attn_pre) + RMSNorm(ffn_norm) + Q8_1(gpu_moe_q8_x).
-// Safe when cur == y_f32 because all cur reads complete before __syncthreads() and y_f32 writes happen after!
-// Requires hc == 4, dim == 5120 (160 Q8_1 blocks = 16 warps x 10 blocks). Grid: (nt, 1, 1), Block: 512.
 __global__ void k_hc_post_inplace_pre_rms_norm_q8_1(
-    const float* __restrict__ cur,      // [nt, dim]
-    float* __restrict__ residual,       // [nt, 4, dim] (updated in-place!)
-    const float* __restrict__ post,     // [nt, 4] (attn_post)
-    const float* __restrict__ comb,     // [nt, 4, 4] (attn_comb)
-    const float* __restrict__ pre_attn, // [nt, 4] (attn_pre)
-    const float* __restrict__ norm_w,   // [dim] (ffn_norm)
-    float* __restrict__ y_f32,          // [nt, dim] (may alias cur!)
-    uint8_t* __restrict__ y_q8_1,       // [nt, dim / 32] block_q8_1_dsv (optional)
+    const float* __restrict__ cur,
+    float* __restrict__ residual,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    const float* __restrict__ pre_attn,
+    const float* __restrict__ norm_w,
+    float* __restrict__ y_f32,
+    uint8_t* __restrict__ y_q8_1,
     int nt, int dim, float eps
 ) {
     __shared__ float s_sum[16];
@@ -6780,8 +6535,6 @@ __global__ void k_hc_post_inplace_pre_rms_norm_q8_1(
     }
 }
 
-// 3-row/CTA vectorized BF16 GEMV for M == 1 (ffn_gate_inp N=384, K=5120 -> 128 CTAs = 94.1% 1-wave + 3x X reuse!).
-// Grid: (div_ceil(N, 3), 1, 1), Block: 256 (8 warps).
 __global__ void k_gemv_bf16_f32_m1_3rows(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
@@ -6845,36 +6598,28 @@ __global__ void k_gemv_bf16_f32_m1_3rows(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Win #4: Turing sm_75 mma.sync.m16n8k8 TC MQA + Normalized FP16 Partials
-// -----------------------------------------------------------------------------
-
-// Turing sm_75 Tensor-Core MQA Decode Attention (mma.sync.aligned.m16n8k8 FP16->FP32, 16 Q-heads/CTA!).
-// 8 warps split head_dim=512 (64 dims/warp = 8 MMA tiles -> 16 Q regs + 32 acc regs = 0 spills!).
-// Padded s_kv[8][520] gives 0 bank conflicts on Q.K^T and high throughput on P.V.
-// Grid: (div_ceil(n_head, 16), split_kv, nt), Block: 256.
 __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
-    const float* __restrict__ q,          // [nt, n_head, 512]
-    const __half* __restrict__ raw_ring,  // [raw_ring_size, 512]
-    const __half* __restrict__ comp_cache,// [max_comp, 640] or nullptr
-    const int32_t* __restrict__ topk_ids, // [nt, k_sel] or nullptr
-    const int32_t* __restrict__ n_visible,// [nt] or nullptr
-    const int32_t* __restrict__ pos,      // [nt]
-    const float* __restrict__ attn_sinks, // [n_head]
-    __half* __restrict__ part_acc_f16,    // [nt, n_head, split_kv, 512] normalized (acc / l)
-    float* __restrict__ part_m,           // [nt, n_head, split_kv]
-    float* __restrict__ part_l,           // [nt, n_head, split_kv]
+    const float* __restrict__ q,
+    const __half* __restrict__ raw_ring,
+    const __half* __restrict__ comp_cache,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ n_visible,
+    const int32_t* __restrict__ pos,
+    const float* __restrict__ attn_sinks,
+    __half* __restrict__ part_acc_f16,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
     int nt, int n_head, int head_dim, int swa_window, int raw_ring_size,
     int comp_stride, int k_sel, float kq_scale, int split_kv
 ) {
-    __shared__ __half s_kv[8][520];       // 8,320 B (16B-aligned rows, +4-bank stride -> 0 conflicts!)
-    __shared__ float s_scores[8][16][8];  // 4,096 B (warp partial Q.K^T scores)
+    __shared__ __half s_kv[8][520];
+    __shared__ float s_scores[8][16][8];
     __shared__ uint8_t s_valid[8];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int groupID = lane >> 2; // 0..7
-    const int tid = lane & 3;      // 0..3
+    const int groupID = lane >> 2;
+    const int tid = lane & 3;
     const int h_base = blockIdx.x * 16;
     const int h0 = h_base + groupID;
     const int h1 = h0 + 8;
@@ -6894,7 +6639,7 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
     const int k_end = min(n_total, k_begin + chunk);
     const int32_t* row_ids = (n_comp > 0) ? (topk_ids + (size_t)t * k_sel) : nullptr;
 
-    const int d_base = warp * 64; // each warp owns 64 of the 512 head dims
+    const int d_base = warp * 64;
     uint32_t q_frag[8][2];
     float acc[8][4];
     const float* q_t = q + (size_t)t * n_head * head_dim;
@@ -6926,7 +6671,6 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
 
     for (int k0 = k_begin; k0 < k_end; k0 += 8) {
         const int k_cnt = min(8, k_end - k0);
-        // Load up to 8 KV rows into s_kv[0..7][0..511] (1 warp per KV row, coalesced uint4).
         if (warp < k_cnt) {
             const int k_idx = k0 + warp;
             const __half* src = nullptr;
@@ -6956,7 +6700,6 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
         }
         __syncthreads();
 
-        // Q.K^T via sm_75 mma.sync.m16n8k8 (each warp accumulates its 64-dim partial S[16, 8]).
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -6975,7 +6718,6 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
         s_scores[warp][groupID + 8][tid * 2 + 1] = s3;
         __syncthreads();
 
-        // Sum partial scores across all 8 warps.
         float ts0 = 0.0f, ts1 = 0.0f, ts2 = 0.0f, ts3 = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
@@ -6991,7 +6733,6 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
         ts2 = v_even ? (ts2 * kq_scale) : -INFINITY;
         ts3 = v_odd  ? (ts3 * kq_scale) : -INFINITY;
 
-        // 4-lane quad online softmax for h0 (ts0, ts1) and h1 (ts2, ts3).
         float tm0 = fmaxf(ts0, ts1);
         tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
         tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
@@ -7021,7 +6762,6 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
         const uint32_t a0 = pack_f32x2_to_h2_u32(p0, p1);
         const uint32_t a1 = pack_f32x2_to_h2_u32(p2, p3);
 
-        // P.V via sm_75 mma.sync.m16n8k8 directly into acc[u][0..3]!
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             acc[u][0] *= exp_m0;
@@ -7040,7 +6780,6 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
         if (k0 + 8 < k_end) __syncthreads();
     }
 
-    // Write normalized FP16 part_acc + part_m/part_l.
     if (h0 < n_head) {
         const size_t slot0 = ((size_t)t * n_head + h0) * (size_t)split_kv + (size_t)split_id;
         if (warp == 0 && tid == 0) {
@@ -7071,21 +6810,19 @@ __global__ void __launch_bounds__(256, 2) k_dsv41_attn_mqa_tc_f16(
     }
 }
 
-// Split-KV reduction for normalized FP16 part_acc + optional fused inverse RoPE + Q8_1 quantization!
-// Grid: (n_head, nt, 1), Block: 256 (8 warps, 2 Q8_1 blocks of 32 per warp = 512 head_dim).
 __global__ void k_dsv41_attn_split_reduce_f16(
-    const __half* __restrict__ part_acc_f16, // [nt, n_head, split_kv, 512] normalized (acc / l)
-    const float* __restrict__ part_m,        // [nt, n_head, split_kv]
-    const float* __restrict__ part_l,        // [nt, n_head, split_kv]
-    const int32_t* __restrict__ pos,         // [nt]
-    float* __restrict__ out_f32,             // [nt, n_head, 512] (used when out_q8_1 == nullptr)
-    uint8_t* __restrict__ out_q8_1,          // [nt, n_head, 16] block_q8_1_dsv (optional)
+    const __half* __restrict__ part_acc_f16,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const int32_t* __restrict__ pos,
+    float* __restrict__ out_f32,
+    uint8_t* __restrict__ out_q8_1,
     int nt, int n_head, int head_dim, int split_kv,
     int n_nope, int n_rot,
     float freq_base, float freq_scale, float ext_factor, float attn_factor,
     int n_ctx_orig, float beta_fast, float beta_slow
 ) {
-    __shared__ float s_w[16]; // normalized convex weights (exp(m_s - m_g) * l_s) / l_tot
+    __shared__ float s_w[16];
 
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -7160,14 +6897,9 @@ __global__ void k_dsv41_attn_split_reduce_f16(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Win #1: MoE6 R2 — Low-Reg __half22float2 IQ1_M + Deterministic 4-Row Down P4
-// -----------------------------------------------------------------------------
-
 #define PICK6(h, p0, p1, p2, p3, p4, p5) \
     ((h) == 0 ? (p0) : (h) == 1 ? (p1) : (h) == 2 ? (p2) : (h) == 3 ? (p3) : (h) == 4 ? (p4) : (p5))
 
-// Zero-SHFL 2-block IQ1_M helper using ONE __half22float2 for both blocks!
 __device__ __forceinline__ float2 iq1m_dp8_pair_direct(
     uint2 sc0, uint8_t qs0, uint8_t qh0,
     uint2 sc1, uint8_t qs1, uint8_t qh1,
@@ -7189,8 +6921,6 @@ __device__ __forceinline__ float2 iq1m_dp8_pair_direct(
     return make_float2((dw.x * dy) * (float)(ls0 * dp0), (dw.y * dy) * (float)(ls1 * dp1));
 }
 
-// Persistent 136-CTA IQ1_M gate+up+SwiGLU -> Q8_1 (R2): low-reg (zero b+1 staging) + __half22float2 paired F2F!
-// Grid: (min(136, n_hits * (ff_exp / 32)), 1, 1), Block: 512 (2 CTAs/SM, 16 KiB SMEM).
 __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_gate_up_swiglu_q8_r2(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -7309,8 +7039,6 @@ __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_gate_up_swiglu_q8_r2(
     }
 }
 
-// Persistent 136-CTA IQ1_M 4-Row Down P4 (R2): low-reg (zero b+1 staging) + __half22float2 paired F2F + STG.128!
-// Grid: (min(136, n_hits * div_ceil(N, 64)), 1, 1), Block: 512.
 __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_down_p4_r2(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -7418,7 +7146,6 @@ __global__ void __launch_bounds__(512, 2) k_moe6_iq1_m_down_p4_r2(
     }
 }
 
-// Zero-SHFL 2-block IQ2_XXS helper using ONE __half22float2 for both blocks!
 __device__ __forceinline__ float2 iq2xxs_dp_pair_direct(
     __half d0, uint8_t g0, uint32_t a1_0,
     __half d1, uint8_t g1, uint32_t a1_1,
@@ -7432,8 +7159,6 @@ __device__ __forceinline__ float2 iq2xxs_dp_pair_direct(
     );
 }
 
-// Persistent 272-CTA IQ2_XXS 4-Row Down P4 (R2): low-reg + 4x mid_q8_1 reuse + atomic-free deterministic STG.128!
-// Grid: (min(272, n_hits * div_ceil(N, 32)), 1, 1), Block: 256 (4 CTAs/SM).
 __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_down_p4_r2(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -7535,7 +7260,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_down_p4_r2(
     }
 }
 
-// Zero-SHFL 2-block IQ2_XS helper using ONE __half22float2 for both blocks!
 __device__ __forceinline__ float2 iq2xs_dp_pair_direct(
     __half d0, uint16_t q0, uint8_t sc0,
     __half d1, uint16_t q1, uint8_t sc1,
@@ -7550,8 +7274,6 @@ __device__ __forceinline__ float2 iq2xs_dp_pair_direct(
     );
 }
 
-// Persistent 272-CTA IQ2_XS 4-Row Down P4 (R2): low-reg + 4x mid_q8_1 reuse + atomic-free deterministic STG.128!
-// Grid: (min(272, n_hits * div_ceil(N, 32)), 1, 1), Block: 256 (4 CTAs/SM).
 __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xs_down_p4_r2(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -7655,16 +7377,10 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xs_down_p4_r2(
 
 #undef PICK6
 
-// -----------------------------------------------------------------------------
-// DSpark-1017 Primitives (Trap #1 pre-layer mHC mean + Trap #3 bidir SWA-128+B)
-// -----------------------------------------------------------------------------
-
-// Trap #1: Pre-layer arithmetic mean over hc=4 streams: dst[t, slot_idx * dim + d] = 0.25 * sum_c inp[t, c, d].
-// Vectorized float4. Grid: (div_ceil(nt * (dim / 4), 256), 1, 1), Block: 256.
 __global__ void k_pool_mhc_mean(
-    const float* __restrict__ inp, // [nt, 4, dim]
-    float* __restrict__ dst,       // [nt, 3 * dim]
-    int nt, int dim, int slot_idx  // slot_idx in {0, 1, 2} for target layers [37, 38, 39]
+    const float* __restrict__ inp,
+    float* __restrict__ dst,
+    int nt, int dim, int slot_idx
 ) {
     const int dim4 = dim >> 2;
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -7688,15 +7404,12 @@ __global__ void k_pool_mhc_mean(
     );
 }
 
-// Trap #3: DSpark-1017 Bidirectional SWA-128 + B-token Draft Block Attention (non-causal over kv_blk[0..nt-1]!).
-// Every query t in 0..nt-1 attends to ALL min(swa_window, committed_len) valid ring slots CONCAT ALL nt draft keys.
-// Grid: (n_head, nt, 1), Block: 256 (8 warps splitting n_ring + nt keys).
 __global__ void k_dspark_attn_bidir_swa(
-    const float* __restrict__ q,           // [nt, n_head, 512]
-    const __half* __restrict__ mtp_ring,   // [swa_window, 512] (committed target KV ring, pos % swa_window)
-    const float* __restrict__ kv_blk_f32,  // [nt, 512] (current draft block keys/values, bidirectional!)
-    const float* __restrict__ attn_sinks,  // [n_head]
-    float* __restrict__ out,               // [nt, n_head, 512]
+    const float* __restrict__ q,
+    const __half* __restrict__ mtp_ring,
+    const float* __restrict__ kv_blk_f32,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ out,
     int nt, int n_head, int head_dim, int swa_window, int committed_len, float kq_scale
 ) {
     __shared__ float s_m[8];
@@ -7795,22 +7508,6 @@ __global__ void k_dspark_attn_bidir_swa(
         out_ptr[d] = v * inv_l;
     }
 }
-
-// =============================================================================
-// Wave-2 SoA16 v2: 0-VRAM 8-Lane x 4-Subgroup (16 Rows/Warp) Coalesced MoE
-// =============================================================================
-// Exact same byte footprint (0 extra VRAM!), 100% coalesced LDG.128/LDG.64,
-// LDS.64 grid LUTs, zero-POPC SMEM sign-mask LUT, 1 full Q8_1 block (32 w) per
-// lane -> 4x fewer I2F/FMUL/FFMA/H2F2/IMUL ops & 3-step 8-lane XOR reduction.
-//
-// Per 16-row x 256-weight tile-block (lane = g*8 + ib, g in 0..3, ib in 0..7):
-//   - IQ1_M_SOA16  (896 B): qs4[32]*16B (512B) + qh4[32]*8B (256B)
-//                           + d4[4]*8B (32B) + sc24_packed[4][6]*4B (96B)
-//   - IQ2_XXS_SOA16(1056 B): qs4[32]*16B (512B) + aux1_4[32]*16B (512B)
-//                           + d4[4]*8B (32B)
-//   - IQ2_XS_SOA16 (1184 B): qs_lo[32]*16B (512B) + qs_hi[32]*16B (512B)
-//                           + sc4[32]*4B (128B) + d4[4]*8B (32B)
-// Requires N % 16 == 0, K % 256 == 0, and 16 * (K/256) * blk_bytes <= 49152.
 
 __device__ __forceinline__ float warp_reduce_sum8(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 4);
@@ -7975,10 +7672,6 @@ __device__ __forceinline__ void iq2xs_soa16_v2_dp32_4rows(
     iq2xs_soa16_v2_dp32_row(2, qs_lo, qs_hi, sc4, s_grid, q8_0, q8_1, q8_2, q8_3, dw23.x, dy, a2);
     iq2xs_soa16_v2_dp32_row(3, qs_lo, qs_hi, sc4, s_grid, q8_0, q8_1, q8_2, q8_3, dw23.y, dy, a3);
 }
-
-// -----------------------------------------------------------------------------
-// In-Place SMEM-Tiled Repack Kernels v2 (Grid: (N/16, 1, 1), Block: 256)
-// -----------------------------------------------------------------------------
 
 __global__ void k_repack_iq1_m_soa16(uint8_t* __restrict__ W, int N, int K) {
     extern __shared__ uint8_t s_raw[];
@@ -8182,16 +7875,9 @@ __global__ void k_repack_iq2_xs_soa16(uint8_t* __restrict__ W, int N, int K) {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Fused M=1 Persistent MoE6 SoA16 v2 Kernels (Block=256, 4 CTAs/SM, 16 rows/warp)
-// -----------------------------------------------------------------------------
-
 #define PICK6_SOA(h, p0, p1, p2, p3, p4, p5) \
     ((h) == 0 ? (p0) : (h) == 1 ? (p1) : (h) == 2 ? (p2) : (h) == 3 ? (p3) : (h) == 4 ? (p4) : (p5))
 
-// IQ1_M SoA16 v2 gate+up+SwiGLU -> Q8_1:
-// Block=256 (4 warps gate + 4 warps up) x 16 rows/warp = 64 rows/CTA (2 Q8_1 blocks).
-// Grid: (min(272, n_hits * (ff_exp / 64)), 1, 1), Block: 256.
 __global__ void __launch_bounds__(256, 4) k_moe6_iq1_m_soa16_gate_up_swiglu_q8(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -8217,8 +7903,8 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq1_m_soa16_gate_up_swiglu_q8(
     const int sc_bsh = ((ib * 3) & 3) * 8;
 
     const uint2 saved_g = (threadIdx.x < 64) ? s_grid[threadIdx.x] : make_uint2(0u, 0u);
-    const int is_up = warp >> 2;          // 0 = gate (warps 0..3), 1 = up (warps 4..7)
-    const int w_sub = warp & 3;           // 0..3 -> 4 x 16-row tiles = 64 rows
+    const int is_up = warp >> 2;
+    const int w_sub = warp & 3;
 
     const int nb = K >> 8;
     const size_t tile_bytes = (size_t)nb * 896;
@@ -8296,8 +7982,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq1_m_soa16_gate_up_swiglu_q8(
     }
 }
 
-// IQ1_M SoA16 v2 Down P4: Block=256 (8 warps x 16 rows = 128 rows/CTA, 4 CTAs/SM, STG.128).
-// Grid: (min(272, n_hits * div_ceil(N, 128)), 1, 1), Block: 256.
 __global__ void __launch_bounds__(256, 4) k_moe6_iq1_m_soa16_down_p4(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -8371,9 +8055,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq1_m_soa16_down_p4(
     }
 }
 
-// IQ2_XXS SoA16 v2 gate+up+SwiGLU -> Q8_1:
-// Block=256 (4 warps gate + 4 warps up) x 16 rows/warp = 64 rows/CTA (2 Q8_1 blocks).
-// Grid: (min(272, n_hits * (ff_exp / 64)), 1, 1), Block: 256.
 __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_gate_up_swiglu_q8(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -8459,8 +8140,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_gate_up_swiglu_q8
     }
 }
 
-// IQ2_XXS SoA16 v2 Down P4: Block=256 (8 warps x 16 rows = 128 rows/CTA, 4 CTAs/SM, STG.128).
-// Grid: (min(272, n_hits * div_ceil(N, 128)), 1, 1), Block: 256.
 __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_down_p4(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -8521,9 +8200,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xxs_soa16_down_p4(
     }
 }
 
-// IQ2_XS SoA16 v2 gate+up+SwiGLU -> Q8_1:
-// Block=256 (4 warps gate + 4 warps up) x 16 rows/warp = 64 rows/CTA (2 Q8_1 blocks).
-// Grid: (min(272, n_hits * (ff_exp / 64)), 1, 1), Block: 256.
 __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xs_soa16_gate_up_swiglu_q8(
     uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, uint64_t g4, uint64_t g5,
     uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4, uint64_t u5,
@@ -8610,8 +8286,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xs_soa16_gate_up_swiglu_q8(
     }
 }
 
-// IQ2_XS SoA16 v2 Down P4: Block=256 (8 warps x 16 rows = 128 rows/CTA, 4 CTAs/SM, STG.128).
-// Grid: (min(272, n_hits * div_ceil(N, 128)), 1, 1), Block: 256.
 __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xs_soa16_down_p4(
     uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3, uint64_t d4, uint64_t d5,
     float w0, float w1, float w2, float w3, float w4, float w5,
@@ -8672,10 +8346,6 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq2_xs_soa16_down_p4(
         }
     }
 }
-
-// -----------------------------------------------------------------------------
-// Grouped M=2..8 Batched MoE SoA16 v2 Kernels (Block=256, 4 CTAs/SM)
-// -----------------------------------------------------------------------------
 
 __device__ __forceinline__ void iq1m_soa16_v2_grouped_row(
     int R,
@@ -8795,7 +8465,6 @@ __device__ __forceinline__ void iq2xs_soa16_v2_grouped_row(
     }
 }
 
-// IQ1_M SoA16 v2 Grouped gate+up+SwiGLU -> Q8_1 (Block=256, 64 rows/CTA = 2 Q8_1 blks)
 __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
@@ -8819,7 +8488,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_gate_up_swig
     const int sc_w1 = (sc_w0 < 5) ? (sc_w0 + 1) : 5;
     const int sc_bsh = ((ib * 3) & 3) * 8;
 
-    const uint2 saved_g = s_grid[threadIdx.x]; // 256 uint2 = 2048 B = 512 floats (4 toks x 2 x 64)
+    const uint2 saved_g = s_grid[threadIdx.x];
     const int is_up = warp >> 2;
     const int w_sub = warp & 3;
     const int nb = K >> 8;
@@ -8861,7 +8530,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_gate_up_swig
         }
 
         __syncthreads();
-        float* s_gu = reinterpret_cast<float*>(s_grid); // [4][2][64] = 512 floats
+        float* s_gu = reinterpret_cast<float*>(s_grid);
         #pragma unroll
         for (int m = 0; m < 4; ++m) {
             if (m < m_cnt) {
@@ -8879,7 +8548,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_gate_up_swig
             }
         }
         __syncthreads();
-        // Warps 0..7 quantize (m = warp >> 1, half64 = warp & 1) in parallel!
         const int m_q = warp >> 1;
         const int h_q = warp & 1;
         if (m_q < m_cnt) {
@@ -8908,7 +8576,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_gate_up_swig
     }
 }
 
-// IQ1_M SoA16 v2 Grouped Down Scatter-Add (Block=256, 128 rows/CTA, 4 CTAs/SM)
 __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
@@ -8992,7 +8659,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq1_m_soa16_down_scatter
     }
 }
 
-// IQ2_XXS SoA16 v2 Grouped gate+up+SwiGLU -> Q8_1 (Block=256, 64 rows/CTA)
 __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
@@ -9001,7 +8667,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_gate_up_sw
     int n_descs, int ff_exp, int K, float clamp
 ) {
     __shared__ uint2 s_grid[256];
-    __shared__ float s_gu[512]; // [4][2][64]
+    __shared__ float s_gu[512];
     {
         const uint64_t ge = __ldg(iq2xxs_grid + threadIdx.x);
         s_grid[threadIdx.x] = make_uint2((uint32_t)ge, (uint32_t)(ge >> 32));
@@ -9091,7 +8757,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_gate_up_sw
     }
 }
 
-// IQ2_XXS SoA16 v2 Grouped Down Scatter-Add (Block=256, 128 rows/CTA)
 __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
@@ -9169,7 +8834,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_down_scatt
     }
 }
 
-// IQ2_XS SoA16 v2 Grouped gate+up+SwiGLU -> Q8_1 (Block=256, 64 rows/CTA)
 __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
@@ -9178,7 +8842,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xs_soa16_gate_up_swi
     int n_descs, int ff_exp, int K, float clamp
 ) {
     __shared__ uint2 s_grid[512];
-    __shared__ float s_gu[512]; // [4][2][64]
+    __shared__ float s_gu[512];
     #pragma unroll
     for (int i = threadIdx.x; i < 512; i += 256) {
         const uint64_t ge = __ldg(iq2xs_grid + i);
@@ -9270,7 +8934,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xs_soa16_gate_up_swi
     }
 }
 
-// IQ2_XS SoA16 v2 Grouped Down Scatter-Add (Block=256, 128 rows/CTA)
 __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xs_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
@@ -9350,11 +9013,6 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xs_soa16_down_scatte
     }
 }
 
-// -----------------------------------------------------------------------------
-// Single-Matrix GEMV (M <= 8) & FP16 Dequant (M > 8 Prefill) SoA16 v2 Kernels
-// -----------------------------------------------------------------------------
-
-// Grid: (div_ceil(N, 128), 1, 1), Block: 256 (8 warps x 16 rows/warp).
 __global__ void __launch_bounds__(256, 4) k_gemv_iq1_m_soa16_q8_1(
     const uint8_t* __restrict__ W,
     const uint8_t* __restrict__ X_q8_1,
@@ -9552,8 +9210,6 @@ __global__ void __launch_bounds__(256, 4) k_gemv_iq2_xs_soa16_q8_1(
     }
 }
 
-// FP16 Dequant SoA16 v2 (M > 8 prefill cuBLAS):
-// 1 warp = 16 rows x 1 block (256 weights). Grid: (div_ceil((N/16)*nb, 8), 1, 1), Block: 256.
 __device__ __forceinline__ void store_dequant8_f16_iq1m(
     __half* dst, uint2 gv, float dl, float delta
 ) {
@@ -9733,4 +9389,4 @@ __global__ void __launch_bounds__(256, 4) k_dequant_iq2_xs_soa16_f16(
     }
 }
 
-} // extern "C"
+}

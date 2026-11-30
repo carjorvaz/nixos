@@ -1,5 +1,3 @@
-//! 12-physical-core pinned worker pool + `MADV_HUGEPAGE` DDR4 expert arena + batched SwiGLU MoE.
-
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::File;
@@ -20,11 +18,10 @@ use crate::sk_formats::{dot_sk_q8_1_row_scalar, fp16_to_fp32, SkCode};
 
 pub const HY4_E: usize = 512;
 pub const HY4_TOPK: usize = 16;
-pub const HY4_RB: usize = 64; // output rows per work unit
-pub const HY4_NUNIT: usize = HY4_D / HY4_RB; // 24 units per expert
+pub const HY4_RB: usize = 64;
+pub const HY4_NUNIT: usize = HY4_D / HY4_RB;
 pub const SWIGLU_LIMIT: f32 = 10.0;
 
-/// Active CPU MoE ISA tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuMoeIsa {
     Avx512BwVnniNoVbmi,
@@ -92,7 +89,6 @@ pub fn quantize_act_row(x: &[f32], hi: bool, out: &mut ActRow) {
     }
 }
 
-/// Reconstruct `[BlockQ8_1G64; 24]` from `ActRow` for the portable scalar fallback path.
 fn unpack_act_row_blocks(a: &ActRow, hi: bool, q1: &mut [BlockQ8_1G64; HY4_NB], q2: &mut [BlockQ8_1G64; HY4_NB]) {
     for b in 0..HY4_NB {
         let sb = b >> 2;
@@ -129,6 +125,9 @@ pub fn rows_gemm_dispatch(
     hi: bool,
     pf_rows: usize,
 ) {
+    assert!(w.len() >= nrows * 6 * code.superblock_bytes());
+    assert!(out.len() >= xs.len() * nrows);
+    assert!(xs.iter().all(|p| !p.is_null()));
     #[cfg(target_arch = "x86_64")]
     {
         if has_cascadelake_vnni() {
@@ -194,7 +193,6 @@ fn unpack_dyn_act_blocks(
     }
 }
 
-/// Arbitrary-`K` (`n_sb * 256`) `S_K` GEMM over `nrows` rows starting at `out[r0..]`, `out_stride = total_n`.
 pub fn rows_gemm_dyn_dispatch(
     code: SkCode,
     n_sb: usize,
@@ -209,6 +207,11 @@ pub fn rows_gemm_dyn_dispatch(
     if xs.is_empty() || nrows == 0 {
         return;
     }
+    assert!(n_sb > 0);
+    assert!(out_stride >= nrows);
+    assert!(w_rows.len() >= nrows * n_sb * code.superblock_bytes());
+    assert!(xs.iter().all(|a| a.n_sb == n_sb));
+    assert!(out_from_r0.len() >= (xs.len() - 1) * out_stride + nrows);
     #[cfg(target_arch = "x86_64")]
     {
         if has_cascadelake_vnni() {
@@ -242,8 +245,6 @@ pub fn rows_gemm_dyn_dispatch(
         }
     }
 }
-
-// ----------------------------------------------------------------------------- Arena allocation (`MADV_HUGEPAGE` on Linux)
 
 const PROT_READ_WRITE: i32 = 0x1 | 0x2;
 const MAP_PRIVATE_ANON: i32 = {
@@ -477,7 +478,7 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
             if present && pfn != 0 {
                 nonzero_pfns += 1;
                 let pa = pfn * 4096;
-                let band = (pa >> 34) as usize; // 16 GiB physical band
+                let band = (pa >> 34) as usize;
                 band_of_pg[i] = band;
                 let svec = band_samples.entry(band).or_default();
                 if svec.len() < 128 {
@@ -577,8 +578,6 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
     Ok(dst_slab)
 }
 
-/// `MADV_HUGEPAGE` DDR4 resident arena holding `Hy4-Flash` MoE experts (`layers x 512`),
-/// compacted via `mremap` to fast `< 128 GiB` `2 MiB` hugepages on Linux, or zero-copy `MAP_SHARED` `mmap` backing.
 pub struct Hy4ExpertArena {
     slabs: Vec<ArenaSlab>,
     arena_bytes: usize,
@@ -592,7 +591,6 @@ unsafe impl Sync for Hy4ExpertArena {}
 
 impl Hy4ExpertArena {
 
-    /// Construct an arena from pre-populated synthetic expert buffers (for unit tests / benchmarks).
     pub fn from_synthetic(
         n_layers: usize,
         gu_code: SkCode,
@@ -602,7 +600,6 @@ impl Hy4ExpertArena {
         Self::from_synthetic_limit(n_layers, HY4_E, gu_code, dn_code, fill_seed)
     }
 
-    /// Construct a synthetic arena populating only `0..populate_experts` per layer as resident (fast for debug unit tests).
     pub fn from_synthetic_limit(
         n_layers: usize,
         populate_experts: usize,
@@ -630,7 +627,7 @@ impl Hy4ExpertArena {
                     let off = slot * stride;
                     let body = &mut slice[off..off + body_bytes];
                     for d in 0..HY4_D {
-                        body[d * 2..d * 2 + 2].copy_from_slice(&0x3C00u16.to_le_bytes()); // 1.0 in fp16
+                        body[d * 2..d * 2 + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
                     }
                     for (proj_off, rows, code, sb) in [
                         (3072usize, 2 * HY4_D, gu_code, gsb),
@@ -686,7 +683,6 @@ impl Hy4ExpertArena {
         })
     }
 
-    /// Map experts zero-copy (`MAP_SHARED`) directly from a `.strata` file without allocating DDR4 arena RAM.
     pub fn mmap_strata(path: &Path, max_layers: Option<usize>) -> Result<Self, String> {
         let sf = StrataFile::open(path)?;
         let dir = sf.experts();
@@ -771,7 +767,6 @@ impl Hy4ExpertArena {
         })
     }
 
-    /// Load experts from a real `.strata` file (optionally limiting to `max_layers`, e.g. `None` = all 41 layers).
     pub fn load_strata(path: &Path, max_layers: Option<usize>) -> Result<Self, String> {
         let sf = StrataFile::open(path)?;
         let dir = sf.experts();
@@ -855,7 +850,6 @@ impl Hy4ExpertArena {
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .len();
 
-        // Parallel run reader (up to 4 threads) matching hy4_cpu_experts.cpp
         let next_run = AtomicUsize::new(0);
         let io_err: Mutex<Option<String>> = Mutex::new(None);
         let n_readers = runs.len().clamp(1, 4);
@@ -950,7 +944,6 @@ impl Hy4ExpertArena {
         Some((m, bytes))
     }
 
-    /// Release process PTEs (`MADV_DONTNEED` on Linux) for touched mmap-backed experts to keep `VmRSS` bounded.
     pub fn release_layer_mmap_pages(&self, layer: usize, expert_ids: &[i32]) {
         #[cfg(target_os = "linux")]
         if self._mmap_file.is_some() && layer < self.n_layers {
@@ -978,8 +971,6 @@ impl Hy4ExpertArena {
         let _ = (layer, expert_ids);
     }
 }
-
-// ----------------------------------------------------------------------------- Physical-core pinning & spin-wait pool
 
 #[cfg(target_os = "linux")]
 pub fn detect_physical_cores() -> Vec<usize> {
@@ -1093,7 +1084,7 @@ unsafe impl Send for PoolJob {}
 unsafe impl Sync for PoolJob {}
 
 struct PoolShared {
-    mu: Mutex<(u64, u64)>, // sleep condvar guard
+    mu: Mutex<(u64, u64)>,
     cv_work: Condvar,
     cv_done: Condvar,
     submitted_gen: AtomicU64,
@@ -1106,7 +1097,6 @@ struct PoolShared {
     n_threads: usize,
     bar: SpinBarrier,
     job: UnsafeCell<PoolJob>,
-    // Coalesced active experts for current job (written by thread 0 before barrier)
     plan_state: Mutex<PlanScratch>,
     plan_ptrs: UnsafeCell<PlanPtrs>,
     q_ctr: PadCounter,
@@ -1165,13 +1155,13 @@ struct PlanScratch {
     tok_used: Vec<bool>,
     tok_act: Vec<ActRow>,
     h2_act: Vec<ActRow>,
-    y_buf: Vec<f32>, // [total_pairs * 1536]
+    y_buf: Vec<f32>,
     nact: usize,
     act_e: Vec<usize>,
     act_o: Vec<usize>,
     act_n: Vec<usize>,
     pair_tok: Vec<usize>,
-    pos_of: Vec<i32>, // [tokens * HY4_TOPK]
+    pos_of: Vec<i32>,
 }
 
 impl PlanScratch {
@@ -1206,7 +1196,6 @@ impl PlanScratch {
     }
 }
 
-/// Persistent physical-core pinned MoE pool executing cross-slot coalesced `gate_up -> SwiGLU -> down -> combine`.
 pub struct MoePool {
     shared: Arc<PoolShared>,
     threads: Vec<JoinHandle<()>>,
@@ -1228,6 +1217,7 @@ impl Drop for MoePool {
 
 impl MoePool {
     pub fn new(requested_threads: usize) -> Self {
+        assert!(requested_threads <= 256, "requested_threads {requested_threads} exceeds 256");
         let phys = detect_physical_cores();
         let n_threads = requested_threads.max(1);
         let pinned_cpus: Vec<usize> = if !phys.is_empty() && n_threads <= phys.len() {
@@ -1238,7 +1228,8 @@ impl MoePool {
         let spin_us = std::env::var("TI_CPU_SPIN_US")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(2500);
+            .unwrap_or(2500)
+            .min(60_000_000);
 
         let mut gdone = Vec::with_capacity(HY4_E);
         for _ in 0..HY4_E {
@@ -1303,8 +1294,6 @@ impl MoePool {
         &self.pinned_cpus
     }
 
-    /// Submit one MoE layer asynchronously across the persistent physical-core worker pool.
-    /// Returns a generation token to pass to `wait_layer()`.
     pub fn submit_layer_async(
         &self,
         arena: &Hy4ExpertArena,
@@ -1317,6 +1306,8 @@ impl MoePool {
         hi: bool,
         pf_rows: usize,
     ) -> u64 {
+        assert!(layer < arena.n_layers(), "layer {layer} >= arena.n_layers() ({})", arena.n_layers());
+        assert!(tokens <= 4096, "tokens {tokens} exceeds 4096");
         assert_eq!(z.len(), tokens * HY4_D);
         assert_eq!(expert_ids.len(), tokens * HY4_TOPK);
         assert_eq!(weights.len(), tokens * HY4_TOPK);
@@ -1357,7 +1348,6 @@ impl MoePool {
         target_gen
     }
 
-    /// Block until an async submission (`target_gen`) finishes on the persistent pool.
     pub fn wait_layer(&self, target_gen: u64) {
         let mut spin = 0u32;
         let t0 = Instant::now();
@@ -1376,7 +1366,6 @@ impl MoePool {
         }
     }
 
-    /// Execute one MoE layer across `tokens` (`M = 1..256`), coalescing shared experts across slots.
     pub fn forward_layer(
         &self,
         arena: &Hy4ExpertArena,
@@ -1400,7 +1389,6 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
     let mut sense = 0usize;
 
     loop {
-        // Adaptive warm spin (default 2500 us) before sleeping on condvar
         let mut spin = 0u32;
         let t0 = Instant::now();
         while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
@@ -1568,7 +1556,6 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
         ptrs.pos_of,
     );
 
-    // Phase 1: Parallel activation quantization (3 units of 8 blocks per active token)
     loop {
         let u = sh.q_ctr.0.fetch_add(1, Ordering::Relaxed);
         if u >= tokens * 3 {
@@ -1597,7 +1584,6 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
     }
     sh.bar.wait(sense);
 
-    // Phase 2: Dataflow gate/up -> SwiGLU -> down -> slot-ordered combine
     if nact == 0 {
         for c in (tid..HY4_NUNIT).step_by(sh.n_threads) {
             for tl in 0..tokens {
@@ -1765,7 +1751,6 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
     sh.bar.wait(sense);
 }
 
-/// Scalar `f64` oracle for full SwiGLU expert forward (`gate_up -> SwiGLU -> down`) against raw expert body.
 pub fn expert_forward_f64_oracle(
     body: &[u8],
     meta: &ExpertMeta,

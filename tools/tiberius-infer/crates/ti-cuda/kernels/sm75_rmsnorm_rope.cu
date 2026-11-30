@@ -1,9 +1,3 @@
-// sm75_rmsnorm_rope.cu - Turing sm_75 RMSNorm + RoPE + SwiGLU kernels for ti-cuda PTX loading.
-// Compile to PTX on tiberius:
-//   nvcc -O3 -arch=sm_75 -ptx sm75_rmsnorm_rope.cu -o sm75_rmsnorm_rope.ptx
-//
-// Strictly sm_75 compatible (zero sm_80 instructions, zero bf16, zero cp.async).
-
 #include <math.h>
 #include <stdint.h>
 
@@ -50,7 +44,6 @@ extern "C" __global__ void k_rmsnorm_f32(
     }
 }
 
-// NeoX split-half RoPE rotation over [n_heads, head_dim] where rotary_dim <= head_dim.
 extern "C" __global__ void k_rope_neox_f32(
     float* __restrict__ x,
     int n_tokens,

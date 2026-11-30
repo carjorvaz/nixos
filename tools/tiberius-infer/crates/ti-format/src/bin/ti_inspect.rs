@@ -1,5 +1,3 @@
-//! `ti-inspect`: Inspect any `.strata` v1.0 artifact via zero-copy mmap.
-
 use std::path::PathBuf;
 use ti_format::{sha256::format_hex, StrataFile, StrataProfile, STRATA_NUM_SECTIONS};
 
@@ -17,7 +15,12 @@ fn main() {
         std::process::exit(1);
     });
     let h = sf.header();
-    println!("File: {} ({:.2} GiB / {} bytes)", path.display(), sf.file_len() as f64 / (1024.0 * 1024.0 * 1024.0), sf.file_len());
+    println!(
+        "File: {} ({:.2} GiB / {} bytes)",
+        path.display(),
+        sf.file_len() as f64 / (1024.0 * 1024.0 * 1024.0),
+        sf.file_len()
+    );
     println!(
         "Header: .strata v1.{} | profile={:?} | flags={:#x} | sections={}",
         h.format_minor(),
@@ -25,7 +28,10 @@ fn main() {
         h.flags,
         h.num_sections
     );
-    println!("Engram shard SHA-256 (hdr[0x190]): {}", format_hex(&h.engram_shard_sha256));
+    println!(
+        "Engram shard SHA-256 (hdr[0x190]): {}",
+        format_hex(&h.engram_shard_sha256)
+    );
     println!("Sections:");
     for i in 0..STRATA_NUM_SECTIONS {
         let s = h.sections[i];
@@ -40,10 +46,11 @@ fn main() {
 
     if let Ok(s2) = sf.section_slice(2) {
         if s2.len() >= 64 && &s2[0..4] == b"ENGR" {
-            let fmt = u32::from_le_bytes(s2[4..8].try_into().unwrap());
-            let n_rows = u32::from_le_bytes(s2[8..12].try_into().unwrap());
-            let row_bytes = u32::from_le_bytes(s2[12..16].try_into().unwrap());
-            let sha: [u8; 32] = s2[16..48].try_into().unwrap();
+            let fmt = u32::from_le_bytes([s2[4], s2[5], s2[6], s2[7]]);
+            let n_rows = u32::from_le_bytes([s2[8], s2[9], s2[10], s2[11]]);
+            let row_bytes = u32::from_le_bytes([s2[12], s2[13], s2[14], s2[15]]);
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&s2[16..48]);
             println!(
                 "Section 2 ENGR seed: format_id={fmt}, rows={n_rows}, row_bytes={row_bytes}, shard_sha256={}",
                 format_hex(&sha)
@@ -96,12 +103,18 @@ fn main() {
                     m.engram.layers
                 );
             }
-            Err(e) => eprintln!("Manifest JSON size={} B (non-Hy4 or parse note: {e})", sf.manifest_json().len()),
+            Err(e) => eprintln!(
+                "Manifest JSON size={} B (non-Hy4 or parse note: {e})",
+                sf.manifest_json().len()
+            ),
         }
     }
 
     if verify_sec4 {
-        let (digest, ok) = sf.verify_section_sha256(4).expect("verify section 4");
+        let (digest, ok) = sf.verify_section_sha256(4).unwrap_or_else(|e| {
+            eprintln!("error: verify section 4 failed: {e}");
+            std::process::exit(1);
+        });
         println!(
             "Section 4 SHA-256 verify: {} ({})",
             if ok { "PASS" } else { "MISMATCH" },

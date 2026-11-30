@@ -1,5 +1,3 @@
-//! Hybrid `sm_75` GPU (`__dp4a` + `cuBLAS` + `~14 GiB` `vcache` + PCIe streaming) + 12-core AVX-512 + `fsdax` `pread` runtime for `DeepSeek-V4.1-Flash`.
-
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -10,7 +8,7 @@ use ti_cuda::{
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 
-use crate::config::Dsv41Config;
+use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
 use crate::kv::{
@@ -361,7 +359,6 @@ struct Kernels {
     attn_softmax_sinks_f16: CudaFunction,
     dsv41_attn_f16: CudaFunction,
 
-    // Round-2 sm_75 squeeze + DSpark-1017 kernels
     dequant_q8_0_soa_f16: CudaFunction,
     gemv_q8_0_soa_f32: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_sk2: CudaFunction,
@@ -383,7 +380,6 @@ struct Kernels {
     pool_mhc_mean: CudaFunction,
     dspark_attn_bidir_swa: CudaFunction,
 
-    // Wave-2 0-VRAM GPU On-Upload SoA16 MoE kernels
     repack_iq1_m_soa16: CudaFunction,
     repack_iq2_xxs_soa16: CudaFunction,
     repack_iq2_xs_soa16: CudaFunction,
@@ -574,8 +570,11 @@ pub struct Dsv41Runtime {
     pub opt_r2_q80: bool,
     pub opt_gpu_soa: bool,
     pub decode_mt_pcie_frac: f32,
+    pub deterministic: bool,
+    pub runtime_cfg: Dsv41RuntimeConfig,
+    debug_stats: bool,
+    prefill_profile: bool,
 
-    // Order matters: drop CUDA objects BEFORE ctx!
     decode_graphs: [Option<DecodeGraphs>; 9],
     gpu_breakdown: Option<GpuBreakdown>,
     dspark_main_hidden: Option<CudaBuffer>,
@@ -660,7 +659,6 @@ pub struct Dsv41Runtime {
     engram_rows_dev: Vec<CudaBuffer>,
     engram_kv_proj: CudaBuffer,
 
-    // Pinned host staging (zero pageable H2D/D2H transfers during forward!)
     pin_emb: CudaPinnedBuffer,
     pin_engram_rows: Vec<CudaPinnedBuffer>,
     pin_pos: CudaPinnedBuffer,
@@ -677,7 +675,6 @@ pub struct Dsv41Runtime {
     pin_logits: CudaPinnedBuffer,
     h_pcie_stage: [CudaPinnedBuffer; 4],
 
-    // Pre-allocated CPU routing scratch (zero per-layer Vec allocs)
     exp_pairs: Vec<Vec<(usize, f32)>>,
     gpu_hits: Vec<(VramExpertLoc, usize)>,
     pcie_misses: Vec<usize>,
@@ -686,7 +683,6 @@ pub struct Dsv41Runtime {
     host_engram_ids: Vec<u32>,
     pub vcache_soa_repacks: u64,
 
-    // Optional TIEXPROF routing histogram recorder
     profile_counts: Option<Vec<u64>>,
     record_profile_path: Option<PathBuf>,
 
@@ -726,8 +722,6 @@ fn align256(n: usize) -> usize {
     (n + 255) & !255
 }
 
-/// Repack AoS `Q8_0` (`[d: f16, qs: 32*i8] * n_blks`) into Split-SoA
-/// (`[qs: n_blks*32 | d: n_blks*2]`, exact same byte count, 16B-aligned `LDG.128`!).
 fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
     debug_assert_eq!(raw.len() % 34, 0);
     let n_blks = raw.len() / 34;
@@ -762,10 +756,8 @@ unsafe fn pin_mut_slice<T>(buf: &mut CudaPinnedBuffer, len: usize) -> &mut [T] {
 
 impl Dsv41Runtime {
     pub fn load(model_path: &Path, max_ctx: usize) -> Result<Self, String> {
-        let env_budget = std::env::var("TI_DSV41_VCACHE_MIB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok());
-        Self::load_with_options(model_path, max_ctx, env_budget)
+        let rt_cfg = Dsv41RuntimeConfig::from_env()?;
+        Self::load_with_options(model_path, max_ctx, rt_cfg.vram_cache_mib)
     }
 
     pub fn load_with_options(
@@ -773,22 +765,15 @@ impl Dsv41Runtime {
         max_ctx: usize,
         vram_cache_mib: Option<usize>,
     ) -> Result<Self, String> {
-        let expert_profile_path = std::env::var("TI_DSV41_EXPERT_PROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let record_profile_path = std::env::var("TI_DSV41_RECORD_EXPERT_PROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let rt_cfg = Dsv41RuntimeConfig::from_env()?;
         Self::load_with_config(
             model_path,
             Dsv41RuntimeOptions {
                 max_ctx,
                 vram_cache_mib,
                 prefill_pcie_frac: None,
-                expert_profile_path,
-                record_profile_path,
+                expert_profile_path: rt_cfg.expert_profile_path,
+                record_profile_path: rt_cfg.record_profile_path,
             },
         )
     }
@@ -797,7 +782,11 @@ impl Dsv41Runtime {
         model_path: &Path,
         opts: Dsv41RuntimeOptions,
     ) -> Result<Self, String> {
+        let rt_cfg = Dsv41RuntimeConfig::from_env()?;
         let max_ctx = opts.max_ctx;
+        if max_ctx == 0 || max_ctx > 1_048_576 {
+            return Err(format!("invalid max_ctx {max_ctx} (expected 1..=1048576)"));
+        }
         let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
 
@@ -831,11 +820,7 @@ impl Dsv41Runtime {
         let max_chunk = DEFAULT_MAX_CHUNK;
         let moe = CpuMoeExperts::from_gguf(&model, &cfg, max_chunk)
             .map_err(|e| format!("failed initializing CpuMoeExperts: {e}"))?;
-        let cpu_threads = std::env::var("TI_DSV41_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 1 && n <= 64)
-            .unwrap_or(12);
+        let cpu_threads = rt_cfg.cpu_threads;
         let pool = Dsv41CpuPool::global(cpu_threads);
 
         let d_iq1s_grid = ctx.alloc_bytes(IQ1S_GRID.len() * 8)?;
@@ -847,15 +832,12 @@ impl Dsv41Runtime {
         let d_ksigns_iq2xs = ctx.alloc_bytes(KSIGNS_IQ2XS.len())?;
         d_ksigns_iq2xs.upload_async(&KSIGNS_IQ2XS, &stream)?;
 
-        let opt_r2_moe6 = std::env::var("TI_DSV41_R2_MOE6").ok().as_deref() != Some("0");
-        let opt_r2_q5k = std::env::var("TI_DSV41_R2_Q5K").ok().as_deref() != Some("0");
-        let opt_r2_hc = std::env::var("TI_DSV41_R2_HC").ok().as_deref() != Some("0");
-        let opt_r2_attn = std::env::var("TI_DSV41_R2_ATTN")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(2);
-        let opt_r2_q80 = std::env::var("TI_DSV41_R2_Q80").ok().as_deref() != Some("0");
-        let opt_gpu_soa_req = std::env::var("TI_DSV41_OPT_GPU_SOA").ok().as_deref() != Some("0");
+        let opt_r2_moe6 = rt_cfg.opt_r2_moe6;
+        let opt_r2_q5k = rt_cfg.opt_r2_q5k;
+        let opt_r2_hc = rt_cfg.opt_r2_hc;
+        let opt_r2_attn = rt_cfg.opt_r2_attn;
+        let opt_r2_q80 = rt_cfg.opt_r2_q80;
+        let opt_gpu_soa_req = rt_cfg.opt_gpu_soa;
         let opt_gpu_soa = opt_gpu_soa_req
             && (cfg.n_ff_exp & 63) == 0
             && (cfg.n_embd & 63) == 0
@@ -1119,13 +1101,14 @@ impl Dsv41Runtime {
             }
             None => None,
         };
-        let vcache = Dsv41Vcache::new(
+        let vcache = Dsv41Vcache::new_with_config(
             &ctx,
             &moe,
             cfg.n_expert,
             vram_cache_mib,
             pool,
             initial_profile.as_deref(),
+            &rt_cfg,
         )?;
         let mut vcache_soa_repacks = 0u64;
         if opt_gpu_soa && vcache.enabled {
@@ -1157,41 +1140,29 @@ impl Dsv41Runtime {
         } else {
             None
         };
-        let profile_phases = std::env::var("TI_DSV41_PROFILE").ok().as_deref() == Some("1");
-        let gpu_breakdown = if std::env::var("TI_DSV41_GPU_BREAKDOWN").ok().as_deref() == Some("1") {
+        let profile_phases = rt_cfg.profile_phases;
+        let gpu_breakdown = if rt_cfg.gpu_breakdown {
             Some(GpuBreakdown::new(&ctx, cfg.block_count)?)
         } else {
             None
         };
-        let use_cuda_graphs = std::env::var("TI_DSV41_CUDA_GRAPHS").ok().as_deref() != Some("0");
-        let use_trunk_q8_1 = std::env::var("TI_DSV41_TRUNK_Q8_1").ok().as_deref() != Some("0");
-        let use_f32_splitk = std::env::var("TI_DSV41_F32_SPLITK").ok().as_deref() != Some("0");
+        let use_cuda_graphs = rt_cfg.use_cuda_graphs;
+        let use_trunk_q8_1 = rt_cfg.use_trunk_q8_1;
+        let use_f32_splitk = rt_cfg.use_f32_splitk;
         let prefill_pcie_frac = opts
             .prefill_pcie_frac
-            .or_else(|| {
-                std::env::var("TI_DSV41_PREFILL_PCIE_FRAC")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-            })
-            .unwrap_or(0.40)
+            .unwrap_or(rt_cfg.prefill_pcie_frac)
             .clamp(0.0, 1.0);
-        let decode_pcie_min = std::env::var("TI_DSV41_DECODE_PCIE_MIN")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(4);
-        let opt_moe6 = std::env::var("TI_DSV41_OPT_MOE6")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(1);
-        let opt_mt = std::env::var("TI_DSV41_OPT_MT").ok().as_deref() != Some("0");
-        let opt_trunk = std::env::var("TI_DSV41_OPT_TRUNK").ok().as_deref() != Some("0");
-        let opt_attn = std::env::var("TI_DSV41_OPT_ATTN").ok().as_deref() != Some("0");
-        let opt_engram = std::env::var("TI_DSV41_OPT_ENGRAM").ok().as_deref() != Some("0");
-        let decode_mt_pcie_frac = std::env::var("TI_DSV41_DECODE_MT_PCIE_FRAC")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+        let decode_pcie_min = rt_cfg.decode_pcie_min;
+        let opt_moe6 = rt_cfg.opt_moe6;
+        let opt_mt = rt_cfg.opt_mt;
+        let opt_trunk = rt_cfg.opt_trunk;
+        let opt_attn = rt_cfg.opt_attn;
+        let opt_engram = rt_cfg.opt_engram;
+        let decode_mt_pcie_frac = rt_cfg.decode_mt_pcie_frac;
+        let deterministic = rt_cfg.deterministic;
+        let debug_stats = rt_cfg.debug_stats;
+        let prefill_profile = rt_cfg.prefill_profile;
 
         let exp_pairs = (0..cfg.n_expert).map(|_| Vec::with_capacity(64)).collect();
         let cpu_misses = (0..cfg.n_expert)
@@ -1251,6 +1222,10 @@ impl Dsv41Runtime {
             opt_r2_q80,
             opt_gpu_soa,
             decode_mt_pcie_frac,
+            deterministic,
+            runtime_cfg: rt_cfg,
+            debug_stats,
+            prefill_profile,
             decode_graphs: [None, None, None, None, None, None, None, None, None],
             gpu_breakdown,
             dspark_main_hidden: None,
@@ -1365,6 +1340,11 @@ impl Dsv41Runtime {
         self.trunk_vram_bytes + self.kv.total_vram_bytes() + self.vcache.total_vram_bytes
     }
 
+    pub fn set_deterministic(&mut self, deterministic: bool) {
+        self.deterministic = deterministic;
+        self.vcache.set_deterministic(deterministic);
+    }
+
     fn launch_repack_iq_soa(
         kernels: &Kernels,
         ty: GgmlType,
@@ -1463,6 +1443,7 @@ impl Dsv41Runtime {
         decay: f32,
         hysteresis: f32,
     ) -> Result<(), String> {
+        let eff_promote = allow_promote && !self.deterministic;
         if !self.opt_gpu_soa || !self.vcache.enabled {
             return self.vcache.record_and_maybe_promote(
                 il,
@@ -1470,7 +1451,7 @@ impl Dsv41Runtime {
                 &self.moe,
                 &self.stream,
                 self.pool,
-                allow_promote,
+                eff_promote,
                 decay,
                 hysteresis,
             );
@@ -1484,7 +1465,7 @@ impl Dsv41Runtime {
             &self.moe,
             &self.stream,
             self.pool,
-            allow_promote,
+            eff_promote,
             decay,
             hysteresis,
         )?;
@@ -1544,8 +1525,6 @@ impl Dsv41Runtime {
         self.gpu_breakdown.as_ref().and_then(|gb| gb.summary())
     }
 
-    /// Enable or disable zero-overhead DSpark-1017 Trap #1 pre-layer `mHC` mean capture
-    /// at target layers `[37, 38, 39]` (`[DSV41_MAX_SPEC_M, 3 * n_embd]` FP32, `~480 KiB` when enabled).
     pub fn enable_dspark_main_hidden_capture(&mut self, enable: bool) -> Result<(), String> {
         let was_enabled = self.dspark_main_hidden.is_some();
         if enable && !was_enabled {
@@ -1601,7 +1580,6 @@ impl Dsv41Runtime {
         }
     }
 
-    /// Launch DSpark-1017 Trap #3 bidirectional SWA + `B`-token draft block attention (`k_dspark_attn_bidir_swa`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dspark_attn_bidir_swa(
         &self,
@@ -2784,8 +2762,6 @@ impl Dsv41Runtime {
         }
     }
 
-    /// Cross-check GPU `__dp4a` kernels (`Q5_K`, `Q8_0`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`),
-    /// fused `k_moe6_*` kernels, and radix `k_indexer_topk_sort`.
     pub fn verify_dp4a_kernels(&self) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let ff_exp = self.cfg.n_ff_exp;
@@ -2873,7 +2849,6 @@ impl Dsv41Runtime {
         eprintln!("[dp4a-check] Q8_0 splitk vs f32 rel_l2={rel_q80:.5}");
         assert!(rel_q80 < 0.015, "Q8_0 dp4a rel_l2={rel_q80}");
 
-        // Non-splitk Q5_K GEMV (N > 2048) on l0.wo_b (or l0.wq_b)
         {
             let w_big = if l0.wo_b.n_out > 2048 { l0.wo_b } else { l0.wq_b };
             let xb: Vec<f32> = (0..w_big.k_in).map(|i| (((i * 13 + 7) as f32) * 0.031).cos() * 0.9).collect();
@@ -2927,7 +2902,6 @@ impl Dsv41Runtime {
             assert!(rel_big < 0.015, "non-splitk Q5_K/Q8_0 rel_l2={rel_big}");
         }
 
-        // Non-splitk output_weight (Q8_0/Q5_K N > 2048) vs F32 reference
         if matches!(self.output_weight.ty, GgmlType::Q8_0 | GgmlType::Q5_K) {
             let wo = self.output_weight;
             let yo_f32 = self.ctx.alloc_bytes(wo.n_out * 4)?;
@@ -2972,7 +2946,6 @@ impl Dsv41Runtime {
             eprintln!("[dp4a-check] output_weight ty={:?} N={}", self.output_weight.ty, self.output_weight.n_out);
         }
 
-        // Grouped Q5_K x Q8_1 (wo_a) vs grouped F32 reference
         {
             let ng = self.cfg.o_group_count;
             let out_g = self.cfg.o_lora_rank;
@@ -3059,7 +3032,6 @@ impl Dsv41Runtime {
             assert!(rel_grp_m1 < 0.015, "grouped Q5_K m1 dp4a rel_l2={rel_grp_m1}");
         }
 
-        // 8-warp float4 split-K F32 GEMV vs batched F32 GEMV on l0.hc_attn_fn
         {
             let gf = l0.hc_attn_fn;
             assert_eq!(gf.ty, GgmlType::F32);
@@ -3114,7 +3086,6 @@ impl Dsv41Runtime {
             eprintln!("[dp4a-check] F32 splitk vs batched rel_l2={rel_f32:.7}");
             assert!(rel_f32 < 1e-5, "F32 splitk rel_l2={rel_f32}");
 
-            // Fused RMSNorm + multi-CTA splitk8+reduce vs separate rms_norm + batched F32 GEMV on l0.hc_attn_fn
             let dev_xhc_norm = self.ctx.alloc_bytes(gf.k_in * 4)?;
             let yg_norm_ref = self.ctx.alloc_bytes(gf.n_out * 4)?;
             let yg_sk8 = self.ctx.alloc_bytes(gf.n_out * 4)?;
@@ -3194,7 +3165,6 @@ impl Dsv41Runtime {
             eprintln!("[dp4a-check] {expected_ty:?} dequant_f16+cublas vs Q8_K rel_l2={rel_f16:.5}");
             assert!(rel_f16 < 0.015, "{expected_ty:?} dequant_f16 rel_l2={rel_f16}");
 
-            // Also verify fused k_moe6_* vs individual matmul_iq_vram on 1 expert
             let ref_up = self.ctx.alloc_bytes(ff_exp * 4)?;
             let ref_down = self.ctx.alloc_bytes(d * 4)?;
             let f_down = self.ctx.alloc_bytes(d * 4)?;
@@ -3244,7 +3214,6 @@ impl Dsv41Runtime {
             eprintln!("[moe6-check] {expected_ty:?} fused(h=1) vs single rel_l2={rel_fused:.6}");
             assert!(rel_fused < 1e-4, "{expected_ty:?} moe6(h=1) mismatch rel_l2={rel_fused}");
 
-            // Also verify n_hits == 6 (h-split 2-warp/row path) with distinct weights summing to 2.1
             f_down.memset_zero_async(0, d * 4, &self.stream)?;
             let wts6 = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
             self.launch_moe6_gate_up_swiglu(lr.gate_ty, &g_ptrs, &u_ptrs, 6, ff_exp, d, clamp)?;
@@ -3258,7 +3227,6 @@ impl Dsv41Runtime {
             eprintln!("[moe6-check] {expected_ty:?} fused(h=6) vs 2.1*single rel_l2={rel_fused6:.6}");
             assert!(rel_fused6 < 1e-4, "{expected_ty:?} moe6(h=6) mismatch rel_l2={rel_fused6}");
 
-            // Verify persistent IQ1_M moe6 (fused gate_up_swiglu -> Q8_1 + 4-row/warp persistent down_add_p4)
             f_down.memset_zero_async(0, d * 4, &self.stream)?;
             self.launch_moe6_gate_up_swiglu_q8(lr.gate_ty, &g_ptrs, &u_ptrs, 6, ff_exp, d, clamp, false)?;
             self.launch_moe6_down_add_opt(lr.down_ty, &d_ptrs, &wts6, 6, d, ff_exp, f_down.as_device_ptr(), false)?;
@@ -3269,7 +3237,6 @@ impl Dsv41Runtime {
             eprintln!("[moe6-p4-check] {expected_ty:?} persistent_q8+down_p4(h=6) rel_l2={rel_p:.6}");
             assert!(rel_p < 1e-4, "{expected_ty:?} moe6_p4(h=6) mismatch rel_l2={rel_p}");
 
-            // Verify grouped M=4 GPU MoE (2 descriptors sharing 4 tokens with distinct weights)
             {
                 let mut x4 = Vec::with_capacity(4 * d);
                 for t in 0..4 {
@@ -3284,7 +3251,6 @@ impl Dsv41Runtime {
                 dev_y4.memset_zero_async(0, 4 * d * 4, &self.stream)?;
                 self.quantize_q8_1(dev_x4.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), 4, d)?;
 
-                // Compare token 0 (scale=1.0, weight=0.4+0.3=0.7) vs 0.7 * ref_h!
                 let descs = [
                     MoeGroupDesc {
                         gate_ptr: dev_g.as_device_ptr(),
@@ -3326,12 +3292,10 @@ impl Dsv41Runtime {
                 eprintln!("[moe-grp-check] {expected_ty:?} grouped(M=4, 2 descs) tok0 rel_l2={rel_gm:.6}");
                 assert!(rel_gm < 1e-4, "{expected_ty:?} grouped MoE mismatch rel_l2={rel_gm}");
 
-                // Wave-2 SoA16 in-place repack + full kernel parity check (GEMV, dequant+cuBLAS, moe6 h=1/h=6, grouped M=4)!
                 Self::launch_repack_iq_soa(&self.kernels, lr.gate_ty, dev_g.as_device_ptr(), ff_exp, d, &self.stream)?;
                 Self::launch_repack_iq_soa(&self.kernels, lr.up_ty, dev_u.as_device_ptr(), ff_exp, d, &self.stream)?;
                 Self::launch_repack_iq_soa(&self.kernels, lr.down_ty, dev_d.as_device_ptr(), d, ff_exp, &self.stream)?;
 
-                // 1. SoA16 grouped M=4 vs raw grouped reference
                 dev_y4.memset_zero_async(0, 4 * d * 4, &self.stream)?;
                 self.launch_moe_grouped_full(
                     lr.gate_ty,
@@ -3351,10 +3315,8 @@ impl Dsv41Runtime {
                 eprintln!("[soa16-check] {expected_ty:?} grouped(M=4) vs raw rel_l2={rel_soa_grp:.7}");
                 assert!(rel_soa_grp < 1e-4, "{expected_ty:?} SoA16 grouped mismatch rel_l2={rel_soa_grp}");
 
-                // Restore single-token gpu_moe_q8_x for single-token SoA16 checks & next loop iteration!
                 self.quantize_q8_1(dev_x.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), 1, d)?;
 
-                // 2. SoA16 GEMV Q8_1 vs raw GPU GEMV
                 self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), true, false, dev_iq_out.as_device_ptr(), 1, ff_exp, d, true)?;
                 let mut soa_y = vec![0.0f32; ff_exp];
                 dev_iq_out.download_at_async(0, &mut soa_y, &self.stream)?;
@@ -3363,7 +3325,6 @@ impl Dsv41Runtime {
                 eprintln!("[soa16-check] {expected_ty:?} gemv_q8_1 vs raw rel_l2={rel_soa_g:.7}");
                 assert!(rel_soa_g < 1e-5, "{expected_ty:?} SoA16 gemv mismatch rel_l2={rel_soa_g}");
 
-                // 3. SoA16 dequant_f16 + cuBLAS vs raw dequant_f16 + cuBLAS
                 self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), dev_x.as_device_ptr(), false, false, dev_iq_f16_out.as_device_ptr(), 1, ff_exp, d, true)?;
                 let mut soa_f16_y = vec![0.0f32; ff_exp];
                 dev_iq_f16_out.download_at_async(0, &mut soa_f16_y, &self.stream)?;
@@ -3372,7 +3333,6 @@ impl Dsv41Runtime {
                 eprintln!("[soa16-check] {expected_ty:?} dequant_f16+cublas vs raw rel_l2={rel_soa_f16:.7}");
                 assert!(rel_soa_f16 < 1e-5, "{expected_ty:?} SoA16 dequant_f16 mismatch rel_l2={rel_soa_f16}");
 
-                // 4. SoA16 moe6 (h=1 and h=6) vs raw reference
                 f_down.memset_zero_async(0, d * 4, &self.stream)?;
                 self.launch_moe6_gate_up_swiglu_q8(lr.gate_ty, &g_ptrs, &u_ptrs, 1, ff_exp, d, clamp, true)?;
                 self.launch_moe6_down_add_opt(lr.down_ty, &d_ptrs, &wts, 1, d, ff_exp, f_down.as_device_ptr(), true)?;
@@ -3395,14 +3355,11 @@ impl Dsv41Runtime {
             }
         }
 
-        // Verify fused trunk kernels: hc_pre_rms_norm_q8_1, rms_norm_q8_1, reduce_splitk_rmsnorm_hc_mix_m1/_mt,
-        // bf16_vec, moe_route_fast, q5_k_gate_up_swiglu_q8_mt, and MQA attention + split_reduce!
         {
             let l0 = &self.layers[0];
             let hc = self.cfg.hc_mult;
             let hc_dim = hc * d;
 
-            // 1. Fused hc_mixes (M=1 and M=4) vs separate rms_norm + matmul + hc_mix_sinkhorn
             let xhc4: Vec<f32> = (0..4 * hc_dim).map(|i| (((i * 19 + 5) as f32) * 0.013).sin() * 0.8).collect();
             let dev_xhc4 = self.ctx.alloc_bytes(4 * hc_dim * 4)?;
             dev_xhc4.upload_async(&xhc4, &self.stream)?;
@@ -3459,7 +3416,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] hc_mix_mt(M=4) fused vs separate rel_l2={rel_hc4:.7}");
             assert!(rel_hc4 < 1e-4, "hc_mix_mt(M=4) mismatch rel_l2={rel_hc4}");
 
-            // 2. Fused hc_pre_rms_norm_q8_1 vs separate hc_pre + rms_norm + quantize_q8_1
             let y_pre_r = self.ctx.alloc_bytes(4 * d * 4)?;
             let y_pre_f = self.ctx.alloc_bytes(4 * d * 4)?;
             self.hc_pre(dev_xhc4.as_device_ptr(), pre_r.as_device_ptr(), y_pre_r.as_device_ptr(), 4)?;
@@ -3479,7 +3435,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] hc_pre_rms_norm_q8_1(M=4) f32 rel_l2={rel_hpr:.7}");
             assert!(rel_hpr < 1e-5, "hc_pre_rms_norm_q8_1 mismatch rel_l2={rel_hpr}");
 
-            // 3. Vectorized BF16 GEMV (m1_vec & vec M=4) + moe_route_fast vs baseline
             let dev_ml_r = self.ctx.alloc_bytes(4 * self.cfg.n_expert * 4)?;
             let dev_ml_f = self.ctx.alloc_bytes(4 * self.cfg.n_expert * 4)?;
             {
@@ -3510,7 +3465,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] gemv_bf16_vec(M=4) rel_l2={rel_bf:.7}");
             assert!(rel_bf < 1e-5, "gemv_bf16_vec mismatch rel_l2={rel_bf}");
 
-            // moe_route_fast vs moe_route
             let ids_r = self.ctx.alloc_bytes(4 * self.cfg.n_expert_used * 4)?;
             let wts_r = self.ctx.alloc_bytes(4 * self.cfg.n_expert_used * 4)?;
             let ids_f = self.ctx.alloc_bytes(4 * self.cfg.n_expert_used * 4)?;
@@ -3555,7 +3509,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] moe_route_fast(M=4) exact ids, wt rel_l2={rel_rt:.7}");
             assert!(rel_rt < 1e-6, "moe_route_fast weights mismatch rel_l2={rel_rt}");
 
-            // 4. Fused q5_k_gate_up_swiglu_q8_mt(M=4) + down vs separate
             let sh_ref = self.ctx.alloc_bytes(4 * d * 4)?;
             let sh_fus = self.ctx.alloc_bytes(4 * d * 4)?;
             let clamp_sh = self.cfg.swiglu_clamp_shexp[0];
@@ -3603,7 +3556,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] q5_k_gate_up_swiglu_q8_mt(M=4)+down rel_l2={rel_sh4:.6}");
             assert!(rel_sh4 < 1e-4, "q5_k_gate_up_swiglu_q8_mt mismatch rel_l2={rel_sh4}");
 
-            // 5. MQA decode attention + split_reduce (F32 & fused inverse RoPE + Q8_1) vs dsv41_attn_f16
             {
                 let nh = self.cfg.n_head;
                 let hd = DSV41_HEAD_DIM;
@@ -3672,7 +3624,6 @@ impl Dsv41Runtime {
                 let mqa_tol = if self.opt_r2_attn > 0 { 2e-3 } else { 1e-4 };
                 assert!(rel_mqa < mqa_tol, "MQA F32 mismatch rel_l2={rel_mqa}");
 
-                // Also verify fused inverse RoPE + Q8_1 path via wo_a grouped matmul!
                 self.apply_rope(out_ref.as_device_ptr(), self.dev_pos.as_device_ptr(), 1, nh, hd, n_nope, false, -1.0)?;
                 self.quantize_q8_1(out_ref.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, nh * hd)?;
                 let ng = self.cfg.o_group_count;
@@ -3722,7 +3673,6 @@ impl Dsv41Runtime {
             }
         }
 
-        // Verify fused Q5_K shexp gate+up+swiglu vs separate matmul_q8_1 + swiglu_clamp
         {
             let l0 = &self.layers[0];
             let ref_g = self.ctx.alloc_bytes(ff_exp * 4)?;
@@ -3762,8 +3712,6 @@ impl Dsv41Runtime {
             assert!(rel_sh < 1e-5, "shexp fused Q5_K mismatch rel_l2={rel_sh}");
         }
 
-        // 6. Direct checks for rms_norm_q8_1, rope_q_kv_write_raw_f16, rope_dsv41_to_q8_1,
-        //    MQA attention with comp_cache!=null, lightning_indexer_score{_cand}_fast, and vectorized engram_apply!
         {
             let l0 = &self.layers[0];
             let nq = self.cfg.n_lora_q;
@@ -3771,7 +3719,6 @@ impl Dsv41Runtime {
             let hd = DSV41_HEAD_DIM;
             let n_nope = hd - self.cfg.n_rot;
 
-            // 6a. k_rms_norm_q8_1 vs separate rms_norm + quantize_q8_1 (F32 + Q8_1 bytes!)
             let qr_in: Vec<f32> = (0..4 * nq).map(|i| (((i * 13 + 7) as f32) * 0.037).sin() * 1.3).collect();
             let dev_qr_r = self.ctx.alloc_bytes(4 * nq * 4)?;
             let dev_qr_f = self.ctx.alloc_bytes(4 * nq * 4)?;
@@ -3793,7 +3740,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] rms_norm_q8_1(M=4) f32 rel_l2={rel_rnq:.7}");
             assert!(rel_rnq < 1e-5, "rms_norm_q8_1 mismatch rel_l2={rel_rnq}");
 
-            // 6b. k_rope_q_kv_write_raw_f16 vs separate apply_rope(q) + apply_rope(kv) + kv_write_raw_f16
             let q_in: Vec<f32> = (0..nh * hd).map(|i| (((i * 23 + 11) as f32) * 0.019).sin() * 0.7).collect();
             let kv_in: Vec<f32> = (0..hd).map(|i| (((i * 31 + 5) as f32) * 0.021).cos() * 0.6).collect();
             let dev_q_r = self.ctx.alloc_bytes(nh * hd * 4)?;
@@ -3844,7 +3790,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] rope_q_kv_write_raw_f16 q rel_l2={rel_rq:.7}, ring_exact={}", hr_ring == hf_ring);
             assert!(rel_rq < 1e-6 && hr_ring == hf_ring, "rope_q_kv_write_raw_f16 mismatch");
 
-            // 6c. k_rope_dsv41_to_q8_1 vs apply_rope + quantize_q8_1 via wo_a
             let ng = self.cfg.o_group_count;
             let out_g = self.cfg.o_lora_rank;
             let in_g = nh * hd / ng;
@@ -3890,7 +3835,6 @@ impl Dsv41Runtime {
             eprintln!("[trunk-check] rope_dsv41_to_q8_1 -> wo_a rel_l2={rel_rq8:.7}");
             assert!(rel_rq8 < 1e-4, "rope_dsv41_to_q8_1 mismatch rel_l2={rel_rq8}");
 
-            // 6d. MQA attention WITH comp_cache != nullptr + lightning_indexer_score{_cand}_fast!
             {
                 let n_comp_rows = 96usize;
                 let k_sel = 48usize;
@@ -3904,7 +3848,6 @@ impl Dsv41Runtime {
                 dev_cf32.upload_async(&comp_f32, &self.stream)?;
                 self.f32_to_f16(dev_cf32.as_device_ptr(), dev_cc.as_device_ptr(), comp_f32.len())?;
 
-                // Top-k row ids including deliberate -1 padding entries
                 let mut tk_host = vec![-1i32; k_sel];
                 for i in 0..40 {
                     tk_host[i] = ((i * 2) % n_comp_rows) as i32;
@@ -3914,7 +3857,6 @@ impl Dsv41Runtime {
                 dev_tk.upload_async(&tk_host, &self.stream)?;
                 dev_nv.upload_async(&[n_comp_rows as i32], &self.stream)?;
 
-                // Also fill 32 raw rows in raw_rings[0]
                 let raw_kv: Vec<f32> = (0..32 * hd).map(|i| (((i * 7 + 5) as f32) * 0.013).cos() * 0.45).collect();
                 let dev_rkv = self.ctx.alloc_bytes(raw_kv.len() * 4)?;
                 let dev_rp = self.ctx.alloc_bytes(32 * 4)?;
@@ -3983,7 +3925,6 @@ impl Dsv41Runtime {
                 assert!(rel_mqa_c < mqa_c_tol, "MQA comp mismatch rel_l2={rel_mqa_c}");
                 self.kv.raw_rings[0].memset_zero_async(0, self.kv.raw_rings[0].bytes(), &self.stream)?;
 
-                // Lightning Indexer fast vs reference (full & cand)
                 let iq_h: Vec<f32> = (0..n_ih * idx_dim).map(|i| (((i * 19 + 1) as f32) * 0.031).sin() * 0.8).collect();
                 let iw_h: Vec<f32> = (0..n_ih).map(|i| 0.25 + 0.05 * ((i % 7) as f32)).collect();
                 let dev_iq = self.ctx.alloc_bytes(iq_h.len() * 4)?;
@@ -4038,7 +3979,6 @@ impl Dsv41Runtime {
                 eprintln!("[idx-check] lightning_indexer_score_fast rel_l2={rel_idx:.7}");
                 assert!(rel_idx < 1e-5, "lightning_indexer_score_fast mismatch rel_l2={rel_idx}");
 
-                // Candidate-only indexer fast vs reference
                 let dev_cb = self.ctx.alloc_bytes(3 * 4)?;
                 dev_cb.upload_async(&[0i32, 2, 4], &self.stream)?;
                 {
@@ -4104,7 +4044,6 @@ impl Dsv41Runtime {
                 assert!(rel_cand < 1e-5, "lightning_indexer_score_cand_fast mismatch rel_l2={rel_cand}");
             }
 
-            // 6e. Vectorized float4 k_engram_apply vs CPU scalar reference
             {
                 let hc = self.cfg.hc_mult;
                 let mut x_cpu: Vec<f32> = (0..hc * d).map(|i| (((i * 11 + 3) as f32) * 0.019).sin() * 0.9).collect();
@@ -4159,12 +4098,10 @@ impl Dsv41Runtime {
                 assert!(rel_eng < 1e-5, "engram_apply mismatch rel_l2={rel_eng}");
             }
 
-            // 7. Round-2 + DSpark-1017 kernel verification checks!
             {
                 let l0 = &self.layers[0];
                 let hc = self.cfg.hc_mult;
 
-                // 7a. Q8_0 SoA pair (wq_a + wkv) & M=4 MT vs F32 reference
                 if l0.wq_a.is_q8_0_soa && l0.wkv.is_q8_0_soa {
                     let yq_r = self.ctx.alloc_bytes(l0.wq_a.n_out * 4)?;
                     let yk_r = self.ctx.alloc_bytes(l0.wkv.n_out * 4)?;
@@ -4209,7 +4146,6 @@ impl Dsv41Runtime {
                     assert!(rel1 < 1e-5 && rel2 < 1e-5, "Q8_0 SoA pair_m1 mismatch {rel1}/{rel2}");
                 }
 
-                // 7b. Q5_K R2: sk5 (shexp gu), sk3 (shexp down), wo_a->Q8_1 + wo_b(sk4), head_smem
                 {
                     let clamp = self.cfg.swiglu_clamp_shexp[0];
                     let ref_g = self.ctx.alloc_bytes(ff_exp * 4)?;
@@ -4241,7 +4177,6 @@ impl Dsv41Runtime {
                     eprintln!("[r2-check] Q5_K shexp_gu sk5 rel_l2={rel_sk5:.7}");
                     assert!(rel_sk5 < 1e-5, "Q5_K sk5 mismatch rel_l2={rel_sk5}");
 
-                    // sk3 (shexp down) vs halfk
                     self.quantize_q8_1(ref_g.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 1, ff_exp)?;
                     let dn_r = self.ctx.alloc_bytes(d * 4)?;
                     let dn_2 = self.ctx.alloc_bytes(d * 4)?;
@@ -4268,7 +4203,6 @@ impl Dsv41Runtime {
                     eprintln!("[r2-check] Q5_K shexp_down sk3 rel_l2={rel_sk3:.7}");
                     assert!(rel_sk3 < 1e-5, "Q5_K sk3 mismatch rel_l2={rel_sk3}");
 
-                    // Fused wo_a->Q8_1 + wo_b(sk4) vs separate wo_a->F32 + quantize_q8_1 + wo_b(halfk)
                     let ng = self.cfg.o_group_count;
                     let out_g = self.cfg.o_lora_rank;
                     let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
@@ -4320,7 +4254,6 @@ impl Dsv41Runtime {
                     assert!(rel_wo < 1e-4, "wo_a->Q8_1+sk4 mismatch rel_l2={rel_wo}");
                 }
 
-                // 7c. Win #3: k_hc_post_inplace_pre_rms_norm_q8_1, k_gemv_bf16_f32_m1_3rows, k_gemv_f32_f32_splitk_rmsnorm_4rows
                 {
                     let res_init: Vec<f32> = (0..hc * d).map(|i| (((i * 11 + 5) as f32) * 0.017).sin() * 0.7).collect();
                     let cur_init: Vec<f32> = (0..d).map(|i| (((i * 23 + 1) as f32) * 0.029).cos() * 0.5).collect();
@@ -4343,7 +4276,6 @@ impl Dsv41Runtime {
                     d_pre.upload_async(&pre_h, &self.stream)?;
                     d_comb.upload_async(&comb_h, &self.stream)?;
 
-                    // Reference: separate hc_post_inplace + hc_pre_rms_norm_q8_1
                     {
                         let mut c = d_cur_r.as_device_ptr();
                         let mut r = d_res_r.as_device_ptr();
@@ -4364,7 +4296,6 @@ impl Dsv41Runtime {
                             d_cur_r.as_device_ptr(), self.cur_q8_1.as_device_ptr(), 1, d, false,
                         )?;
                     }
-                    // Fused: single-pass hc_post_inplace_pre_rms_norm_q8_1 (with cur == y_f32!)
                     {
                         let mut c = d_cur_f.as_device_ptr();
                         let mut r = d_res_f.as_device_ptr();
@@ -4402,7 +4333,6 @@ impl Dsv41Runtime {
                     eprintln!("[r2-check] hc_post_inplace_pre_rms_norm_q8_1 rel_l2: res={rel_hr:.7} cur={rel_hc:.7}");
                     assert!(rel_hr < 1e-5 && rel_hc < 1e-5, "hc mega-fusion mismatch {rel_hr}/{rel_hc}");
 
-                    // BF16 3-row vs 2-row
                     let b_r = self.ctx.alloc_bytes(self.cfg.n_expert * 4)?;
                     let b_3 = self.ctx.alloc_bytes(self.cfg.n_expert * 4)?;
                     let mut wb = self.weight_bufs[l0.ffn_gate_inp.buf_idx].as_device_ptr();
@@ -4431,7 +4361,6 @@ impl Dsv41Runtime {
                     assert!(rel_b3 < 1e-5, "bf16_3rows mismatch rel_l2={rel_b3}");
                 }
 
-                // 7d. Win #4: Direct check of BOTH MQA v2 (scalar FP16 partials) AND MQA TC (sm_75 m16n8k8) vs dsv41_attn_f16!
                 {
                     let nh = self.cfg.n_head;
                     let hd = DSV41_HEAD_DIM;
@@ -4560,7 +4489,6 @@ impl Dsv41Runtime {
                     self.kv.raw_rings[0].memset_zero_async(0, self.kv.raw_rings[0].bytes(), &self.stream)?;
                 }
 
-                // 7e. DSpark-1017 primitives: k_pool_mhc_mean & k_dspark_attn_bidir_swa vs CPU reference!
                 {
                     let nt_ds = 4usize;
                     let inp_h: Vec<f32> = (0..nt_ds * hc * d).map(|i| (((i * 13 + 7) as f32) * 0.011).sin()).collect();
@@ -4583,7 +4511,6 @@ impl Dsv41Runtime {
                     eprintln!("[dspark-check] k_pool_mhc_mean(M=4, slot=1) rel_l2={rel_pm:.7}");
                     assert!(rel_pm < 1e-6, "k_pool_mhc_mean mismatch rel_l2={rel_pm}");
 
-                    // k_dspark_attn_bidir_swa (nt=4, n_head=4, swa=128, committed_len=150 -> wraps ring!)
                     let nh_ds = 4usize;
                     let hd = DSV41_HEAD_DIM;
                     let swa_ds = 128usize;
@@ -4670,9 +4597,9 @@ impl Dsv41Runtime {
         let mut scores = vec![0.0f32; nv];
         for (i, v) in scores.iter_mut().enumerate() {
             *v = if i % 97 == 0 {
-                3.25 // force deliberate exact ties!
+                3.25
             } else if i % 13 == 0 {
-                -0.0 // test negative zero normalization
+                -0.0
             } else {
                 ((i as f32) * 0.137).sin() * 10.0 + ((i % 29) as f32) * 0.25
             };
@@ -4718,7 +4645,6 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    /// Profile every M=1 decode GPU kernel across all 40 layers (busts L2 realistically) and print achieved GB/s.
     pub fn profile_decode_kernels(&self) -> Result<(), String> {
         let nl = self.cfg.block_count;
         let d = self.cfg.n_embd;
@@ -4780,7 +4706,6 @@ impl Dsv41Runtime {
             Ok(())
         };
 
-        // Ensure Q8_1 buffers have valid data
         self.quantize_q8_1(self.cur_f32.as_device_ptr(), self.cur_q8_1.as_device_ptr(), 1, d)?;
         self.quantize_q8_1(self.qr.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, self.cfg.n_lora_q)?;
         self.quantize_q8_1(self.cur_f32.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), 1, d)?;
@@ -4877,7 +4802,6 @@ impl Dsv41Runtime {
             self.matmul_q8_1(self.layers[il].ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), self.dev_moe_out.as_device_ptr(), 1)
         })?;
 
-        // Head (output.weight, 1x per token)
         {
             let ob = self.weight_bufs[self.output_weight.buf_idx].bytes();
             self.launch_head_m1()?;
@@ -4892,7 +4816,6 @@ impl Dsv41Runtime {
             println!("  [kprof] {:22} {ms:6.2} ms/tok ({:6.1} us/lyr) | {:7.1} MB/tok | {:6.1} GB/s", "head (output.weight)", ms * 1000.0, ob as f64 / 1e6, ob as f64 / (ms * 1e6));
         }
 
-        // MoE6 (6 resident experts per layer across all 40 layers!)
         if self.vcache.enabled {
             let mut g_all = Vec::with_capacity(nl);
             let mut u_all = Vec::with_capacity(nl);
@@ -4937,7 +4860,6 @@ impl Dsv41Runtime {
                 self.launch_moe6_down_add_opt(self.moe.layers[il].down_ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr(), self.opt_gpu_soa)
             })?;
 
-            // Per-IQ-format moe6 breakdown (active opt_moe6 / opt_gpu_soa path!)
             for (tag, ty) in [("IQ1_M", GgmlType::IQ1_M), ("IQ2_XXS", GgmlType::IQ2_XXS), ("IQ2_XS", GgmlType::IQ2_XS)] {
                 let gu_layers: Vec<usize> = (0..nl).filter(|&il| self.moe.layers[il].gate_ty == ty).collect();
                 if !gu_layers.is_empty() {
@@ -4994,7 +4916,6 @@ impl Dsv41Runtime {
             }
         }
 
-        // Non-GEMV ops inside pre_attn & post_attn (40x per token)
         let hc = self.cfg.hc_mult;
         let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
         bench_40("rms_norm (20480)", nl * hc * d * 8, &mut |_il| {
@@ -5060,7 +4981,6 @@ impl Dsv41Runtime {
         bench_40("full post_attn (no gr)", 0, &mut |il| {
             self.launch_layer_post_attn(il, 0, 1, self.opt_r2_hc)
         })?;
-        // Attention MQA kernel comparison at ctx=128 (raw SWA) across all 40 layers
         self.dev_pos.upload_at_async(0, &[127i32], &self.stream)?;
         bench_40("attn_mqa (active@128)", nl * 128 * DSV41_HEAD_DIM * 2, &mut |il| {
             self.launch_attn_mqa(il, 0, 1, 127, 0, 0, 0, 0, true)
@@ -6176,7 +6096,6 @@ impl Dsv41Runtime {
                     && matches!(lyr.wo_b.ty, GgmlType::Q5_K | GgmlType::Q8_0)
                     && (ng * (out_g >> 5)) * BLOCK_Q8_1_BYTES <= self.cur_q8_1.bytes()
                 {
-                    // Safe to reuse dead cur_q8_1 (51.2 KiB >= 10.24 KiB) as wo_a->Q8_1 output!
                     let mut yq = self.cur_q8_1.as_device_ptr();
                     self.kernels.grouped_gemv_q5_k_q8_1_m1_q8out.launch(
                         ((ng * (out_g >> 5)) as u32, 1, 1),
@@ -6306,8 +6225,6 @@ impl Dsv41Runtime {
         }
 
         if defer_hc_ffn && self.opt_trunk && hc == 4 && d == 5120 && sub0 == 0 && sub_m <= 8 {
-            // Single-pass fused hc_post_inplace(attn) + hc_pre(attn_pre) + RMSNorm(ffn_norm) + Q8_1(gpu_moe_q8_x)!
-            // hc_ffn_fn is deferred until after GPU MoE so it hides inside moe_cpu_tail!
             let mut cur = cur_ptr;
             let mut res = inp_ptr;
             let mut post = self.attn_post.as_device_ptr();
@@ -6633,9 +6550,6 @@ impl Dsv41Runtime {
         }
     }
 
-    /// Hoisted batched shared-expert execution for `nt > ATTN_SUBCHUNK`: dequantizes `gate`, `up`, `down`
-    /// ONCE into `w_f16_stage` (`67.5 MiB <= 80 MiB`) instead of 16x per layer, and converts `cur_f32`
-    /// to FP16 once per subchunk (shared by gate & up) with zero extra VRAM.
     fn launch_layer_shexp_batched(&self, il: usize, nt: usize) -> Result<(), String> {
         let lyr = &self.layers[il];
         let d = self.cfg.n_embd;
@@ -6896,8 +6810,6 @@ impl Dsv41Runtime {
         let total = down_off + align256(lr.down_mat_bytes);
         debug_assert!(total <= self.pcie_slot_stride);
 
-        // Ensure any prior stream_pcie H2D from h_pcie_stage[buf] has completed before CPU overwrites it,
-        // and ensure stream compute using d_pcie_scratch[buf] completes before H2D overwrites device buffer.
         self.ev_pcie_h2d_done[buf].synchronize()?;
         self.stream_pcie.wait_event(&self.ev_pcie_done[buf])?;
 
@@ -6973,6 +6885,15 @@ impl Dsv41Runtime {
         assert!(nt > 0 && nt <= self.max_chunk);
         assert_eq!(start_pos, self.kv.seq_len);
         assert!(start_pos + nt <= self.max_ctx);
+        assert!(history.len() >= start_pos + nt);
+        for &tid in tokens {
+            if tid < 0 || (tid as usize) >= self.vocab_size {
+                return Err(format!(
+                    "forward_chunk_impl: token_id {tid} out of range 0..{}",
+                    self.vocab_size
+                ));
+            }
+        }
         if all_logits {
             assert!(nt <= DSV41_MAX_SPEC_M);
         }
@@ -7078,10 +6999,10 @@ impl Dsv41Runtime {
 
         let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
         let kq_scale = 1.0f32 / (DSV41_HEAD_DIM as f32).sqrt();
-        let debug_stats = std::env::var("TI_DSV41_DEBUG_STATS").ok().as_deref() == Some("1");
+        let debug_stats = self.debug_stats;
         let n_subchunks = (nt + ATTN_SUBCHUNK - 1) / ATTN_SUBCHUNK;
         let mut cand_sub_max = vec![0usize; n_subchunks];
-        let do_pf_prof = nt >= 64 && std::env::var("TI_DSV41_PREFILL_PROFILE").ok().as_deref() == Some("1");
+        let do_pf_prof = nt >= 64 && self.prefill_profile;
         let pf_ev_sub: Vec<[CudaEvent; 6]> = if do_pf_prof {
             let mut v = Vec::with_capacity(n_subchunks);
             for _ in 0..n_subchunks {
@@ -7462,7 +7383,6 @@ impl Dsv41Runtime {
                                         && self.cfg.indexer_head_count <= 32
                                         && DSV41_IDX_DIM == 128
                                     {
-                                        // Tensor-Core FP16 Lightning Indexer for ALL layers (both full-scan and cand-masked)!
                                         let n_ih = self.cfg.indexer_head_count;
                                         let iq_f16_p = self.x_f16_stage.as_device_ptr();
                                         self.f32_to_f16(iq_p, iq_f16_p, sub_m * n_ih * DSV41_IDX_DIM)?;
@@ -7702,7 +7622,6 @@ impl Dsv41Runtime {
                     pf_ev_sub[sub_idx][2].record(&self.stream)?;
                 }
                 if sub_m >= 32 {
-                    // Tensor-Core MQA attention (64 heads share 1 KV -> 64x less KV traffic + FP16 cuBLAS Tensor Cores!).
                     const ATTN_TC_B: usize = 64;
                     let nh = self.cfg.n_head;
                     let hd = DSV41_HEAD_DIM;
@@ -7732,10 +7651,8 @@ impl Dsv41Runtime {
                         let tk_b_p = if has_comp_i != 0 { active_topk + (b0 * k_sel_layer * 4) as u64 } else { 0 };
                         let nv_b_p = if has_comp_i != 0 { active_n_vis + (b0 * 4) as u64 } else { 0 };
 
-                        // 1. Convert Q[b_cnt, 64, 512] F32 -> FP16
                         self.f32_to_f16(q_src_p, q_f16_p, b_cnt * nh * hd)?;
 
-                        // 2. Gather shared KV[b_cnt, stride_k, 512] FP16 ONCE for all 64 heads
                         {
                             let mut ring_p = self.kv.raw_rings[il].as_device_ptr();
                             let mut cc_p = active_comp_cache;
@@ -7775,7 +7692,6 @@ impl Dsv41Runtime {
                             }
                         }
 
-                        // 3. Tensor-Core QK^T: S_f32[b, 64, stride_k] = kq_scale * Q_f16[b] * KV_f16[b]^T
                         self._cublas.gemm_strided_batched_f16_in(
                             CUBLAS_OP_T,
                             CUBLAS_OP_N,
@@ -7798,7 +7714,6 @@ impl Dsv41Runtime {
                             &self.stream,
                         )?;
 
-                        // 4. Softmax with attn_sinks -> P_f16[b, 64, stride_k]
                         {
                             let mut sp = s_f32_p;
                             let mut sinks_p = self.weight_bufs[self.layers[il].attn_sinks.buf_idx].as_device_ptr();
@@ -7836,7 +7751,6 @@ impl Dsv41Runtime {
                             }
                         }
 
-                        // 5. Tensor-Core PV: attn_out[b, 64, 512] = P_f16[b] * KV_f16[b]
                         self._cublas.gemm_strided_batched_f16_in(
                             CUBLAS_OP_N,
                             CUBLAS_OP_N,
@@ -7945,7 +7859,6 @@ impl Dsv41Runtime {
                     self.launch_layer_post_attn(il, sub0, sub_m, defer_hc_ffn)?;
                 }
 
-                // Dual-stream overlap: schedule D2H on stream_d2h AND queue shared expert on self.stream!
                 self.ev_router_ready.record(&self.stream)?;
                 self.stream_d2h.wait_event(&self.ev_router_ready)?;
                 let ids_off = sub0 * self.cfg.n_expert_used;
@@ -8010,7 +7923,6 @@ impl Dsv41Runtime {
 
             let t_moe = Instant::now();
             self.ev_d2h_done.record(&self.stream_d2h)?;
-            // Hide ALL ple_layers (> 0) Engram hash + Optane pread + PCIe H2D inside Layer 0's GPU window!
             if il == 0 && async_engram {
                 let te = Instant::now();
                 for ei in 0..self.cfg.ple_layers.len() {
@@ -8022,7 +7934,6 @@ impl Dsv41Runtime {
                     self.stats.engram_us += te.elapsed().as_micros() as u64;
                 }
             }
-            // Hide previous layer's vcache promotion memcpy inside this layer's GPU trunk/attn/shexp window!
             if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
                 self.record_and_promote_vcache(
                     prev_il,
@@ -8279,7 +8190,6 @@ impl Dsv41Runtime {
                 && matches!(self.moe.layers[il].gate_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
                 && matches!(self.moe.layers[il].down_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
             {
-                // Fused 2-kernel grouped GPU MoE for M=2..8 overlapped with background CPU misses!
                 let t_cpu = Instant::now();
                 if n_cpu > 0 {
                     let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
@@ -8452,7 +8362,6 @@ impl Dsv41Runtime {
                     }
                 }
             } else {
-                // Batched / Prefill 3-way concurrent execution!
                 let t_cpu = Instant::now();
                 if n_cpu > 0 {
                     let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
@@ -8464,7 +8373,6 @@ impl Dsv41Runtime {
                     }
                 }
 
-                // Prepare sparse token indices + weights for both GPU hits and PCIe misses into pinned staging
                 let total_gpu_toks: usize = self.gpu_hits.iter().map(|&(_, eid)| self.exp_pairs[eid].len()).sum::<usize>()
                     + self.pcie_misses.iter().map(|&eid| self.exp_pairs[eid].len()).sum::<usize>();
 
@@ -8499,7 +8407,6 @@ impl Dsv41Runtime {
                         self.dev_row_weights.upload_at_async(0, row_wts_sl, &self.stream)?;
                     }
 
-                    // Interleaved GPU hits + 4-slot double/quad-buffered PCIe miss pipeline!
                     let mut staged_locs: [Option<VramExpertLoc>; 4] = [None; 4];
                     let pre_stage = pcie_spans.len().min(2);
                     for pi in 0..pre_stage {
@@ -8635,7 +8542,6 @@ impl Dsv41Runtime {
                 pf_cpu_add_ms += ev[2].elapsed_ms_since(&ev[1])? as f64;
                 pf_ffn_ms += ev[3].elapsed_ms_since(&ev[2])? as f64;
             }
-            // Record routing counts if --record-expert-profile / TI_DSV41_RECORD_EXPERT_PROFILE is enabled.
             if let Some(ref mut counts) = self.profile_counts {
                 let base = il * self.cfg.n_expert;
                 for &eid in &self.access_eids {
@@ -8644,8 +8550,6 @@ impl Dsv41Runtime {
                     }
                 }
             }
-            // For M <= 8 decode/verify, defer vcache promotion into next layer's GPU trunk window
-            // (or head GEMV window for the last layer) so promotion memcpy never stalls layer il+1 launch.
             if nt <= 8 && self.access_eids.len() <= 48 {
                 let mut ebuf = [0usize; 48];
                 let elen = self.access_eids.len();
@@ -8830,4 +8734,5 @@ impl Drop for Dsv41Runtime {
     }
 }
 
+// SAFETY: Dsv41Runtime owns its CUDA context/streams and synchronizes all async work before drop; callers serialize &mut self access.
 unsafe impl Send for Dsv41Runtime {}

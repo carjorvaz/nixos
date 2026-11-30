@@ -1,10 +1,6 @@
-//! Minimal, allocation-light recursive-descent JSON DOM parser for `.strata` manifests.
-//!
-//! Hy4-Flash Section 0 manifests are ~15 MiB including an ~8.5 MiB `tokenizer_json` string;
-//! `parse_manifest_json(bytes, keep_tokenizer)` skips allocating large ignored strings when
-//! `keep_tokenizer` is `false`.
+use std::collections::BTreeMap;
 
-use std::collections::HashMap;
+const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Clone, Debug)]
 pub enum JVal {
@@ -14,7 +10,7 @@ pub enum JVal {
     Float(f64),
     Str(String),
     Arr(Vec<JVal>),
-    Obj(HashMap<String, JVal>),
+    Obj(BTreeMap<String, JVal>),
 }
 
 impl JVal {
@@ -73,6 +69,7 @@ impl JVal {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
     keep_tokenizer: bool,
 }
 
@@ -81,6 +78,7 @@ impl<'a> Parser<'a> {
         Self {
             b,
             i: 0,
+            depth: 0,
             keep_tokenizer,
         }
     }
@@ -133,7 +131,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_string(&mut self) -> Result<(), String> {
-        self.i += 1; // '"'
+        self.i += 1;
         while self.i < self.b.len() {
             let c = self.b[self.i];
             if c == b'"' {
@@ -150,7 +148,7 @@ impl<'a> Parser<'a> {
     }
 
     fn string(&mut self) -> Result<String, String> {
-        self.i += 1; // '"'
+        self.i += 1;
         let start = self.i;
         let mut has_escape = false;
         while self.i < self.b.len() {
@@ -204,51 +202,72 @@ impl<'a> Parser<'a> {
         let fv = s
             .parse::<f64>()
             .map_err(|e| format!("json: bad float '{s}': {e}"))?;
+        if !fv.is_finite() {
+            return Err(format!("json: non-finite float '{s}'"));
+        }
         Ok(JVal::Float(fv))
     }
 
     fn array(&mut self) -> Result<JVal, String> {
-        self.i += 1; // '['
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json: nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
+        self.i += 1;
         let mut arr = Vec::new();
         self.ws();
         if self.i < self.b.len() && self.b[self.i] == b']' {
             self.i += 1;
+            self.depth -= 1;
             return Ok(JVal::Arr(arr));
         }
-        loop {
-            arr.push(self.value()?);
+        let res = loop {
+            match self.value() {
+                Ok(v) => arr.push(v),
+                Err(e) => break Err(e),
+            }
             self.ws();
             if self.i >= self.b.len() {
-                return Err("json: unterminated array".to_string());
+                break Err("json: unterminated array".to_string());
             }
             match self.b[self.i] {
                 b',' => self.i += 1,
                 b']' => {
                     self.i += 1;
-                    return Ok(JVal::Arr(arr));
+                    break Ok(JVal::Arr(arr));
                 }
-                _ => return Err("json: expected ',' or ']'".to_string()),
+                _ => break Err("json: expected ',' or ']'".to_string()),
             }
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn object(&mut self) -> Result<JVal, String> {
-        self.i += 1; // '{'
-        let mut map = HashMap::new();
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json: nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
+        self.i += 1;
+        let mut map = BTreeMap::new();
         self.ws();
         if self.i < self.b.len() && self.b[self.i] == b'}' {
             self.i += 1;
+            self.depth -= 1;
             return Ok(JVal::Obj(map));
         }
-        loop {
+        let res = loop {
             self.ws();
             if self.i >= self.b.len() || self.b[self.i] != b'"' {
-                return Err("json: expected object key".to_string());
+                break Err("json: expected object key".to_string());
             }
-            let key = self.string()?;
+            let key = match self.string() {
+                Ok(k) => k,
+                Err(e) => break Err(e),
+            };
             self.ws();
             if self.i >= self.b.len() || self.b[self.i] != b':' {
-                return Err("json: expected ':'".to_string());
+                break Err("json: expected ':'".to_string());
             }
             self.i += 1;
             self.ws();
@@ -257,24 +276,31 @@ impl<'a> Parser<'a> {
                 && self.i < self.b.len()
                 && self.b[self.i] == b'"'
             {
-                self.skip_string()?;
+                if let Err(e) = self.skip_string() {
+                    break Err(e);
+                }
             } else {
-                let val = self.value()?;
+                let val = match self.value() {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
                 map.insert(key, val);
             }
             self.ws();
             if self.i >= self.b.len() {
-                return Err("json: unterminated object".to_string());
+                break Err("json: unterminated object".to_string());
             }
             match self.b[self.i] {
                 b',' => self.i += 1,
                 b'}' => {
                     self.i += 1;
-                    return Ok(JVal::Obj(map));
+                    break Ok(JVal::Obj(map));
                 }
-                _ => return Err("json: expected ',' or '}'".to_string()),
+                _ => break Err("json: expected ',' or '}'".to_string()),
             }
-        }
+        };
+        self.depth -= 1;
+        res
     }
 }
 
@@ -323,10 +349,14 @@ fn unescape_json_str(raw: &[u8]) -> Result<String, String> {
                         .map_err(|_| "json: bad surrogate".to_string())?;
                     let lo = u32::from_str_radix(hex2, 16)
                         .map_err(|_| "json: bad surrogate hex".to_string())?;
-                    i += 6;
-                    let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    if let Some(ch) = char::from_u32(combined) {
-                        out.push(ch);
+                    if (0xDC00..=0xDFFF).contains(&lo) {
+                        i += 6;
+                        let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        if let Some(ch) = char::from_u32(combined) {
+                            out.push(ch);
+                        }
+                    } else {
+                        return Err("json: invalid low surrogate".to_string());
                     }
                 } else if let Some(ch) = char::from_u32(cp) {
                     out.push(ch);

@@ -1,5 +1,3 @@
-//! Exact GGML quantization lookup tables extracted verbatim from tandem.cpp `ggml-common.h`.
-
 pub const KMASK_IQ2XS: [u8; 8] = [
     1, 2, 4, 8, 16, 32, 64, 128,
 ];

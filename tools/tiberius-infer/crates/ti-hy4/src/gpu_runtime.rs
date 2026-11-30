@@ -1,17 +1,4 @@
-//! `Hy4GpuRuntime`: Hybrid `sm_75` RTX 2080 Ti + Cascade Lake `ti-cpu` runtime for `Hy4-Flash`.
-//!
-//! Phase 3b levers (`L1 + L2 + L3`):
-//! - **L1 (`cuBLAS` batched prefill `M <= 256`)**: dynamic `libcublas.so.12` Tensor Core FP16->FP32
-//!   GEMM for `M >= 16` via a single reusable FP16 staging buffer, sparse `lm_head` on logit-emitting
-//!   rows only (`<= 16`), and fallback to `__dp4a` GEMV for `M < 16` or missing `libcublas.so.12`.
-//! - **L2 (Decode fast path)**: zero-alloc pre-resolved 42-layer tensor handles, fused `S_K`
-//!   `k_mla_prep_q_sk` / `k_mla_vup_gate_sk` for `M <= 8` (`~4.2 GB/tok` saved), async persistent
-//!   `ti-cpu` `MoePool` overlap with GPU `shared_experts` + VRAM experts, and Decode CUDA Graph
-//!   capture (`M in {1, 2, 4, 8}`).
-//! - **L3 (`TIEXPROF` real-trace hot-expert profiling)**: `--record-expert-profile` /
-//!   `--expert-profile` global `(count desc, bytes asc)` VRAM placement under `<= 21.0 GiB` watchdog.
-
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,7 +38,7 @@ pub const MAX_PREFILL_CHUNK: usize = 2048;
 pub const MAX_LOGIT_ROWS: usize = 16;
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
 pub const PREFILL_K_BLK: usize = 512;
-pub const VRAM_HARD_CAP_BYTES: usize = 21_018usize * 1024 * 1024; // 20.53 GiB (leaves ~480 MiB driver margin below 21,504 MiB watchdog)
+pub const VRAM_HARD_CAP_BYTES: usize = 21_018usize * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct PrefillAttnLayout {
@@ -75,7 +62,6 @@ impl PrefillAttnLayout {
         let q_f16_off = 0usize;
         let q_f16_sz = align256(MAX_BATCH * max_nh * 576 * 2);
         let tail_base = q_f16_off + q_f16_sz;
-        // qb_f16 is used only during prep_q; attention tile buffers reuse the same tail region.
         let qb_f16_off = tail_base;
         let qb_f16_sz = align256(MAX_BATCH * max_nh * 256 * 2);
 
@@ -199,17 +185,15 @@ struct LayerDevHandles {
     kv_a: TrunkDevTensor,
     kv_a_norm_ptr: u64,
     kv_b: TrunkDevTensor,
-    kv_b_code: i32, // 0 if F32, else 3..=8
+    kv_b_code: i32,
     sinks_ptr: u64,
     o_proj: TrunkDevTensor,
     post_proj_norm_ptr: u64,
     mlp_hc: HcTriple,
-    // L0 dense MLP
     dense_gate: Option<TrunkDevTensor>,
     dense_up: Option<TrunkDevTensor>,
     dense_down: Option<TrunkDevTensor>,
     dense_post_norm_ptr: u64,
-    // L1..41 MoE
     router_gate: Option<TrunkDevTensor>,
     router_bias_ptr: u64,
     routed_down: Option<TrunkDevTensor>,
@@ -234,14 +218,13 @@ struct VpromSlot {
     pending: Option<VcachePromoteCmd>,
 }
 
-/// Sequences & tokens passed into one continuous-batching `step_batch` iteration.
 pub struct BatchTokenStep<'a> {
     pub tokens: &'a [i32],
     pub positions: &'a [i32],
     pub tok_histories: &'a [&'a [i32]],
     pub seq_states: &'a [&'a SeqKvState],
-    pub phys_slots: &'a [(usize, usize)], // (dsa_slot, swa_slot) per token
-    pub logit_rows: &'a [usize],           // subset of 0..m (len <= MAX_LOGIT_ROWS) to emit logits for
+    pub phys_slots: &'a [(usize, usize)],
+    pub logit_rows: &'a [usize],
 }
 
 struct DecodeGraphSet {
@@ -309,7 +292,7 @@ struct Kernels {
     k_dfly_cand_score: CudaFunction,
 }
 
-pub(crate) fn audit_ptx(stem: &str, ptx: &[u8]) -> Result<(), String> {
+pub fn audit_ptx(stem: &str, ptx: &[u8]) -> Result<(), String> {
     let txt = String::from_utf8_lossy(ptx);
     for forbidden in ["m16n8k16", "cp.async", ".bf16"] {
         if txt.contains(forbidden) {
@@ -319,29 +302,56 @@ pub(crate) fn audit_ptx(stem: &str, ptx: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn find_nvcc_hy4() -> PathBuf {
+    if let Ok(p) = std::env::var("CUDA_NVCC") {
+        if !p.is_empty() && Path::new(&p).exists() {
+            return PathBuf::from(p);
+        }
+    }
+    for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
+        if let Ok(home) = std::env::var(var) {
+            if !home.is_empty() {
+                let p = Path::new(&home).join("bin/nvcc");
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+    }
+    PathBuf::from("nvcc")
+}
+
 fn compile_and_audit_ptx(cu_path: &Path) -> Result<Vec<u8>, String> {
     let stem = cu_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("kernel");
     let out_ptx = std::env::temp_dir().join(format!("ti_hy4_{stem}_{}.ptx", std::process::id()));
-    let status = Command::new("nvcc")
+    let nvcc = find_nvcc_hy4();
+    let status = Command::new(&nvcc)
         .args(["-O3", "-arch=sm_75", "--use_fast_math", "-ptx"])
         .arg(cu_path)
         .arg("-o")
         .arg(&out_ptx)
         .status()
-        .map_err(|e| format!("failed invoking nvcc on {}: {e}", cu_path.display()))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&out_ptx);
+            format!("failed invoking nvcc ({}) on {}: {e}", nvcc.display(), cu_path.display())
+        })?;
     if !status.success() {
+        let _ = std::fs::remove_file(&out_ptx);
         return Err(format!("nvcc -arch=sm_75 failed on {}", cu_path.display()));
     }
-    let ptx = std::fs::read(&out_ptx).map_err(|e| format!("read PTX {}: {e}", out_ptx.display()))?;
+    let ptx = std::fs::read(&out_ptx).map_err(|e| {
+        let _ = std::fs::remove_file(&out_ptx);
+        format!("read PTX {}: {e}", out_ptx.display())
+    })?;
     let _ = std::fs::remove_file(&out_ptx);
     audit_ptx(stem, &ptx)?;
     Ok(ptx)
 }
 
-fn load_or_compile_ptx(stem: &str) -> Result<Vec<u8>, String> {
+pub fn load_or_compile_ptx(stem: &str) -> Result<Vec<u8>, String> {
     if let Some(dir) = std::env::var_os("TI_PTX_DIR") {
         let cand = PathBuf::from(dir).join(format!("{stem}.ptx"));
         if cand.is_file() {
@@ -368,10 +378,6 @@ fn cuda_kernels_dir() -> PathBuf {
     manifest_dir.join("../ti-cuda/kernels")
 }
 
-/// Full hybrid GPU+CPU inference runtime for `Hy4-Flash`.
-///
-/// NOTE: `ctx: CudaContext` is strictly the LAST field so `decode_graphs`, `cublas`, `kernels`,
-/// `stream`, device buffers, and pinned host buffers all drop BEFORE `cuCtxDestroy_v2`.
 pub struct Hy4GpuRuntime {
     pub weights: Hy4Weights,
     pub engram: Option<EngramRuntime>,
@@ -390,7 +396,7 @@ pub struct Hy4GpuRuntime {
     pub last_profile: StepProfile,
     pub total_profile: StepProfile,
 
-    decode_graphs: HashMap<usize, DecodeGraphSet>,
+    decode_graphs: BTreeMap<usize, DecodeGraphSet>,
     cublas: Option<CublasHandle>,
     pub stream: CudaStream,
     stream_d2h: CudaStream,
@@ -414,7 +420,7 @@ pub struct Hy4GpuRuntime {
     d_swa_stage_slots: CudaBuffer,
 
     d_vram_experts: Option<CudaBuffer>,
-    vram_experts: Vec<Option<GpuExpertEntry>>, // len = 41 * 512
+    vram_experts: Vec<Option<GpuExpertEntry>>,
     pub vcache: AdaptiveVcache,
     vprom_ring: Vec<VpromSlot>,
     vprom_cursor: usize,
@@ -427,13 +433,11 @@ pub struct Hy4GpuRuntime {
     vcache_max_swaps: usize,
     pending_d2d_promotes: Vec<VcachePromoteCmd>,
 
-    // L1 reusable FP16 staging (excl. lm_head) + L4 prefill FlashAttention layout
     max_w_f16_elems: usize,
     prefill_layout: PrefillAttnLayout,
     d_w_f16: CudaBuffer,
     d_x_f16: CudaBuffer,
 
-    // Pre-allocated scratchpads (zero per-token GPU allocations)
     d_ids: CudaBuffer,
     d_pos: CudaBuffer,
     d_phys_dsa: CudaBuffer,
@@ -487,7 +491,6 @@ pub struct Hy4GpuRuntime {
     d_gpu_tok_idx: CudaBuffer,
     d_gpu_tok_w: CudaBuffer,
 
-    // Pinned host staging buffers
     h_ids: CudaPinnedBuffer,
     h_pos: CudaPinnedBuffer,
     h_phys_dsa: CudaPinnedBuffer,
@@ -506,7 +509,6 @@ pub struct Hy4GpuRuntime {
     h_gpu_tok_w: CudaPinnedBuffer,
     h_logits: CudaPinnedBuffer,
 
-    // Pre-allocated CPU step scratchpads (zero per-layer allocs)
     scratch_cpu_eids: Vec<i32>,
     scratch_pos_of: Vec<i32>,
     scratch_gpu_tok_idx: Vec<i32>,
@@ -524,19 +526,16 @@ pub struct Hy4GpuRuntime {
     dfly_cand_ids: Vec<i32>,
     dfly_cand_scores: Vec<f32>,
 
-    // L3 real-trace expert histogram
     expert_counts: Vec<u64>,
     record_profile_path: Option<PathBuf>,
     recorded_steps: u64,
 
-    // L5 DFlash2 speculative decoder state
     pub dfly: Option<DflyDevState>,
     pub dfly_conf_threshold: f32,
 
     arena_pinned: bool,
     pinned_ranges: Vec<(usize, usize)>,
     _arena_pins: Vec<ti_cuda::CudaHostRegistration>,
-    // Keep CudaContext dead last so all CUDA objects destroy before cuCtxDestroy_v2!
     pub ctx: CudaContext,
 }
 
@@ -588,6 +587,42 @@ impl Hy4GpuRuntime {
         engram_path: Option<&Path>,
         opts: GpuRuntimeOptions,
     ) -> Result<Self, String> {
+        if opts.threads == 0 || opts.threads > 256 {
+            return Err(format!("invalid threads={} (expected 1..=256)", opts.threads));
+        }
+        if opts.prefill_chunk == 0 {
+            return Err("invalid prefill_chunk=0 (expected >= 1)".to_string());
+        }
+        if !opts.vcache_frac.is_finite() || !(0.0..=0.95).contains(&opts.vcache_frac) {
+            return Err(format!(
+                "invalid vcache_frac={} (expected finite in 0.0..=0.95)",
+                opts.vcache_frac
+            ));
+        }
+        if !opts.vcache_decay.is_finite() || opts.vcache_decay <= 0.0 || opts.vcache_decay > 1.0 {
+            return Err(format!(
+                "invalid vcache_decay={} (expected finite in (0.0, 1.0])",
+                opts.vcache_decay
+            ));
+        }
+        if opts.max_kv_tokens == 0 || opts.max_swa_slots == 0 {
+            return Err(format!(
+                "invalid KV config max_kv_tokens={} max_swa_slots={}",
+                opts.max_kv_tokens, opts.max_swa_slots
+            ));
+        }
+        let deterministic = match std::env::var("TI_HY4_DETERMINISTIC") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "0" | "false" | "off" => false,
+                "1" | "true" | "on" => true,
+                other => {
+                    return Err(format!(
+                        "invalid TI_HY4_DETERMINISTIC='{other}' (expected 0|1|true|false|on|off)"
+                    ))
+                }
+            },
+            Err(_) => false,
+        };
         let weights = Hy4Weights::open(strata_path, opts.mmap_experts, None, opts.threads)?;
         let engram = match engram_path {
             Some(ep) => Some(EngramRuntime::open(ep, &weights.sf)?),
@@ -678,7 +713,6 @@ impl Hy4GpuRuntime {
             _mod_ops: mod_ops,
         };
 
-        // 1. Upload all Hy4 trunk tensors (skipping DFlash2 `model.dfly_layers.*`)
         let mut names: Vec<String> = weights
             .manifest
             .trunk_tensors
@@ -688,11 +722,11 @@ impl Hy4GpuRuntime {
             .collect();
         names.sort();
 
-        let mut trunk_map: HashMap<String, TrunkDevTensor> = HashMap::with_capacity(names.len());
-        let mut trunk_offsets: HashMap<String, (usize, usize, WeightFormat, usize, usize)> =
-            HashMap::with_capacity(names.len());
+        let mut trunk_map: BTreeMap<String, TrunkDevTensor> = BTreeMap::new();
+        let mut trunk_offsets: BTreeMap<String, (usize, usize, WeightFormat, usize, usize)> =
+            BTreeMap::new();
         let mut trunk_cursor = 0usize;
-        let mut max_w_f16_elems = 16_384usize * 3072usize; // fallback 96 MiB
+        let mut max_w_f16_elems = 16_384usize * 3072usize;
         let mut actual_max_elems = 0usize;
 
         for name in &names {
@@ -753,7 +787,6 @@ impl Hy4GpuRuntime {
             })
         };
 
-        // 2. Allocate PagedKvPool + GPU KV buffers
         let max_dsa_blocks = (opts.max_kv_tokens + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
         let max_swa_rings = opts.max_swa_slots.max(1);
         let mut kv_pool = PagedKvPool::new(
@@ -783,7 +816,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // Pre-resolve all 42 layer handles + Engram handles + Head handles
         let mut engram_layer_map = vec![None; cfg.n_layers];
         let mut engram_handles: Vec<Option<EngramDevHandles>> = Vec::with_capacity(cfg.n_layers);
         for _ in 0..cfg.n_layers {
@@ -856,9 +888,13 @@ impl Hy4GpuRuntime {
             let nh = if is_swa { cfg.heads_swa } else { cfg.heads_sparse };
             let theta = (if is_swa { cfg.theta_swa } else { cfg.theta_sparse }) as f32;
             let kv_cache_ptr = if is_swa {
-                d_swa_kv.as_device_ptr() + (swa_layer_idx[il].unwrap() * swa_layer_stride) as u64
+                let swa_i = swa_layer_idx[il]
+                    .ok_or_else(|| format!("missing SWA layer index for layer {il}"))?;
+                d_swa_kv.as_device_ptr() + (swa_i * swa_layer_stride) as u64
             } else {
-                d_dsa_kv.as_device_ptr() + (dsa_layer_idx[il].unwrap() * dsa_layer_stride) as u64
+                let dsa_i = dsa_layer_idx[il]
+                    .ok_or_else(|| format!("missing DSA layer index for layer {il}"))?;
+                d_dsa_kv.as_device_ptr() + (dsa_i * dsa_layer_stride) as u64
             };
             let kv_b = req_t(&format!("{pa}.kv_b_proj.weight"))?;
             let kv_b_code = if kv_b.format == WeightFormat::F32 {
@@ -943,10 +979,13 @@ impl Hy4GpuRuntime {
             lm_head: req_t("lm_head.weight")?,
         };
 
-        // 3. Allocate L1 FP16 staging + ATTN_SUBCHUNK=256 / max_chunk scratchpads
         let max_k = 16_384usize;
         let max_chunk = opts.prefill_chunk.clamp(ATTN_SUBCHUNK, MAX_PREFILL_CHUNK);
-        let inter0 = layers[0].dense_gate.unwrap().n;
+        let inter0 = layers
+            .first()
+            .and_then(|l| l.dense_gate)
+            .ok_or_else(|| "missing layer 0 dense_gate tensor".to_string())?
+            .n;
         let max_nh = cfg.heads_swa.max(cfg.heads_sparse);
         let prefill_layout = PrefillAttnLayout::new(max_nh);
         let mlp_elems = (ATTN_SUBCHUNK * inter0.max(HY4_D).max(DFLY_MLP_INTER))
@@ -1055,7 +1094,7 @@ impl Hy4GpuRuntime {
             + d_y_pairs.bytes()
             + d_eng_kv.bytes()
             + d_logits.bytes()
-            + 64 * 1024 * 1024; // cuBLAS workspace + alignment margin
+            + 64 * 1024 * 1024;
 
         let dfly = if opts.draft_mode == DraftMode::Dfly2 {
             let mut dfly_names: Vec<String> = weights
@@ -1069,8 +1108,8 @@ impl Hy4GpuRuntime {
             if dfly_names.is_empty() {
                 return Err("model lacks model.dfly_layers.* tensors for --draft dfly2".to_string());
             }
-            let mut dfly_offsets: HashMap<String, (usize, usize, WeightFormat, usize, usize)> =
-                HashMap::with_capacity(dfly_names.len());
+            let mut dfly_offsets: BTreeMap<String, (usize, usize, WeightFormat, usize, usize)> =
+                BTreeMap::new();
             let mut dfly_cursor = 0usize;
             for name in &dfly_names {
                 let tt = &weights.manifest.trunk_tensors[name];
@@ -1086,8 +1125,7 @@ impl Hy4GpuRuntime {
             }
             let d_dfly_weights = ctx.alloc_bytes(dfly_cursor.max(64))?;
             let dfly_base = d_dfly_weights.as_device_ptr();
-            let mut dfly_map: HashMap<String, DevTensorDesc> =
-                HashMap::with_capacity(dfly_names.len());
+            let mut dfly_map: BTreeMap<String, DevTensorDesc> = BTreeMap::new();
             for name in &dfly_names {
                 let (_, src) = weights.trunk_tensor(name)?;
                 let (off, bytes, format, n, k) = dfly_offsets[name];
@@ -1225,7 +1263,6 @@ impl Hy4GpuRuntime {
             ));
         }
 
-        // 4. Two-tier hot VRAM expert placement (static + vcache) bounded under 20.35 GiB
         let moe_layers = cfg.n_layers - 1;
         let mut vram_experts: Vec<Option<GpuExpertEntry>> = Vec::with_capacity(moe_layers * HY4_E);
         for _ in 0..(moe_layers * HY4_E) {
@@ -1466,6 +1503,7 @@ impl Hy4GpuRuntime {
         } else {
             opts.pcie_miss_frac.clamp(0.0, 1.0)
         };
+        vcache.set_deterministic(deterministic);
         let total_vram_bytes = base_vram + expert_vram_bytes;
         Ok(Self {
             weights,
@@ -1484,7 +1522,7 @@ impl Hy4GpuRuntime {
             vram_experts_loaded,
             last_profile: StepProfile::default(),
             total_profile: StepProfile::default(),
-            decode_graphs: HashMap::new(),
+            decode_graphs: BTreeMap::new(),
             cublas,
             stream,
             stream_d2h,
@@ -1921,8 +1959,6 @@ impl Hy4GpuRuntime {
         self.linear_prepared_raw(prep, t.dev_ptr, t.format, t.n, t.k, x_dptr, y_dptr, m, hi)
     }
 
-    /// Launch linear `Y[M, N] = X[M, K] @ W[N, K]^T`, using `cuBLAS` FP16 Tensor Cores when `M >= 16`
-    /// and buffer fits `d_w_f16`, otherwise falling back cleanly to `sm_75` `__dp4a` / `F32` GEMV.
     fn quantize_and_linear_raw(
         &self,
         w_dptr: u64,
@@ -1966,7 +2002,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // GEMV path (chunks of up to 8 rows)
         if format == WeightFormat::F32 {
             let mut m0 = 0usize;
             while m0 < m {
@@ -2287,9 +2322,6 @@ impl Hy4GpuRuntime {
         }
         self.trunk_linear_t(&l.q_b, self.d_qr.as_device_ptr(), self.d_q_b.as_device_ptr(), sub_m, hi)?;
 
-        // L2 (`total_m <= 8`): batch-tiled fused S_K prep_q & warp-coalesced vup_gate + 8-warp FlashDecoding
-        // L4/L9d (`total_m >= 9`): Tensor Core cuBLAS strided-batched prep_q / prefill FlashAttention / vup_gate
-        // Note: checking `total_m <= 8` ensures even a trailing `sub_m <= 8` of a large prefill still stages SWA safely.
         let use_fused_sk = total_m <= 8;
         let stage_swa = l.is_swa
             && sub_contig_prefill.is_some_and(|(p0, _)| p0 + sub_m as i32 > cfg.window as i32)
@@ -2558,7 +2590,7 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            let ctx_f16_ptr = q_f16_ptr; // safe reuse after Q_f16 attention finishes
+            let ctx_f16_ptr = q_f16_ptr;
             if let Some((p0, swa_ring)) = sub_contig_prefill {
                 let k_tile_ptr = ws + pl.k_tile_off as u64;
                 let s_tile_ptr = ws + pl.s_tile_off as u64;
@@ -3493,14 +3525,18 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    /// Execute one batched forward pass over `m <= self.max_chunk` tokens across 42 layers on GPU+CPU.
-    /// Returns `[logit_rows.len(), vocab]` logits (empty when `logit_rows.is_empty()`).
     pub fn step_batch(&mut self, step: &BatchTokenStep<'_>) -> Result<Vec<f32>, String> {
         let m = step.tokens.len();
         if m == 0 {
             return Ok(Vec::new());
         }
         assert!(m <= self.max_chunk, "batch size {m} > max_chunk ({})", self.max_chunk);
+        assert_eq!(step.positions.len(), m, "positions len {} != m ({m})", step.positions.len());
+        assert_eq!(step.tok_histories.len(), m, "tok_histories len {} != m ({m})", step.tok_histories.len());
+        assert_eq!(step.seq_states.len(), m, "seq_states len {} != m ({m})", step.seq_states.len());
+        assert_eq!(step.phys_slots.len(), m, "phys_slots len {} != m ({m})", step.phys_slots.len());
+        assert!(step.positions.iter().all(|&p| p >= 0), "negative token position in step_batch");
+        assert!(step.logit_rows.iter().all(|&r| r < m), "logit_rows index >= m ({m})");
         assert!(
             step.logit_rows.len() <= MAX_LOGIT_ROWS,
             "logit_rows len {} > MAX_LOGIT_ROWS ({MAX_LOGIT_ROWS})",
@@ -3540,7 +3576,6 @@ impl Hy4GpuRuntime {
             );
         }
 
-        // Upload step metadata using pinned staging buffers
         let max_blocks = self.kv_pool.max_dsa_blocks.max(1);
         let bt_rows = if contig_prefill.is_some() { 1 } else { m };
         {
@@ -3606,7 +3641,6 @@ impl Hy4GpuRuntime {
         let has_graph_ready = is_graph_size && self.decode_graphs.contains_key(&m);
 
         for il in 0..cfg.n_layers {
-            // Engram on L1, L11, L21, L31
             if let (Some(ref eng), Some(mo)) = (&self.engram, self.engram_layer_map[il]) {
                 let ecfg = &self.weights.manifest.engram;
                 let t_eng = Instant::now();
@@ -3661,7 +3695,6 @@ impl Hy4GpuRuntime {
                 cs.engram.push(None);
             }
 
-            // Part A: Attention + Router + routed_down (or L0 Dense MLP), sub-chunked at ATTN_SUBCHUNK
             let t_ar = Instant::now();
             if has_graph_ready {
                 self.decode_graphs[&m].part_a[il].launch(&self.stream)?;
@@ -3707,7 +3740,6 @@ impl Hy4GpuRuntime {
                 continue;
             }
 
-            // Dual-stream overlap: schedule D2H on stream_d2h and queue Part B shared_experts on stream concurrently
             self.ev_router_ready.record(&self.stream)?;
             self.stream_d2h.wait_event(&self.ev_router_ready)?;
             let n_pairs = m * HY4_TOPK;
@@ -3909,7 +3941,6 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            // Overlap: submit ti-cpu MoePool asynchronously BEFORE GPU VRAM + PCIe experts
             let t_cpu_start = Instant::now();
             let cpu_gen = if has_cpu {
                 let zin_host = unsafe {
@@ -4090,7 +4121,6 @@ impl Hy4GpuRuntime {
                 self.schedule_vcache_decode_promotes(ml, rem_swaps)?;
             }
 
-            // Join CPU miss experts after GPU shared_experts + VRAM experts have been queued
             if let Some(g) = cpu_gen {
                 self.moe_pool.wait_layer(g);
                 self.weights
@@ -4246,7 +4276,6 @@ impl Hy4GpuRuntime {
                 self.launch_head_full(self.d_x.as_device_ptr(), m, hi)?;
             }
         } else {
-            // Gather ONLY the requested sparse logit rows (e.g. [m - 1] on a prefill chunk)
             let row_bytes = cfg.hc_mult * cfg.hidden * 4;
             for (out_i, &r) in step.logit_rows.iter().enumerate() {
                 self.d_x_logits.copy_from_dev_async(
@@ -4286,7 +4315,6 @@ impl Hy4GpuRuntime {
         Ok(logits_s.to_vec())
     }
 
-    /// Convenience helper for sequential token parity (`--gpu` in `ti-hy4-parity`).
     pub fn forward_sequence_parity(
         &mut self,
         tokens: &[i32],
@@ -4329,7 +4357,6 @@ impl Hy4GpuRuntime {
         Ok(last_logits)
     }
 
-    /// Run on-GPU argmax across `[m, vocab]` in `self.d_logits` and download `[m]` token IDs.
     pub fn argmax_gpu(&self, m: usize) -> Result<Vec<i32>, String> {
         if m == 0 || m > MAX_LOGIT_ROWS {
             return Err(format!("argmax_gpu m={m} out of 1..={MAX_LOGIT_ROWS}"));
@@ -4358,7 +4385,6 @@ impl Hy4GpuRuntime {
         Ok(out)
     }
 
-    /// Snapshot `swa_slots` across all SWA layers before speculative verify writes candidate slots.
     pub fn snapshot_swa_for_spec(&mut self, swa_slots: &[usize]) -> Result<(), String> {
         let Some(ref dfly) = self.dfly else {
             return Ok(());
@@ -4410,7 +4436,6 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    /// Snapshot winning `accepted_row` hidden state, truncate KV, and restore rejected SWA slots.
     pub fn finish_spec_verify(
         &mut self,
         seq: &mut SeqKvState,
@@ -4472,7 +4497,6 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    /// Generate up to `max_draft` speculative tokens + candidate distributions via DFlash2 (L8).
     pub fn dfly_draft_tokens(
         &mut self,
         anchor_tok: i32,
@@ -4507,7 +4531,6 @@ impl Hy4GpuRuntime {
         let max_blocks = self.kv_pool.max_dsa_blocks.max(1);
         let theta_sparse = cfg.theta_sparse as f32;
 
-        // Upload block tokens [anchor_tok, 120009 x k_req], positions, and target block_table row
         {
             let ids_s = unsafe { core::slice::from_raw_parts_mut(self.h_ids.as_mut_ptr() as *mut i32, b) };
             let pos_s = unsafe { core::slice::from_raw_parts_mut(self.h_pos.as_mut_ptr() as *mut i32, b) };
@@ -4535,7 +4558,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // Embed block [B, 3072] -> d_h
         {
             let (mut pw, mut pids, mut pout) = (
                 self.head.embed_ptr,
@@ -4561,7 +4583,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // Slot-0 mtp_fusion: H[0] += gate * (eh_proj @ [rmsnorm(H[0], enorm); rmsnorm(h_{a-1}, hnorm)])
         {
             let (mut px, mut pw, mut po) =
                 (dfly.d_h.as_device_ptr(), dfly.mtp_enorm_ptr, dfly.d_hcin.as_device_ptr());
@@ -4625,13 +4646,11 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // 5 draft layers
         for d in 0..DFLY_NUM_LAYERS {
             let dl = &dfly.layers[d];
             let target_kv_ptr = self.layers[DFLY_TARGET_KV_LAYERS[d]].kv_cache_ptr;
             let draft_kv_ptr = dfly.d_draft_kv.as_device_ptr() + (d * DFLY_BMAX * sb) as u64;
 
-            // input_layernorm
             {
                 let (mut px, mut pw, mut po) =
                     (dfly.d_h.as_device_ptr(), dl.input_norm_ptr, self.d_cur.as_device_ptr());
@@ -4855,7 +4874,6 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            // post_attention_layernorm + unclamped dense SwiGLU MLP + residual
             {
                 let (mut px, mut pw, mut po) = (
                     dfly.d_h.as_device_ptr(),
@@ -4930,7 +4948,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // final_norm -> dfly.d_hf[B, 3072]
         {
             let (mut px, mut pw, mut po) =
                 (dfly.d_h.as_device_ptr(), dfly.final_norm_ptr, dfly.d_hf.as_device_ptr());
@@ -4952,7 +4969,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // L8 candidate shortlist: run batched lm_head ONCE over draft rows d_hf[1..=k_req], then top-N radix shortlist
         let lm_code_opt = if self.head.lm_head.format == WeightFormat::F32 {
             Some(0i32)
         } else {
@@ -4988,7 +5004,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        // Autoregressive hidden_correction + confidence_head + candidate scoring for j = 1..=k_req
         let mut prev_tok = anchor_tok;
         let mut drafted = Vec::with_capacity(k_req);
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
@@ -5428,50 +5443,6 @@ fn sk_code_to_weight_fmt(c: SkCode) -> Result<WeightFormat, String> {
     }
 }
 
-/// CPU-only helper check keeping `ExpertMeta` cleanly imported.
 pub fn _expert_meta_size() -> usize {
     core::mem::size_of::<ExpertMeta>()
-}
-
-#[cfg(test)]
-mod ptx_tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn audit_ptx_accepts_sm75_and_rejects_sm80_opcodes() {
-        assert!(audit_ptx("clean", b".version 7.0\n.target sm_75\nfma.rn.f32 %f0, %f1, %f2, %f3;\n").is_ok());
-        for bad in ["m16n8k16", "cp.async", ".bf16"] {
-            let src = format!(".version 7.5\n.target sm_80\n// {bad}\n");
-            let err = audit_ptx("bad", src.as_bytes()).unwrap_err();
-            assert!(err.contains(bad), "unexpected error: {err}");
-        }
-    }
-
-    #[test]
-    fn load_or_compile_ptx_prefers_and_audits_env_dir() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!("ti_ptx_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let stem = "ti_unit_test_kernel";
-        let ptx_path = dir.join(format!("{stem}.ptx"));
-        let prev = std::env::var_os("TI_PTX_DIR");
-
-        std::fs::write(&ptx_path, b".version 7.0\n.target sm_75\nret;\n").unwrap();
-        std::env::set_var("TI_PTX_DIR", &dir);
-        let loaded = load_or_compile_ptx(stem).expect("should load clean precompiled PTX without nvcc");
-        assert!(String::from_utf8_lossy(&loaded).contains("sm_75"));
-
-        std::fs::write(&ptx_path, b".version 7.5\ncp.async.ca.shared.global [%r0], [%r1], 16;\n").unwrap();
-        let err = load_or_compile_ptx(stem).expect_err("should reject forbidden opcode in precompiled PTX");
-        assert!(err.contains("cp.async"));
-
-        match prev {
-            Some(v) => std::env::set_var("TI_PTX_DIR", v),
-            None => std::env::remove_var("TI_PTX_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

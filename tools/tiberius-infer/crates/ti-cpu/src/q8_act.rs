@@ -1,20 +1,15 @@
-//! Two-term `Q8_1` activation quantization, `fwht64_f32`, and `4224`-byte transposed `ActRow`.
-//!
-//! Matches `Niko1221/Strata/engine/src/hy4flash/run/hy4_cpu_k512.h` and `sk_codecs.cpp`.
-
 use crate::sk_formats::{NUM_SUB, SUB_G};
 
 pub const HY4_D: usize = 1536;
-pub const HY4_NB: usize = HY4_D / SUB_G; // 24
-pub const HY4_NSB: usize = HY4_NB / NUM_SUB; // 6 super-blocks of 256
+pub const HY4_NB: usize = HY4_D / SUB_G;
+pub const HY4_NSB: usize = HY4_NB / NUM_SUB;
 
-/// 64-element Q8_1 activation block (`qs` aligned to 64 bytes).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct BlockQ8_1G64 {
     pub qs: [i8; 64],
     pub d: f32,
-    pub s: f32, // d * sum(qs[0..64])
+    pub s: f32,
 }
 
 impl Default for BlockQ8_1G64 {
@@ -27,8 +22,6 @@ impl Default for BlockQ8_1G64 {
     }
 }
 
-/// Transposed 4-plane activation row for `K = 1536` (`6` superblocks of `256`).
-/// Exact match to `hy4::ActRow` (`4224` bytes, 64-byte aligned).
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct ActRow {
@@ -51,7 +44,6 @@ impl Default for ActRow {
     }
 }
 
-/// Quantize `x` (`x.len() == out.len() * 64`) into `BlockQ8_1G64` (`sk_codecs.cpp:475-495`).
 pub fn quantize_q8_1_g64(x: &[f32], out: &mut [BlockQ8_1G64]) {
     assert_eq!(x.len(), out.len() * SUB_G);
     #[cfg(target_arch = "x86_64")]
@@ -66,7 +58,6 @@ pub fn quantize_q8_1_g64(x: &[f32], out: &mut [BlockQ8_1G64]) {
     quantize_q8_1_g64_scalar(x, out);
 }
 
-/// Scalar `Q8_1` 64-element quantization (used on non-AVX512 hosts & oracle parity checks).
 pub fn quantize_q8_1_g64_scalar(x: &[f32], out: &mut [BlockQ8_1G64]) {
     assert_eq!(x.len(), out.len() * SUB_G);
     for (chunk, blk) in x.chunks_exact(SUB_G).zip(out.iter_mut()) {
@@ -81,7 +72,6 @@ pub fn quantize_q8_1_g64_scalar(x: &[f32], out: &mut [BlockQ8_1G64]) {
         let inv = if d > 0.0 { 1.0f32 / d } else { 0.0 };
         let mut sum = 0i32;
         for (i, &v) in chunk.iter().enumerate() {
-            // round_ties_even matches C++ std::nearbyintf under default IEEE rounding
             let q = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i32;
             blk.qs[i] = q as i8;
             sum += q;
@@ -91,7 +81,6 @@ pub fn quantize_q8_1_g64_scalar(x: &[f32], out: &mut [BlockQ8_1G64]) {
     }
 }
 
-/// Compute second-term residual `Q8_1` blocks: `r = x - q1.d * q1.qs` (`hy4_cpu_experts.cpp:1286`).
 pub fn residual_blocks_q8_1(x: &[f32], q1: &[BlockQ8_1G64], q2: &mut [BlockQ8_1G64]) {
     assert_eq!(x.len(), q1.len() * SUB_G);
     assert_eq!(q1.len(), q2.len());
@@ -106,7 +95,6 @@ pub fn residual_blocks_q8_1(x: &[f32], q1: &[BlockQ8_1G64], q2: &mut [BlockQ8_1G
     }
 }
 
-/// Normalized 64-wide Block-Hadamard transform (`sk_codecs.cpp:497-516`).
 pub fn fwht64_f32(input: &[f32], output: &mut [f32]) {
     assert_eq!(input.len(), output.len());
     assert_eq!(input.len() % 64, 0);
@@ -135,12 +123,10 @@ pub fn fwht64_f32(input: &[f32], output: &mut [f32]) {
     }
 }
 
-/// 64-byte aligned wrapper for elements stored in `DynActRow` vectors.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct Align64<T>(pub T);
 
-/// Raw 64-byte aligned pointers to transposed superblock activation buffers (`n_sb` entries each).
 #[derive(Clone, Copy)]
 pub struct ActPtrs {
     pub xj: *const [[i8; 64]; 4],
@@ -153,7 +139,6 @@ pub struct ActPtrs {
 unsafe impl Send for ActPtrs {}
 unsafe impl Sync for ActPtrs {}
 
-/// Arbitrary-width (`K % 256 == 0`) transposed 4-plane activation row (`64`-byte aligned per element).
 #[derive(Clone)]
 pub struct DynActRow {
     pub n_sb: usize,
@@ -203,7 +188,6 @@ impl ActRow {
     }
 }
 
-/// Portable scalar store of one `BlockQ8_1G64` into raw `ActPtrs` (`b < n_sb * 4`).
 #[inline]
 pub fn store_block_ptrs_scalar(
     xj: &mut [[[i8; 64]; 4]],
@@ -242,7 +226,6 @@ pub fn store_block_ptrs_scalar(
     }
 }
 
-/// Portable scalar store of one `BlockQ8_1G64` (and optional residual `blk2`) into `ActRow`.
 #[inline]
 pub fn store_block_scalar(
     a: &mut ActRow,
@@ -255,7 +238,6 @@ pub fn store_block_scalar(
     );
 }
 
-/// Store quantized `x` (`x.len() == out.n_sb * 256`) into `DynActRow` (portable path).
 pub fn quantize_dyn_act_row_scalar(x: &[f32], hi: bool, out: &mut DynActRow) {
     assert_eq!(x.len(), out.n_sb * 256);
     let nb = out.n_sb * 4;

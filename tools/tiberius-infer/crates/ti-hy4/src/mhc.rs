@@ -1,8 +1,5 @@
-//! 4-stream `mHC` residual mixing and `RMSNorm` (`hy4_kernels.hip.h`).
-
 use ti_format::Hy4Config;
 
-/// Compute `out[t, i] = input[t, i] * rsqrt(mean(input[t]^2) + eps) * w_opt[i]`.
 pub fn rmsnorm_rows(
     input: &[f32],
     w_opt: Option<&[f32]>,
@@ -41,8 +38,6 @@ pub fn sigmoid_f32(x: f32) -> f32 {
     1.0f32 / (1.0f32 + (-x).exp())
 }
 
-/// `hc_pre`: flatten `[T, 4, 3072]` -> `pre[T, 4]`, optional `post[T, 4]` (`nout == 8`),
-/// collapse `cur = sum_h pre[h]*x[h]`, then `cur_out = rmsnorm(cur, norm_w, rms_eps)`.
 pub fn hc_pre_mix_norm(
     x: &[f32],
     hc_fn: &[f32],
@@ -95,7 +90,6 @@ pub fn hc_pre_mix_norm(
             }
         }
 
-        // Collapse cur = sum_h pre[h] * xt[h] and apply RMSNorm(norm_w)
         let c_dst = &mut cur_out[tok * hid..(tok + 1) * hid];
         let mut c_ss = 0.0f32;
         for d in 0..hid {
@@ -119,7 +113,6 @@ pub fn hc_pre_mix_norm(
     }
 }
 
-/// Fused `s = rmsnorm(a + b_opt, norm_w, eps); x[t][h] += s * post[t][h]`.
 pub fn add_rms_post(
     a: &[f32],
     b_opt: Option<&[f32]>,

@@ -1,21 +1,3 @@
-// sm75_moe_bench.cu - Standalone Phase 0 microbenchmark for tiberius RTX 2080 Ti (sm_75, 22,528 MiB, 64 KB/SM, turing-unlock).
-//
-// Measures:
-//   1. Real VRAM device-to-device bandwidth (large 512 MiB copy, per ceilings.md).
-//   2. Native Turing sm_75 Tensor Core FP16->FP32 throughput via two k=8 instructions:
-//      `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` (never sm_80 m16n8k16).
-//   3. Batched MoE __dp4a INT4 x Q8_1 GEMV/GEMM (M = 1, 4, 8, 16; N = 1536, K = 1536; 16 active experts),
-//      keeping shared memory at ~17.5 KB/CTA so >= 3 CTAs/SM fit inside sm_75's 64 KB/SM limit.
-//   4. Host scalar oracle check on the __dp4a MoE kernel before reporting GB/s and TFLOPS.
-//
-// Build on tiberius (NixOS with cudaPackages.cudatoolkit):
-//   nvcc -O3 -arch=sm_75 -std=c++17 -lineinfo sm75_moe_bench.cu -o sm75_moe_bench
-//   ./sm75_moe_bench
-//
-// Notes:
-//   - Strictly targets __CUDA_ARCH__ == 750 (Turing). No sm_80 m16n8k16, no BF16, no cp.async.
-//   - Always run idle (stop tiberius-strata first) and take median of >= 6 iterations after warmup.
-
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -37,10 +19,10 @@
     } while (0)
 
 struct MoeJob {
-    const uint8_t* W;   // [N, K/2] packed INT4 nibbles (lo = even, hi = odd)
-    const half* scales; // [N, K/64] block scales
-    const half* X;      // [M, K] input activations for this slot batch
-    float* Y;           // [M, N] output
+    const uint8_t* W;
+    const half* scales;
+    const half* X;
+    float* Y;
     int N;
     int K;
     int M;
@@ -51,7 +33,6 @@ __device__ __forceinline__ int pack_i8x4(int a, int b, int c, int d) {
     return (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24);
 }
 
-// Quantize 8 floats owned by one lane of an 8-lane (64-element) sub-group into signed int8 + scale + sum.
 __device__ __forceinline__ void quant8_sub64(
     const float (&x)[8],
     int2& q_out,
@@ -81,11 +62,9 @@ __device__ __forceinline__ void quant8_sub64(
 
     q_out = make_int2(pack_i8x4(q[0], q[2], q[4], q[6]), pack_i8x4(q[1], q[3], q[5], q[7]));
     d_out = d;
-    sx8_out = 0.125f * d * (float)sq; // 1/8 of block sum so 8 lanes sum to 8 * sx8_out = d * sq
+    sx8_out = 0.125f * d * (float)sq;
 }
 
-// sm_75 __dp4a batched MoE INT4 x Q8_1 GEMV/GEMM kernel.
-// Shared memory budget: MT * (KC/8) * 8B + MT * (KC/64) * 8B <= ~17.5 KiB for MT <= 16.
 template <int MT, int RW>
 __global__ void __launch_bounds__(256) k_moe_int4_dp4a(const MoeJob* __restrict__ jobs, int njobs) {
     constexpr int KC = (8192 / MT) & ~255;
@@ -158,8 +137,8 @@ __global__ void __launch_bounds__(256) k_moe_int4_dp4a(const MoeJob* __restrict_
         __syncthreads();
 
         const int n64 = kc >> 6;
-        const int lg = lane >> 3;   // 0..3 (which 64-element group inside 256-wide chunk)
-        const int lsub = lane & 7;  // 0..7 (8 weights per lane)
+        const int lg = lane >> 3;
+        const int lsub = lane & 7;
         for (int g = 0; g < n64; g += 4) {
             const int g_base = (k0 >> 6) + g + lg;
             if (g + lg >= n64) continue;
@@ -207,8 +186,6 @@ __global__ void __launch_bounds__(256) k_moe_int4_dp4a(const MoeJob* __restrict_
     }
 }
 
-// Native Turing sm_75 Tensor Core microbenchmark: two mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32
-// instructions per warp-step (no sm_80 m16n8k16). Exercises register-resident FP16->FP32 HMMA peak.
 __global__ void __launch_bounds__(256) k_sm75_hmma_bench(
     const uint32_t* __restrict__ A,
     const uint32_t* __restrict__ B,
@@ -259,7 +236,6 @@ static void verify_moe_oracle(
     double max_rel_q8 = 0.0;
     double max_rel_fp64 = 0.0;
     for (int m = 0; m < M; ++m) {
-        // Mirror quant8_sub64 per 64-element group on the host so kernel parity is checked tightly.
         std::vector<int8_t> qx((size_t)K);
         std::vector<float> dx((size_t)(K / 64));
         for (int g = 0; g < K / 64; ++g) {
@@ -329,7 +305,6 @@ int main() {
     CUDA_CHECK(cudaEventCreate(&ev0));
     CUDA_CHECK(cudaEventCreate(&ev1));
 
-    // 1. Measured VRAM D2D Bandwidth (512 MiB)
     {
         const size_t bytes = 512ULL << 20;
         void *d_src = nullptr, *d_dst = nullptr;
@@ -350,14 +325,12 @@ int main() {
             samples.push_back((double)ms);
         }
         double med = median_ms(samples);
-        // D2D reads + writes 512 MiB -> 2 * bytes traffic
         double gbps = (2.0 * (double)bytes / 1e9) / (med * 1e-3);
         std::printf("[1] VRAM D2D Bandwidth (512 MiB, median of 9): %.3f ms -> %.1f GB/s\n", med, gbps);
         CUDA_CHECK(cudaFree(d_src));
         CUDA_CHECK(cudaFree(d_dst));
     }
 
-    // 2. sm_75 HMMA m16n8k8 Tensor Core Peak Microbenchmark
     {
         const int blocks = prop.multiProcessorCount * 8;
         const int threads = 256;
@@ -385,7 +358,6 @@ int main() {
             samples.push_back((double)ms);
         }
         double med = median_ms(samples);
-        // Each iter executes 2x m16n8k8 = 16 * 8 * 16 * 2 = 4096 FLOPs per warp
         double total_flops = (double)warps * (double)iters * 4096.0;
         double tflops = (total_flops / 1e12) / (med * 1e-3);
         std::printf("[2] sm_75 HMMA m16n8k8 (register-bound, median of 7): %.3f ms -> %.1f TFLOPS (FP16->FP32)\n", med, tflops);
@@ -394,7 +366,6 @@ int main() {
         CUDA_CHECK(cudaFree(d_c));
     }
 
-    // 3. Batched MoE __dp4a INT4 x Q8_1 Microbenchmark (16 active experts, N=1536, K=1536)
     {
         const int E_ACTIVE = 16;
         const int N = 1536;

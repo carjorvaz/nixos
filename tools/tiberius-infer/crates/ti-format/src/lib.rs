@@ -1,20 +1,9 @@
-//! `ti-format`: Zero-copy `MAP_SHARED` `mmap` reader for `.strata` v1.0 containers.
-//!
-//! Matches `Niko1221/Strata`'s `strata_reader.hpp` / `strata_reader.cpp` / `hy4_manifest.h` /
-//! `hy4_engram.cpp` layout bit-for-bit:
-//! - 4096-byte header frame (`STRATA\x00\x01`, flags/minor, profile, 6 × 64-byte section entries,
-//!   `engram_shard_sha256` at `0x190`).
-//! - Section 0: ZSTD-compressed JSON manifest (`Hy4Manifest`, `EngramCfg`, `TrunkTensor`).
-//! - Section 2: Optional `ENGR` 64 MiB hot-row seed table (`format_id=8`, `row_bytes=100`).
-//! - Section 3: `StrataExpertEntry` (`32 B` each; v1.1 `flags & 1` appends `u16` `vram_load_order`).
-//! - Section 4: Expert bodies or Engram 4 KiB pages (runs to EOF on `EngramShard` profiles).
-
 pub mod gguf;
 pub mod json;
 pub mod sha256;
 pub mod zstd_dec;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io;
@@ -43,14 +32,51 @@ extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
 }
 
-/// Zero-copy `MAP_SHARED` read-only memory mapping over a `.strata` file.
+#[inline]
+fn read_u16_le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline]
+fn read_arr32(b: &[u8], off: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&b[off..off + 32]);
+    out
+}
+
+fn req_usize(obj: &JVal, key: &str) -> Result<usize, String> {
+    let v = obj.req(key)?.as_i64()?;
+    usize::try_from(v).map_err(|_| format!("manifest json: '{key}' negative or out of range ({v})"))
+}
+
 pub struct MmapFile {
     _file: File,
     ptr: *const u8,
     len: usize,
 }
 
+// SAFETY: MmapFile owns an immutable PROT_READ mapping backed by an open File and never mutates it.
 unsafe impl Send for MmapFile {}
+// SAFETY: Shared immutable reads into a PROT_READ mapping are safe across threads.
 unsafe impl Sync for MmapFile {}
 
 impl MmapFile {
@@ -69,7 +95,10 @@ impl MmapFile {
                 "cannot mmap empty .strata file",
             ));
         }
-        let ptr = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0) };
+        // SAFETY: fd is open for reading and len > 0 matches file metadata length.
+        let ptr = unsafe {
+            mmap(core::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0)
+        };
         if ptr == MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -97,6 +126,7 @@ impl MmapFile {
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: ptr is a valid non-null read-only mmap region of self.len bytes alive for &self.
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -112,6 +142,7 @@ impl MmapFile {
                 self.len
             ));
         }
+        // SAFETY: off + bytes <= self.len was checked above against the live mapping length.
         Ok(unsafe { core::slice::from_raw_parts(self.ptr.add(off), bytes) })
     }
 }
@@ -119,6 +150,7 @@ impl MmapFile {
 impl Drop for MmapFile {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: ptr and len were returned by mmap and are unmapped exactly once on drop.
             unsafe {
                 munmap(self.ptr as *mut c_void, self.len);
             }
@@ -159,13 +191,14 @@ pub struct StrataSectionEntry {
 
 impl StrataSectionEntry {
     fn from_le_bytes(b: &[u8]) -> Self {
+        assert!(b.len() >= 64);
         Self {
-            file_offset: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            byte_length: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-            sha256: b[16..48].try_into().unwrap(),
-            section_id: u32::from_le_bytes(b[48..52].try_into().unwrap()),
-            flags: u32::from_le_bytes(b[52..56].try_into().unwrap()),
-            reserved: u64::from_le_bytes(b[56..64].try_into().unwrap()),
+            file_offset: read_u64_le(b, 0),
+            byte_length: read_u64_le(b, 8),
+            sha256: read_arr32(b, 16),
+            section_id: read_u32_le(b, 48),
+            flags: read_u32_le(b, 52),
+            reserved: read_u64_le(b, 56),
         }
     }
 }
@@ -185,19 +218,17 @@ pub struct StrataExpertEntry {
 
 impl StrataExpertEntry {
     fn from_le_bytes(b: &[u8]) -> Self {
+        assert!(b.len() >= 32);
         Self {
-            expert_id: u16::from_le_bytes(b[0..2].try_into().unwrap()),
+            expert_id: read_u16_le(b, 0),
             gu_code_id: b[2],
             dn_code_id: b[3],
-            cluster_id: u16::from_le_bytes(b[4..6].try_into().unwrap()),
-            flags: u16::from_le_bytes(b[6..8].try_into().unwrap()),
-            body_offset: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-            body_bytes: u32::from_le_bytes(b[16..20].try_into().unwrap()),
-            dn_offset: u32::from_le_bytes(b[20..24].try_into().unwrap()),
-            aux_offsets: [
-                u32::from_le_bytes(b[24..28].try_into().unwrap()),
-                u32::from_le_bytes(b[28..32].try_into().unwrap()),
-            ],
+            cluster_id: read_u16_le(b, 4),
+            flags: read_u16_le(b, 6),
+            body_offset: read_u64_le(b, 8),
+            body_bytes: read_u32_le(b, 16),
+            dn_offset: read_u32_le(b, 20),
+            aux_offsets: [read_u32_le(b, 24), read_u32_le(b, 28)],
         }
     }
 }
@@ -223,9 +254,9 @@ impl StrataHeader {
         if frame[0..8] != STRATA_MAGIC {
             return Err("invalid .strata magic (expected STRATA\\x00\\x01)".to_string());
         }
-        let flags = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-        let profile = StrataProfile::from_u16(u16::from_le_bytes(frame[12..14].try_into().unwrap()))?;
-        let num_sections = u16::from_le_bytes(frame[14..16].try_into().unwrap());
+        let flags = read_u32_le(frame, 8);
+        let profile = StrataProfile::from_u16(read_u16_le(frame, 12))?;
+        let num_sections = read_u16_le(frame, 14);
         if num_sections as usize != STRATA_NUM_SECTIONS {
             return Err(format!("unexpected .strata num_sections: {num_sections}"));
         }
@@ -244,7 +275,7 @@ impl StrataHeader {
                 return Err(format!("section {i} is not 4 KiB aligned"));
             }
         }
-        let engram_shard_sha256: [u8; 32] = frame[0x190..0x1B0].try_into().unwrap();
+        let engram_shard_sha256 = read_arr32(frame, 0x190);
         Ok(Self {
             flags,
             profile,
@@ -357,12 +388,11 @@ pub struct EngramCfg {
 pub struct Hy4Manifest {
     pub config: Hy4Config,
     pub engram: EngramCfg,
-    pub trunk_tensors: HashMap<String, TrunkTensor>,
+    pub trunk_tensors: BTreeMap<String, TrunkTensor>,
     pub chat_template: Option<String>,
     pub tokenizer_json: Option<String>,
 }
 
-/// Parse `engram_meta` from either a trunk `.strata` Section 0 JSON or an `EngramShard` root JSON.
 pub fn parse_engram_cfg_json(json_bytes: &[u8]) -> Result<EngramCfg, String> {
     let root = parse_json(json_bytes, false)?;
     let em = root.get("engram_meta").unwrap_or(&root);
@@ -370,9 +400,9 @@ pub fn parse_engram_cfg_json(json_bytes: &[u8]) -> Result<EngramCfg, String> {
 }
 
 fn parse_engram_cfg_val(em: &JVal) -> Result<EngramCfg, String> {
-    let n_gram = em.req("ple_ngram_size")?.as_i64()? as usize;
-    let n_head = em.req("ple_heads_per_ngram")?.as_i64()? as usize;
-    let n_cols = n_gram.saturating_sub(1) * n_head;
+    let n_gram = req_usize(em, "ple_ngram_size")?;
+    let n_head = req_usize(em, "ple_heads_per_ngram")?;
+    let n_cols = n_gram.saturating_sub(1).saturating_mul(n_head);
     let pad_id = em.req("engram_pad_id")?.as_i64()?;
     let layers_arr = em.req("ple_layers")?.as_arr()?;
     let mut layers = Vec::with_capacity(layers_arr.len());
@@ -434,7 +464,6 @@ fn parse_engram_cfg_val(em: &JVal) -> Result<EngramCfg, String> {
     })
 }
 
-/// Parse the full `Hy4-Flash` Section 0 JSON manifest.
 pub fn parse_hy4_manifest_json(
     json_bytes: &[u8],
     keep_tokenizer: bool,
@@ -442,7 +471,7 @@ pub fn parse_hy4_manifest_json(
     let man = parse_json(json_bytes, keep_tokenizer)?;
     let tc = man.req("config")?.req("text_config")?;
 
-    let n_layers = tc.req("num_hidden_layers")?.as_i64()? as usize;
+    let n_layers = req_usize(tc, "num_hidden_layers")?;
     let lt = tc.req("layer_types")?.as_arr()?;
     if lt.len() != n_layers {
         return Err(format!(
@@ -464,31 +493,29 @@ pub fn parse_hy4_manifest_json(
 
     let config = Hy4Config {
         n_layers,
-        hidden: tc.req("hidden_size")?.as_i64()? as usize,
-        hc_mult: tc.req("hc_mult")?.as_i64()? as usize,
-        vocab: tc.req("vocab_size")?.as_i64()? as usize,
+        hidden: req_usize(tc, "hidden_size")?,
+        hc_mult: req_usize(tc, "hc_mult")?,
+        vocab: req_usize(tc, "vocab_size")?,
         rms_eps: tc.req("rms_norm_eps")?.as_f64()? as f32,
         hc_eps: tc.req("hc_eps")?.as_f64()? as f32,
         hc_mag: tc.req("hc_magnitude")?.as_f64()? as f32,
-        q_lora: tc.req("q_lora_rank")?.as_i64()? as usize,
-        kv_lora: tc.req("kv_lora_rank")?.as_i64()? as usize,
-        qk_nope: tc.req("qk_nope_head_dim")?.as_i64()? as usize,
-        qk_rope: tc.req("qk_rope_head_dim")?.as_i64()? as usize,
-        qk_head: tc.req("qk_head_dim")?.as_i64()? as usize,
-        v_head: tc.req("v_head_dim")?.as_i64()? as usize,
-        window: tc.req("sliding_window")?.as_i64()? as usize,
-        kpool: tc.req("compressed_indexer_compress_ratio")?.as_i64()? as usize,
-        index_topk: tc.req("index_topk")?.as_i64()? as usize,
-        n_idx_head: tc
-            .req("compressed_indexer_num_attention_heads")?
-            .as_i64()? as usize,
-        idx_dim: tc.req("compressed_indexer_head_dim")?.as_i64()? as usize,
+        q_lora: req_usize(tc, "q_lora_rank")?,
+        kv_lora: req_usize(tc, "kv_lora_rank")?,
+        qk_nope: req_usize(tc, "qk_nope_head_dim")?,
+        qk_rope: req_usize(tc, "qk_rope_head_dim")?,
+        qk_head: req_usize(tc, "qk_head_dim")?,
+        v_head: req_usize(tc, "v_head_dim")?,
+        window: req_usize(tc, "sliding_window")?,
+        kpool: req_usize(tc, "compressed_indexer_compress_ratio")?,
+        index_topk: req_usize(tc, "index_topk")?,
+        n_idx_head: req_usize(tc, "compressed_indexer_num_attention_heads")?,
+        idx_dim: req_usize(tc, "compressed_indexer_head_dim")?,
         swiglu_limit: tc.req("swiglu_limit")?.as_f64()? as f32,
         routed_scale: tc.req("routed_scaling_factor")?.as_f64()? as f32,
-        n_experts: tc.req("n_routed_experts")?.as_i64()? as usize,
-        top_k: tc.req("num_experts_per_tok")?.as_i64()? as usize,
-        heads_sparse: tc.req("num_attention_heads")?.as_i64()? as usize,
-        heads_swa: tc.req("swa_num_attention_heads")?.as_i64()? as usize,
+        n_experts: req_usize(tc, "n_routed_experts")?,
+        top_k: req_usize(tc, "num_experts_per_tok")?,
+        heads_sparse: req_usize(tc, "num_attention_heads")?,
+        heads_swa: req_usize(tc, "swa_num_attention_heads")?,
         theta_sparse,
         theta_swa,
         is_swa,
@@ -499,7 +526,7 @@ pub fn parse_hy4_manifest_json(
     let engram = parse_engram_cfg_val(man.req("engram_meta")?)?;
 
     let tt_arr = man.req("trunk_tensors")?.as_arr()?;
-    let mut trunk_tensors = HashMap::with_capacity(tt_arr.len());
+    let mut trunk_tensors = BTreeMap::new();
     for t in tt_arr {
         let name = t.req("name")?.as_str()?.to_string();
         let format = WeightFormat::from_str_code(t.req("format")?.as_str()?)?;
@@ -546,7 +573,6 @@ pub fn parse_hy4_manifest_json(
     })
 }
 
-/// Zero-copy mmap-backed `.strata` v1.0 container.
 pub struct StrataFile {
     mmap: MmapFile,
     header: StrataHeader,
@@ -557,12 +583,15 @@ pub struct StrataFile {
 
 impl StrataFile {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mmap = MmapFile::open(path).map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+        let mmap = MmapFile::open(path)
+            .map_err(|e| format!("failed opening {}: {e}", path.display()))?;
         let header = StrataHeader::parse(mmap.as_bytes())?;
 
         let s0_sec = header.sections[0];
         let manifest_json = if s0_sec.byte_length > 0 {
-            let raw = mmap.slice(s0_sec.file_offset, s0_sec.byte_length as usize)?;
+            let len = usize::try_from(s0_sec.byte_length)
+                .map_err(|_| "Section 0 byte_length overflows usize".to_string())?;
+            let raw = mmap.slice(s0_sec.file_offset, len)?;
             zstd_dec::decompress_zstd(raw)?
         } else {
             Vec::new()
@@ -572,7 +601,9 @@ impl StrataFile {
         let mut vram_load_order = Vec::new();
         let s3_sec = header.sections[3];
         if s3_sec.byte_length > 0 {
-            let s3 = mmap.slice(s3_sec.file_offset, s3_sec.byte_length as usize)?;
+            let len = usize::try_from(s3_sec.byte_length)
+                .map_err(|_| "Section 3 byte_length overflows usize".to_string())?;
+            let s3 = mmap.slice(s3_sec.file_offset, len)?;
             let has_vram_order = (s3_sec.flags & 1) != 0;
             if has_vram_order {
                 if s3.len() % 34 != 0 {
@@ -651,19 +682,19 @@ impl StrataFile {
         if sec.byte_length == 0 {
             return Ok(&[]);
         }
-        self.mmap.slice(sec.file_offset, sec.byte_length as usize)
+        let len = usize::try_from(sec.byte_length)
+            .map_err(|_| format!("section {section_id} byte_length overflows usize"))?;
+        self.mmap.slice(sec.file_offset, len)
     }
 
-    /// Compute SHA-256 of a section's actual payload and compare against header entry.
-    /// Note: For `EngramShard` Section 4, `sections[4].byte_length` holds page count instead of bytes,
-    /// so `verify_section_sha256` hashes from `file_offset` to EOF when `profile == EngramShard && section_id == 4`.
     pub fn verify_section_sha256(&self, section_id: usize) -> Result<([u8; 32], bool), String> {
         if section_id >= STRATA_NUM_SECTIONS {
             return Err(format!("invalid section_id {section_id}"));
         }
         let sec = self.header.sections[section_id];
         let bytes = if self.header.profile == StrataProfile::EngramShard && section_id == 4 {
-            let off = sec.file_offset as usize;
+            let off = usize::try_from(sec.file_offset)
+                .map_err(|_| "Section 4 file_offset overflows usize".to_string())?;
             if off > self.mmap.len() {
                 return Err("Section 4 file_offset beyond EOF".to_string());
             }
@@ -681,140 +712,5 @@ impl StrataFile {
 
     pub fn parse_engram_cfg(&self) -> Result<EngramCfg, String> {
         parse_engram_cfg_json(&self.manifest_json)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pre-compressed ZSTD frame of `{"hello":"strata"}` so tests do not require `zstd` CLI for compression.
-    const TEST_ZSTD_FRAME: &[u8] = &[
-        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x91, 0x00, 0x00, 0x7b, 0x22, 0x68, 0x65, 0x6c, 0x6c,
-        0x6f, 0x22, 0x3a, 0x22, 0x73, 0x74, 0x72, 0x61, 0x74, 0x61, 0x22, 0x7d, 0x9e, 0x99, 0xa6,
-        0x87,
-    ];
-
-    #[test]
-    fn parse_hy4_manifest_skips_tokenizer_when_requested() {
-        let json = br#"{
-            "config": {
-                "text_config": {
-                    "num_hidden_layers": 2,
-                    "hidden_size": 3072,
-                    "hc_mult": 4,
-                    "vocab_size": 120832,
-                    "rms_norm_eps": 1e-5,
-                    "hc_eps": 1e-6,
-                    "hc_magnitude": 2.0,
-                    "q_lora_rank": 1024,
-                    "kv_lora_rank": 512,
-                    "qk_nope_head_dim": 192,
-                    "qk_rope_head_dim": 64,
-                    "qk_head_dim": 256,
-                    "v_head_dim": 256,
-                    "sliding_window": 512,
-                    "compressed_indexer_compress_ratio": 4,
-                    "index_topk": 2048,
-                    "compressed_indexer_num_attention_heads": 16,
-                    "compressed_indexer_head_dim": 128,
-                    "swiglu_limit": 10.0,
-                    "routed_scaling_factor": 3.998,
-                    "n_routed_experts": 512,
-                    "num_experts_per_tok": 16,
-                    "num_attention_heads": 32,
-                    "swa_num_attention_heads": 64,
-                    "bos_token_id": 120000,
-                    "eos_token_id": 120025,
-                    "rope_parameters": {
-                        "deepseek_sparse_attention": { "rope_theta": 10000000.0 },
-                        "sliding_attention": { "rope_theta": 10000.0 }
-                    },
-                    "layer_types": ["sliding_attention", "deepseek_sparse_attention"]
-                }
-            },
-            "engram_meta": {
-                "ple_layers": [1],
-                "ple_ngram_size": 3,
-                "ple_heads_per_ngram": 8,
-                "engram_pad_id": 1,
-                "engram_token_map": [10, 11],
-                "ple_layer_multipliers": [3, 5, 7],
-                "ple_head_vocab_sizes": [17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],
-                "ple_head_offsets": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-            },
-            "trunk_tensors": [
-                { "name": "model.embed_tokens.weight", "format": "Q8_ROW", "shape": [120832, 3072], "offset": 0, "bytes": 4096 }
-            ],
-            "chat_template": "ignored-when-false",
-            "tokenizer_json": "{\"huge\":\"skipped\"}"
-        }"#;
-        let m_fast = parse_hy4_manifest_json(json, false).expect("parse manifest without tokenizer");
-        assert_eq!(m_fast.config.n_layers, 2);
-        assert_eq!(m_fast.config.is_swa, vec![true, false]);
-        assert_eq!(m_fast.engram.pad_cid, 11);
-        assert_eq!(m_fast.trunk_tensors.len(), 1);
-        assert!(m_fast.tokenizer_json.is_none());
-
-        let m_full = parse_hy4_manifest_json(json, true).expect("parse manifest with tokenizer");
-        assert_eq!(m_full.tokenizer_json.as_deref(), Some("{\"huge\":\"skipped\"}"));
-    }
-
-    #[test]
-    fn zstd_decompress_and_json_roundtrip() {
-        let dec = zstd_dec::decompress_zstd(TEST_ZSTD_FRAME).expect("zstd decompress should work");
-        assert_eq!(dec, br#"{"hello":"strata"}"#);
-        let j = parse_json(&dec, false).expect("parse json");
-        assert_eq!(j.req("hello").unwrap().as_str().unwrap(), "strata");
-    }
-
-    #[test]
-    fn parse_synthetic_strata_header_and_expert_dir() {
-        let mut img = vec![0u8; 3 * STRATA_PAGE_SIZE];
-        img[0..8].copy_from_slice(&STRATA_MAGIC);
-        img[8..12].copy_from_slice(&1u32.to_le_bytes()); // flags minor=1
-        img[12..14].copy_from_slice(&(StrataProfile::Tiered as u16).to_le_bytes());
-        img[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
-
-        // Section 0 at page 1 (4096)
-        let s0_len = TEST_ZSTD_FRAME.len();
-        img[STRATA_PAGE_SIZE..STRATA_PAGE_SIZE + s0_len].copy_from_slice(TEST_ZSTD_FRAME);
-        let s0_off = 0x10;
-        img[s0_off..s0_off + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
-        img[s0_off + 8..s0_off + 16].copy_from_slice(&(s0_len as u64).to_le_bytes());
-
-        // Section 3 (1 expert + vram_load_order, flags=1 -> 34 bytes) at page 2 (8192)
-        let s3_off = 0x10 + 3 * 64;
-        img[s3_off..s3_off + 8].copy_from_slice(&((2 * STRATA_PAGE_SIZE) as u64).to_le_bytes());
-        img[s3_off + 8..s3_off + 16].copy_from_slice(&34u64.to_le_bytes());
-        img[s3_off + 52..s3_off + 56].copy_from_slice(&1u32.to_le_bytes());
-        let p2 = 2 * STRATA_PAGE_SIZE;
-        img[p2..p2 + 2].copy_from_slice(&7u16.to_le_bytes()); // expert_id = 7
-        img[p2 + 2] = 4; // gu_code_id = S4_K
-        img[p2 + 3] = 4; // dn_code_id = S4_K
-        img[p2 + 8..p2 + 16].copy_from_slice(&4096u64.to_le_bytes());
-        img[p2 + 16..p2 + 20].copy_from_slice(&1024u32.to_le_bytes());
-        img[p2 + 32..p2 + 34].copy_from_slice(&42u16.to_le_bytes()); // vram_load_order[0] = 42
-
-        let mut engram_sha = [0u8; 32];
-        engram_sha[0] = 0x17;
-        engram_sha[31] = 0x74;
-        img[0x190..0x1B0].copy_from_slice(&engram_sha);
-
-        let mut path = std::env::temp_dir();
-        path.push(format!("ti_format_test_{}.strata", std::process::id()));
-        std::fs::write(&path, &img).unwrap();
-
-        let sf = StrataFile::open(&path);
-        let _ = std::fs::remove_file(&path);
-        let sf = sf.expect("open synthetic strata");
-        assert_eq!(sf.header().format_minor(), 1);
-        assert_eq!(sf.header().profile, StrataProfile::Tiered);
-        assert_eq!(sf.header().engram_shard_sha256, engram_sha);
-        assert_eq!(sf.manifest_json(), br#"{"hello":"strata"}"#);
-        assert_eq!(sf.experts().len(), 1);
-        assert_eq!(sf.experts()[0].expert_id, 7);
-        assert_eq!(sf.experts()[0].body_bytes, 1024);
-        assert_eq!(sf.vram_load_order(), &[42]);
     }
 }

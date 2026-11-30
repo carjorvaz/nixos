@@ -1,12 +1,9 @@
-//! `ti-kv`: Paged DSA (`12L`, `BLOCK_SIZE = 16`, `Fp16`/`Q8`) + SWA (`30L`, `win = 512`)
-//! KV allocator and `RadixPrefixTree` prefix reuse with LRU eviction.
-
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 pub const KV_BLOCK_SIZE: usize = 16;
-pub const MLA_ROW_F16_BYTES: usize = 576 * 2; // 1152 B/slot
-pub const MLA_ROW_Q8_BYTES: usize = 512 + 16 + 128; // 656 B/slot
+pub const MLA_ROW_F16_BYTES: usize = 576 * 2;
+pub const MLA_ROW_Q8_BYTES: usize = 512 + 16 + 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvDtype {
@@ -29,30 +26,34 @@ impl KvDtype {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvBlockState {
+    Free,
+    Active { refs: u32, cached: bool },
+    CachedIdle,
+}
+
 #[derive(Clone, Debug)]
 pub struct PrefixMatch {
     pub matched_blocks: usize,
     pub cached_tokens: usize,
     pub block_ids: Vec<u32>,
-    /// Per-16-token-block SWA snapshots `(logical_block_idx, n_swa_layers * 16 * slot_bytes)`
-    /// for the trailing `min(matched_blocks, window / 16)` blocks.
     pub swa_blocks: Vec<(usize, Arc<Vec<u8>>)>,
 }
 
 #[derive(Default)]
 struct RadixNode {
-    children: HashMap<[i32; KV_BLOCK_SIZE], usize>,
+    children: BTreeMap<[i32; KV_BLOCK_SIZE], usize>,
     parent: Option<(usize, [i32; KV_BLOCK_SIZE])>,
     block_id: Option<u32>,
     last_used: u64,
     swa_block: Option<Arc<Vec<u8>>>,
 }
 
-/// Token-block (`BLOCK_SIZE = 16`) radix prefix tree for zero-recompute prompt prefix caching.
 pub struct RadixPrefixTree {
     nodes: Vec<RadixNode>,
     clock: u64,
-    block_to_node: HashMap<u32, usize>,
+    block_to_node: BTreeMap<u32, usize>,
 }
 
 impl Default for RadixPrefixTree {
@@ -66,7 +67,7 @@ impl RadixPrefixTree {
         Self {
             nodes: vec![RadixNode::default()],
             clock: 0,
-            block_to_node: HashMap::new(),
+            block_to_node: BTreeMap::new(),
         }
     }
 
@@ -74,9 +75,74 @@ impl RadixPrefixTree {
         self.block_to_node.len()
     }
 
-    /// Match the longest cached prefix of 16-token blocks (`tokens` trimmed so >=1 token remains to run).
-    /// When `require_swa` is true, clamps the match to a prefix whose trailing `<= win_blocks`
-    /// all hold valid SWA ring snapshots so `d_swa_kv` never has stale slots.
+    pub fn contains_block(&self, bid: u32) -> bool {
+        self.block_to_node.contains_key(&bid)
+    }
+
+    pub fn cached_block_ids(&self) -> Vec<u32> {
+        self.block_to_node.keys().copied().collect()
+    }
+
+    pub fn check_invariants(&self, ref_counts: &[u32]) -> Result<(), String> {
+        if self.nodes.is_empty() {
+            return Err("radix tree missing root node".to_string());
+        }
+        if self.nodes[0].block_id.is_some() || self.nodes[0].parent.is_some() {
+            return Err("radix root node must have no block_id and no parent".to_string());
+        }
+        let mut reachable = BTreeSet::new();
+        let mut stack = vec![0usize];
+        while let Some(nid) = stack.pop() {
+            if !reachable.insert(nid) {
+                return Err(format!("cycle detected in radix tree at node {nid}"));
+            }
+            let node = &self.nodes[nid];
+            for (key, &child_id) in &node.children {
+                if child_id == 0 || child_id >= self.nodes.len() {
+                    return Err(format!("invalid child node id {child_id} under parent {nid}"));
+                }
+                let child = &self.nodes[child_id];
+                if child.parent.as_ref() != Some(&(nid, *key)) {
+                    return Err(format!("mismatched parent backlink for child {child_id}"));
+                }
+                let Some(bid) = child.block_id else {
+                    return Err(format!("reachable non-root node {child_id} missing block_id"));
+                };
+                if (bid as usize) >= ref_counts.len() {
+                    return Err(format!(
+                        "radix block {bid} out of range for ref_counts len {}",
+                        ref_counts.len()
+                    ));
+                }
+                if self.block_to_node.get(&bid) != Some(&child_id) {
+                    return Err(format!(
+                        "block_to_node mismatch for block {bid}: expected node {child_id}"
+                    ));
+                }
+                stack.push(child_id);
+            }
+        }
+        let non_root_reachable = reachable.len().saturating_sub(1);
+        if non_root_reachable != self.block_to_node.len() {
+            return Err(format!(
+                "radix reachable count {non_root_reachable} != block_to_node len {}",
+                self.block_to_node.len()
+            ));
+        }
+        for (&bid, &nid) in &self.block_to_node {
+            if nid == 0 || nid >= self.nodes.len() || !reachable.contains(&nid) {
+                return Err(format!("block_to_node entry ({bid} -> {nid}) not reachable"));
+            }
+            if (bid as usize) >= ref_counts.len() {
+                return Err(format!("block_to_node block {bid} out of range"));
+            }
+            if self.nodes[nid].block_id != Some(bid) {
+                return Err(format!("node {nid} block_id mismatch for {bid}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn match_prefix(
         &mut self,
         tokens: &[i32],
@@ -91,7 +157,6 @@ impl RadixPrefixTree {
                 swa_blocks: Vec::new(),
             };
         }
-        // Always leave at least 1 trailing token so the forward pass produces next-token logits.
         let max_blocks = (tokens.len() - 1) / KV_BLOCK_SIZE;
         let mut cur = 0usize;
         let mut matched: Vec<(u32, Option<Arc<Vec<u8>>>)> = Vec::new();
@@ -142,7 +207,6 @@ impl RadixPrefixTree {
         }
     }
 
-    /// Return logical block indices `b in 0..(tokens.len()/16)` that are missing from `radix` or lack `swa_block`.
     pub fn missing_swa_blocks(&self, tokens: &[i32]) -> Vec<usize> {
         let n_blk = tokens.len() / KV_BLOCK_SIZE;
         let mut missing = Vec::new();
@@ -167,7 +231,6 @@ impl RadixPrefixTree {
         missing
     }
 
-    /// Insert or update a sequence of full 16-token blocks and their per-block SWA snapshots.
     pub fn insert_prefix(
         &mut self,
         tokens: &[i32],
@@ -188,21 +251,22 @@ impl RadixPrefixTree {
             let next = if let Some(&ch) = self.nodes[cur].children.get(&key) {
                 ch
             } else {
+                let bid = block_ids[b];
+                if self.block_to_node.contains_key(&bid) {
+                    break;
+                }
                 let id = self.nodes.len();
                 self.nodes.push(RadixNode {
-                    children: HashMap::new(),
+                    children: BTreeMap::new(),
                     parent: Some((cur, key)),
-                    block_id: None,
+                    block_id: Some(bid),
                     last_used: now,
                     swa_block: None,
                 });
                 self.nodes[cur].children.insert(key, id);
+                self.block_to_node.insert(bid, id);
                 id
             };
-            if self.nodes[next].block_id.is_none() {
-                self.nodes[next].block_id = Some(block_ids[b]);
-                self.block_to_node.insert(block_ids[b], next);
-            }
             self.nodes[next].last_used = now;
             node_path.push(next);
             cur = next;
@@ -214,7 +278,6 @@ impl RadixPrefixTree {
         }
     }
 
-    /// Evict the least-recently-used leaf block whose `block_id` has zero active references (`ref_counts[bid] == 0`).
     pub fn evict_lru_leaf(&mut self, ref_counts: &[u32]) -> Option<u32> {
         let mut victim_node: Option<usize> = None;
         let mut oldest = u64::MAX;
@@ -232,16 +295,17 @@ impl RadixPrefixTree {
         }
         let nid = victim_node?;
         let bid = self.nodes[nid].block_id.take()?;
-        self.block_to_node.remove(&bid);
+        let removed_map = self.block_to_node.remove(&bid);
+        assert_eq!(removed_map, Some(nid));
         self.nodes[nid].swa_block = None;
         if let Some((parent_id, key)) = self.nodes[nid].parent.take() {
-            self.nodes[parent_id].children.remove(&key);
+            let removed_child = self.nodes[parent_id].children.remove(&key);
+            assert_eq!(removed_child, Some(nid));
         }
         Some(bid)
     }
 }
 
-/// Per-request KV state managed by `PagedKvPool`.
 #[derive(Clone, Debug)]
 pub struct SeqKvState {
     pub swa_ring_id: usize,
@@ -250,8 +314,6 @@ pub struct SeqKvState {
     pub cached_tokens: usize,
 }
 
-/// Hybrid KV pool: `DSA` paged block allocator (`12` sparse layers, `BLOCK_SIZE = 16`)
-/// + `SWA` fixed ring allocator (`30` SWA layers, `window = 512`) + `RadixPrefixTree`.
 pub struct PagedKvPool {
     pub is_swa: Vec<bool>,
     pub n_dsa_layers: usize,
@@ -275,6 +337,11 @@ impl PagedKvPool {
         max_dsa_blocks: usize,
         max_swa_rings: usize,
     ) -> Self {
+        assert!(window > 0, "kv window must be > 0");
+        assert!(
+            max_dsa_blocks <= u32::MAX as usize,
+            "max_dsa_blocks exceeds u32::MAX"
+        );
         let n_swa_layers = is_swa.iter().filter(|&&s| s).count();
         let n_dsa_layers = is_swa.len() - n_swa_layers;
         let free_dsa_blocks: VecDeque<u32> = (0..max_dsa_blocks as u32).collect();
@@ -300,7 +367,6 @@ impl PagedKvPool {
         self.require_swa_snapshots = require;
     }
 
-    /// Total VRAM bytes needed for one DSA paged pool buffer + one SWA ring pool buffer across all layers.
     pub fn total_vram_bytes(&self) -> usize {
         let sb = self.dtype.slot_bytes();
         let dsa_bytes = self.n_dsa_layers * self.max_dsa_blocks * KV_BLOCK_SIZE * sb;
@@ -316,19 +382,149 @@ impl PagedKvPool {
         self.free_swa_rings.len()
     }
 
+    pub fn ref_counts(&self) -> &[u32] {
+        &self.block_refs
+    }
+
+    pub fn free_dsa_block_ids(&self) -> Vec<u32> {
+        self.free_dsa_blocks.iter().copied().collect()
+    }
+
+    pub fn block_ref_count(&self, bid: u32) -> u32 {
+        self.block_refs.get(bid as usize).copied().unwrap_or(0)
+    }
+
+    pub fn block_state(&self, bid: u32) -> Option<KvBlockState> {
+        let refs = *self.block_refs.get(bid as usize)?;
+        let cached = self.radix.contains_block(bid);
+        if refs > 0 {
+            Some(KvBlockState::Active { refs, cached })
+        } else if cached {
+            Some(KvBlockState::CachedIdle)
+        } else {
+            Some(KvBlockState::Free)
+        }
+    }
+
+    pub fn active_dsa_blocks(&self) -> usize {
+        self.block_refs.iter().filter(|&&r| r > 0).count()
+    }
+
+    pub fn cached_idle_dsa_blocks(&self) -> usize {
+        self.radix
+            .block_to_node
+            .keys()
+            .filter(|&&bid| self.block_refs.get(bid as usize).copied().unwrap_or(0) == 0)
+            .count()
+    }
+
+    pub fn check_invariants(&self) -> Result<(), String> {
+        if self.window == 0 {
+            return Err("window must be > 0".to_string());
+        }
+        if self.n_dsa_layers + self.n_swa_layers != self.is_swa.len() {
+            return Err("layer count mismatch".to_string());
+        }
+        if self.block_refs.len() != self.max_dsa_blocks {
+            return Err("block_refs length != max_dsa_blocks".to_string());
+        }
+        self.radix.check_invariants(&self.block_refs)?;
+
+        let mut free_set = BTreeSet::new();
+        for &bid in &self.free_dsa_blocks {
+            if (bid as usize) >= self.max_dsa_blocks {
+                return Err(format!("free block id {bid} out of range"));
+            }
+            if !free_set.insert(bid) {
+                return Err(format!("duplicate free block id {bid}"));
+            }
+            if self.block_refs[bid as usize] != 0 {
+                return Err(format!("free block {bid} has non-zero refcount"));
+            }
+            if self.radix.contains_block(bid) {
+                return Err(format!("free block {bid} is also in radix tree"));
+            }
+        }
+
+        let mut swa_set = BTreeSet::new();
+        for &rid in &self.free_swa_rings {
+            if rid >= self.max_swa_rings {
+                return Err(format!("free swa ring {rid} out of range"));
+            }
+            if !swa_set.insert(rid) {
+                return Err(format!("duplicate free swa ring {rid}"));
+            }
+        }
+
+        let mut active_cnt = 0usize;
+        let mut cached_idle_cnt = 0usize;
+        for bid_usize in 0..self.max_dsa_blocks {
+            let bid = bid_usize as u32;
+            let refs = self.block_refs[bid_usize];
+            let in_free = free_set.contains(&bid);
+            let in_radix = self.radix.contains_block(bid);
+            if refs > 0 {
+                if in_free {
+                    return Err(format!("active block {bid} is in free list"));
+                }
+                active_cnt += 1;
+            } else if in_radix {
+                if in_free {
+                    return Err(format!("cached block {bid} is in free list"));
+                }
+                cached_idle_cnt += 1;
+            } else if !in_free {
+                return Err(format!("leaked block {bid}: ref=0, not cached, not free"));
+            }
+        }
+
+        let total = free_set.len() + active_cnt + cached_idle_cnt;
+        if total != self.max_dsa_blocks {
+            return Err(format!(
+                "block conservation violated: {total} != {}",
+                self.max_dsa_blocks
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn assert_invariants(&self) {
+        if let Err(e) = self.check_invariants() {
+            panic!("PagedKvPool invariant violation: {e}");
+        }
+    }
+
     fn alloc_one_dsa_block(&mut self) -> Result<u32, String> {
         if let Some(bid) = self.free_dsa_blocks.pop_front() {
-            self.block_refs[bid as usize] = 1;
+            let idx = bid as usize;
+            assert!(idx < self.block_refs.len());
+            assert_eq!(self.block_refs[idx], 0);
+            assert!(!self.radix.contains_block(bid));
+            self.block_refs[idx] = 1;
             return Ok(bid);
         }
         if let Some(evicted) = self.radix.evict_lru_leaf(&self.block_refs) {
-            self.block_refs[evicted as usize] = 1;
+            let idx = evicted as usize;
+            assert!(idx < self.block_refs.len());
+            assert_eq!(self.block_refs[idx], 0);
+            self.block_refs[idx] = 1;
             return Ok(evicted);
         }
         Err("PagedKvPool out of DSA blocks (even after LRU radix eviction)".to_string())
     }
 
-    /// Allocate SWA ring + match radix prefix for a new sequence (`prompt_tokens`).
+    fn release_block_ref(&mut self, bid: u32) {
+        let idx = bid as usize;
+        assert!(
+            idx < self.block_refs.len() && self.block_refs[idx] > 0,
+            "invalid or double-free DSA block {bid}"
+        );
+        self.block_refs[idx] -= 1;
+        if self.block_refs[idx] == 0 && !self.radix.block_to_node.contains_key(&bid) {
+            self.free_dsa_blocks.push_back(bid);
+        }
+    }
+
     pub fn allocate_seq(
         &mut self,
         prompt_tokens: &[i32],
@@ -337,17 +533,17 @@ impl PagedKvPool {
             .free_swa_rings
             .pop_front()
             .ok_or_else(|| "PagedKvPool out of SWA rings".to_string())?;
+        assert!(swa_ring_id < self.max_swa_rings);
 
         let win_blocks = (self.window / KV_BLOCK_SIZE).max(1);
         let pm = self
             .radix
             .match_prefix(prompt_tokens, win_blocks, self.require_swa_snapshots);
-        let mut block_table = Vec::new();
+        let mut block_table = Vec::with_capacity(pm.block_ids.len());
         for &bid in &pm.block_ids {
-            if (bid as usize) < self.block_refs.len() {
-                self.block_refs[bid as usize] += 1;
-                block_table.push(bid);
-            }
+            assert!((bid as usize) < self.block_refs.len());
+            self.block_refs[bid as usize] += 1;
+            block_table.push(bid);
         }
         let seq_len = pm.cached_tokens;
         Ok((
@@ -361,13 +557,12 @@ impl PagedKvPool {
         ))
     }
 
-    /// Reserve DSA blocks needed to advance `seq` from `seq.seq_len` to `seq.seq_len + add_tokens`,
-    /// returning the DSA physical slot ID for each newly written position.
     pub fn reserve_positions(
         &mut self,
         seq: &mut SeqKvState,
         add_tokens: usize,
     ) -> Result<Vec<(usize, usize)>, String> {
+        assert!(seq.swa_ring_id < self.max_swa_rings);
         let orig_blocks = seq.block_table.len();
         let mut slots = Vec::with_capacity(add_tokens);
         for off in 0..add_tokens {
@@ -379,22 +574,15 @@ impl PagedKvPool {
                     Err(e) => {
                         while seq.block_table.len() > orig_blocks {
                             if let Some(bid) = seq.block_table.pop() {
-                                let idx = bid as usize;
-                                if idx < self.block_refs.len() && self.block_refs[idx] > 0 {
-                                    self.block_refs[idx] -= 1;
-                                    if self.block_refs[idx] == 0
-                                        && !self.radix.block_to_node.contains_key(&bid)
-                                    {
-                                        self.free_dsa_blocks.push_back(bid);
-                                    }
-                                }
+                                self.release_block_ref(bid);
                             }
                         }
                         return Err(e);
                     }
                 }
             }
-            let dsa_slot = (seq.block_table[blk_idx] as usize) * KV_BLOCK_SIZE + (pos % KV_BLOCK_SIZE);
+            let dsa_slot =
+                (seq.block_table[blk_idx] as usize) * KV_BLOCK_SIZE + (pos % KV_BLOCK_SIZE);
             let swa_slot = seq.swa_ring_id * self.window + (pos % self.window);
             slots.push((dsa_slot, swa_slot));
         }
@@ -402,7 +590,6 @@ impl PagedKvPool {
         Ok(slots)
     }
 
-    /// Commit completed sequence blocks into the radix prefix tree with per-block SWA snapshots.
     pub fn commit_prefix(
         &mut self,
         seq: &SeqKvState,
@@ -411,6 +598,9 @@ impl PagedKvPool {
     ) {
         let n_full = (full_tokens.len() / KV_BLOCK_SIZE).min(seq.block_table.len());
         if n_full > 0 {
+            for &bid in &seq.block_table[..n_full] {
+                assert!((bid as usize) < self.block_refs.len());
+            }
             self.radix.insert_prefix(
                 &full_tokens[..n_full * KV_BLOCK_SIZE],
                 &seq.block_table[..n_full],
@@ -419,8 +609,6 @@ impl PagedKvPool {
         }
     }
 
-    /// Truncate `seq` back to `new_seq_len` (used on speculative decode rejection rollback),
-    /// immediately reclaiming uncached tail DSA blocks above `ceil(new_seq_len / 16)`.
     pub fn rollback_seq(&mut self, seq: &mut SeqKvState, new_seq_len: usize) {
         if new_seq_len >= seq.seq_len {
             return;
@@ -429,177 +617,16 @@ impl PagedKvPool {
         let keep_blocks = (new_seq_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
         while seq.block_table.len() > keep_blocks {
             if let Some(bid) = seq.block_table.pop() {
-                let idx = bid as usize;
-                if idx < self.block_refs.len() && self.block_refs[idx] > 0 {
-                    self.block_refs[idx] -= 1;
-                    if self.block_refs[idx] == 0 && !self.radix.block_to_node.contains_key(&bid) {
-                        self.free_dsa_blocks.push_back(bid);
-                    }
-                }
+                self.release_block_ref(bid);
             }
         }
     }
 
-    /// Release sequence references; blocks still referenced in `radix` stay alive with `ref_count == 0`
-    /// until evicted via LRU, while uncached tail blocks return to `free_dsa_blocks` immediately.
     pub fn free_seq(&mut self, seq: SeqKvState) {
+        assert!(seq.swa_ring_id < self.max_swa_rings);
         self.free_swa_rings.push_back(seq.swa_ring_id);
         for bid in seq.block_table {
-            let idx = bid as usize;
-            if idx < self.block_refs.len() && self.block_refs[idx] > 0 {
-                self.block_refs[idx] -= 1;
-                if self.block_refs[idx] == 0 && !self.radix.block_to_node.contains_key(&bid) {
-                    self.free_dsa_blocks.push_back(bid);
-                }
-            }
+            self.release_block_ref(bid);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_is_swa() -> Vec<bool> {
-        let sparse = [0usize, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41];
-        (0..42).map(|l| !sparse.contains(&l)).collect()
-    }
-
-    #[test]
-    fn paged_kv_radix_reuse_and_lru_eviction() {
-        let is_swa = test_is_swa();
-        let mut pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, 6, 4);
-        assert_eq!(pool.n_dsa_layers, 12);
-        assert_eq!(pool.n_swa_layers, 30);
-
-        // Sequence A: 40 tokens -> reserves 3 blocks (0..31 committed, 32..39 partial)
-        let prompt_a: Vec<i32> = (100..140).collect();
-        let (mut seq_a, _) = pool.allocate_seq(&prompt_a).unwrap();
-        assert_eq!(seq_a.cached_tokens, 0);
-        let slots_a = pool.reserve_positions(&mut seq_a, prompt_a.len()).unwrap();
-        assert_eq!(slots_a.len(), 40);
-        assert_eq!(seq_a.block_table.len(), 3);
-        pool.commit_prefix(&seq_a, &prompt_a, &[]);
-        pool.free_seq(seq_a);
-        // Partial block 2 (uncached) returned -> 4 free blocks (blocks 0,1 cached in radix)
-        assert_eq!(pool.free_dsa_blocks(), 4);
-
-        // Sequence B sharing first 32 tokens hits radix cache!
-        let mut prompt_b = prompt_a[..35].to_vec();
-        prompt_b.extend(200..210);
-        let (mut seq_b, _) = pool.allocate_seq(&prompt_b).unwrap();
-        assert_eq!(seq_b.cached_tokens, 32);
-        assert_eq!(seq_b.block_table.len(), 2);
-        let rem_slots = pool.reserve_positions(&mut seq_b, prompt_b.len() - 32).unwrap();
-        assert_eq!(rem_slots.len(), 13);
-        pool.free_seq(seq_b);
-
-        // Exhaust free blocks and ensure LRU eviction reclaims cached radix blocks cleanly
-        let prompt_c: Vec<i32> = (1000..1080).collect(); // 5 blocks
-        let (mut seq_c, _) = pool.allocate_seq(&prompt_c).unwrap();
-        let slots_c = pool.reserve_positions(&mut seq_c, prompt_c.len()).unwrap();
-        assert_eq!(slots_c.len(), 80);
-        assert_eq!(seq_c.block_table.len(), 5);
-        pool.free_seq(seq_c);
-        assert_eq!(pool.free_dsa_blocks() + pool.radix.num_cached_blocks(), 6);
-    }
-
-    #[test]
-    fn partial_prefix_hit_restores_per_block_swa_and_guards_missing() {
-        let is_swa = test_is_swa();
-        let mut pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, 16, 4);
-        pool.set_require_swa_snapshots(true);
-
-        // Commit 64 tokens (4 blocks) incrementally: blocks 0, 1, 2 have SWA snapshots; simulate block 3 missing
-        let prompt_a: Vec<i32> = (0..64).collect();
-        let (mut seq_a, _) = pool.allocate_seq(&prompt_a).unwrap();
-        pool.reserve_positions(&mut seq_a, 64).unwrap();
-        let mut snaps = Vec::new();
-        for b in 0..3 {
-            snaps.push((b, Arc::new(vec![(b + 1) as u8; 32])));
-        }
-        pool.commit_prefix(&seq_a, &prompt_a, &snaps);
-        pool.free_seq(seq_a);
-
-        // Shorter shared prefix (35 tokens -> 2 blocks) MUST return both block 0 and block 1 SWA blobs
-        let mut short_follow = prompt_a[..35].to_vec();
-        short_follow.push(999);
-        let (seq_b, swa_b) = pool.allocate_seq(&short_follow).unwrap();
-        assert_eq!(seq_b.cached_tokens, 32);
-        assert_eq!(swa_b.len(), 2);
-        assert_eq!(swa_b[0].0, 0);
-        assert_eq!(swa_b[0].1[0], 1);
-        assert_eq!(swa_b[1].0, 1);
-        assert_eq!(swa_b[1].1[0], 2);
-        pool.free_seq(seq_b);
-
-        // Full 64-token + 1 prompt shares 4 blocks, but block 3 lacks SWA snapshot -> clamped safely to 3 blocks (48 tokens)!
-        let mut long_follow = prompt_a.clone();
-        long_follow.push(777);
-        let (seq_c, swa_c) = pool.allocate_seq(&long_follow).unwrap();
-        assert_eq!(seq_c.cached_tokens, 48);
-        assert_eq!(swa_c.len(), 3);
-        pool.free_seq(seq_c);
-    }
-
-    #[test]
-    fn rollback_seq_reclaims_rejected_draft_tail_blocks() {
-        let is_swa = test_is_swa();
-        let mut pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, 8, 2);
-        let prompt: Vec<i32> = (0..15).collect();
-        let (mut seq, _) = pool.allocate_seq(&prompt).unwrap();
-        pool.reserve_positions(&mut seq, 15).unwrap();
-        assert_eq!(seq.block_table.len(), 1);
-        assert_eq!(pool.free_dsa_blocks(), 7);
-
-        // Speculatively reserve 1 + 7 = 8 positions (crosses block boundary 15 -> 23 -> 2 blocks)
-        let slots = pool.reserve_positions(&mut seq, 8).unwrap();
-        assert_eq!(slots.len(), 8);
-        assert_eq!(seq.seq_len, 23);
-        assert_eq!(seq.block_table.len(), 2);
-        assert_eq!(pool.free_dsa_blocks(), 6);
-
-        // Accept 0 draft tokens (+1 target token -> seq_len = 16 -> 1 block -> tail block freed!)
-        pool.rollback_seq(&mut seq, 16);
-        assert_eq!(seq.seq_len, 16);
-        assert_eq!(seq.block_table.len(), 1);
-        assert_eq!(pool.free_dsa_blocks(), 7);
-
-        pool.free_seq(seq);
-        assert_eq!(pool.free_dsa_blocks(), 8);
-    }
-
-    #[test]
-    fn concurrent_duplicate_prefix_commit_and_evict() {
-        let is_swa = test_is_swa();
-        let mut pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, 6, 4);
-        let prompt: Vec<i32> = (1..=32).collect();
-
-        // Two concurrent requests start with cold prefix and write duplicate blocks for identical tokens.
-        let (mut seq1, _) = pool.allocate_seq(&prompt).unwrap();
-        let (mut seq2, _) = pool.allocate_seq(&prompt).unwrap();
-        pool.reserve_positions(&mut seq1, 32).unwrap();
-        pool.reserve_positions(&mut seq2, 32).unwrap();
-        assert_eq!(pool.free_dsa_blocks(), 2);
-
-        pool.commit_prefix(&seq1, &prompt, &[]);
-        pool.commit_prefix(&seq2, &prompt, &[]);
-        pool.free_seq(seq1);
-        pool.free_seq(seq2);
-        assert_eq!(pool.free_dsa_blocks(), 4);
-        assert_eq!(pool.radix.num_cached_blocks(), 2);
-
-        // Full 6-block (96-token) fresh sequence must evict both cached blocks without ghost leakage.
-        let fresh: Vec<i32> = (1000..1096).collect();
-        let (mut seq3, _) = pool.allocate_seq(&fresh).unwrap();
-        let slots = pool.reserve_positions(&mut seq3, 96).unwrap();
-        assert_eq!(slots.len(), 96);
-        assert_eq!(pool.free_dsa_blocks(), 0);
-        assert_eq!(pool.radix.num_cached_blocks(), 0);
-
-        // Overflowing beyond pool capacity must cleanly fail atomically without leaking blocks.
-        assert!(pool.reserve_positions(&mut seq3, 16).is_err());
-        pool.free_seq(seq3);
-        assert_eq!(pool.free_dsa_blocks(), 6);
     }
 }

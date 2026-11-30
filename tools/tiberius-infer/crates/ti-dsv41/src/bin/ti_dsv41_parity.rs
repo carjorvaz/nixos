@@ -1,5 +1,3 @@
-//! End-to-end oracle parity verifier for `ti-dsv41` (`DeepSeek-V4.1-Flash IQ2_XXS`).
-
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -61,13 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proc_rss_gib()
     );
 
-    // Expected from /optane-pool/dsv41-oracle/oracle.json:
-    // step 0: top-5 = [(76405, -0.03148), (554, -5.19755), (33, -5.71763), (1613, -5.80676), (4588, -5.90122)]
-    // step 1: 16 ("."), -0.41460
-    // step 2: 1 (EOS), -0.68522
     let oracle_step0 = [(76405usize, -0.03148f32), (554, -5.19755), (33, -5.71763), (1613, -5.80676), (4588, -5.90122)];
 
-    // Test A: Token-by-token (M=1)
     println!("\n=== Test A: Oracle Item 1 Token-by-Token (M=1) ===");
     rt.reset()?;
     let mut logits_a = Vec::new();
@@ -127,7 +120,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(gen_a.iter().map(|x| x.0).collect::<Vec<_>>(), vec![76405, 16, 1]);
 
-    // Test B: Batched Prefill (M=13) + Decode (M=1)
     println!("\n=== Test B: Oracle Item 1 Batched Prefill (M={}) + Decode ===", prompt_16.len());
     rt.reset()?;
     let t_b = Instant::now();
@@ -156,7 +148,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(gen_b.iter().map(|x| x.0).collect::<Vec<_>>(), vec![76405, 16, 1]);
 
-    // Test B2: cuBLAS FP16 Tensor Core Prefill (M=20 > 16) vs M=1 GEMV parity
     let prompt_20: Vec<i32> = vec![
         671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102,
         294, 29585, 344, 76405, 16, 671, 6102, 294, 29585, 344,
@@ -198,14 +189,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let min_cos = if rt.use_trunk_q8_1 { 0.95 } else { 0.99 };
     assert!(cos_sim > min_cos, "cuBLAS M>16 cosine similarity too low: {cos_sim}");
 
-    // Test C: Long context (>128 tokens) exercising SWA eviction, CSA (r=2), HCA (r=1), and candidate blocks (blk 20 -> 24..39)
     println!("\n=== Test C: Long Context (169 tokens, >SWA=128) Batched vs Step-by-Step ===");
     let filler: Vec<i32> = vec![671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102, 294, 29585, 344, 76405, 16];
     let mut long_prompt = Vec::with_capacity(169);
     for _ in 0..10 {
         long_prompt.extend_from_slice(&filler);
     }
-    // Change end slightly to test clear answer after long filler (> 150 + 13 = 163 tokens)
     long_prompt.extend_from_slice(&[671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102, 294, 29585, 344]);
     println!("  long_prompt len = {}", long_prompt.len());
 

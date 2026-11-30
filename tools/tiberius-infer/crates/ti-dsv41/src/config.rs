@@ -1,7 +1,11 @@
-//! `deepseek41` GGUF configuration parser matching `llama_model_deepseek41::load_arch_hparams`.
-
 use std::io;
+use std::path::PathBuf;
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
+
+use crate::cpu_iq::repack_r4::{
+    DEFAULT_R4_MAX_MIB, DEFAULT_R4_MAX_REPACK_NT, DEFAULT_R4_MIN_HITS,
+};
+use crate::vcache::{VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER};
 
 #[derive(Clone, Debug)]
 pub struct Dsv41Config {
@@ -123,6 +127,12 @@ impl Dsv41Config {
         }
 
         let block_count = req_usize(m, "deepseek41.block_count")?;
+        if block_count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "deepseek41.block_count must be > 0",
+            ));
+        }
         let rope_orig_ctx = req_usize(m, "deepseek41.rope.scaling.original_context_length")?;
         let context_length = req_usize(m, "deepseek41.context_length")?;
         let rope_factor = req_f32(m, "deepseek41.rope.scaling.factor")?;
@@ -130,6 +140,15 @@ impl Dsv41Config {
 
         let compress_ratios = val_u32_vec(req(m, "deepseek41.attention.compress_ratios")?)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad compress_ratios"))?;
+        if compress_ratios.len() < block_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "compress_ratios len {} < block_count {block_count}",
+                    compress_ratios.len()
+                ),
+            ));
+        }
         let kv_src_arr = val_u32_vec(req(m, "deepseek41.attention.kv_source_layers")?)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad kv_source_layers"))?;
         let idx_src_arr = val_u32_vec(req(m, "deepseek41.attention.indexer.source_layers")?)
@@ -211,9 +230,21 @@ impl Dsv41Config {
             .and_then(val_i32_vec)
             .unwrap_or_default();
 
+        let n_embd = req_usize(m, "deepseek41.embedding_length")?;
+        let n_expert = req_usize(m, "deepseek41.expert_count")?;
+        let n_expert_used = req_usize(m, "deepseek41.expert_used_count")?;
+        if n_embd == 0 || n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid dsv41 dimensions: n_embd={n_embd} n_expert={n_expert} n_expert_used={n_expert_used}"
+                ),
+            ));
+        }
+
         Ok(Self {
             block_count,
-            n_embd: req_usize(m, "deepseek41.embedding_length")?,
+            n_embd,
             context_length,
             n_head: req_usize(m, "deepseek41.attention.head_count")?,
             n_head_kv: req_usize(m, "deepseek41.attention.head_count_kv")?,
@@ -225,8 +256,8 @@ impl Dsv41Config {
             o_group_count: req_usize(m, "deepseek41.attention.output_group_count")?,
             sliding_window: req_usize(m, "deepseek41.attention.sliding_window")?,
 
-            n_expert: req_usize(m, "deepseek41.expert_count")?,
-            n_expert_used: req_usize(m, "deepseek41.expert_used_count")?,
+            n_expert,
+            n_expert_used,
             n_expert_shared: req_usize(m, "deepseek41.expert_shared_count")?,
             n_ff_exp: req_usize(m, "deepseek41.expert_feed_forward_length")?,
             expert_gating_func: req(m, "deepseek41.expert_gating_func")?
@@ -292,5 +323,459 @@ impl Dsv41Config {
     #[inline]
     pub fn engram_index(&self, layer: usize) -> Option<usize> {
         self.ple_layers.iter().position(|&l| l == layer)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumaNode0Policy {
+    Off,
+    Preferred,
+    Bind,
+}
+
+impl NumaNode0Policy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => Some(Self::Off),
+            "preferred" | "prefer" => Some(Self::Preferred),
+            "1" | "true" | "on" | "bind" => Some(Self::Bind),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Preferred => "preferred",
+            Self::Bind => "bind",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dsv41RuntimeConfig {
+    pub deterministic: bool,
+    pub cpu_threads: usize,
+    pub dspark_cpu_threads: usize,
+    pub vram_cache_mib: Option<usize>,
+    pub expert_profile_path: Option<PathBuf>,
+    pub record_profile_path: Option<PathBuf>,
+    pub profile_phases: bool,
+    pub gpu_breakdown: bool,
+    pub debug_stats: bool,
+    pub prefill_profile: bool,
+    pub use_cuda_graphs: bool,
+    pub use_trunk_q8_1: bool,
+    pub use_f32_splitk: bool,
+    pub prefill_pcie_frac: f32,
+    pub decode_pcie_min: usize,
+    pub decode_mt_pcie_frac: f32,
+    pub opt_moe6: u8,
+    pub opt_mt: bool,
+    pub opt_trunk: bool,
+    pub opt_attn: bool,
+    pub opt_engram: bool,
+    pub opt_r2_moe6: bool,
+    pub opt_r2_q5k: bool,
+    pub opt_r2_hc: bool,
+    pub opt_r2_attn: u8,
+    pub opt_r2_q80: bool,
+    pub opt_gpu_soa: bool,
+    pub fused_cpu_m1: bool,
+    pub cpu_gather: Option<bool>,
+    pub cpu_r4: bool,
+    pub r4_eager: bool,
+    pub r4_max_mib: usize,
+    pub r4_min_hits: u32,
+    pub r4_max_repack_nt: usize,
+    pub r4_stats: bool,
+    pub r4_async: bool,
+    pub r4_iq1m_nolut: bool,
+    pub numa_node0: NumaNode0Policy,
+    pub vcache_mode: VcacheMode,
+    pub vcache_floor: usize,
+    pub vcache_max_swaps: usize,
+    pub vcache_admit_min_score: f32,
+    pub vcache_ema_decay_override: Option<f32>,
+    pub vcache_pin_dma: bool,
+    pub vcache_pin_mib: Option<usize>,
+    pub dspark_gguf: Option<PathBuf>,
+    pub dspark_prune_vocab: usize,
+    pub dspark_q2k_r4: bool,
+    pub dspark_q8_soa: bool,
+    pub dspark_graphs: bool,
+    pub dspark_profile: bool,
+    pub dspark_prefault: bool,
+    pub dspark_woa_f16: bool,
+    pub dspark_lazy_head_thresh: f32,
+}
+
+impl Default for Dsv41RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            deterministic: false,
+            cpu_threads: 12,
+            dspark_cpu_threads: 12,
+            vram_cache_mib: None,
+            expert_profile_path: None,
+            record_profile_path: None,
+            profile_phases: false,
+            gpu_breakdown: false,
+            debug_stats: false,
+            prefill_profile: false,
+            use_cuda_graphs: true,
+            use_trunk_q8_1: true,
+            use_f32_splitk: true,
+            prefill_pcie_frac: 0.40,
+            decode_pcie_min: 4,
+            decode_mt_pcie_frac: 0.0,
+            opt_moe6: 1,
+            opt_mt: true,
+            opt_trunk: true,
+            opt_attn: true,
+            opt_engram: true,
+            opt_r2_moe6: true,
+            opt_r2_q5k: true,
+            opt_r2_hc: true,
+            opt_r2_attn: 2,
+            opt_r2_q80: true,
+            opt_gpu_soa: true,
+            fused_cpu_m1: true,
+            cpu_gather: None,
+            cpu_r4: true,
+            r4_eager: false,
+            r4_max_mib: DEFAULT_R4_MAX_MIB,
+            r4_min_hits: DEFAULT_R4_MIN_HITS,
+            r4_max_repack_nt: DEFAULT_R4_MAX_REPACK_NT,
+            r4_stats: false,
+            r4_async: true,
+            r4_iq1m_nolut: false,
+            numa_node0: NumaNode0Policy::Bind,
+            vcache_mode: VcacheMode::Global,
+            vcache_floor: DEFAULT_MIN_SLOTS_PER_LAYER,
+            vcache_max_swaps: 2,
+            vcache_admit_min_score: 1.5,
+            vcache_ema_decay_override: None,
+            vcache_pin_dma: false,
+            vcache_pin_mib: None,
+            dspark_gguf: None,
+            dspark_prune_vocab: 0,
+            dspark_q2k_r4: true,
+            dspark_q8_soa: true,
+            dspark_graphs: true,
+            dspark_profile: false,
+            dspark_prefault: true,
+            dspark_woa_f16: true,
+            dspark_lazy_head_thresh: 0.75,
+        }
+    }
+}
+
+fn parse_env_bool(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        other => Err(format!("invalid boolean for {name}: {other:?}")),
+    }
+}
+
+fn parse_env_usize(name: &str, raw: &str) -> Result<usize, String> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|e| format!("invalid usize for {name}: {raw:?} ({e})"))
+}
+
+fn parse_env_u32(name: &str, raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|e| format!("invalid u32 for {name}: {raw:?} ({e})"))
+}
+
+fn parse_env_u8(name: &str, raw: &str) -> Result<u8, String> {
+    raw.trim()
+        .parse::<u8>()
+        .map_err(|e| format!("invalid u8 for {name}: {raw:?} ({e})"))
+}
+
+fn parse_env_f32(name: &str, raw: &str) -> Result<f32, String> {
+    let v = raw
+        .trim()
+        .parse::<f32>()
+        .map_err(|e| format!("invalid f32 for {name}: {raw:?} ({e})"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite f32 for {name}: {raw:?}"));
+    }
+    Ok(v)
+}
+
+impl Dsv41RuntimeConfig {
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse_from(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_env_or_default() -> Self {
+        Self::from_env().unwrap_or_default()
+    }
+
+    pub fn parse_from<F>(mut get: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut get_ne = |k: &str| -> Option<String> {
+            get(k).and_then(|v| {
+                let t = v.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            })
+        };
+
+        let mut cfg = Self::default();
+
+        if let Some(v) = get_ne("TI_DSV41_DETERMINISTIC") {
+            cfg.deterministic = parse_env_bool("TI_DSV41_DETERMINISTIC", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_THREADS") {
+            cfg.cpu_threads = parse_env_usize("TI_DSV41_THREADS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_CPU_THREADS") {
+            cfg.dspark_cpu_threads = parse_env_usize("TI_DSV41_CPU_THREADS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_MIB") {
+            cfg.vram_cache_mib = Some(parse_env_usize("TI_DSV41_VCACHE_MIB", &v)?);
+        }
+        if let Some(v) = get_ne("TI_DSV41_EXPERT_PROFILE") {
+            cfg.expert_profile_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get_ne("TI_DSV41_RECORD_EXPERT_PROFILE") {
+            cfg.record_profile_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get_ne("TI_DSV41_PROFILE") {
+            cfg.profile_phases = parse_env_bool("TI_DSV41_PROFILE", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_GPU_BREAKDOWN") {
+            cfg.gpu_breakdown = parse_env_bool("TI_DSV41_GPU_BREAKDOWN", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DEBUG_STATS") {
+            cfg.debug_stats = parse_env_bool("TI_DSV41_DEBUG_STATS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_PREFILL_PROFILE") {
+            cfg.prefill_profile = parse_env_bool("TI_DSV41_PREFILL_PROFILE", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_CUDA_GRAPHS") {
+            cfg.use_cuda_graphs = parse_env_bool("TI_DSV41_CUDA_GRAPHS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_TRUNK_Q8_1") {
+            cfg.use_trunk_q8_1 = parse_env_bool("TI_DSV41_TRUNK_Q8_1", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_F32_SPLITK") {
+            cfg.use_f32_splitk = parse_env_bool("TI_DSV41_F32_SPLITK", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_PREFILL_PCIE_FRAC") {
+            cfg.prefill_pcie_frac = parse_env_f32("TI_DSV41_PREFILL_PCIE_FRAC", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DECODE_PCIE_MIN") {
+            cfg.decode_pcie_min = parse_env_usize("TI_DSV41_DECODE_PCIE_MIN", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DECODE_MT_PCIE_FRAC") {
+            cfg.decode_mt_pcie_frac = parse_env_f32("TI_DSV41_DECODE_MT_PCIE_FRAC", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPT_MOE6") {
+            cfg.opt_moe6 = parse_env_u8("TI_DSV41_OPT_MOE6", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPT_MT") {
+            cfg.opt_mt = parse_env_bool("TI_DSV41_OPT_MT", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPT_TRUNK") {
+            cfg.opt_trunk = parse_env_bool("TI_DSV41_OPT_TRUNK", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPT_ATTN") {
+            cfg.opt_attn = parse_env_bool("TI_DSV41_OPT_ATTN", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPT_ENGRAM") {
+            cfg.opt_engram = parse_env_bool("TI_DSV41_OPT_ENGRAM", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R2_MOE6") {
+            cfg.opt_r2_moe6 = parse_env_bool("TI_DSV41_R2_MOE6", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R2_Q5K") {
+            cfg.opt_r2_q5k = parse_env_bool("TI_DSV41_R2_Q5K", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R2_HC") {
+            cfg.opt_r2_hc = parse_env_bool("TI_DSV41_R2_HC", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R2_ATTN") {
+            cfg.opt_r2_attn = parse_env_u8("TI_DSV41_R2_ATTN", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R2_Q80") {
+            cfg.opt_r2_q80 = parse_env_bool("TI_DSV41_R2_Q80", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPT_GPU_SOA") {
+            cfg.opt_gpu_soa = parse_env_bool("TI_DSV41_OPT_GPU_SOA", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_FUSED_CPU_M1") {
+            cfg.fused_cpu_m1 = parse_env_bool("TI_DSV41_FUSED_CPU_M1", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_CPU_GATHER") {
+            cfg.cpu_gather = Some(parse_env_bool("TI_DSV41_CPU_GATHER", &v)?);
+        }
+        if let Some(v) = get_ne("TI_DSV41_CPU_R4") {
+            cfg.cpu_r4 = parse_env_bool("TI_DSV41_CPU_R4", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_EAGER") {
+            cfg.r4_eager = parse_env_bool("TI_DSV41_R4_EAGER", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_MAX_MIB") {
+            cfg.r4_max_mib = parse_env_usize("TI_DSV41_R4_MAX_MIB", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_MIN_HITS") {
+            cfg.r4_min_hits = parse_env_u32("TI_DSV41_R4_MIN_HITS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_MAX_REPACK_NT") {
+            cfg.r4_max_repack_nt = parse_env_usize("TI_DSV41_R4_MAX_REPACK_NT", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_STATS") {
+            cfg.r4_stats = parse_env_bool("TI_DSV41_R4_STATS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_ASYNC") {
+            cfg.r4_async = parse_env_bool("TI_DSV41_R4_ASYNC", &v)?;
+        } else {
+            cfg.r4_async = !cfg.deterministic;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_IQ1M_NOLUT") {
+            cfg.r4_iq1m_nolut = parse_env_bool("TI_DSV41_R4_IQ1M_NOLUT", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_NUMA_NODE0") {
+            cfg.numa_node0 = NumaNode0Policy::parse(&v)
+                .ok_or_else(|| format!("invalid TI_DSV41_NUMA_NODE0: {v:?}"))?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_MODE") {
+            cfg.vcache_mode = VcacheMode::parse(&v)
+                .ok_or_else(|| format!("invalid TI_DSV41_VCACHE_MODE: {v:?}"))?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_FLOOR") {
+            cfg.vcache_floor = parse_env_usize("TI_DSV41_VCACHE_FLOOR", &v)?;
+        }
+        cfg.vcache_max_swaps = match get_ne("TI_DSV41_VCACHE_MAX_SWAPS") {
+            Some(v) => parse_env_usize("TI_DSV41_VCACHE_MAX_SWAPS", &v)?,
+            None => match cfg.vcache_mode {
+                VcacheMode::Global => 2,
+                VcacheMode::Uniform => 1,
+            },
+        };
+        cfg.vcache_admit_min_score = match get_ne("TI_DSV41_VCACHE_ADMIT_MIN") {
+            Some(v) => parse_env_f32("TI_DSV41_VCACHE_ADMIT_MIN", &v)?,
+            None => match cfg.vcache_mode {
+                VcacheMode::Global => 1.5,
+                VcacheMode::Uniform => 0.0,
+            },
+        };
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_EMA_DECAY") {
+            cfg.vcache_ema_decay_override = Some(parse_env_f32("TI_DSV41_VCACHE_EMA_DECAY", &v)?);
+        }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_PIN_DMA") {
+            cfg.vcache_pin_dma = parse_env_bool("TI_DSV41_VCACHE_PIN_DMA", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_PIN_MIB") {
+            cfg.vcache_pin_mib = Some(parse_env_usize("TI_DSV41_VCACHE_PIN_MIB", &v)?);
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_GGUF") {
+            cfg.dspark_gguf = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_PRUNE_VOCAB") {
+            cfg.dspark_prune_vocab = parse_env_usize("TI_DSV41_DSPARK_PRUNE_VOCAB", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_Q2K_R4") {
+            cfg.dspark_q2k_r4 = parse_env_bool("TI_DSV41_DSPARK_Q2K_R4", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_Q8_SOA") {
+            cfg.dspark_q8_soa = parse_env_bool("TI_DSV41_DSPARK_Q8_SOA", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_GRAPHS") {
+            cfg.dspark_graphs = parse_env_bool("TI_DSV41_DSPARK_GRAPHS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_PROFILE") {
+            cfg.dspark_profile = parse_env_bool("TI_DSV41_DSPARK_PROFILE", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_PREFAULT") {
+            cfg.dspark_prefault = parse_env_bool("TI_DSV41_DSPARK_PREFAULT", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_WOA_F16") {
+            cfg.dspark_woa_f16 = parse_env_bool("TI_DSV41_DSPARK_WOA_F16", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DSPARK_LAZY_HEAD_THRESH") {
+            cfg.dspark_lazy_head_thresh = parse_env_f32("TI_DSV41_DSPARK_LAZY_HEAD_THRESH", &v)?;
+        }
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cpu_threads == 0 || self.cpu_threads > 64 {
+            return Err(format!(
+                "TI_DSV41_THREADS ({}) must be in 1..=64",
+                self.cpu_threads
+            ));
+        }
+        if self.dspark_cpu_threads == 0 || self.dspark_cpu_threads > 64 {
+            return Err(format!(
+                "TI_DSV41_CPU_THREADS ({}) must be in 1..=64",
+                self.dspark_cpu_threads
+            ));
+        }
+        if !self.prefill_pcie_frac.is_finite() || !(0.0..=1.0).contains(&self.prefill_pcie_frac) {
+            return Err(format!(
+                "TI_DSV41_PREFILL_PCIE_FRAC ({}) must be in 0.0..=1.0",
+                self.prefill_pcie_frac
+            ));
+        }
+        if !self.decode_mt_pcie_frac.is_finite() || !(0.0..=1.0).contains(&self.decode_mt_pcie_frac) {
+            return Err(format!(
+                "TI_DSV41_DECODE_MT_PCIE_FRAC ({}) must be in 0.0..=1.0",
+                self.decode_mt_pcie_frac
+            ));
+        }
+        if self.r4_min_hits == 0 {
+            return Err("TI_DSV41_R4_MIN_HITS must be >= 1".to_string());
+        }
+        if self.vcache_max_swaps == 0 || self.vcache_max_swaps > 6 {
+            return Err(format!(
+                "TI_DSV41_VCACHE_MAX_SWAPS ({}) must be in 1..=6",
+                self.vcache_max_swaps
+            ));
+        }
+        if !self.vcache_admit_min_score.is_finite() || self.vcache_admit_min_score < 0.0 {
+            return Err(format!(
+                "TI_DSV41_VCACHE_ADMIT_MIN ({}) must be finite and >= 0.0",
+                self.vcache_admit_min_score
+            ));
+        }
+        if let Some(d) = self.vcache_ema_decay_override {
+            if !d.is_finite() || d <= 0.5 || d > 0.9999 {
+                return Err(format!(
+                    "TI_DSV41_VCACHE_EMA_DECAY ({d}) must be in (0.5, 0.9999]"
+                ));
+            }
+        }
+        if !self.dspark_lazy_head_thresh.is_finite()
+            || !(0.0..=2.0).contains(&self.dspark_lazy_head_thresh)
+        {
+            return Err(format!(
+                "TI_DSV41_DSPARK_LAZY_HEAD_THRESH ({}) must be in 0.0..=2.0",
+                self.dspark_lazy_head_thresh
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn effective_vcache_pin_mib(&self) -> Option<usize> {
+        self.vcache_pin_mib.or(if self.vcache_pin_dma {
+            Some(64 * 1024)
+        } else {
+            None
+        })
     }
 }

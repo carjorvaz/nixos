@@ -11,6 +11,7 @@ members = [
     "crates/ti-kv",
     "crates/ti-sched",
     "crates/ti-server",
+    "crates/ti-sim",
 ]
 
 [workspace.package]

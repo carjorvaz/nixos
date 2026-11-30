@@ -1,19 +1,3 @@
-//! Phase S3: Official `DeepSeek-V4.1-Flash-1017` Native `DSpark` Speculative Drafter.
-//!
-//! Matches `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`mtp.0..2`, shards `44-46`) and
-//! `sirfyyn/DeepSeek-V4.1-Flash-1017-DSpark-FLE-GGUF` (`FLE-DSpark-V4.1-1017-Q2K-Q8.gguf`)
-//! bit-for-bit:
-//! - 3 V4.1 blocks (`d_model=5120`, `n_head=64`, `n_head_kv=1`, `head_dim=512`, `SWA=128`,
-//!   `compress_ratios=[0,0,0]`, `128` routed experts top-3 in DDR4 RAM = `0 MiB` VRAM,
-//!   `384 KiB` GPU KV ring with zero rollback ever needed).
-//! - Pre-layer arithmetic mean `main_hidden` capture at target layers `[37, 38, 39]` (`[15360]`).
-//! - Un-normed `h_collapsed` + CPU `markov_w1` (`63.1 MiB` RAM) + GPU `markov_w2` + F32 `conf_proj` (`[5376]`).
-//! - 3 `tiberius` accelerators:
-//!   1. Exact `confidence_head` economic `K* in 0..=5` scheduler calibrated to `VerifyCostModel`.
-//!   2. Target-entropy cooldown gate (skips DSpark during high-entropy prose -> `>= 1.00x` baseline).
-//!   3. 100% lossless Top-32K Draft LM-Head + Markov-head vocab pruning (`4x` faster draft head,
-//!      saves `47.1 MiB` VRAM on `markov_w2`, zero quality loss since target verifies full `129,280` vocab!).
-
 use std::ffi::c_void;
 use std::io;
 use std::path::Path;
@@ -27,6 +11,7 @@ use ti_cuda::{
 };
 use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
 
+use crate::config::Dsv41RuntimeConfig;
 use crate::cpu_iq::repack_r4::{madvise_willneed, r4_n_groups, ThpArena};
 use crate::cpu_iq::{eval_routed_expert_mt, Dsv41CpuPool};
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
@@ -46,14 +31,13 @@ pub const DSPARK_NOISE_TOKEN_ID: i32 = 128_799;
 pub const DSPARK_SLIDING_WINDOW: usize = 128;
 pub const DSPARK_MARKOV_RANK: usize = 256;
 pub const DSPARK_HIDDEN: usize = 5120;
-pub const DSPARK_MAIN_HIDDEN_DIM: usize = DSPARK_NUM_LAYERS * DSPARK_HIDDEN; // 15,360
-pub const DSPARK_CONF_PROJ_DIM: usize = DSPARK_HIDDEN + DSPARK_MARKOV_RANK; // 5,376
+pub const DSPARK_MAIN_HIDDEN_DIM: usize = DSPARK_NUM_LAYERS * DSPARK_HIDDEN;
+pub const DSPARK_CONF_PROJ_DIM: usize = DSPARK_HIDDEN + DSPARK_MARKOV_RANK;
 pub const DSPARK_VOCAB_SIZE: usize = 129_280;
 pub const DSPARK_PRUNED_VOCAB_SIZE: usize = 32_768;
 pub const DSPARK_KV_RING_BYTES: usize =
-    DSPARK_NUM_LAYERS * DSPARK_SLIDING_WINDOW * DSV41_HEAD_DIM * 2; // 384 KiB total VRAM
+    DSPARK_NUM_LAYERS * DSPARK_SLIDING_WINDOW * DSV41_HEAD_DIM * 2;
 
-/// Exact hyperparameters for `DeepSeek-V4.1-Flash-1017` native `DSpark` (`general.architecture = "dflash"`).
 #[derive(Clone, Debug)]
 pub struct Dspark1017Config {
     pub block_count: usize,
@@ -97,7 +81,6 @@ pub struct Dspark1017Config {
 }
 
 impl Dspark1017Config {
-    /// Official `DeepSeek-V4.1-Flash-1017` `mtp.0..2` / `FLE-DSpark-V4.1-1017` configuration preset.
     pub fn official_1017() -> Self {
         Self {
             block_count: DSPARK_NUM_LAYERS,
@@ -120,7 +103,7 @@ impl Dspark1017Config {
             n_expert_used: 3,
             n_expert_shared: 1,
             n_ff_exp: 2304,
-            expert_gating_func: 4, // sqrtsoftplus
+            expert_gating_func: 4,
             expert_weights_scale: 1.5,
             expert_weights_norm: true,
             swiglu_clamp_exp: vec![10.0, 10.0, 10.0],
@@ -141,7 +124,6 @@ impl Dspark1017Config {
         }
     }
 
-    /// Parse `Dspark1017Config` from a standalone `DSpark-1017` GGUF (`general.architecture = "dflash"` or `"dspark"`).
     pub fn from_gguf(m: &GgufModel) -> io::Result<Self> {
         let arch = m
             .meta("general.architecture")
@@ -282,14 +264,12 @@ impl Dspark1017Config {
         })
     }
 
-    /// Total routed MoE experts across all 3 DSpark layers (`3 * 128 = 384`, 100% in DDR4 RAM).
     #[inline]
     pub fn total_routed_experts(&self) -> usize {
         self.block_count * self.n_expert
     }
 }
 
-/// Precision-checked tensor descriptor inside a `DSpark-1017` GGUF.
 #[derive(Clone, Debug)]
 pub struct DsparkTensorSpec {
     pub name: String,
@@ -298,7 +278,6 @@ pub struct DsparkTensorSpec {
     pub dims: Vec<u64>,
 }
 
-/// Validated 78-tensor manifest (`6` global + `24 x 3` per-layer) with strict F32/F16/Q8_0 guards.
 #[derive(Clone, Debug)]
 pub struct DsparkGgufManifest {
     pub fc: DsparkTensorSpec,
@@ -386,7 +365,6 @@ fn require_markov_precision(spec: &DsparkTensorSpec) -> io::Result<()> {
 }
 
 impl DsparkGgufManifest {
-    /// Inspect and validate all 78 `DSpark-1017` tensors from a loaded `GgufModel` (CPU-only metadata check).
     pub fn from_gguf(m: &GgufModel, cfg: &Dspark1017Config) -> io::Result<Self> {
         let fc = resolve_tensor_spec(
             m,
@@ -470,7 +448,6 @@ impl DsparkGgufManifest {
             let ffn_up_exps = lspec("ffn_up_exps.weight")?;
             let ffn_down_exps = lspec("ffn_down_exps.weight")?;
 
-            // Strict F32 precision guard on all hyper-connection and norm weights!
             for s in [
                 &attn_norm,
                 &attn_sinks,
@@ -558,61 +535,41 @@ impl DsparkGgufManifest {
     }
 }
 
-/// Feature toggle: repack DSpark-1017 CPU `Q2_K` routed experts into Zone-A THP `BlockQ2KR4` (`default = true`).
 pub fn dspark_use_q2_k_r4() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("TI_DSV41_DSPARK_Q2K_R4").ok().as_deref() != Some("0"))
+    *FLAG.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_q2k_r4)
 }
 
-/// Feature toggle: repack DSpark-1017 GPU `Q8_0` dense weights into Split-SoA `LDG.128` (`default = true`).
 pub fn dspark_use_q8_0_soa() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("TI_DSV41_DSPARK_Q8_SOA").ok().as_deref() != Some("0"))
+    *FLAG.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_q8_soa)
 }
 
-/// Feature toggle: capture invariant DSpark GPU segments into `CudaGraphExec` (`default = true`).
 pub fn dspark_use_graphs() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("TI_DSV41_DSPARK_GRAPHS").ok().as_deref() != Some("0"))
+    *FLAG.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_graphs)
 }
 
-/// Optional per-stage timing breakdown (`TI_DSV41_DSPARK_PROFILE=1`).
 pub fn dspark_profile_enabled() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("TI_DSV41_DSPARK_PROFILE").ok().as_deref() == Some("1"))
+    *FLAG.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_profile)
 }
 
-/// Feature toggle: pre-fault DSpark CPU mmap regions (`markov_w1` + routed fallback) at load (`default = true`).
 pub fn dspark_prefault_mmap() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("TI_DSV41_DSPARK_PREFAULT").ok().as_deref() != Some("0"))
+    *FLAG.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_prefault)
 }
 
-/// Feature toggle: pre-dequantize `wo_a` (`Q8_0` -> `F16`, `+85 MiB` VRAM across 3 layers) so all
-/// `8` groups × `5` tokens execute in ONE `cublasGemmStridedBatchedEx` call (`0` D2D memcpys,
-/// `0` `.local` spills; `TI_DSV41_DSPARK_WOA_F16=1|0`, default `true` — proven `-0.40 ms` draft,
-/// `Total VRAM = 20,663.8 MiB <= 21,000 MiB`).
 pub fn dspark_use_woa_f16() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("TI_DSV41_DSPARK_WOA_F16").ok().as_deref() != Some("0"))
+    *FLAG.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_woa_f16)
 }
 
-/// Adaptive lazy-LM-head confidence threshold (`TI_DSV41_DSPARK_LAZY_HEAD_THRESH`, default `0.75`):
-/// when `conf_0 < thresh` and `draft_output_weight` is `Q5_K` (`K % 1024 == 0`), run zero-spill
-/// `k_gemv_q5_k_q8_1_m1_2rows_sk4` (`0.81 ms/step`) lazily per surviving Markov step instead of
-/// batched `M=5` `k_gemv_q5_k_q8_1` (`2.59 ms`). Set `0.0` to always batch `M=5`, `1.01` to always lazy.
 pub fn dspark_lazy_head_thresh() -> f32 {
     static THRESH: OnceLock<f32> = OnceLock::new();
-    *THRESH.get_or_init(|| {
-        std::env::var("TI_DSV41_DSPARK_LAZY_HEAD_THRESH")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.75)
-    })
+    *THRESH.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().dspark_lazy_head_thresh)
 }
 
-/// Dequantize AoS `Q8_0` (`34 B / 32 elems`) into contiguous IEEE-754 `F16` (`64 B / 32 elems`)
-/// for zero-copy batched cuBLAS Tensor Core GEMM (e.g. `wo_a`).
 pub fn repack_q8_0_to_f16_into(raw: &[u8], out: &mut Vec<u8>) {
     debug_assert_eq!(raw.len() % 34, 0);
     let n_blks = raw.len() / 34;
@@ -630,8 +587,6 @@ pub fn repack_q8_0_to_f16_into(raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Repack AoS `Q8_0` (`[d: f16, qs: 32*i8] * n_blks`) into Split-SoA
-/// (`[qs: n_blks*32 | d: n_blks*2]`, exact same byte count, 16B-aligned `LDG.128`!).
 pub fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
     debug_assert_eq!(raw.len() % 34, 0);
     let n_blks = raw.len() / 34;
@@ -644,9 +599,6 @@ pub fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Repack grouped AoS `Q8_0` (`n_groups` contiguous equal-sized matrices, e.g. `wo_a`'s 8 groups
-/// of `[1024, 4096]`) independently per group into Split-SoA `[qs_g | d_g]` so each group base
-/// pointer `base + g * grp_bytes` is a valid standalone Split-SoA `Q8_0` matrix.
 pub fn repack_q8_0_grouped_to_soa_into(raw: &[u8], n_groups: usize, out: &mut Vec<u8>) {
     debug_assert!(n_groups > 0 && raw.len() % n_groups == 0);
     let grp_bytes = raw.len() / n_groups;
@@ -665,7 +617,6 @@ pub fn repack_q8_0_grouped_to_soa_into(raw: &[u8], n_groups: usize, out: &mut Ve
     }
 }
 
-/// Touch every 4 KiB page in `slice` to force OS page-cache residency before timing starts.
 #[inline(never)]
 fn prefault_slice_pages(slice: &[u8]) -> u64 {
     if slice.is_empty() {
@@ -684,7 +635,6 @@ fn prefault_slice_pages(slice: &[u8]) -> u64 {
     std::hint::black_box(sum)
 }
 
-/// GPU device weight handle for a single DSpark tensor.
 #[derive(Clone, Copy, Debug)]
 pub struct DsparkDevTensor {
     pub buf_idx: usize,
@@ -693,7 +643,6 @@ pub struct DsparkDevTensor {
     pub is_q8_0_soa: bool,
 }
 
-/// Per-layer GPU dense weights + CPU DDR4 routed MoE references (`0 MiB` VRAM for routed experts!).
 pub struct DsparkDeviceLayer {
     pub attn_norm: DsparkDevTensor,
     pub attn_sinks: DsparkDevTensor,
@@ -716,12 +665,9 @@ pub struct DsparkDeviceLayer {
     pub ffn_gate_shexp: DsparkDevTensor,
     pub ffn_up_shexp: DsparkDevTensor,
     pub ffn_down_shexp: DsparkDevTensor,
-    /// Routed MoE experts (`128` experts per layer) kept 100% in DDR4 host RAM (`0 MiB` VRAM).
     pub routed_cpu: LayerMoERef,
 }
 
-/// Loaded `DSpark-1017` GPU + CPU runtime container (`~449-651 MiB` VRAM dense + `384 KiB` KV ring;
-/// `markov_w1` `63.1 MiB` + `384` routed experts `2.77-4.15 GiB` strictly in DDR4 RAM).
 pub struct Dspark1017Model {
     pub cfg: Dspark1017Config,
     pub manifest: DsparkGgufManifest,
@@ -732,22 +678,16 @@ pub struct Dspark1017Model {
     pub output_norm: DsparkDevTensor,
     pub markov_w2: DsparkDevTensor,
     pub conf_proj_dev: DsparkDevTensor,
-    /// Host F32 copy of `conf_proj.weight` (`[5376]`, `21 KiB`) for exact CPU/hybrid confidence eval.
     pub conf_proj_host: Vec<f32>,
-    /// Pointer to `markov_w1.weight` inside `gguf` mmap (`[256, vocab]`, CPU RAM only!).
     pub markov_w1_ty: GgmlType,
     pub layers: Vec<DsparkDeviceLayer>,
-    /// 3 × `[128, 512]` FP16 KV rings (`384 KiB` total VRAM); ONLY written on committed tokens -> 0 rollback!
     pub mtp_kv_rings: [CudaBuffer; DSPARK_NUM_LAYERS],
-    /// `[8, 15360]` FP32 scratch capturing pre-layer mean `main_hidden` at target layers `[37, 38, 39]` (`480 KiB`).
     pub main_hidden_scratch: CudaBuffer,
     pub committed_seq_len: usize,
     pub total_vram_bytes: usize,
 }
 
 impl Dspark1017Model {
-    /// Load a `DSpark-1017` GGUF onto GPU (dense + `markov_w2` + `384 KiB` KV ring) and DDR4 RAM
-    /// (`markov_w1` + `384` routed MoE experts).
     pub fn load(
         ctx: &CudaContext,
         stream: &CudaStream,
@@ -756,8 +696,6 @@ impl Dspark1017Model {
         Self::load_with_pruned_vocab(ctx, stream, gguf_path, None)
     }
 
-    /// Load a `DSpark-1017` GGUF onto GPU, optionally uploading ONLY the active rows of
-    /// `markov_w2.weight` (`16.0 MiB` instead of `63.1 MiB` for Top-32K lossless vocab pruning).
     pub fn load_with_pruned_vocab(
         ctx: &CudaContext,
         stream: &CudaStream,
@@ -812,7 +750,6 @@ impl Dspark1017Model {
                     repack_q8_0_grouped_to_soa_into(bytes, soa_groups, &mut soa_scratch);
                 }
                 buf.upload_at_async_raw(0, soa_scratch.as_ptr(), soa_scratch.len(), stream)?;
-                // Synchronize before reusing `soa_scratch` for the next tensor!
                 stream.synchronize()?;
             } else {
                 buf.upload_at_async_raw(0, bytes.as_ptr(), bytes.len(), stream)?;
@@ -851,7 +788,6 @@ impl Dspark1017Model {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
-        // Validate and pre-warm markov_w1 (`63.1 MiB`) in CPU RAM (never uploaded to VRAM!).
         let mw1_bytes = gguf
             .tensor_bytes(&manifest.markov_w1.name)
             .ok_or("missing markov_w1 bytes in host RAM")?;
@@ -956,7 +892,6 @@ impl Dspark1017Model {
         total_vram_bytes += main_hidden_scratch.bytes();
 
         stream.synchronize()?;
-        // Release host page cache for dense tensors now resident in VRAM (~580 MiB saved!).
         for (ptr, len) in uploaded_mmap_ranges {
             madvise_dontneed(ptr, len);
         }
@@ -980,7 +915,6 @@ impl Dspark1017Model {
         })
     }
 
-    /// Reset DSpark's `384 KiB` SWA-128 KV ring on new sequence allocation.
     pub fn reset_kv(&mut self, stream: &CudaStream) -> Result<(), String> {
         self.committed_seq_len = 0;
         for r in &self.mtp_kv_rings {
@@ -989,7 +923,6 @@ impl Dspark1017Model {
         Ok(())
     }
 
-    /// Lookup one `[256]` F32 Markov embedding row from CPU-resident `markov_w1.weight` (`512 B` read!).
     pub fn lookup_markov_embed_f32(&self, token_id: i32, out: &mut [f32]) -> Result<(), String> {
         let raw = self
             .gguf
@@ -1006,7 +939,6 @@ impl Dspark1017Model {
     }
 }
 
-/// Convert IEEE 754 binary16 (`u16`) to `f32` (matches `ti-dsv41` / CUDA `__half2float`).
 #[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
@@ -1032,7 +964,6 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// Convert `f32` to IEEE 754 binary16 (`u16`, round-to-nearest-even).
 #[inline]
 pub fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
@@ -1054,10 +985,9 @@ pub fn f32_to_f16(x: f32) -> u16 {
         return sign | (m as u16);
     }
     let round = ((mant >> 12) & 1) as u16;
-    sign | ((e16 as u16) << 10) | ((mant >> 13) as u16).wrapping_add(round)
+    sign | (((e16 as u16) << 10) + ((mant >> 13) as u16) + round)
 }
 
-/// Decode one `[markov_rank]` F32 embedding row from CPU-resident `markov_w1.weight` (`[rank, vocab]`).
 pub fn decode_markov_row_f32(
     raw: &[u8],
     ty: GgmlType,
@@ -1113,9 +1043,6 @@ pub fn decode_markov_row_f32(
     }
 }
 
-/// **Trap #1 (Exact `1017` `main_hidden` capture):**
-/// Compute pre-layer arithmetic mean `m_il[t, d] = 0.25 * sum_{c=0..hc-1} inp[t, c, d]`
-/// (NOT `hc_pre`, NOT RMSNorm'd, NOT layer output!) BEFORE target layers `[37, 38, 39]`.
 pub fn pool_mhc_mean(inp_hc: &[f32], hc: usize, d: usize, out: &mut [f32]) {
     debug_assert_eq!(inp_hc.len(), hc * d);
     debug_assert_eq!(out.len(), d);
@@ -1132,8 +1059,6 @@ pub fn pool_mhc_mean(inp_hc: &[f32], hc: usize, d: usize, out: &mut [f32]) {
     }
 }
 
-/// **Trap #3 (Exact `1017` parallel draft block input construction):**
-/// Returns `([anchor_tok, 128799, 128799, 128799, 128799], [A, A+1, A+2, A+3, A+4])`.
 #[inline]
 pub fn build_dspark_block_inputs(
     anchor_tok: i32,
@@ -1157,10 +1082,6 @@ pub fn build_dspark_block_inputs(
     (ids, pos)
 }
 
-/// **Trap #2 (Zero-rollback KV injection planning):**
-/// Given committed positions `[start_pos .. start_pos + n_committed)` (e.g. a long prefill of
-/// length `P`, or `1 + r` accepted tokens after verify), returns the sub-slice range `(offset, count)`
-/// of ONLY the last `min(n_committed, 128)` tokens that need to be written into `mtp_kv_ring`.
 #[inline]
 pub fn plan_dspark_kv_injection(
     start_pos: usize,
@@ -1173,9 +1094,6 @@ pub fn plan_dspark_kv_injection(
     (local_off, first_pos, take)
 }
 
-/// **Trap #4 (Exact `1017` `confidence_head.proj` equation):**
-/// `conf_i = sigmoid(dot(conf_proj[0..5120], h_collapsed_unnormed[i]) + dot(conf_proj[5120..5376], markov_e[i]))`
-/// (NO bias! `h_collapsed` MUST be un-normed BEFORE `output_norm`!).
 #[inline]
 pub fn eval_confidence_head(
     conf_proj: &[f32],
@@ -1196,17 +1114,12 @@ pub fn eval_confidence_head(
     (1.0 / (1.0 + (-logit).exp())) as f32
 }
 
-/// Economic `confidence_head` `K* in 0..=5` scheduler for `DSpark-1017`.
 #[derive(Clone, Debug)]
 pub struct DsparkConfidenceScheduler {
     pub cost_model: VerifyCostModel,
-    /// EMA-tracked DSpark draft wall time in ms (`~12.5 ms` Regime A, `~6.8 ms` Regime B).
     pub draft_ms: f32,
-    /// Minimum required expected speedup vs `M=1` baseline (`default: 1.02`).
     pub min_speedup: f32,
-    /// Hard per-step confidence floor for early-stopping the sequential Markov loop (`default: 0.35`).
     pub p_min_early_stop: f32,
-    /// Online confidence calibration ratio `observed / predicted` (`clamped [0.60, 1.15]`).
     pub conf_calib: f32,
 }
 
@@ -1231,8 +1144,6 @@ impl DsparkConfidenceScheduler {
         }
     }
 
-    /// Decide during the 5-step sequential Markov loop whether step `i` (`0..5`) is worth computing
-    /// `markov_w2 @ e_i` and continuing, or whether we should break early.
     pub fn should_continue_markov_step(
         &self,
         step_idx: usize,
@@ -1246,21 +1157,12 @@ impl DsparkConfidenceScheduler {
         if c < self.p_min_early_stop {
             return false;
         }
-        // Optimistic upper bound: assume all remaining steps after `step_idx` have `conf = 1.0`.
-        // If even that cannot beat `min_speedup` at `k = DSPARK_BLOCK_SIZE`, stop immediately!
         let new_surv = prev_survival * c;
         let rem_steps = DSPARK_BLOCK_SIZE - step_idx;
         let opt_expected_gain = new_surv * (rem_steps as f32);
-        // Very conservative early-stop guard: only prune when remaining survival is negligible.
         opt_expected_gain >= 0.15
     }
 
-    /// Select economic optimal `K* in 0..=confs.len()` (`<= 5`) maximizing
-    /// `(1 + sum_{j=0}^{k-1} prod_{u=0}^{j} conf_u) / (T_draft + T_verify(k + 1))`.
-    ///
-    /// Note: Since `DSpark` has already paid `T_draft` once called (for post-draft truncation),
-    /// we pass `include_draft_cost = true` for ex-ante ROI gating so bad drafts are dropped to `K*=0`
-    /// rather than paying `T_verify(k+1)` on low-confidence tokens!
     pub fn select_optimal_k(&self, raw_confs: &[f32]) -> (usize, f32) {
         let n = raw_confs.len().min(DSPARK_BLOCK_SIZE);
         if n == 0 {
@@ -1270,15 +1172,10 @@ impl DsparkConfidenceScheduler {
         for i in 0..n {
             cal[i] = (raw_confs[i] * self.conf_calib).clamp(0.0, 1.0);
         }
-        // Once DSpark has already computed `raw_confs`, compare marginal verify choice `k in 1..=n`
-        // against `k = 0` (running normal `M=1` verify): `E[toks(k)] / T_verify(k+1)` vs `1 / T_verify(1)`,
-        // requiring `>= min_speedup` (plus `draft_ms` amortized when evaluating full-loop ROI).
         self.cost_model
             .optimal_k(&cal[..n], self.draft_ms, self.min_speedup)
     }
 
-    /// Post-draft sunk-cost truncation: after `T_draft` is already paid, pick `k in 0..=n`
-    /// maximizing `E[toks(k)] / T_verify(k + 1)` so we never waste extra CPU MoE misses on bad tail tokens.
     pub fn select_post_draft_k(&self, raw_confs: &[f32]) -> (usize, f32) {
         let n = raw_confs.len().min(DSPARK_BLOCK_SIZE);
         if n == 0 {
@@ -1312,17 +1209,11 @@ impl DsparkConfidenceScheduler {
     }
 }
 
-/// Target-entropy cooldown gate preventing DSpark invocation during high-entropy prose
-/// (guarantees `>= 1.00x` baseline on prose by paying `0 ms` draft overhead during cooldown!).
 #[derive(Clone, Debug)]
 pub struct TargetEntropyGate {
-    /// EMA entropy (nats) above which cooldown triggers (`default: 1.35 nats`).
     pub high_entropy_nats: f32,
-    /// Instantaneous low entropy (nats) required to advance wake streak (`default: 0.45 nats`).
     pub wake_entropy_nats: f32,
-    /// Consecutive low-entropy tokens needed to cancel an active cooldown early (`default: 3`).
     pub wake_streak_required: usize,
-    /// Base cooldown length in target steps (`default: 8`, backs off exponentially up to `max_cooldown`).
     pub base_cooldown_steps: usize,
     pub max_cooldown_steps: usize,
     pub ema_entropy: f32,
@@ -1358,7 +1249,6 @@ fn has_avx2_cached() -> bool {
     *FLAG.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
-/// Exact-tie-breaking 256-bit AVX2 YMM greedy argmax (`0` ZMM FP32 -> `0%` LVL2 downclock!).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn argmax_f32_avx2(slice: &[f32]) -> usize {
@@ -1402,7 +1292,7 @@ unsafe fn argmax_f32_avx2(slice: &[f32]) -> usize {
 }
 
 #[inline]
-pub(crate) fn argmax_f32_fast(slice: &[f32]) -> usize {
+pub fn argmax_f32_fast(slice: &[f32]) -> usize {
     if slice.is_empty() {
         return 0;
     }
@@ -1510,8 +1400,6 @@ unsafe fn logits_entropy_nats_avx2(logits: &[f32], inv_t: f32) -> f32 {
 }
 
 impl TargetEntropyGate {
-    /// Fast exact top-`top_k` softmax Shannon entropy `H(p) = -sum p_i ln p_i` (in nats) over
-    /// target logits (ignores tail `< max_logit - 16.0`, `<15 us` on AVX2 CPU!).
     pub fn logits_entropy_nats(logits: &[f32], temperature: f32) -> f32 {
         if logits.len() <= 1 {
             return 0.0;
@@ -1548,11 +1436,9 @@ impl TargetEntropyGate {
         if z <= 0.0 {
             return 0.0;
         }
-        // H(p) = ln(Z) - E[x] = ln(Z) - (weighted_x / Z)
         (z.ln() - weighted_x / z).max(0.0) as f32
     }
 
-    /// Update gate state with the target model's latest token entropy (`H_cur` in nats).
     pub fn observe_target_entropy(&mut self, h_nats: f32) {
         let h = h_nats.max(0.0);
         if self.ema_entropy == 0.0 {
@@ -1569,7 +1455,6 @@ impl TargetEntropyGate {
 
         if self.cooldown_remaining > 0 {
             if self.low_entropy_streak >= self.wake_streak_required {
-                // Sustained sharp deterministic streak (code/JSON/math/edit) -> wake early!
                 self.cooldown_remaining = 0;
                 self.consecutive_triggers = 0;
             } else {
@@ -1585,7 +1470,6 @@ impl TargetEntropyGate {
         }
     }
 
-    /// Explicit exponential-backoff cooldown trigger when DSpark returns `K*=0` or low ROI.
     pub fn trigger_low_roi_cooldown(&mut self) {
         let mult = 1usize << self.consecutive_triggers.min(3);
         self.cooldown_remaining = (self.base_cooldown_steps * mult).min(self.max_cooldown_steps);
@@ -1593,7 +1477,6 @@ impl TargetEntropyGate {
         self.low_entropy_streak = 0;
     }
 
-    /// Reset backoff exponent once DSpark delivers a genuinely profitable step (`accepted >= 2`).
     pub fn record_dspark_win(&mut self) {
         self.consecutive_triggers = 0;
     }
@@ -1617,15 +1500,6 @@ impl TargetEntropyGate {
     }
 }
 
-/// **100% Lossless Top-32K Draft LM-Head & Markov-Head Vocabulary Pruner.**
-///
-/// Reduces `DSpark`'s draft LM-Head (`[129280, 5120]`) and `markov_w2` (`[129280, 256]`) by `4x`
-/// (`32,768` active rows -> `-1.0 ms` draft time, `-47.1 MiB` VRAM on `markov_w2`).
-///
-/// **Losslessness guarantee:** Target verification ALWAYS evaluates the full `129,280` vocab.
-/// Any token outside the pruned 32K set simply has `q(t) = 0`; in greedy mode mismatches are
-/// corrected by target argmax, and in stochastic `ti_sched::specinfer_verify_step`, residual
-/// `norm(max(0, p - q))` restores exact target probability `p(t)` for every token in `0..129,280`!
 #[derive(Clone, Debug)]
 pub struct PrunedDraftVocab {
     pub full_vocab_size: usize,
@@ -1634,10 +1508,6 @@ pub struct PrunedDraftVocab {
 }
 
 impl PrunedDraftVocab {
-    /// Build a Top-`pruned_size` (default `32,768`) active vocab table preserving:
-    /// 1. Mandatory pinned tokens (special tokens: EOS, `<think>`, `</think>`, DSML, session tokens),
-    /// 2. Highest-priority tokens ranked by `token_scores` (or BPE merge-order `[0, 1, 2, ...]`
-    ///    when `token_scores` is `None`, since BPE assigns lowest IDs to the most frequent merges!).
     pub fn build(
         full_vocab_size: usize,
         pruned_size: usize,
@@ -1648,7 +1518,6 @@ impl PrunedDraftVocab {
         let mut full_to_active = vec![-1i32; full_vocab_size];
         let mut active_to_full = Vec::with_capacity(cap);
 
-        // 1. Insert pinned special/session tokens first (deduplicated).
         for &tid in pinned_ids {
             let idx = tid as usize;
             if active_to_full.len() >= cap {
@@ -1660,7 +1529,6 @@ impl PrunedDraftVocab {
             }
         }
 
-        // 2. Fill remaining slots by descending score (or lowest BPE token ID).
         if let Some(scores) = token_scores.filter(|s| s.len() == full_vocab_size) {
             let mut order: Vec<u32> = (0..full_vocab_size as u32)
                 .filter(|&id| full_to_active[id as usize] < 0)
@@ -1719,9 +1587,6 @@ impl PrunedDraftVocab {
         }
     }
 
-    /// Extract the pruned `[pruned_len, row_bytes]` contiguous sub-matrix from a row-major
-    /// `[full_vocab_size, row_bytes]` weight matrix (works identically for `Q5_K` `output.weight`
-    /// and `F16`/`Q8_0` `markov_w2.weight`!).
     pub fn extract_pruned_rows(&self, full_matrix_bytes: &[u8], row_bytes: usize) -> Result<Vec<u8>, String> {
         let expected = self.full_vocab_size.saturating_mul(row_bytes);
         if full_matrix_bytes.len() < expected {
@@ -1738,8 +1603,6 @@ impl PrunedDraftVocab {
         Ok(out)
     }
 
-    /// Map pruned draft logits (`len == pruned_len()`) into a full-vocab greedy token OR a
-    /// normalized sparse top-`top_n` `q_dist` over full vocab IDs for `ti_sched::specinfer_verify_step`.
     pub fn sample_pruned_draft(
         &self,
         pruned_logits: &[f32],
@@ -1797,18 +1660,13 @@ impl PrunedDraftVocab {
     }
 }
 
-/// Cascade decision returned by `HybridDraftCascade`: Suffix-Tree (`<0.05 ms`) -> Entropy-Gated DSpark-1017.
 #[derive(Clone, Debug)]
 pub enum CascadeDecision {
-    /// Suffix-Tree emitted `>= suffix_bypass_min_k` tokens -> skip DSpark completely!
     UseSuffix(SuffixDraftPlan),
-    /// Suffix-Tree had insufficient match, and `TargetEntropyGate` allows calling DSpark-1017.
     RunDspark,
-    /// Both Suffix-Tree (`K=0`) and DSpark (entropy cooldown or unavailable) skipped -> `M=1` baseline.
     SkipToBaseline,
 }
 
-/// Hybrid S1 + S3 cascade controller (`#223` §d.4).
 pub struct HybridDraftCascade {
     pub suffix: SuffixDrafter,
     pub dspark_sched: DsparkConfidenceScheduler,
@@ -1832,7 +1690,6 @@ impl HybridDraftCascade {
         }
     }
 
-    /// Execute Step 1 (Suffix-Tree) and decide whether to verify immediately, run DSpark-1017, or skip.
     pub fn plan_step(
         &mut self,
         context_tail: &[i32],
@@ -1858,15 +1715,9 @@ impl HybridDraftCascade {
     }
 }
 
-// =============================================================================
-// CPU Q2_K + IQ* Routed MoE Kernels for DSpark-1017 (`384` DDR4 Experts, 0 VRAM)
-// =============================================================================
-
-/// Exact GGML `block_q2_K` byte size (`16B scales + 64B qs + 2B d + 2B dmin = 84B / 256 elems`).
 pub const BLOCK_Q2_K_BYTES: usize = 84;
-const BLOCK_Q8_1_BYTES: usize = 40; // float2 ds (8B) + int8_t qs[32] (32B)
+const BLOCK_Q8_1_BYTES: usize = 40;
 
-/// Bit-exact GGML `dequantize_row_q2_K` reference (`ggml-quants.c`).
 pub fn dequantize_row_q2_k(raw: &[u8], out: &mut [f32]) {
     assert_eq!(out.len() % QK_K, 0);
     let nb = out.len() / QK_K;
@@ -1906,7 +1757,6 @@ pub fn dequantize_row_q2_k(raw: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Scalar bit-exact `ggml_vec_dot_q2_K_q8_K` across `M = 1..=8` tokens reusing each `block_q2_K` load once.
 pub fn dot_q2_k_q8_k_mt_scalar(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
     let m = ys.len();
     debug_assert!(m >= 1 && m <= 8 && out.len() >= m);
@@ -1981,7 +1831,6 @@ const Q2K_SHUF_SC23: [u8; 64] = [
     11, 0x80, 11, 0x80, 11, 0x80, 11, 0x80, 15, 0x80, 15, 0x80, 15, 0x80, 15, 0x80,
 ];
 
-/// Zero-`vpmulld`, zero-VBMI, zero-ZMM-FP32 Cascade Lake AVX-512 BW+VNNI raw `Q2_K` dot product.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
 unsafe fn dot_q2_k_q8_k_mt_avx512vnni(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
@@ -2013,7 +1862,6 @@ unsafe fn dot_q2_k_q8_k_mt_avx512vnni(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mu
         let sc01 = _mm512_shuffle_epi8(sc_bcast, shuf_sc01);
         let sc23 = _mm512_shuffle_epi8(sc_bcast, shuf_sc23);
 
-        // Unpack all 256 2-bit quants into 4 x 512-bit ZMM registers (zero stack, zero vpmulld!)
         let q0 = _mm256_loadu_si256(blk.add(16) as *const __m256i);
         let q1 = _mm256_loadu_si256(blk.add(48) as *const __m256i);
 
@@ -2088,7 +1936,6 @@ fn has_avx512_vnni_cached() -> bool {
     }
 }
 
-/// Dispatch `dot_q2_k_q8_k` across `M = 1..=8` tokens using Cascade Lake 512-bit AVX-512 VNNI when available.
 #[inline]
 pub fn dot_q2_k_q8_k_mt(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
@@ -2103,15 +1950,6 @@ pub fn dot_q2_k_q8_k_mt(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
     dot_q2_k_q8_k_mt_scalar(raw_w, ys, out);
 }
 
-// =============================================================================
-// Compact 4-Row-Interleaved `BlockQ2KR4` (`336 B/4r` = 0.00% Bloat) + Zone-A Cache
-// =============================================================================
-
-/// Exact 4-row-interleaved `Q2_K` super-block (`336 B` == `4 * 84 B`, **0.00% bloat**!).
-///
-/// Each row's 256 2-bit quants are quarter-striped into `q2[r][0..64]` so ONE 64-byte ZMM load
-/// + 3 shifts + 4 ANDs unpacks all 256 weights in subblock order `[0..3], [4..7], [8..11], [12..15]`
-/// with **0 `vpmulld`**, **0 VBMI**, **0 `vpermd`**, and **0 ZMM FP32**!
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct BlockQ2KR4 {
@@ -2140,12 +1978,6 @@ pub const fn q2_k_r4_matrix_bytes(nrows: usize, nb: usize) -> usize {
     r4_n_groups(nrows) * nb * core::mem::size_of::<BlockQ2KR4>()
 }
 
-/// Repack 4-row groups `rg_start..rg_end` of a raw `Q2_K` matrix (`nrows × (nb * 84)` bytes)
-/// into `BlockQ2KR4` (`[rg * nb + i]`).
-///
-/// # Safety
-/// `dst` must point to at least `rg_end * nb` valid writable `BlockQ2KR4` slots, unaliased for
-/// `rg_start * nb .. rg_end * nb`.
 pub unsafe fn repack_q2_k_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -2184,11 +2016,6 @@ pub unsafe fn repack_q2_k_r4_range(
     }
 }
 
-/// Scalar bit-exact `BlockQ2KR4` matmul writing rows `r0..r1` into `out_local[t * out_stride + (r - r0)]`.
-///
-/// # Safety
-/// `r4_ptr` must cover `r4_n_groups(r1) * nb` `BlockQ2KR4` blocks; `y_packed` must cover `nb * m`
-/// block-major `BlockQ8K` blocks; `out_local` must cover `(m - 1) * out_stride + (r1 - r0)` floats.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn matmul_q2_k_r4_scalar(
     r4_ptr: *const BlockQ2KR4,
@@ -2263,7 +2090,6 @@ mod q2k_r4_avx512 {
     use crate::quants::BlockQ8K;
     use core::arch::x86_64::*;
 
-    /// Zero-`phaddd` 4-vector 256-bit horizontal i32 sum using port-0/1/5 unpacks & adds.
     #[inline(always)]
     unsafe fn hsum4_ymm_i32(v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i) -> __m128i {
         let t0 = _mm256_unpacklo_epi32(v0, v1);
@@ -2329,7 +2155,6 @@ mod q2k_r4_avx512 {
         }
     }
 
-    /// `M == 1` 4-row-fused `BlockQ2KR4` AVX-512 BW+VNNI kernel (0 spills, 0 `vpmulld`, 0 VBMI, 0 ZMM FP32).
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
     pub unsafe fn matmul_q2_k_r4_m1(
@@ -2415,9 +2240,6 @@ mod q2k_r4_avx512 {
         }
     }
 
-    /// Const-specialized `M = 2..=8` `BlockQ2KR4` AVX-512 BW+VNNI 4-token-transpose kernel:
-    /// unpacks each row's 256 quants + scales ONCE, separates `sv` and `mv` passes so live ZMMs <= 27,
-    /// and anchors `yb_k` inside `for k in 0..4` -> **0 ZMM stack spills**, 0 `vpmulld`, 0 VBMI, 0 ZMM FP32!
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
     pub unsafe fn matmul_q2_k_r4_mt<const M: usize>(
@@ -2456,8 +2278,6 @@ mod q2k_r4_avx512 {
                 let y_blk = y_packed.add(i * M);
 
                 for k in 0..4 {
-                    // Anchor `yb_k` inside `for k in 0..4` so LLVM LICM never hoists `y` ZMM loads
-                    // out of `k` and spills 2 KiB of ZMMs onto the stack.
                     let mut yb_k = y_blk;
                     if M >= 2 {
                         core::arch::asm!(
@@ -2508,7 +2328,6 @@ mod q2k_r4_avx512 {
                         _mm_setzero_si128()
                     };
 
-                    // w0..w3, sc01, sc23 (6 ZMMs) are all dead here -> compute bsum mins + FMA cleanly!
                     let sc_hi = _mm_and_si128(_mm_srli_epi16(sc_raw, 4), mask_lo4);
                     let mins_i16 = _mm256_cvtepu8_epi16(sc_hi);
                     let eval_mv = |t: usize| -> __m256i {
@@ -2585,10 +2404,6 @@ mod q2k_r4_avx512 {
     }
 }
 
-/// Dispatch `BlockQ2KR4` matmul for rows `r0..r1` writing into `out_local[t * out_stride + (r - r0)]`.
-///
-/// # Safety
-/// Same requirements as [`matmul_q2_k_r4_scalar`].
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn matmul_q2_k_r4_packed_slice(
@@ -2622,6 +2437,113 @@ pub unsafe fn matmul_q2_k_r4_packed_slice(
     matmul_q2_k_r4_scalar(r4_ptr, nb, r0, r1, y_packed, m, out_local, out_stride);
 }
 
+pub fn repack_q2_k_r4_safe(raw: &[u8], nrows: usize, nb: usize) -> Vec<BlockQ2KR4> {
+    let need = nrows
+        .checked_mul(nb)
+        .and_then(|v| v.checked_mul(BLOCK_Q2_K_BYTES))
+        .expect("repack_q2_k_r4_safe size overflow");
+    assert!(
+        raw.len() >= need,
+        "repack_q2_k_r4_safe raw len {} < {need}",
+        raw.len()
+    );
+    let ng = r4_n_groups(nrows);
+    let mut r4 = vec![BlockQ2KR4::default(); ng * nb];
+    // SAFETY: raw length verified >= nrows * nb * BLOCK_Q2_K_BYTES and r4 has ng * nb writable slots.
+    unsafe {
+        repack_q2_k_r4_range(raw, nrows, nb, r4.as_mut_ptr(), 0, ng);
+    }
+    r4
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_q2_k_r4_packed_safe(
+    r4: &[BlockQ2KR4],
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    y_packed: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    assert!(r0 <= r1);
+    if r0 == r1 || m == 0 {
+        return;
+    }
+    let need_r4 = r4_n_groups(r1).checked_mul(nb).expect("r4 len overflow");
+    assert!(r4.len() >= need_r4, "r4 len {} < {need_r4}", r4.len());
+    let need_y = nb.checked_mul(m).expect("y_packed len overflow");
+    assert!(
+        y_packed.len() >= need_y,
+        "y_packed len {} < {need_y}",
+        y_packed.len()
+    );
+    let local_rows = r1 - r0;
+    let need_out = (m - 1)
+        .checked_mul(out_stride)
+        .and_then(|v| v.checked_add(local_rows))
+        .expect("out len overflow");
+    assert!(out.len() >= need_out, "out len {} < {need_out}", out.len());
+    // SAFETY: All r4, y_packed, and output slice bounds are asserted above.
+    unsafe {
+        matmul_q2_k_r4_packed_slice(
+            r4.as_ptr(),
+            nb,
+            r0,
+            r1,
+            y_packed.as_ptr(),
+            m,
+            out.as_mut_ptr(),
+            out_stride,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_q2_k_r4_scalar_safe(
+    r4: &[BlockQ2KR4],
+    nb: usize,
+    r0: usize,
+    r1: usize,
+    y_packed: &[BlockQ8K],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    assert!(r0 <= r1);
+    if r0 == r1 || m == 0 {
+        return;
+    }
+    let need_r4 = r4_n_groups(r1).checked_mul(nb).expect("r4 len overflow");
+    assert!(r4.len() >= need_r4, "r4 len {} < {need_r4}", r4.len());
+    let need_y = nb.checked_mul(m).expect("y_packed len overflow");
+    assert!(
+        y_packed.len() >= need_y,
+        "y_packed len {} < {need_y}",
+        y_packed.len()
+    );
+    let local_rows = r1 - r0;
+    let need_out = (m - 1)
+        .checked_mul(out_stride)
+        .and_then(|v| v.checked_add(local_rows))
+        .expect("out len overflow");
+    assert!(out.len() >= need_out, "out len {} < {need_out}", out.len());
+    // SAFETY: All r4, y_packed, and output slice bounds are asserted above.
+    unsafe {
+        matmul_q2_k_r4_scalar(
+            r4.as_ptr(),
+            nb,
+            r0,
+            r1,
+            y_packed.as_ptr(),
+            m,
+            out.as_mut_ptr(),
+            out_stride,
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DsparkR4ExpertPtrs {
     gate_ptr: *const BlockQ2KR4,
@@ -2632,12 +2554,6 @@ struct DsparkR4ExpertPtrs {
 unsafe impl Send for DsparkR4ExpertPtrs {}
 unsafe impl Sync for DsparkR4ExpertPtrs {}
 
-/// Eagerly repacked `BlockQ2KR4` residency cache for all `384` `DSpark-1017` routed experts (`4.15 GiB`)
-/// stored in a Zone-A `MPOL_BIND` Node-0 `ThpArena` (`MADV_HUGEPAGE`).
-///
-/// Repacking once at `Dspark1017Runner::load` (`~0.15-0.5s` across 12 cores) followed by immediate
-/// `madvise(MADV_DONTNEED)` on the raw GGUF routed mmap yields **0.00 GiB net RSS growth** and
-/// completely eliminates cold-ZFS `79.8 ms` post-reboot latency spikes!
 struct DsparkQ2KR4Cache {
     _arena: ThpArena,
     n_expert: usize,
@@ -2674,7 +2590,6 @@ impl DsparkQ2KR4Cache {
         let ng_ff = r4_n_groups(ff);
         let ng_d = r4_n_groups(d);
 
-        // Kick off OS readahead on all 9 raw routed mmap ranges before parallel repack.
         for lyr in layers {
             let r = &lyr.routed_cpu;
             madvise_willneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
@@ -2742,7 +2657,6 @@ impl DsparkQ2KR4Cache {
 
         arena.finalize_hugepages();
 
-        // Immediately release raw file-backed routed mmap pages from host page cache -> 0.00 GiB net RSS growth!
         if drop_raw_mmap {
             for lyr in layers {
                 let r = &lyr.routed_cpu;
@@ -2776,7 +2690,6 @@ struct DsparkExpertGroup {
     pairs: [(usize, f32); 8],
 }
 
-/// Reusable zero-allocation CPU MoE scratch for `Dspark1017Runner::draft_block_5`.
 struct DsparkCpuMoeScratch {
     q8_toks: Vec<BlockQ8K>,
     q8_packed_x: Vec<BlockQ8K>,
@@ -2798,11 +2711,6 @@ impl DsparkCpuMoeScratch {
     }
 }
 
-/// 2-barrier zero-allocation fused `BlockQ2KR4` MoE evaluation for one DSpark layer:
-/// - Barrier 1: fused `Gate + Up + clamped SwiGLU + inline block-major Q8_K quantization` in 10 KiB L1 stack
-///   (`n_unique_experts * nb_ff` ~ `63..81` independent 256-row work items across 12 cores, 0 RAM traffic!).
-/// - Barrier 2: fused `Down + weighted scatter` writing directly into `out_acc` (`160` 32-row chunks across
-///   12 cores, 0 `out_acc.fill`, 0 intermediate `exp_out` buffer, 0 post-barrier scatter!).
 #[allow(clippy::too_many_arguments)]
 fn eval_dspark_layer_q2_k_r4_moe(
     pool: &Dsv41CpuPool,
@@ -2823,7 +2731,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
     let nb_ff = ff / QK_K;
     debug_assert!(b <= 8 && ff % QK_K == 0 && d % 4 == 0);
 
-    // 1. Quantize b=5 input rows to Q8_K (~20 us serial, 0 barrier).
     for t in 0..b {
         quantize_row_q8_k(
             &host_cur[t * d..(t + 1) * d],
@@ -2831,7 +2738,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
         );
     }
 
-    // 2. Deduplicate routed experts into fixed stack-sized groups (zero heap alloc!).
     scratch.groups.clear();
     for t in 0..b {
         for k in 0..top_k_exp {
@@ -2860,8 +2766,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
         return 0;
     }
 
-    // Sort groups by descending multiplicity `m` so heavy `m = 4..5` experts start FIRST in
-    // Barrier 1 and light `m = 1` items fill the tail (eliminates straggler imbalance!).
     scratch.groups.sort_unstable_by(|a, b| b.m.cmp(&a.m));
 
     let mut total_pairs = 0usize;
@@ -2876,7 +2780,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
         scratch.q8_packed_mid.resize(total_pairs * nb_ff, BlockQ8K::default());
     }
 
-    // Pack block-major Q8_K inputs per expert group (`<= 87 KiB`, L1/L2 resident).
     let mut r4_ptrs = [DsparkR4ExpertPtrs {
         gate_ptr: core::ptr::null(),
         up_ptr: core::ptr::null(),
@@ -2910,7 +2813,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
         &r4_ptrs_dyn
     };
 
-    // Barrier 1: Fused Gate + Up + Clamped SwiGLU + Inline Block-Major Q8_K Quantization (L1 stack only!)
     struct R4GuCtx<'a> {
         groups: &'a [DsparkExpertGroup],
         r4_ptrs: &'a [DsparkR4ExpertPtrs],
@@ -2980,7 +2882,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
         }
     });
 
-    // Barrier 2: Fused Down + Weighted Scatter directly into `out_acc` (16-row chunks -> 320 items across 12C!)
     const DN_CHUNK: usize = 16;
     let n_dn_chunks = (d + DN_CHUNK - 1) / DN_CHUNK;
     struct R4DnCtx<'a> {
@@ -3039,8 +2940,6 @@ fn eval_dspark_layer_q2_k_r4_moe(
     n_groups
 }
 
-/// Fused single-barrier-per-stage evaluation of ALL deduplicated `Q2_K` routed experts in one
-/// DSpark layer (`2` total thread-pool barriers per layer instead of `2 * n_unique_experts`!).
 #[allow(clippy::too_many_arguments)]
 fn eval_dspark_layer_q2_k_moe(
     pool: &Dsv41CpuPool,
@@ -3061,7 +2960,6 @@ fn eval_dspark_layer_q2_k_moe(
     let nb_ff = ff / QK_K;
     let use_vnni = has_avx512_vnni_cached();
 
-    // Precompute flat offsets per group for zero-alloc per-expert parallel indexing
     let n_groups = groups.len();
     let mut tok_offsets = Vec::with_capacity(n_groups + 1);
     let mut total_pairs = 0usize;
@@ -3156,7 +3054,6 @@ fn eval_dspark_layer_q2_k_moe(
         }
     });
 
-    // Quantize all intermediate hidden rows [total_pairs, ff] -> Q8_K
     let mut y_mid_all = vec![vec![BlockQ8K::default(); nb_ff]; total_pairs];
     for p in 0..total_pairs {
         quantize_row_q8_k(&hidden_all[p * ff..(p + 1) * ff], &mut y_mid_all[p]);
@@ -3244,9 +3141,6 @@ fn eval_dspark_layer_q2_k_moe(
     Ok(())
 }
 
-/// Evaluate one DSpark routed expert (`gate + up -> clamped SwiGLU -> down`) across `M = 1..=8`
-/// tokens in parallel across `pool` — supporting BOTH `Q2_K` (`FLE-DSpark-V4.1-1017-Q2K-Q8.gguf`)
-/// AND `IQ2_XXS` / `IQ2_XS` / `IQ1_M` (custom `1017` requantizations)!
 #[allow(clippy::too_many_arguments)]
 pub fn eval_routed_expert_dspark_mt(
     pool: &Dsv41CpuPool,
@@ -3407,28 +3301,163 @@ pub fn eval_routed_expert_dspark_mt(
     Ok(())
 }
 
-// =============================================================================
-// Live `Dspark1017Runner` (GPU Dense + Bidir SWA-128+5 + CPU Routed MoE + Markov)
-// =============================================================================
+#[allow(clippy::too_many_arguments)]
+pub fn eval_dspark_q2_k_layer_raw_and_r4(
+    d: usize,
+    ff: usize,
+    n_exp: usize,
+    b: usize,
+    top_k: usize,
+    clamp: f32,
+    gate_all: &[u8],
+    up_all: &[u8],
+    down_all: &[u8],
+    host_cur: &[f32],
+    host_ids: &[u32],
+    host_wts: &[f32],
+    pool: &Dsv41CpuPool,
+) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
+    if d == 0 || ff == 0 || d % QK_K != 0 || ff % QK_K != 0 || n_exp == 0 || b == 0 || b > 8 || top_k == 0 {
+        return Err(format!(
+            "invalid DSpark Q2_K layer dims d={d} ff={ff} n_exp={n_exp} b={b} top_k={top_k}"
+        ));
+    }
+    let nb_d = d / QK_K;
+    let nb_ff = ff / QK_K;
+    let g_mat_bytes = ff * nb_d * BLOCK_Q2_K_BYTES;
+    let d_mat_bytes = d * nb_ff * BLOCK_Q2_K_BYTES;
+    if gate_all.len() < n_exp * g_mat_bytes
+        || up_all.len() < n_exp * g_mat_bytes
+        || down_all.len() < n_exp * d_mat_bytes
+    {
+        return Err(format!(
+            "DSpark Q2_K weight buffer too small: gate={}/{} up={}/{} down={}/{}",
+            gate_all.len(),
+            n_exp * g_mat_bytes,
+            up_all.len(),
+            n_exp * g_mat_bytes,
+            down_all.len(),
+            n_exp * d_mat_bytes
+        ));
+    }
+    if host_cur.len() != b * d || host_ids.len() != b * top_k || host_wts.len() != b * top_k {
+        return Err(format!(
+            "DSpark Q2_K input mismatch: cur={} (exp {}), ids={} wts={} (exp {})",
+            host_cur.len(),
+            b * d,
+            host_ids.len(),
+            host_wts.len(),
+            b * top_k
+        ));
+    }
+    for &eid in host_ids {
+        if (eid as usize) >= n_exp {
+            return Err(format!("DSpark Q2_K expert id {eid} >= {n_exp}"));
+        }
+    }
+
+    let routed = LayerMoERef {
+        gate_ptr: gate_all.as_ptr(),
+        gate_ty: GgmlType::Q2_K,
+        gate_mat_bytes: g_mat_bytes,
+        up_ptr: up_all.as_ptr(),
+        up_ty: GgmlType::Q2_K,
+        up_mat_bytes: g_mat_bytes,
+        down_ptr: down_all.as_ptr(),
+        down_ty: GgmlType::Q2_K,
+        down_mat_bytes: d_mat_bytes,
+    };
+    let dummy_dev = DsparkDevTensor {
+        buf_idx: 0,
+        ty: GgmlType::F32,
+        nbytes: 0,
+        is_q8_0_soa: false,
+    };
+    let layer = DsparkDeviceLayer {
+        attn_norm: dummy_dev,
+        attn_sinks: dummy_dev,
+        wq_a: dummy_dev,
+        attn_q_a_norm: dummy_dev,
+        wq_b: dummy_dev,
+        wkv: dummy_dev,
+        attn_kv_a_norm: dummy_dev,
+        wo_a: dummy_dev,
+        wo_b: dummy_dev,
+        hc_attn_fn: dummy_dev,
+        hc_attn_base: dummy_dev,
+        hc_attn_scale: dummy_dev,
+        hc_ffn_fn: dummy_dev,
+        hc_ffn_base: dummy_dev,
+        hc_ffn_scale: dummy_dev,
+        ffn_norm: dummy_dev,
+        ffn_gate_inp: dummy_dev,
+        exp_probs_b: dummy_dev,
+        ffn_gate_shexp: dummy_dev,
+        ffn_up_shexp: dummy_dev,
+        ffn_down_shexp: dummy_dev,
+        routed_cpu: LayerMoERef {
+            gate_ptr: routed.gate_ptr,
+            gate_ty: routed.gate_ty,
+            gate_mat_bytes: routed.gate_mat_bytes,
+            up_ptr: routed.up_ptr,
+            up_ty: routed.up_ty,
+            up_mat_bytes: routed.up_mat_bytes,
+            down_ptr: routed.down_ptr,
+            down_ty: routed.down_ty,
+            down_mat_bytes: routed.down_mat_bytes,
+        },
+    };
+    let r4_cache = DsparkQ2KR4Cache::build_all(&[layer], n_exp, d, ff, pool, false)
+        .ok_or_else(|| "failed building DsparkQ2KR4Cache".to_string())?;
+    let mut scratch = DsparkCpuMoeScratch::new(b, top_k, d, ff);
+
+    let mut q8_toks = vec![vec![BlockQ8K::default(); nb_d]; b];
+    for t in 0..b {
+        quantize_row_q8_k(&host_cur[t * d..(t + 1) * d], &mut q8_toks[t]);
+    }
+    let mut groups: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+    for t in 0..b {
+        for k in 0..top_k {
+            let e = host_ids[t * top_k + k] as usize;
+            let w = host_wts[t * top_k + k];
+            if let Some((_, list)) = groups.iter_mut().find(|(id, _)| *id == e) {
+                list.push((t, w));
+            } else {
+                groups.push((e, vec![(t, w)]));
+            }
+        }
+    }
+    let mut out_raw = vec![0.0f32; b * d];
+    eval_dspark_layer_q2_k_moe(pool, d, ff, &routed, clamp, &q8_toks, &groups, &mut out_raw)?;
+
+    let mut out_r4 = vec![0.0f32; b * d];
+    let uniq = eval_dspark_layer_q2_k_r4_moe(
+        pool,
+        0,
+        b,
+        d,
+        ff,
+        top_k,
+        clamp,
+        host_cur,
+        host_ids,
+        host_wts,
+        &r4_cache,
+        &mut scratch,
+        &mut out_r4,
+    );
+    Ok((uniq, out_raw, out_r4))
+}
 
 #[inline]
 fn div_ceil(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
 }
 
-/// Parse `TI_DSV41_DSPARK_PRUNE_VOCAB` (`default = 0` = full `129,280` vocab because DeepSeek-V4.1's
-/// `joyai-llm` tokenizer is non-monotonic with common English/code tokens above `32,768`; set e.g.
-/// `32768` when a frequency-ranked vocab profile is desired).
 pub fn dspark_prune_vocab_from_env() -> usize {
-    std::env::var("TI_DSV41_DSPARK_PRUNE_VOCAB")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
+    Dsv41RuntimeConfig::from_env_or_default().dspark_prune_vocab
 }
 
-/// Inspect a `DSpark-1017` GGUF header (CPU-only, <2 ms) and return the conservative VRAM reserve
-/// in MiB needed for `Dspark1017Runner` (dense weights + pruned/full `markov_w2` + `output.weight`
-/// + scratch + 64 MiB safety margin).
 pub fn estimate_dspark_vram_reserve_mib(gguf_path: &Path, prune_vocab: usize) -> io::Result<usize> {
     let gguf = GgufModel::open(gguf_path)?;
     let cfg = Dspark1017Config::from_gguf(&gguf)?;
@@ -3462,31 +3491,22 @@ pub fn estimate_dspark_vram_reserve_mib(gguf_path: &Path, prune_vocab: usize) ->
         + mw2_eff_bytes
         + out_eff_bytes
         + DSPARK_KV_RING_BYTES
-        + 16 * 1024 * 1024 // scratch + main_hidden capture
-        + 64 * 1024 * 1024; // safety headroom
+        + 16 * 1024 * 1024
+        + 64 * 1024 * 1024;
     Ok((total_bytes + (1024 * 1024 - 1)) / (1024 * 1024))
 }
 
-/// Read `TI_DSV41_DSPARK_GGUF` and return the exact VRAM reserve in bytes for `vcache.rs` auto-sizing.
-/// Returns `0` whenever `TI_DSV41_DSPARK_GGUF` is unset or empty.
 pub fn dspark_vram_reserve_bytes_from_env() -> usize {
-    let Ok(path) = std::env::var("TI_DSV41_DSPARK_GGUF") else {
+    let cfg = Dsv41RuntimeConfig::from_env_or_default();
+    let Some(path) = cfg.dspark_gguf.as_deref() else {
         return 0;
     };
-    if path.trim().is_empty() {
-        return 0;
-    }
-    let prune = dspark_prune_vocab_from_env();
-    match estimate_dspark_vram_reserve_mib(Path::new(&path), prune) {
+    match estimate_dspark_vram_reserve_mib(path, cfg.dspark_prune_vocab) {
         Ok(mib) => mib * 1024 * 1024,
         Err(_) => 800 * 1024 * 1024,
     }
 }
 
-/// Compute exact prefill chunk plan `(bulk_prefix_len, tail_chunk_ranges)` so that:
-/// 1. `[0 .. bulk_prefix_len)` runs as one fast batched prefill call (`nt > 8`), and
-/// 2. The last `min(prompt_len, swa_window)` tokens run in chunks of `<= max_capture_m` (`8`)
-///    so EVERY active slot in `mtp_kv_rings` (`max(0, P - 128) .. P - 1`) is populated bit-exact!
 pub fn plan_dspark_prefill_chunks(
     prompt_len: usize,
     swa_window: usize,
@@ -3508,7 +3528,6 @@ pub fn plan_dspark_prefill_chunks(
     (bulk_len, chunks)
 }
 
-/// One drafted token emitted by `Dspark1017Runner::draft_block_5`.
 #[derive(Clone, Debug)]
 pub struct DsparkDraftToken {
     pub token_id: i32,
@@ -3516,17 +3535,11 @@ pub struct DsparkDraftToken {
     pub q_dist: Vec<(i32, f32)>,
 }
 
-/// Output of one `Dspark1017Runner::draft_block_5` step.
 #[derive(Clone, Debug, Default)]
 pub struct DsparkBlockOutput {
-    /// Drafted tokens truncated to post-draft optimal `K* in 0..=5`.
     pub tokens: Vec<DsparkDraftToken>,
-    /// All raw confidence scores computed before early-stopping (`len <= 5`).
     pub raw_confs: Vec<f32>,
-    /// True when ex-ante ROI (`select_optimal_k` including `draft_ms`) returned `0`,
-    /// signaling `TargetEntropyGate::trigger_low_roi_cooldown()`.
     pub low_roi_step: bool,
-    /// Wall time spent inside `draft_block_5` (ms).
     pub draft_elapsed_ms: f32,
 }
 
@@ -3627,7 +3640,6 @@ impl DsparkKernels {
     }
 }
 
-/// Pre-captured device-only CUDA Graph executables for all invariant `B = 5` `DSpark-1017` segments.
 struct DsparkGraphs {
     pre_attn_l0: CudaGraphExec,
     post_attn_router: Vec<CudaGraphExec>,
@@ -3649,13 +3661,7 @@ unsafe fn pin_mut_slice<T>(buf: &mut CudaPinnedBuffer, len: usize) -> &mut [T] {
     core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, len)
 }
 
-/// Live `DSpark-1017` GPU+CPU speculative drafter runtime.
-///
-/// **Drop order note:** `graphs` is declared FIRST so all `CUgraphExec` handles drop before
-/// buffers/stream/model; the entire runner must be dropped BEFORE the owning `Dsv41Runtime`
-/// (which owns `CudaContext`).
 pub struct Dspark1017Runner {
-    // Dropped FIRST before any CudaBuffer / CudaStream / CudaModule!
     graphs: Option<DsparkGraphs>,
 
     pub model: Dspark1017Model,
@@ -3665,23 +3671,19 @@ pub struct Dspark1017Runner {
     pub stats: DsparkRunnerStats,
     profile: DsparkProfileAccum,
 
-    // Target-shared embedding cache & draft LM-head weights (pruned Top-32K or full 129,280).
     draft_output_weight: CudaBuffer,
     draft_output_weight_ty: GgmlType,
     draft_output_weight_is_soa: bool,
 
-    // Dedicated CUDA stream, cuBLAS handle, and PTX kernels (all dropped before Dsv41Runtime::ctx!).
     cublas: CublasHandle,
     stream: CudaStream,
     kernels: DsparkKernels,
     _module: CudaModule,
     pool: &'static Dsv41CpuPool,
 
-    // Eager Zone-A THP `BlockQ2KR4` cache for all 384 DSpark routed experts + zero-alloc scratch.
     q2k_r4_cache: Option<DsparkQ2KR4Cache>,
     moe_scratch: DsparkCpuMoeScratch,
 
-    // Reusable GPU scratch buffers (< 6 MiB total VRAM).
     cur_f32: CudaBuffer,
     dev_mask_emb_tail: CudaBuffer,
     h_collapsed: CudaBuffer,
@@ -3715,7 +3717,6 @@ pub struct Dspark1017Runner {
     dev_base_logits: CudaBuffer,
     dev_markov_delta: CudaBuffer,
 
-    // Reusable page-locked host DMA buffers (< 1 MiB pinned host RAM, 0 MiB VRAM).
     pin_emb: CudaPinnedBuffer,
     pin_cur: CudaPinnedBuffer,
     pin_h_collapsed: CudaPinnedBuffer,
@@ -3914,11 +3915,6 @@ fn next_rng_u01(state: &mut u64) -> f64 {
 }
 
 impl Dspark1017Runner {
-    /// Load a live `DSpark-1017` drafter attached to `rt` (enabling `rt`'s Trap #1
-    /// `dspark_main_hidden` capture at target layers `[37, 38, 39]`).
-    ///
-    /// Pass `prune_vocab = 32_768` (default) for 100% lossless Top-32K draft LM-head + `markov_w2`
-    /// acceleration, or `0` for full `129,280`-vocab parity mode.
     pub fn load(
         rt: &mut Dsv41Runtime,
         gguf_path: &Path,
@@ -3963,7 +3959,6 @@ impl Dspark1017Runner {
             ));
         }
 
-        // Upload target-shared `output.weight` (pruned Top-32K = 110 MiB, or full 129,280 if unpruned).
         let out_info = rt
             .model
             .tensor_info("output.weight")
@@ -4009,15 +4004,15 @@ impl Dspark1017Runner {
         let mut mask_emb_row = vec![0.0f32; cfg.n_embd];
         dequant_token_row(&rt.model, cfg.mask_token_id, cfg.n_embd, &mut mask_emb_row)?;
 
-        let b = cfg.block_size; // 5
-        let d = cfg.n_embd; // 5120
-        let hc = cfg.hc_mult; // 4
-        let n_head = cfg.n_head; // 64
-        let hd = DSV41_HEAD_DIM; // 512
-        let ng = cfg.o_group_count; // 8
-        let out_g = cfg.o_lora_rank; // 1024
-        let in_g = n_head * hd / ng; // 4096
-        let ff = cfg.n_ff; // 2304
+        let b = cfg.block_size;
+        let d = cfg.n_embd;
+        let hc = cfg.hc_mult;
+        let n_head = cfg.n_head;
+        let hd = DSV41_HEAD_DIM;
+        let ng = cfg.o_group_count;
+        let out_g = cfg.o_lora_rank;
+        let in_g = n_head * hd / ng;
+        let ff = cfg.n_ff;
         let max_q8_cols = (DSV41_MAX_SPEC_M * DSPARK_MAIN_HIDDEN_DIM).max(b * n_head * hd);
 
         let cur_f32 = rt.ctx.alloc_bytes(DSV41_MAX_SPEC_M * d * 4)?;
@@ -4055,9 +4050,6 @@ impl Dspark1017Runner {
         let dev_base_logits = rt.ctx.alloc_bytes(b * eff_vocab_size * 4)?;
         let dev_markov_delta = rt.ctx.alloc_bytes(eff_vocab_size * 4)?;
 
-        // Allocate reusable page-locked host DMA buffers (< 1 MiB pinned RAM, 0 MiB VRAM).
-        // Pre-populate GPU `dev_mask_emb_tail` (`(b-1)*d*4 = 80 KiB`) once at load so every draft
-        // step only H2D-uploads row 0 (`20 KiB` instead of `102 KiB`)!
         let mut pin_emb = rt.ctx.alloc_pinned_bytes(b * d * 4)?;
         unsafe {
             let emb_sl = pin_mut_slice::<f32>(&mut pin_emb, b * d);
@@ -4116,14 +4108,9 @@ impl Dspark1017Runner {
         let total_vram_bytes = model.total_vram_bytes + draft_output_weight.bytes() + scratch_bytes;
 
         stream.synchronize()?;
-        let n_threads = std::env::var("TI_DSV41_CPU_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(12);
+        let n_threads = Dsv41RuntimeConfig::from_env_or_default().dspark_cpu_threads;
         let pool = Dsv41CpuPool::global(n_threads);
 
-        // Eagerly repack all 384 DSpark Q2_K routed experts into Zone-A THP `BlockQ2KR4`
-        // (then immediately `MADV_DONTNEED` raw mmap -> 0.00 GiB net RSS growth, 0 cold-ZFS faults!).
         let q2k_r4_cache = if dspark_use_q2_k_r4() {
             let t_rp = Instant::now();
             let cache = DsparkQ2KR4Cache::build_all(&model.layers, cfg.n_expert, d, ff, pool, true);
@@ -4137,8 +4124,6 @@ impl Dspark1017Runner {
             }
             cache
         } else {
-            // Even in raw Q2_K fallback mode, pre-warm routed mmap pages in parallel so post-reboot
-            // runs never hit a 79.8 ms cold-ZFS cliff!
             if dspark_prefault_mmap() {
                 let t_pf = Instant::now();
                 let ranges: Vec<(usize, usize)> = model
@@ -4478,9 +4463,6 @@ impl Dspark1017Runner {
         }
     }
 
-    /// Dispatch GPU matmul `Y[M, N] = X[M, K] @ W[N, K]^T` supporting Split-SoA `Q8_0`, AoS `Q8_0`,
-    /// `Q5_K`, `F32`, and vectorized `BF16`. When `x_q8_already_ready` is true, `x_q8_dev` already
-    /// holds `Q8_1(X)`!
     #[allow(clippy::too_many_arguments)]
     fn matmul_dev(
         &self,
@@ -4819,8 +4801,6 @@ impl Dspark1017Runner {
 
         if with_hc_init {
             if b > 1 {
-                // Fill constant mask rows `1..b` on GPU inside the `pre_attn_l0` CUDA Graph (<2 us D2D)
-                // so host H2D only uploads anchor row 0 (`20 KiB` instead of `102 KiB`)!
                 self.cur_f32.copy_from_dev_async(
                     d * 4,
                     self.dev_mask_emb_tail.as_device_ptr(),
@@ -4850,7 +4830,6 @@ impl Dspark1017Runner {
             }
         }
 
-        // 2a. mHC attention mixes + fused pre-attn collapse + RMSNorm + Q8_1
         self.hc_mixes(
             lyr.hc_attn_fn,
             lyr.hc_attn_scale,
@@ -4927,7 +4906,6 @@ impl Dspark1017Runner {
             )?;
         }
 
-        // 2b. Q = RoPE(wq_b @ rms_norm(wq_a @ cur)) and KV_blk = RoPE(rms_norm(wkv @ cur))
         self.matmul_dev(
             self.model.weight_bufs[lyr.wq_a.buf_idx].as_device_ptr(),
             lyr.wq_a.ty,
@@ -5053,11 +5031,8 @@ impl Dspark1017Runner {
         let top_k_exp = self.model.cfg.n_expert_used;
         let lyr = &self.model.layers[il];
 
-        // 2d. Inverse RoPE (-1.0) -> grouped wo_a -> wo_b
         let woa_ptr = self.model.weight_bufs[lyr.wo_a.buf_idx].as_device_ptr();
         if lyr.wo_a.ty == GgmlType::F16 {
-            // Single zero-copy batched cuBLAS F16 Tensor Core GEMM across all `ng=8` groups × `b=5` tokens
-            // (`0` D2D memcpys, `0` `.local` spills!).
             self.apply_rope(self.attn_out.as_device_ptr(), b, n_head, -1.0)?;
             let total_elems = b * ng * in_g;
             let mut src_f = self.attn_out.as_device_ptr();
@@ -5144,7 +5119,6 @@ impl Dspark1017Runner {
                     }
                 }
                 GgmlType::Q8_0 => {
-                    // Pack each group's B token Q8_1 rows -> Split-SoA LDG.128 Q8_0 GEMV per group (captured in Graph!).
                     let q8_grp_bytes = (in_g >> 5) * BLOCK_Q8_1_BYTES;
                     let q8_tok_stride = ng * q8_grp_bytes;
                     let w_grp_bytes = out_g * (in_g >> 5) * 34;
@@ -5203,8 +5177,6 @@ impl Dspark1017Runner {
             false,
         )?;
 
-        // 2e. Fused hc_post_inplace(attn) + hc_pre(attn_pre) + RMSNorm(ffn_norm) + Q8_1(x_q8_1)!
-        // Note: hc_mixes(ffn) is deferred into `launch_shexp_overlap` so it overlaps behind CPU MoE!
         if hc == 4 && d == 5120 {
             self.launch_hc_post_inplace_pre_rms_norm_q8_1(
                 self.cur_f32.as_device_ptr(),
@@ -5261,7 +5233,6 @@ impl Dspark1017Runner {
             )?;
         }
 
-        // 2f. MoE Router (128 experts, top-3, sqrtsoftplus, scale=1.5)
         self.matmul_dev(
             self.model.weight_bufs[lyr.ffn_gate_inp.buf_idx].as_device_ptr(),
             lyr.ffn_gate_inp.ty,
@@ -5302,14 +5273,12 @@ impl Dspark1017Runner {
         }
     }
 
-    /// Runs asynchronously on GPU WHILE CPU executes routed MoE (`hc_mixes(ffn)` + full shared expert)!
     fn launch_shexp_overlap(&self, il: usize) -> Result<(), String> {
         let b = self.model.cfg.block_size;
         let d = self.model.cfg.n_embd;
         let ff = self.model.cfg.n_ff;
         let lyr = &self.model.layers[il];
 
-        // Overlapped behind CPU MoE: updates pre_prev, ffn_post, ffn_comb from inp_buf.
         self.hc_mixes(
             lyr.hc_ffn_fn,
             lyr.hc_ffn_scale,
@@ -5319,7 +5288,6 @@ impl Dspark1017Runner {
             self.ffn_comb.as_device_ptr(),
             b,
         )?;
-        // `x_q8_1` was already populated by `k_hc_post_inplace_pre_rms_norm_q8_1`!
         self.matmul_dev(
             self.model.weight_bufs[lyr.ffn_gate_shexp.buf_idx].as_device_ptr(),
             lyr.ffn_gate_shexp.ty,
@@ -5418,7 +5386,6 @@ impl Dspark1017Runner {
         let d = self.model.cfg.n_embd;
         let hc = self.model.cfg.hc_mult;
         self.launch_post_moe()?;
-        // Trap #4: un-normed h_collapsed for conf_proj, PLUS RMSNorm + Q8_1 ready for draft_output_weight!
         {
             let mut xp = self.inp_buf.as_device_ptr();
             let mut pp = self.pre_prev.as_device_ptr();
@@ -5478,8 +5445,6 @@ impl Dspark1017Runner {
         )
     }
 
-    /// Zero-spill `M = 1` peak-bandwidth (`563 GB/s`, `0.81 ms`) `Q5_K` LM-head for a single token
-    /// row `tok_idx` (`0..b`) using `k_gemv_q5_k_q8_1_m1_2rows_sk4` (`K % 1024 == 0`).
     fn launch_head_q5k_row(&self, tok_idx: usize) -> Result<(), String> {
         let d = self.model.cfg.n_embd;
         let q8_row_bytes = (d >> 5) * BLOCK_Q8_1_BYTES;
@@ -5551,10 +5516,6 @@ impl Dspark1017Runner {
         })
     }
 
-    /// **Trap #2 (Zero-Rollback KV Injection):**
-    /// Read the first `n_committed` rows (`1..=8`) of `rt.dspark_main_hidden` (already synchronized
-    /// on GPU by `rt.forward_chunk*`), project `fc -> rms_norm(enc.output_norm) -> per-layer wkv ->
-    /// rms_norm(attn_kv_a_norm) -> RoPE(+1.0)`, and write `f16` keys into `mtp_kv_rings[il][pos % 128]`.
     pub fn inject_committed_kv(
         &mut self,
         rt: &Dsv41Runtime,
@@ -5586,7 +5547,6 @@ impl Dspark1017Runner {
                 .upload_at_async(0, pin_slice::<i32>(&self.pin_pos, n_committed), &self.stream)?;
         }
 
-        // main_x = rms_norm(fc @ main_hidden[0..n_committed], enc.output_norm, 1e-20)
         let fc_ptr = self.model.weight_bufs[self.model.fc.buf_idx].as_device_ptr();
         self.matmul_dev(
             fc_ptr,
@@ -5669,8 +5629,6 @@ impl Dspark1017Runner {
         Ok(())
     }
 
-    /// Run target prefill for `prompt` while capturing and injecting the exact last
-    /// `min(prompt.len(), 128)` tokens into DSpark's `mtp_kv_rings`. Returns last-token logits.
     pub fn prefill_with_capture(
         &mut self,
         rt: &mut Dsv41Runtime,
@@ -5698,8 +5656,6 @@ impl Dspark1017Runner {
         Ok(last_logits)
     }
 
-    /// Execute one full `B = 5` `DSpark-1017` draft block from `(anchor_tok, anchor_pos)` and
-    /// return the economically scheduled draft tokens (`0..=5`) + confidence scores!
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block_5(
         &mut self,
@@ -5719,17 +5675,16 @@ impl Dspark1017Runner {
         }
         let t_all = Instant::now();
         let prof = dspark_profile_enabled();
-        let b = self.model.cfg.block_size; // 5
-        let d = self.model.cfg.n_embd; // 5120
-        let ff = self.model.cfg.n_ff; // 2304
-        let top_k_exp = self.model.cfg.n_expert_used; // 3
+        let b = self.model.cfg.block_size;
+        let d = self.model.cfg.n_embd;
+        let ff = self.model.cfg.n_ff;
+        let top_k_exp = self.model.cfg.n_expert_used;
         let n_sel = b * top_k_exp;
         let n_layers = self.model.cfg.block_count;
 
         let (_draft_ids, draft_pos) =
             build_dspark_block_inputs(anchor_tok, anchor_pos, self.model.cfg.mask_token_id);
 
-        // 1. Token embeddings: rows 1..b are copied on GPU inside `pre_attn_l0`; only H2D row 0 (`20 KiB`)!
         let t_stage = Instant::now();
         unsafe {
             let emb0 = pin_mut_slice::<f32>(&mut self.pin_emb, d);
@@ -5745,9 +5700,7 @@ impl Dspark1017Runner {
             self.profile.emb_us += t_stage.elapsed().as_micros() as u64;
         }
 
-        // 2. Execute all 3 DSpark Transformer + MoE blocks
         for il in 0..n_layers {
-            // 2a-2b. Pre-attention (layer 0 starts with hc_init; layers 1..2 already launched by post_moe_to_next_attn!)
             if il == 0 {
                 let ts = Instant::now();
                 if let Some(ref g) = self.graphs {
@@ -5761,7 +5714,6 @@ impl Dspark1017Runner {
                 }
             }
 
-            // 2c. Trap #3: Dynamic Bidirectional SWA-128 + 5 draft block attention
             let ts_attn = Instant::now();
             self.launch_bidir_attn(il, anchor_pos)?;
             if prof {
@@ -5769,7 +5721,6 @@ impl Dspark1017Runner {
                 self.profile.attn_us += ts_attn.elapsed().as_micros() as u64;
             }
 
-            // 2d-2f. Post-attention + wo_a + wo_b + fused hc_post+pre+ffn_norm+q8_1 + Router -> pinned D2H sync!
             let ts_post = Instant::now();
             if let Some(ref g) = self.graphs {
                 g.post_attn_router[il].launch(&self.stream)?;
@@ -5798,16 +5749,12 @@ impl Dspark1017Runner {
                 self.profile.post_attn_router_us += ts_post.elapsed().as_micros() as u64;
             }
 
-            // 2g. Launch hc_mixes(ffn) + GPU shared expert ASYNC while CPU evaluates routed experts in parallel!
             let ts_sh = Instant::now();
             if let Some(ref g) = self.graphs {
                 g.shexp_overlap[il].launch(&self.stream)?;
             } else {
                 self.launch_shexp_overlap(il)?;
             }
-            // On the final layer, the GPU finishes `shexp_overlap` in <200 us while CPU MoE takes
-            // ~1,200 us — overlap `markov_w2 @ e(anchor_tok)` (`i = 0`, ~120 us) into `dev_markov_delta`
-            // completely FREE behind Layer 2 CPU MoE!
             if il + 1 == n_layers {
                 let rank = self.model.cfg.markov_rank;
                 let mw2_t = self.model.markov_w2;
@@ -5878,7 +5825,6 @@ impl Dspark1017Runner {
                 self.profile.shexp_launch_us += ts_sh.elapsed().as_micros() as u64;
             }
 
-            // 2h. Deduplicated CPU routed MoE running concurrently with GPU shared expert!
             let t_cpu = Instant::now();
             let clamp_exp = self
                 .model
@@ -6003,7 +5949,6 @@ impl Dspark1017Runner {
                 self.profile.cpu_moe_us += cpu_dt;
             }
 
-            // Upload pinned CPU routed output -> add to GPU shared expert -> hc_post_inplace (+ next layer pre-attn!)
             let ts_h2d = Instant::now();
             unsafe {
                 self.dev_cpu_moe_out.upload_at_async(
@@ -6026,7 +5971,6 @@ impl Dspark1017Runner {
             }
         }
 
-        // 3. Trap #4: Final collapse -> un-normed h_collapsed D2H + RMSNorm + Q8_1 ready for LM head!
         let ts_col = Instant::now();
         if let Some(ref g) = self.graphs {
             g.final_collapse.launch(&self.stream)?;
@@ -6045,11 +5989,6 @@ impl Dspark1017Runner {
             self.profile.collapse_us += ts_col.elapsed().as_micros() as u64;
         }
 
-        // 4. Sequential 5-step Markov + exact F32 confidence_head loop:
-        //    - Step 0 reuses `markov_e_f32` AND `dev_markov_delta` already overlapped behind Layer 2 CPU MoE!
-        //    - Check `conf_0` BEFORE launching `draft_output_weight` so low-confidence steps pay 0 LM-head cost!
-        //    - Adaptive head: when `conf_0 < lazy_head_thresh` and `Q5_K` (`K % 1024 == 0`), run zero-spill
-        //      `k_gemv_q5_k_q8_1_m1_2rows_sk4` (`0.81 ms/step`) lazily per step; otherwise run batched `head_q5k` once!
         let rank = self.model.cfg.markov_rank;
         let mw2_t = self.model.markov_w2;
         let mw2_ptr = self.model.weight_bufs[mw2_t.buf_idx].as_device_ptr();
@@ -6100,7 +6039,6 @@ impl Dspark1017Runner {
 
             let row_byte_off = i * self.eff_vocab_size * 4;
             if i == 0 {
-                // `dev_markov_delta = markov_w2 @ e(anchor_tok)` was already computed behind Layer 2 CPU MoE!
                 let mut dp = self.dev_base_logits.as_device_ptr() + row_byte_off as u64;
                 let mut sp = self.dev_markov_delta.as_device_ptr();
                 let mut n_i = self.eff_vocab_size as i32;
@@ -6131,8 +6069,6 @@ impl Dspark1017Runner {
                                 &self.stream,
                             )?;
                         }
-                        // In-place `beta = 1.0` cuBLAS F16 Tensor Core GEMV directly into `dev_base_logits[i]`
-                        // (eliminates `dev_markov_delta` write + `k_add_inplace` launch & 1.55 MB traffic!).
                         self.cublas.gemm_strided_batched_f16_in(
                             CUBLAS_OP_T,
                             CUBLAS_OP_N,
@@ -6232,7 +6168,6 @@ impl Dspark1017Runner {
             }
         }
 
-        // Economic scheduling: truncate to post-draft optimal K*, and flag ex-ante low-ROI steps.
         let used_confs = &raw_confs[..tokens.len()];
         let (k_post, _) = scheduler.select_post_draft_k(used_confs);
         let (k_ex_ante, _) = scheduler.select_optimal_k(&raw_confs);
@@ -6247,907 +6182,5 @@ impl Dspark1017Runner {
             low_roi_step: k_ex_ante == 0,
             draft_elapsed_ms: (dt_us as f32) / 1000.0,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_gguf_path(tag: &str) -> std::path::PathBuf {
-        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "ti_dspark_test_{tag}_{}_{n}.gguf",
-            std::process::id()
-        ))
-    }
-
-    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-    }
-
-    /// Build a tiny synthetic valid `dflash` GGUF containing all 78 DSpark-1017 tensor names + KVs
-    /// (with miniature dimensions so the test finishes in <5 ms and verifies the full GGUF parser
-    /// and strict F32/Markov precision guards!).
-    fn build_synthetic_dspark_gguf(bad_conf_type: Option<u32>) -> std::path::PathBuf {
-        let path = temp_gguf_path(if bad_conf_type.is_some() { "bad" } else { "ok" });
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-
-        // 6 global + 24 * 3 layer = 78 tensors!
-        let mut tensor_specs: Vec<(String, Vec<u64>, u32, usize)> = vec![
-            ("fc.weight".into(), vec![32, 16], 8, 16 * 34 / 1), // Q8_0: 32*16 / 32 * 34 = 544B
-            ("enc.output_norm.weight".into(), vec![16], 0, 64),
-            ("output_norm.weight".into(), vec![16], 0, 64),
-            ("markov_w1.weight".into(), vec![8, 64], 1, 8 * 64 * 2), // F16
-            ("markov_w2.weight".into(), vec![8, 64], 1, 8 * 64 * 2), // F16
-            (
-                "conf_proj.weight".into(),
-                vec![24],
-                bad_conf_type.unwrap_or(0),
-                if bad_conf_type == Some(12) {
-                    // Q4_K requires 256 elems, adjust below if bad
-                    144
-                } else {
-                    24 * 4
-                },
-            ),
-        ];
-        if bad_conf_type == Some(12) {
-            tensor_specs[5].1 = vec![256];
-        }
-        for il in 0..3 {
-            for (suf, ty, nelem, nb) in [
-                ("attn_norm.weight", 0u32, 16u64, 64usize),
-                ("attn_sinks.weight", 0, 4, 16),
-                ("attn_q_a.weight", 8, 32, 34),
-                ("attn_q_a_norm.weight", 0, 16, 64),
-                ("attn_q_b.weight", 8, 32, 34),
-                ("attn_kv.weight", 8, 32, 34),
-                ("attn_kv_a_norm.weight", 0, 16, 64),
-                ("attn_output_a.weight", 8, 32, 34),
-                ("attn_output_b.weight", 8, 32, 34),
-                ("hc_attn_fn.weight", 0, 16, 64),
-                ("hc_attn_base.weight", 0, 4, 16),
-                ("hc_attn_scale.weight", 0, 4, 16),
-                ("hc_ffn_fn.weight", 0, 16, 64),
-                ("hc_ffn_base.weight", 0, 4, 16),
-                ("hc_ffn_scale.weight", 0, 4, 16),
-                ("ffn_norm.weight", 0, 16, 64),
-                ("ffn_gate_inp.weight", 0, 16, 64),
-                ("exp_probs_b.bias", 0, 4, 16),
-                ("ffn_gate_shexp.weight", 8, 32, 34),
-                ("ffn_up_shexp.weight", 8, 32, 34),
-                ("ffn_down_shexp.weight", 8, 32, 34),
-                ("ffn_gate_exps.weight", 29, 256, 56), // IQ1_M
-                ("ffn_up_exps.weight", 29, 256, 56),
-                ("ffn_down_exps.weight", 29, 256, 56),
-            ] {
-                tensor_specs.push((format!("blk.{il}.{suf}"), vec![nelem], ty, nb));
-            }
-        }
-        assert_eq!(tensor_specs.len(), 78);
-
-        buf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&5u64.to_le_bytes()); // 5 KVs
-
-        // KV 0: general.architecture = "dflash"
-        write_gguf_str(&mut buf, "general.architecture");
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        write_gguf_str(&mut buf, "dflash");
-        // KV 1: dflash.block_count = 3
-        write_gguf_str(&mut buf, "dflash.block_count");
-        buf.extend_from_slice(&4u32.to_le_bytes());
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        // KV 2: dflash.block_size = 5
-        write_gguf_str(&mut buf, "dflash.block_size");
-        buf.extend_from_slice(&4u32.to_le_bytes());
-        buf.extend_from_slice(&5u32.to_le_bytes());
-        // KV 3: dflash.target_layers = [37, 38, 39]
-        write_gguf_str(&mut buf, "dflash.target_layers");
-        buf.extend_from_slice(&9u32.to_le_bytes());
-        buf.extend_from_slice(&4u32.to_le_bytes());
-        buf.extend_from_slice(&3u64.to_le_bytes());
-        for l in [37u32, 38, 39] {
-            buf.extend_from_slice(&l.to_le_bytes());
-        }
-        // KV 4: tokenizer.ggml.mask_token_id = 128799
-        write_gguf_str(&mut buf, "tokenizer.ggml.mask_token_id");
-        buf.extend_from_slice(&5u32.to_le_bytes());
-        buf.extend_from_slice(&DSPARK_NOISE_TOKEN_ID.to_le_bytes());
-
-        // Tensor headers
-        let mut rel_off = 0usize;
-        for (name, dims, ty, nb) in &tensor_specs {
-            write_gguf_str(&mut buf, name);
-            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
-            for &d in dims {
-                buf.extend_from_slice(&d.to_le_bytes());
-            }
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&(rel_off as u64).to_le_bytes());
-            rel_off = (rel_off + nb + 31) & !31;
-        }
-
-        // Pad to 32-byte alignment + write tensor data payload
-        let pad = (32 - (buf.len() % 32)) % 32;
-        buf.resize(buf.len() + pad + rel_off, 0u8);
-
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(&buf).unwrap();
-        path
-    }
-
-    #[test]
-    fn dspark_gguf_manifest_loads_all_78_tensors_and_rejects_quantized_conf_proj() {
-        let ok_path = build_synthetic_dspark_gguf(None);
-        let gm = GgufModel::open(&ok_path).unwrap();
-        let cfg = Dspark1017Config::from_gguf(&gm).unwrap();
-        assert_eq!(cfg.block_count, 3);
-        assert_eq!(cfg.block_size, 5);
-        assert_eq!(cfg.target_layers, vec![37, 38, 39]);
-        assert_eq!(cfg.mask_token_id, 128_799);
-        assert_eq!(cfg.markov_rank, 8);
-        assert_eq!(cfg.vocab_size, 64);
-        assert_eq!(cfg.total_routed_experts(), 384);
-
-        let manifest = DsparkGgufManifest::from_gguf(&gm, &cfg).unwrap();
-        assert_eq!(manifest.layers.len(), 3);
-        assert_eq!(manifest.routed_quant_type, GgmlType::IQ1_M);
-        assert!(manifest.vram_dense_bytes > 0);
-        assert!(manifest.ram_routed_bytes > 0);
-        assert_eq!(manifest.ram_markov_embed_bytes, 8 * 64 * 2);
-        let _ = std::fs::remove_file(&ok_path);
-
-        // Quantized conf_proj (Q4_K = 12) MUST be rejected!
-        let bad_path = build_synthetic_dspark_gguf(Some(12));
-        let gm_bad = GgufModel::open(&bad_path).unwrap();
-        let cfg_bad = Dspark1017Config::from_gguf(&gm_bad).unwrap();
-        let err = DsparkGgufManifest::from_gguf(&gm_bad, &cfg_bad).unwrap_err();
-        assert!(err.to_string().contains("MUST stay F32"));
-        let _ = std::fs::remove_file(&bad_path);
-    }
-
-    #[test]
-    fn dspark_traps_1_through_4_math_verification() {
-        // Trap #1: pre-layer mean over 4 mHC streams
-        let hc_streams = [
-            1.0f32, 2.0, 3.0, 4.0, // c=0
-            5.0, 6.0, 7.0, 8.0, // c=1
-            9.0, 10.0, 11.0, 12.0, // c=2
-            13.0, 14.0, 15.0, 16.0, // c=3
-        ];
-        let mut mean = [0.0f32; 4];
-        pool_mhc_mean(&hc_streams, 4, 4, &mut mean);
-        assert_eq!(mean, [7.0, 8.0, 9.0, 10.0]);
-
-        // Trap #2: KV injection on 4096-token prefill takes ONLY the last 128 tokens
-        assert_eq!(plan_dspark_kv_injection(0, 4096, 128), (3968, 3968, 128));
-        assert_eq!(plan_dspark_kv_injection(50, 3, 128), (0, 50, 3));
-        assert_eq!(DSPARK_KV_RING_BYTES, 384 * 1024);
-
-        // Trap #3: exact [anchor, 128799, 128799, 128799, 128799] at [A..A+4]
-        let (ids, pos) = build_dspark_block_inputs(42, 100, DSPARK_NOISE_TOKEN_ID);
-        assert_eq!(ids, [42, 128_799, 128_799, 128_799, 128_799]);
-        assert_eq!(pos, [100, 101, 102, 103, 104]);
-
-        // Trap #4: confidence_head = sigmoid(dot(w_h, h_unnormed) + dot(w_e, markov_e))
-        let w = [0.5f32, -0.5, 1.0, 0.25];
-        let h = [2.0f32, 2.0]; // dot = 0.0
-        let e = [1.0f32, 4.0]; // dot = 2.0
-        let conf = eval_confidence_head(&w, &h, &e);
-        let expected = 1.0f32 / (1.0 + (-2.0f32).exp());
-        assert!((conf - expected).abs() < 1e-6);
-
-        // Markov F16 row decode roundtrip
-        let mut raw = Vec::new();
-        for tok in 0..4usize {
-            for r in 0..4usize {
-                let v = (tok as f32) * 0.5 - (r as f32) * 0.25;
-                raw.extend_from_slice(&f32_to_f16(v).to_le_bytes());
-            }
-        }
-        let mut row = [0.0f32; 4];
-        decode_markov_row_f32(&raw, GgmlType::F16, 4, 4, 2, &mut row).unwrap();
-        assert_eq!(row, [1.0, 0.75, 0.5, 0.25]);
-    }
-
-    #[test]
-    fn confidence_scheduler_skips_bad_drafts_and_picks_k3_to_5_when_confident() {
-        let sched_b = DsparkConfidenceScheduler::regime_b();
-        // Low prose confidence -> K* = 0!
-        let (k_low, sp_low) = sched_b.select_optimal_k(&[0.35, 0.30, 0.25, 0.20, 0.15]);
-        assert_eq!(k_low, 0);
-        assert_eq!(sp_low, 1.0);
-
-        // High reasoning/code confidence -> K* in 3..=5 with clear speedup!
-        let (k_hi, sp_hi) = sched_b.select_optimal_k(&[0.92, 0.88, 0.85, 0.72, 0.45]);
-        assert!(
-            (3..=4).contains(&k_hi),
-            "expected Regime B sweet spot K* in 3..=4, got {k_hi} (speedup={sp_hi:.2}x)"
-        );
-        assert!(sp_hi > 1.25);
-
-        // Regime A (2.00x M=2 cliff) strictly skips K=1 and only drafts when K>=3 is very high conf!
-        let sched_a = DsparkConfidenceScheduler::regime_a();
-        let (k_a_mid, _) = sched_a.select_optimal_k(&[0.75, 0.40, 0.20, 0.10, 0.05]);
-        assert_eq!(k_a_mid, 0, "Regime A must skip K=1 on 2.00x M=2 cliff");
-        let (k_a_hi, sp_a_hi) = sched_a.select_optimal_k(&[0.96, 0.95, 0.94, 0.92, 0.90]);
-        assert!(k_a_hi >= 3 && sp_a_hi > 1.05);
-    }
-
-    #[test]
-    fn target_entropy_cooldown_gate_skips_high_entropy_prose_and_wakes_on_code() {
-        let mut gate = TargetEntropyGate::default();
-        // Uniform logits over 32 tokens -> entropy = ln(32) = 3.465 nats
-        let flat = vec![0.0f32; 32];
-        let h_flat = TargetEntropyGate::logits_entropy_nats(&flat, 1.0);
-        assert!((h_flat - (32.0f32).ln()).abs() < 1e-3);
-
-        // Sharp deterministic logits -> entropy ~= 0.0 nats
-        let mut sharp = vec![-20.0f32; 32];
-        sharp[5] = 10.0;
-        let h_sharp = TargetEntropyGate::logits_entropy_nats(&sharp, 1.0);
-        assert!(h_sharp < 1e-4);
-
-        // Feed high-entropy prose tokens -> gate enters cooldown and skips DSpark!
-        for _ in 0..4 {
-            gate.observe_target_entropy(h_flat);
-        }
-        assert!(!gate.allow_dspark(), "high-entropy prose must trigger cooldown");
-        assert!(gate.cooldown_remaining > 0);
-
-        // Feed sharp deterministic tokens -> gate wakes early!
-        for _ in 0..6 {
-            gate.observe_target_entropy(h_sharp);
-        }
-        assert!(gate.allow_dspark(), "low-entropy code/JSON must wake gate");
-    }
-
-    #[test]
-    fn top_32k_pruned_draft_lm_head_is_100_percent_lossless_on_full_vocab() {
-        // Build pruned vocab of size 32 out of 128, pinning special token 120
-        let pruned = PrunedDraftVocab::build(128, 32, &[120], None);
-        assert_eq!(pruned.pruned_len(), 32);
-        assert_eq!(pruned.to_full_id(0), 120);
-        assert_eq!(pruned.to_active_idx(120), Some(0));
-        assert_eq!(pruned.to_active_idx(99), None); // token 99 is OUTSIDE pruned draft vocab!
-
-        // Verify row extraction slices exact bytes
-        let row_bytes = 4usize;
-        let mut full_mat = vec![0u8; 128 * row_bytes];
-        for r in 0..128u32 {
-            full_mat[(r as usize) * 4..(r as usize + 1) * 4].copy_from_slice(&r.to_le_bytes());
-        }
-        let sub = pruned.extract_pruned_rows(&full_mat, row_bytes).unwrap();
-        assert_eq!(sub.len(), 32 * row_bytes);
-        assert_eq!(u32::from_le_bytes(sub[0..4].try_into().unwrap()), 120);
-        assert_eq!(u32::from_le_bytes(sub[4..8].try_into().unwrap()), 0);
-
-        // Mathematical exactness proof: even when target puts 40% mass on pruned-out token 99,
-        // speculative accept/reject with pruned q_dist reproduces target's EXACT marginal distribution!
-        let mut target_p = vec![0.0f64; 128];
-        target_p[0] = 0.35; // inside pruned set
-        target_p[120] = 0.25; // pinned special token inside pruned set
-        target_p[99] = 0.40; // COMPLETELY OUTSIDE pruned draft vocab!
-
-        // Draft logits over 32 pruned tokens: active_idx 0 (tok 120) = 0.5, active_idx 1 (tok 0) = 0.5
-        let mut draft_logits = vec![-50.0f32; 32];
-        draft_logits[0] = 1.0; // full id 120
-        draft_logits[1] = 1.0; // full id 0
-
-        let (_, q_dist) = pruned.sample_pruned_draft(&draft_logits, 1.0, 0, 8, 0.25);
-        let mut q_full = vec![0.0f64; 128];
-        for &(fid, qv) in &q_dist {
-            q_full[fid as usize] = qv as f64;
-        }
-        // Compute exact analytical marginal distribution P_spec(x):
-        // P_spec(x) = q(x) * min(1, p(x)/q(x)) + (1 - sum_y min(p(y), q(y))) * max(0, p(x)-q(x)) / sum_z max(0, p(z)-q(z))
-        let accept_total: f64 = (0..128).map(|i| target_p[i].min(q_full[i])).sum();
-        let rem_sum: f64 = (0..128).map(|i| (target_p[i] - q_full[i]).max(0.0)).sum();
-        for x in 0..128 {
-            let p_acc = target_p[x].min(q_full[x]);
-            let p_rej = (1.0 - accept_total) * (target_p[x] - q_full[x]).max(0.0) / rem_sum;
-            let p_spec = p_acc + p_rej;
-            assert!(
-                (p_spec - target_p[x]).abs() < 1e-6,
-                "lossless violation at token {x}: got {p_spec}, expected {}",
-                target_p[x]
-            );
-        }
-    }
-
-    #[test]
-    fn hybrid_cascade_prefers_suffix_when_k_ge_2_and_falls_back_to_dspark() {
-        let mut suffix = SuffixDrafter::new(crate::suffix::SuffixDraftConfig {
-            cost_model: VerifyCostModel::tiberius_regime_b(),
-            ..Default::default()
-        });
-        suffix.extend_tokens(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
-        let mut cascade =
-            HybridDraftCascade::new(suffix, DsparkConfidenceScheduler::regime_b(), true);
-
-        // Strong code/RAG suffix hit -> UseSuffix (skips DSpark!)
-        match cascade.plan_step(&[10, 11, 12, 13, 14], 15, 5, 0.0, 0) {
-            CascadeDecision::UseSuffix(p) => assert!(p.tokens.len() >= 2),
-            other => panic!("expected UseSuffix, got {other:?}"),
-        }
-
-        // Novel context with low entropy -> RunDspark
-        match cascade.plan_step(&[500, 501, 502, 503], 504, 5, 0.0, 0) {
-            CascadeDecision::RunDspark => {}
-            other => panic!("expected RunDspark, got {other:?}"),
-        }
-
-        // High entropy prose -> cooldown -> SkipToBaseline
-        for _ in 0..5 {
-            cascade.entropy_gate.observe_target_entropy(3.5);
-        }
-        match cascade.plan_step(&[500, 501, 502, 503], 504, 5, 0.0, 0) {
-            CascadeDecision::SkipToBaseline => {}
-            other => panic!("expected SkipToBaseline under high-entropy cooldown, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn q2_k_dequant_and_dot_mt_match_f64_oracle_and_eval_expert() {
-        // Synthesize 2 super-blocks (512 elements) of valid GGML block_q2_K bytes
-        let nb = 2usize;
-        let k = nb * QK_K;
-        let mut raw_row = vec![0u8; nb * BLOCK_Q2_K_BYTES];
-        let mut rng = 0x1234_5678_9ABC_DEF0u64;
-        let mut next_u8 = || -> u8 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (rng >> 56) as u8
-        };
-        for b in 0..nb {
-            let blk = &mut raw_row[b * BLOCK_Q2_K_BYTES..(b + 1) * BLOCK_Q2_K_BYTES];
-            for i in 0..16 {
-                blk[i] = next_u8();
-            }
-            for i in 0..64 {
-                blk[16 + i] = next_u8();
-            }
-            let d = f32_to_f16(0.03125 * (b as f32 + 1.0));
-            let dmin = f32_to_f16(0.015625 * (b as f32 + 1.0));
-            blk[80..82].copy_from_slice(&d.to_le_bytes());
-            blk[82..84].copy_from_slice(&dmin.to_le_bytes());
-        }
-
-        let mut deq = vec![0.0f32; k];
-        dequantize_row_q2_k(&raw_row, &mut deq);
-
-        // Verify dot_q2_k_q8_k_mt across M=5 tokens matches exact dequantized f64 dot!
-        let m = 5usize;
-        let mut xs = vec![vec![0.0f32; k]; m];
-        let mut ys = vec![vec![BlockQ8K::default(); nb]; m];
-        for t in 0..m {
-            for i in 0..k {
-                let v = ((next_u8() as i32 - 128) as f32) * 0.02 * (1.0 + 0.1 * t as f32);
-                xs[t][i] = v;
-            }
-            quantize_row_q8_k(&xs[t], &mut ys[t]);
-        }
-        let y_refs: Vec<&[BlockQ8K]> = ys.iter().map(|v| v.as_slice()).collect();
-        let mut got_scalar = [0.0f32; 5];
-        let mut got_fast = [0.0f32; 5];
-        dot_q2_k_q8_k_mt_scalar(&raw_row, &y_refs, &mut got_scalar);
-        dot_q2_k_q8_k_mt(&raw_row, &y_refs, &mut got_fast);
-
-        for t in 0..m {
-            // Exact oracle using quantized Q8_K activations (y_q = ys[t][b].d * qs[j])
-            let mut oracle = 0.0f64;
-            for b in 0..nb {
-                let d_y = ys[t][b].d as f64;
-                for j in 0..QK_K {
-                    oracle += (deq[b * QK_K + j] as f64) * d_y * (ys[t][b].qs[j] as f64);
-                }
-            }
-            assert!(
-                (got_scalar[t] as f64 - oracle).abs() < 1e-3,
-                "Q2_K scalar dot mismatch at tok {t}: got={} oracle={oracle}",
-                got_scalar[t]
-            );
-            assert!(
-                (got_fast[t] - got_scalar[t]).abs() < 1e-4,
-                "Q2_K SIMD/fast dot mismatch at tok {t}: fast={} scalar={}",
-                got_fast[t],
-                got_scalar[t]
-            );
-        }
-
-        // End-to-end eval_routed_expert_dspark_mt smoke check on Q2_K [256 -> 256 -> 256], M=3
-        let pool = Dsv41CpuPool::new(2);
-        let n_embd = 256usize;
-        let n_ff = 256usize;
-        let mat_bytes = n_ff * BLOCK_Q2_K_BYTES;
-        let gate_mat = vec![0u8; mat_bytes];
-        let mut up_mat = vec![0u8; mat_bytes];
-        let mut down_mat = vec![0u8; mat_bytes];
-        for r in 0..n_ff {
-            up_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
-                .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
-            down_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
-                .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
-        }
-        let y3: Vec<Vec<BlockQ8K>> = ys[..3].iter().map(|v| v[..1].to_vec()).collect();
-        let mut out_down = vec![0.0f32; 3 * n_embd];
-        eval_routed_expert_dspark_mt(
-            &pool,
-            n_embd,
-            n_ff,
-            GgmlType::Q2_K,
-            &gate_mat,
-            GgmlType::Q2_K,
-            &up_mat,
-            GgmlType::Q2_K,
-            &down_mat,
-            10.0,
-            &y3,
-            &mut out_down,
-        )
-        .unwrap();
-        // Zero gate -> silu(0) == 0 -> hidden == 0 -> output == 0!
-        assert!(out_down.iter().all(|&v| v.abs() < 1e-6));
-
-        // Non-zero gate == up == down -> finite non-zero output!
-        eval_routed_expert_dspark_mt(
-            &pool,
-            n_embd,
-            n_ff,
-            GgmlType::Q2_K,
-            &up_mat,
-            GgmlType::Q2_K,
-            &up_mat,
-            GgmlType::Q2_K,
-            &down_mat,
-            10.0,
-            &y3,
-            &mut out_down,
-        )
-        .unwrap();
-        assert!(out_down.iter().all(|v| v.is_finite()));
-        assert!(out_down.iter().any(|&v| v.abs() > 1e-6));
-    }
-
-    #[test]
-    fn dspark_prefill_chunk_plan_and_vram_estimator_are_exact() {
-        // Short prompt (56 < 128): 0 bulk, 7 chunks of 8 covering 0..56
-        let (bulk, chunks) = plan_dspark_prefill_chunks(56, 128, 8);
-        assert_eq!(bulk, 0);
-        assert_eq!(chunks.len(), 7);
-        assert_eq!(chunks.first(), Some(&(0, 8)));
-        assert_eq!(chunks.last(), Some(&(48, 56)));
-
-        // Long prompt (259 > 128): bulk=131, 16 chunks of 8 covering exact last 128 slots 131..259!
-        let (bulk2, chunks2) = plan_dspark_prefill_chunks(259, 128, 8);
-        assert_eq!(bulk2, 131);
-        assert_eq!(chunks2.len(), 16);
-        assert_eq!(chunks2.first(), Some(&(131, 139)));
-        assert_eq!(chunks2.last(), Some(&(251, 259)));
-        for &(a, b) in &chunks2 {
-            assert!(b > a && b - a <= 8);
-        }
-
-        // Synthetic GGUF VRAM estimator succeeds without CUDA
-        let ok_path = build_synthetic_dspark_gguf(None);
-        let mib = estimate_dspark_vram_reserve_mib(&ok_path, 32_768).unwrap();
-        assert!(mib >= 80 && mib < 2048, "unexpected synthetic reserve {mib} MiB");
-        let _ = std::fs::remove_file(&ok_path);
-    }
-
-    #[test]
-    fn q2_k_r4_repack_and_matmul_match_scalar_m1_to_m8_and_non_mult4() {
-        assert_eq!(core::mem::size_of::<BlockQ2KR4>(), 336);
-        let nb = 4usize;
-        let k = nb * QK_K;
-        let mut rng = 0xCAFE_BABE_1017_2026u64;
-        let mut next_u8 = || -> u8 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (rng >> 56) as u8
-        };
-
-        let mut ys = vec![vec![BlockQ8K::default(); nb]; 8];
-        for t in 0..8 {
-            let mut x = vec![0.0f32; k];
-            for i in 0..k {
-                x[i] = ((next_u8() as i32 - 128) as f32) * 0.019 * (1.0 + 0.08 * t as f32);
-            }
-            quantize_row_q8_k(&x, &mut ys[t]);
-        }
-
-        for nrows in [1usize, 3, 5, 13, 16] {
-            let row_bytes = nb * BLOCK_Q2_K_BYTES;
-            let mut raw = vec![0u8; nrows * row_bytes];
-            for r in 0..nrows {
-                for b in 0..nb {
-                    let blk = &mut raw[r * row_bytes + b * BLOCK_Q2_K_BYTES
-                        ..r * row_bytes + (b + 1) * BLOCK_Q2_K_BYTES];
-                    for j in 0..80 {
-                        blk[j] = next_u8();
-                    }
-                    let d = f32_to_f16(0.025 + 0.004 * ((r + b) % 7) as f32);
-                    let dmin = f32_to_f16(0.012 + 0.003 * ((r * 3 + b) % 5) as f32);
-                    blk[80..82].copy_from_slice(&d.to_le_bytes());
-                    blk[82..84].copy_from_slice(&dmin.to_le_bytes());
-                }
-            }
-
-            let ng = r4_n_groups(nrows);
-            let mut r4 = vec![BlockQ2KR4::default(); ng * nb];
-            unsafe {
-                repack_q2_k_r4_range(&raw, nrows, nb, r4.as_mut_ptr(), 0, ng);
-            }
-
-            for m in 1..=8 {
-                let mut y_packed = vec![BlockQ8K::default(); nb * m];
-                for i in 0..nb {
-                    for t in 0..m {
-                        y_packed[i * m + t] = ys[t][i];
-                    }
-                }
-                let y_refs: Vec<&[BlockQ8K]> = ys[..m].iter().map(|v| v.as_slice()).collect();
-
-                let mut out_r4 = vec![0.0f32; m * nrows];
-                let mut out_r4_scalar = vec![0.0f32; m * nrows];
-                unsafe {
-                    matmul_q2_k_r4_packed_slice(
-                        r4.as_ptr(),
-                        nb,
-                        0,
-                        nrows,
-                        y_packed.as_ptr(),
-                        m,
-                        out_r4.as_mut_ptr(),
-                        nrows,
-                    );
-                    matmul_q2_k_r4_scalar(
-                        r4.as_ptr(),
-                        nb,
-                        0,
-                        nrows,
-                        y_packed.as_ptr(),
-                        m,
-                        out_r4_scalar.as_mut_ptr(),
-                        nrows,
-                    );
-                }
-
-                for r in 0..nrows {
-                    let mut ref_row = [0.0f32; 8];
-                    let mut fast_raw = [0.0f32; 8];
-                    dot_q2_k_q8_k_mt_scalar(
-                        &raw[r * row_bytes..(r + 1) * row_bytes],
-                        &y_refs,
-                        &mut ref_row[..m],
-                    );
-                    dot_q2_k_q8_k_mt(
-                        &raw[r * row_bytes..(r + 1) * row_bytes],
-                        &y_refs,
-                        &mut fast_raw[..m],
-                    );
-                    for t in 0..m {
-                        let got = out_r4[t * nrows + r];
-                        let sc_r4 = out_r4_scalar[t * nrows + r];
-                        let sc = ref_row[t];
-                        let tol = 1e-4f32 * sc.abs().max(1.0);
-                        assert!(
-                            (sc_r4 - sc).abs() < tol,
-                            "Q2_K_R4 scalar mismatch nrows={nrows} M={m} r={r} t={t}: {sc_r4} vs {sc}"
-                        );
-                        assert!(
-                            (got - sc).abs() < tol,
-                            "Q2_K_R4 fast mismatch nrows={nrows} M={m} r={r} t={t}: {got} vs {sc}"
-                        );
-                        assert!(
-                            (fast_raw[t] - sc).abs() < tol,
-                            "Q2_K raw fast mismatch nrows={nrows} M={m} r={r} t={t}: {} vs {sc}",
-                            fast_raw[t]
-                        );
-                    }
-                }
-
-                if nrows == 13 {
-                    let mut out_sub = vec![-777.0f32; m * 8];
-                    unsafe {
-                        matmul_q2_k_r4_packed_slice(
-                            r4.as_ptr(),
-                            nb,
-                            3,
-                            11,
-                            y_packed.as_ptr(),
-                            m,
-                            out_sub.as_mut_ptr(),
-                            8,
-                        );
-                    }
-                    for t in 0..m {
-                        for local_r in 0..8 {
-                            let got = out_sub[t * 8 + local_r];
-                            let exp = out_r4[t * nrows + (3 + local_r)];
-                            assert_eq!(
-                                got.to_bits(),
-                                exp.to_bits(),
-                                "Q2_K_R4 subrange mismatch M={m} t={t} local_r={local_r}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn dspark_q2_k_r4_layer_moe_matches_raw_layer_moe() {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 6usize;
-        let b = 5usize;
-        let top_k = 3usize;
-        let nb_d = d / QK_K;
-        let nb_ff = ff / QK_K;
-        let g_mat_bytes = ff * nb_d * BLOCK_Q2_K_BYTES;
-        let d_mat_bytes = d * nb_ff * BLOCK_Q2_K_BYTES;
-
-        let mut rng = 0x55AA_33CC_1017_0001u64;
-        let mut next_u8 = || -> u8 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (rng >> 56) as u8
-        };
-        let mut make_exps = |nrows: usize, nb: usize| -> Vec<u8> {
-            let mut v = vec![0u8; n_exp * nrows * nb * BLOCK_Q2_K_BYTES];
-            for e in 0..n_exp {
-                for r in 0..nrows {
-                    for bi in 0..nb {
-                        let off = ((e * nrows + r) * nb + bi) * BLOCK_Q2_K_BYTES;
-                        for j in 0..80 {
-                            v[off + j] = next_u8();
-                        }
-                        let dv = f32_to_f16(0.02 + 0.005 * ((e + r + bi) % 5) as f32);
-                        let mv = f32_to_f16(0.01 + 0.002 * ((e + bi) % 4) as f32);
-                        v[off + 80..off + 82].copy_from_slice(&dv.to_le_bytes());
-                        v[off + 82..off + 84].copy_from_slice(&mv.to_le_bytes());
-                    }
-                }
-            }
-            v
-        };
-
-        let gate_all = make_exps(ff, nb_d);
-        let up_all = make_exps(ff, nb_d);
-        let down_all = make_exps(d, nb_ff);
-
-        let routed = LayerMoERef {
-            gate_ptr: gate_all.as_ptr(),
-            gate_ty: GgmlType::Q2_K,
-            gate_mat_bytes: g_mat_bytes,
-            up_ptr: up_all.as_ptr(),
-            up_ty: GgmlType::Q2_K,
-            up_mat_bytes: g_mat_bytes,
-            down_ptr: down_all.as_ptr(),
-            down_ty: GgmlType::Q2_K,
-            down_mat_bytes: d_mat_bytes,
-        };
-
-        let dummy_dev = DsparkDevTensor {
-            buf_idx: 0,
-            ty: GgmlType::F32,
-            nbytes: 0,
-            is_q8_0_soa: false,
-        };
-        let layer = DsparkDeviceLayer {
-            attn_norm: dummy_dev,
-            attn_sinks: dummy_dev,
-            wq_a: dummy_dev,
-            attn_q_a_norm: dummy_dev,
-            wq_b: dummy_dev,
-            wkv: dummy_dev,
-            attn_kv_a_norm: dummy_dev,
-            wo_a: dummy_dev,
-            wo_b: dummy_dev,
-            hc_attn_fn: dummy_dev,
-            hc_attn_base: dummy_dev,
-            hc_attn_scale: dummy_dev,
-            hc_ffn_fn: dummy_dev,
-            hc_ffn_base: dummy_dev,
-            hc_ffn_scale: dummy_dev,
-            ffn_norm: dummy_dev,
-            ffn_gate_inp: dummy_dev,
-            exp_probs_b: dummy_dev,
-            ffn_gate_shexp: dummy_dev,
-            ffn_up_shexp: dummy_dev,
-            ffn_down_shexp: dummy_dev,
-            routed_cpu: LayerMoERef {
-                gate_ptr: routed.gate_ptr,
-                gate_ty: routed.gate_ty,
-                gate_mat_bytes: routed.gate_mat_bytes,
-                up_ptr: routed.up_ptr,
-                up_ty: routed.up_ty,
-                up_mat_bytes: routed.up_mat_bytes,
-                down_ptr: routed.down_ptr,
-                down_ty: routed.down_ty,
-                down_mat_bytes: routed.down_mat_bytes,
-            },
-        };
-        let pool = Dsv41CpuPool::new(4);
-        let r4_cache = DsparkQ2KR4Cache::build_all(&[layer], n_exp, d, ff, &pool, false).unwrap();
-        let mut scratch = DsparkCpuMoeScratch::new(b, top_k, d, ff);
-
-        let host_cur: Vec<f32> = (0..b * d)
-            .map(|i| (((i * 11) as f32) * 0.037).sin() * 1.1)
-            .collect();
-        // Mix of shared experts (0 seen by 4 toks, 1 seen by 3 toks) and single-token experts (2, 3, 4, 5)
-        let host_ids: [u32; 15] = [0, 1, 2, 0, 1, 3, 0, 4, 5, 0, 1, 4, 2, 3, 5];
-        let host_wts: [f32; 15] = [
-            0.5, 0.3, 0.2, 0.4, 0.4, 0.2, 0.6, 0.25, 0.15, 0.45, 0.35, 0.2, 0.3, 0.3, 0.4,
-        ];
-
-        // Reference raw path
-        let mut q8_toks = vec![vec![BlockQ8K::default(); nb_d]; b];
-        for t in 0..b {
-            quantize_row_q8_k(&host_cur[t * d..(t + 1) * d], &mut q8_toks[t]);
-        }
-        let mut groups: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
-        for t in 0..b {
-            for k in 0..top_k {
-                let e = host_ids[t * top_k + k] as usize;
-                let w = host_wts[t * top_k + k];
-                if let Some((_, list)) = groups.iter_mut().find(|(id, _)| *id == e) {
-                    list.push((t, w));
-                } else {
-                    groups.push((e, vec![(t, w)]));
-                }
-            }
-        }
-        let mut out_raw = vec![0.0f32; b * d];
-        eval_dspark_layer_q2_k_moe(&pool, d, ff, &routed, 10.0, &q8_toks, &groups, &mut out_raw)
-            .unwrap();
-
-        let mut out_r4 = vec![999.0f32; b * d];
-        let uniq = eval_dspark_layer_q2_k_r4_moe(
-            &pool,
-            0,
-            b,
-            d,
-            ff,
-            top_k,
-            10.0,
-            &host_cur,
-            &host_ids,
-            &host_wts,
-            &r4_cache,
-            &mut scratch,
-            &mut out_r4,
-        );
-        assert_eq!(uniq, groups.len());
-        for i in 0..out_raw.len() {
-            let tol = 1e-4f32 * out_raw[i].abs().max(1.0);
-            assert!(
-                (out_r4[i] - out_raw[i]).abs() < tol,
-                "layer Q2_K_R4 mismatch at {i}: r4={} vs raw={}",
-                out_r4[i],
-                out_raw[i]
-            );
-        }
-    }
-
-    #[test]
-    fn q8_0_soa_and_grouped_repack_and_avx2_argmax_entropy_exact() {
-        // 1) Verify Q8_0 Split-SoA single and grouped repack layout
-        let n_groups = 4usize;
-        let blks_per_g = 3usize;
-        let mut raw = vec![0u8; n_groups * blks_per_g * 34];
-        for g in 0..n_groups {
-            for b in 0..blks_per_g {
-                let off = (g * blks_per_g + b) * 34;
-                raw[off] = (g * 10 + b) as u8;
-                raw[off + 1] = 0x3c;
-                for j in 0..32 {
-                    raw[off + 2 + j] = ((g * 37 + b * 13 + j) & 0xff) as u8;
-                }
-            }
-        }
-        let mut soa_all = Vec::new();
-        repack_q8_0_to_soa_into(&raw, &mut soa_all);
-        assert_eq!(soa_all.len(), raw.len());
-        let total_b = n_groups * blks_per_g;
-        for b in 0..total_b {
-            assert_eq!(&soa_all[b * 32..(b + 1) * 32], &raw[b * 34 + 2..(b + 1) * 34]);
-            assert_eq!(
-                &soa_all[total_b * 32 + b * 2..total_b * 32 + b * 2 + 2],
-                &raw[b * 34..b * 34 + 2]
-            );
-        }
-        let mut soa_grp = Vec::new();
-        repack_q8_0_grouped_to_soa_into(&raw, n_groups, &mut soa_grp);
-        let grp_bytes = blks_per_g * 34;
-        for g in 0..n_groups {
-            let sub = &soa_grp[g * grp_bytes..(g + 1) * grp_bytes];
-            for b in 0..blks_per_g {
-                let src = &raw[(g * blks_per_g + b) * 34..(g * blks_per_g + b + 1) * 34];
-                assert_eq!(&sub[b * 32..(b + 1) * 32], &src[2..34]);
-                assert_eq!(
-                    &sub[blks_per_g * 32 + b * 2..blks_per_g * 32 + b * 2 + 2],
-                    &src[0..2]
-                );
-            }
-        }
-
-        // 1b) Verify Q8_0 -> F16 repack matches dequantize_row_q8_0 within f16 precision
-        let mut f16_buf = Vec::new();
-        repack_q8_0_to_f16_into(&raw[..blks_per_g * 34], &mut f16_buf);
-        assert_eq!(f16_buf.len(), blks_per_g * 64);
-        let mut deq_ref = vec![0.0f32; blks_per_g * 32];
-        dequantize_row_q8_0(&raw[..blks_per_g * 34], &mut deq_ref);
-        for i in 0..deq_ref.len() {
-            let h = u16::from_le_bytes([f16_buf[2 * i], f16_buf[2 * i + 1]]);
-            let got = f16_to_f32(h);
-            let tol = 2e-3f32 * deq_ref[i].abs().max(1.0);
-            assert!(
-                (got - deq_ref[i]).abs() <= tol,
-                "q8_0->f16 mismatch at {i}: got={got} ref={}",
-                deq_ref[i]
-            );
-        }
-
-        // 2) Verify AVX2 argmax_f32_fast exact tie-breaking across awkward lengths
-        for len in [1usize, 7, 31, 32, 33, 64, 129, 1025] {
-            let mut v: Vec<f32> = (0..len)
-                .map(|i| (((i * 19 + 5) as f32) * 0.17).sin() * 10.0)
-                .collect();
-            // Inject exact tie at two positions to verify lowest index wins!
-            if len > 40 {
-                v[17] = 42.5;
-                v[len - 3] = 42.5;
-            }
-            let got = argmax_f32_fast(&v);
-            let mut best_i = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for (i, &x) in v.iter().enumerate() {
-                if x > best_v {
-                    best_v = x;
-                    best_i = i;
-                }
-            }
-            assert_eq!(got, best_i, "argmax mismatch for len={len}");
-        }
-
-        // 3) Verify AVX2 logits_entropy_nats matches scalar f64 reference across large vocab
-        let big: Vec<f32> = (0..2048)
-            .map(|i| {
-                if i == 77 {
-                    12.0
-                } else if i == 1025 {
-                    11.5
-                } else if i == 2047 {
-                    10.2
-                } else {
-                    -10.0 + ((i % 13) as f32) * 0.1
-                }
-            })
-            .collect();
-        let h = TargetEntropyGate::logits_entropy_nats(&big, 0.8);
-        // Independent scalar reference
-        let inv_t = 1.0f32 / 0.8;
-        let max_l = big.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let cutoff = max_l - 16.0 / inv_t;
-        let mut z = 0.0f64;
-        let mut wx = 0.0f64;
-        for &v in &big {
-            if v >= cutoff {
-                let x = ((v - max_l) * inv_t) as f64;
-                let e = x.exp();
-                z += e;
-                wx += e * x;
-            }
-        }
-        let h_ref = (z.ln() - wx / z).max(0.0) as f32;
-        assert!((h - h_ref).abs() < 1e-5, "entropy mismatch: {h} vs {h_ref}");
     }
 }

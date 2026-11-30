@@ -1,6 +1,3 @@
-// Phase 2 `sm_75` mHC, RMSNorm-post, SwiGLU-clamp, and online-sink MLA attention kernels.
-// Strictly sm_75 compatible: zero m16n8k16, zero bf16, zero cp.async, SMEM <= 17.5 KiB/CTA.
-
 #include <stdint.h>
 
 __device__ __forceinline__ float sigmoidf_(float x) {
@@ -25,8 +22,6 @@ __device__ __forceinline__ float block_sum_256(float v, float* sh) {
     return __shfl_sync(0xFFFFFFFFu, r, 0);
 }
 
-// 4-stream mHC pre-mix + RMSNorm: Grid (T), Block (256), SMEM = 32 B.
-// x [T, 4, HID], fn [nout, 4*HID], scale [1 or 2], base [nout], norm_w [HID] -> cur_out [T, HID], post_out [T, 4]
 extern "C" __global__ __launch_bounds__(256) void k_hc_pre_mix_norm_f32(
     const float* __restrict__ x,
     const float* __restrict__ fn,
@@ -91,7 +86,6 @@ extern "C" __global__ __launch_bounds__(256) void k_hc_pre_mix_norm_f32(
     }
 }
 
-// Fused sublayer output norm + mHC residual post-mix: Grid (T), Block (256), SMEM = 32 B.
 extern "C" __global__ __launch_bounds__(256) void k_add_rms_post_f32(
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -124,7 +118,6 @@ extern "C" __global__ __launch_bounds__(256) void k_add_rms_post_f32(
     }
 }
 
-// Clamped (routed MoE w/ sq) or unclamped SwiGLU.
 extern "C" __global__ void k_swiglu_clamp_f32(
     const float* __restrict__ g,
     const float* __restrict__ u,
@@ -149,8 +142,6 @@ extern "C" __global__ void k_swiglu_clamp_f32(
     out[i] = res;
 }
 
-// Online-softmax MLA decode attention with learnable_sink_param: Grid (NH, M), Block (256).
-// qa [M, NH, 576], cache [NK, 576], sinks [NH] -> ctx [M, NH, 512]
 extern "C" __global__ __launch_bounds__(256) void k_mla_online_sink_f32(
     const float* __restrict__ qa,
     const float* __restrict__ cache,
@@ -174,7 +165,7 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_online_sink_f32(
 
     float max_s = sinks[h];
     float l = 1.0f;
-    float acc0 = 0.0f, acc1 = 0.0f; // tid handles dims (2*tid, 2*tid+1) of 512
+    float acc0 = 0.0f, acc1 = 0.0f;
 
     for (int kp = 0; kp < NK; ++kp) {
         const float* kr = cache + (size_t)kp * ROW;

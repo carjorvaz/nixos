@@ -1,5 +1,3 @@
-//! `Hy4-Flash` MLP layers: `L0` dense SwiGLU and `L1..41` `LatentMoE` + `shared_experts`.
-
 use ti_cpu::{MoePool, HY4_D, HY4_E, HY4_TOPK};
 
 use crate::mhc::{add_rms_post, hc_pre_mix_norm, sigmoid_f32};
@@ -10,7 +8,6 @@ fn silu_f32(x: f32) -> f32 {
     x / (1.0f32 + (-x).exp())
 }
 
-/// Top-16 router (`F32` gate.weight -> sigmoid -> + bias -> top-16 tie-break lower index -> renorm * 3.998).
 pub fn route_topk(
     logits: &[f32],
     bias: &[f32],
@@ -60,7 +57,6 @@ pub fn route_topk(
     (out_idx, out_w)
 }
 
-/// Execute MLP sublayer (`il == 0` dense, `il >= 1` LatentMoE + shared_experts) updating 4-stream `x`.
 pub fn mlp_layer(
     weights: &Hy4Weights,
     moe_pool: &MoePool,
@@ -122,7 +118,6 @@ pub fn mlp_layer(
         return Ok(());
     }
 
-    // L1..41: Router -> routed_expert_down_proj -> MoePool -> routed_expert_up_proj + shared_experts
     let mut router_logits = vec![0.0f32; t * HY4_E];
     weights.linear(&format!("{pm}.gate.weight"), &cur, None, t, &mut router_logits, true)?;
     let router_bias = weights.read_f32_vec(&format!("{pm}.gate.e_score_correction_bias"))?;
@@ -159,7 +154,6 @@ pub fn mlp_layer(
         true,
     )?;
 
-    // Shared experts (unclamped SwiGLU)
     let mut sg = vec![0.0f32; t * HY4_D];
     let mut su = vec![0.0f32; t * HY4_D];
     weights.linear(

@@ -1,0 +1,2033 @@
+use std::collections::BTreeSet;
+use std::io::Write;
+
+use ti_dsv41::config::Dsv41Config;
+use ti_dsv41::cpu_iq::repack_r4::{AlignedR4Buf, BlockIq1MR4Nolut};
+use ti_dsv41::cpu_iq::{
+    avx512_parity_signs_u64, avx512_r4_gather_vs_scalar, avx512_raw_gather_vs_scalar, dot_row_mt,
+    matmul_r4_m1, matmul_r4_m1_ext, matmul_r4_packed, matmul_r4_packed_ext, matmul_r4_scalar,
+    matmul_r4_scalar_ext, matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool,
+};
+use ti_dsv41::dspark::{
+    argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k,
+    dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, eval_confidence_head,
+    eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16,
+    matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection,
+    pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into,
+    repack_q8_0_to_soa_into, BlockQ2KR4, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES,
+    DSPARK_NOISE_TOKEN_ID,
+};
+use ti_dsv41::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
+use ti_dsv41::moe::{CpuMoeExperts, OwnedCpuMoe};
+use ti_dsv41::quants::{
+    dequantize_row_iq1_m, dequantize_row_iq2_xs, dequantize_row_iq2_xxs, dequantize_row_iq4_nl,
+    dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
+    f16_to_f32, quantize_row_q8_k, quantize_row_q8_k_scalar, BlockQ8K, IQ1M_DELTA, QK_K,
+};
+use ti_dsv41::tables::{
+    IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+};
+use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
+
+use crate::harness::{
+    check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+};
+
+const SUITE: &str = "diff_dsv41";
+
+fn oracle_f16_to_f64(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            sign * 0.0
+        } else {
+            sign * (frac as f64) * 2.0f64.powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + (frac as f64) / 1024.0) * 2.0f64.powi(exp - 15)
+    }
+}
+
+fn independent_dequant_iq2_xxs_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for i in 0..nb {
+        let blk = &raw[i * 66..(i + 1) * 66];
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut y = i * QK_K;
+        for ib32 in 0..8 {
+            let off = 2 + ib32 * 8;
+            let aux0 = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+            let aux1 = u32::from_le_bytes([blk[off + 4], blk[off + 5], blk[off + 6], blk[off + 7]]);
+            let aux8 = aux0.to_le_bytes();
+            let db = d * (0.5 + ((aux1 >> 28) as f64)) * 0.25;
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                for j in 0..8 {
+                    let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                    out[y + j] = db * (grid[j] as f64) * s;
+                }
+                y += 8;
+            }
+        }
+    }
+    out
+}
+
+fn independent_dequant_iq2_xs_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for i in 0..nb {
+        let blk = &raw[i * 74..(i + 1) * 74];
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_bytes = &blk[2..66];
+        let scales = &blk[66..74];
+        let mut y = i * QK_K;
+        for ib32 in 0..8 {
+            let sc = scales[ib32];
+            let db0 = d * (0.5 + ((sc & 0x0f) as f64)) * 0.25;
+            let db1 = d * (0.5 + ((sc >> 4) as f64)) * 0.25;
+            for l in 0..4 {
+                let q = u16::from_le_bytes([
+                    qs_bytes[ib32 * 8 + l * 2],
+                    qs_bytes[ib32 * 8 + l * 2 + 1],
+                ]);
+                let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                let db = if l < 2 { db0 } else { db1 };
+                for j in 0..8 {
+                    let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                    out[y + j] = db * (grid[j] as f64) * s;
+                }
+                y += 8;
+            }
+        }
+    }
+    out
+}
+
+fn independent_dequant_iq1_m_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for i in 0..nb {
+        let blk = &raw[i * 56..(i + 1) * 56];
+        let qs_all = &blk[0..32];
+        let qh_all = &blk[32..48];
+        let sc = [
+            u16::from_le_bytes([blk[48], blk[49]]),
+            u16::from_le_bytes([blk[50], blk[51]]),
+            u16::from_le_bytes([blk[52], blk[53]]),
+            u16::from_le_bytes([blk[54], blk[55]]),
+        ];
+        let scale_u16 =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        let d = oracle_f16_to_f64(scale_u16);
+        let mut y = i * QK_K;
+        for ib in 0..8 {
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let qh = &qh_all[ib * 2..ib * 2 + 2];
+            let shift_base = 6 * (ib % 2);
+            let dl1 = d * (2 * ((sc[ib / 2] >> shift_base) & 0x7) + 1) as f64;
+            let dl2 = d * (2 * ((sc[ib / 2] >> (shift_base + 3)) & 0x7) + 1) as f64;
+            let idx = [
+                (qs[0] as usize) | (((qh[0] as usize) << 8) & 0x700),
+                (qs[1] as usize) | (((qh[0] as usize) << 4) & 0x700),
+                (qs[2] as usize) | (((qh[1] as usize) << 8) & 0x700),
+                (qs[3] as usize) | (((qh[1] as usize) << 4) & 0x700),
+            ];
+            let delta = [
+                if (qh[0] & 0x08) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+                if (qh[0] & 0x80) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+                if (qh[1] & 0x08) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+                if (qh[1] & 0x80) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+            ];
+            for l in 0..4 {
+                let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                let dl = if l < 2 { dl1 } else { dl2 };
+                for j in 0..8 {
+                    out[y + j] = dl * ((grid[j] as i8 as f64) + delta[l]);
+                }
+                y += 8;
+            }
+        }
+    }
+    out
+}
+
+fn independent_dequant_q2_k_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for b in 0..nb {
+        let blk = &raw[b * BLOCK_Q2_K_BYTES..(b + 1) * BLOCK_Q2_K_BYTES];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[80], blk[81]]));
+        let dmin = oracle_f16_to_f64(u16::from_le_bytes([blk[82], blk[83]]));
+        let dst = &mut out[b * QK_K..(b + 1) * QK_K];
+        let mut is = 0usize;
+        let mut y_off = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let sc0 = scales[is];
+                is += 1;
+                let dl0 = d * ((sc0 & 0x0F) as f64);
+                let ml0 = dmin * ((sc0 >> 4) as f64);
+                for l in 0..16 {
+                    dst[y_off + l] = dl0 * (((q[l] >> shift) & 3) as f64) - ml0;
+                }
+                y_off += 16;
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * ((sc1 & 0x0F) as f64);
+                let ml1 = dmin * ((sc1 >> 4) as f64);
+                for l in 0..16 {
+                    dst[y_off + l] = dl1 * (((q[16 + l] >> shift) & 3) as f64) - ml1;
+                }
+                y_off += 16;
+            }
+        }
+    }
+    out
+}
+
+fn dot_f64_with_q8k(w_f64: &[f64], yq: &[BlockQ8K]) -> f64 {
+    let mut acc = 0.0f64;
+    for (b, blk) in yq.iter().enumerate() {
+        let dy = blk.d as f64;
+        for j in 0..QK_K {
+            acc += w_f64[b * QK_K + j] * dy * (blk.qs[j] as f64);
+        }
+    }
+    acc
+}
+
+fn make_random_iq_row(ty: GgmlType, nb: usize, rng: &mut SimRng) -> Vec<u8> {
+    let bsz = match ty {
+        GgmlType::IQ2_XXS => 66,
+        GgmlType::IQ2_XS => 74,
+        GgmlType::IQ1_M => 56,
+        _ => unreachable!(),
+    };
+    let mut raw = vec![0u8; nb * bsz];
+    for i in 0..nb {
+        let blk = &mut raw[i * bsz..(i + 1) * bsz];
+        match ty {
+            GgmlType::IQ2_XXS | GgmlType::IQ2_XS => {
+                let d16 = 0x2200u16.wrapping_add((rng.next_u32() & 0x03FF) as u16);
+                blk[0..2].copy_from_slice(&d16.to_le_bytes());
+                for b in &mut blk[2..] {
+                    *b = rng.next_u8();
+                }
+            }
+            GgmlType::IQ1_M => {
+                for b in blk.iter_mut() {
+                    *b = rng.next_u8();
+                }
+                for s in 0..4 {
+                    blk[48 + s * 2 + 1] = (blk[48 + s * 2 + 1] & 0x0f) | 0x20;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    raw
+}
+
+fn run_iq_quants_and_dot_mt_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_iq_dequant_dot_mt_vs_f64_oracle";
+    let mut rng = SimRng::new(seed ^ 0xD541_0001);
+    let mut checks = 0u64;
+
+    let mut x_edge = vec![0.0f32; QK_K * 4];
+    for i in 0..QK_K {
+        x_edge[i] = rng.signed_f32(2.3);
+    }
+    for i in 0..QK_K {
+        x_edge[2 * QK_K + i] = if i == 17 { -3.5 } else if i == 99 { 3.5 } else { rng.signed_f32(1.0) };
+    }
+    for i in 0..QK_K {
+        x_edge[3 * QK_K + i] = ((i as i32) - 128) as f32 * 0.0125;
+    }
+    let mut ref_q = vec![BlockQ8K::default(); 4];
+    let mut fast_q = vec![BlockQ8K::default(); 4];
+    quantize_row_q8_k_scalar(&x_edge, &mut ref_q);
+    quantize_row_q8_k(&x_edge, &mut fast_q);
+    for b in 0..4 {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            b as u64,
+            ref_q[b].d.to_bits() == fast_q[b].d.to_bits()
+                && ref_q[b].qs == fast_q[b].qs
+                && ref_q[b].bsums == fast_q[b].bsums,
+            "quantize_row_q8_k matches scalar bit-exact on random/zero/tie/halfway blocks",
+            || format!("block={b} d_ref={} d_fast={}", ref_q[b].d, fast_q[b].d),
+        )?;
+    }
+    checks += 4;
+
+    let nb = rng.range_usize(1, 4);
+    let n = nb * QK_K;
+    let m = rng.range_usize(1, 4);
+    let mut y_vecs = Vec::with_capacity(m);
+    for _ in 0..m {
+        let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.5)).collect();
+        let mut q = vec![BlockQ8K::default(); nb];
+        quantize_row_q8_k(&x, &mut q);
+        y_vecs.push(q);
+    }
+    let y_refs: Vec<&[BlockQ8K]> = y_vecs.iter().map(|v| v.as_slice()).collect();
+
+    for (t_idx, ty) in [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        let raw = make_random_iq_row(ty, nb, &mut rng);
+        let mut deq_got = vec![0.0f32; n];
+        let deq_oracle = match ty {
+            GgmlType::IQ2_XXS => {
+                dequantize_row_iq2_xxs(&raw, &mut deq_got);
+                independent_dequant_iq2_xxs_f64(&raw, nb)
+            }
+            GgmlType::IQ2_XS => {
+                dequantize_row_iq2_xs(&raw, &mut deq_got);
+                independent_dequant_iq2_xs_f64(&raw, nb)
+            }
+            GgmlType::IQ1_M => {
+                dequantize_row_iq1_m(&raw, &mut deq_got);
+                independent_dequant_iq1_m_f64(&raw, nb)
+            }
+            _ => unreachable!(),
+        };
+        for j in 0..n {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                t_idx as u64,
+                &format!("{ty:?} dequant vs independent f64 oracle"),
+                deq_got[j] as f64,
+                deq_oracle[j],
+                1e-6,
+                1e-6,
+            )?;
+        }
+
+        let mut mt_out = vec![0.0f32; m];
+        dot_row_mt(ty, &raw, &y_refs, &mut mt_out);
+        for t in 0..m {
+            let sc = match ty {
+                GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(&raw, y_refs[t]),
+                _ => unreachable!(),
+            };
+            let oracle_dot = dot_f64_with_q8k(&deq_oracle, y_refs[t]);
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (t_idx * 10 + t) as u64,
+                &format!("{ty:?} dot_row_mt vs scalar"),
+                mt_out[t] as f64,
+                sc as f64,
+                1e-3,
+                1e-4,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (t_idx * 10 + t) as u64,
+                &format!("{ty:?} dot_row_mt vs independent f64 oracle"),
+                mt_out[t] as f64,
+                oracle_dot,
+                1e-3,
+                1e-4,
+            )?;
+            checks += 2;
+        }
+
+        let nrows = [1usize, 3, 5, 13][rng.next_usize(4)];
+        let rb = raw.len();
+        let mut mat = Vec::with_capacity(nrows * rb);
+        for _ in 0..nrows {
+            mat.extend_from_slice(&raw);
+        }
+        let r4 = AlignedR4Buf::from_raw(ty, &mat, nrows, nb);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (t_idx + 50) as u64,
+            !r4.is_empty() && (r4.as_ptr() as usize) % 64 == 0,
+            "AlignedR4Buf::from_raw produces 64-byte aligned non-empty buffer",
+            || format!("{ty:?} nrows={nrows} bytes={}", r4.len()),
+        )?;
+        checks += 1;
+    }
+
+    let mut raw_iq4nl = [0u8; 18];
+    let d_bits = 0x3800u16;
+    raw_iq4nl[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    for j in 0..16 {
+        raw_iq4nl[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+    }
+    let mut f_iq4nl = [0.0f32; 32];
+    dequantize_row_iq4_nl(&raw_iq4nl, &mut f_iq4nl);
+    for j in 0..16 {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            80,
+            "IQ4_NL low nibble dequant",
+            f_iq4nl[j] as f64,
+            0.5 * (KVALUES_IQ4NL[j] as f64),
+            1e-6,
+            1e-6,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            81,
+            "IQ4_NL high nibble dequant",
+            f_iq4nl[16 + j] as f64,
+            0.5 * (KVALUES_IQ4NL[15 - j] as f64),
+            1e-6,
+            1e-6,
+        )?;
+    }
+    checks += 2;
+
+    Ok(checks)
+}
+
+fn run_dspark_math_and_q2_k_diff(seed: u64, run_expert: bool) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_dspark_traps_and_q2_k_vs_f64_oracle";
+    let mut rng = SimRng::new(seed ^ 0xD541_0002);
+    let mut checks = 0u64;
+
+    let d_mhc = rng.range_usize(4, 32);
+    let hc_streams: Vec<f32> = (0..4 * d_mhc).map(|_| rng.signed_f32(5.0)).collect();
+    let mut mean_got = vec![0.0f32; d_mhc];
+    pool_mhc_mean(&hc_streams, 4, d_mhc, &mut mean_got);
+    for j in 0..d_mhc {
+        let exp = (0..4).map(|c| hc_streams[c * d_mhc + j] as f64).sum::<f64>() / 4.0;
+        check_close_f64(SUITE, scenario, seed, 0, "pool_mhc_mean", mean_got[j] as f64, exp, 1e-5, 1e-5)?;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        plan_dspark_kv_injection(0, 4096, 128) == (3968, 3968, 128)
+            && plan_dspark_kv_injection(50, 3, 128) == (0, 50, 3)
+            && DSPARK_KV_RING_BYTES == 384 * 1024,
+        "DSpark Trap #2 KV injection ring plan and exact 384 KiB budget",
+        || "KV injection plan mismatch".to_string(),
+    )?;
+
+    let anchor = rng.range_i32(1, 50_000);
+    let pos0 = rng.range_usize(0, 2000);
+    let p0 = pos0 as i32;
+    let (ids, pos) = build_dspark_block_inputs(anchor, pos0, DSPARK_NOISE_TOKEN_ID);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        ids == [anchor, DSPARK_NOISE_TOKEN_ID, DSPARK_NOISE_TOKEN_ID, DSPARK_NOISE_TOKEN_ID, DSPARK_NOISE_TOKEN_ID]
+            && pos == [p0, p0 + 1, p0 + 2, p0 + 3, p0 + 4],
+        "DSpark Trap #3 block input noise mask layout",
+        || format!("ids={ids:?} pos={pos:?}"),
+    )?;
+
+    let nh = rng.range_usize(2, 16);
+    let ne = rng.range_usize(2, 16);
+    let w_conf: Vec<f32> = (0..nh + ne).map(|_| rng.signed_f32(1.0)).collect();
+    let h_conf: Vec<f32> = (0..nh).map(|_| rng.signed_f32(1.0)).collect();
+    let e_conf: Vec<f32> = (0..ne).map(|_| rng.signed_f32(1.0)).collect();
+    let conf_got = eval_confidence_head(&w_conf, &h_conf, &e_conf);
+    let dot_ref: f64 = h_conf
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (w_conf[i] as f64) * (v as f64))
+        .sum::<f64>()
+        + e_conf
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (w_conf[nh + i] as f64) * (v as f64))
+            .sum::<f64>();
+    let conf_ref = 1.0 / (1.0 + (-dot_ref).exp());
+    check_close_f64(SUITE, scenario, seed, 3, "eval_confidence_head vs f64 oracle", conf_got as f64, conf_ref, 1e-5, 1e-5)?;
+
+    let mut mk_raw = Vec::new();
+    for tok in 0..4usize {
+        for r in 0..4usize {
+            let v = (tok as f32) * 0.5 - (r as f32) * 0.25;
+            mk_raw.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+        }
+    }
+    let mut mk_row = [0.0f32; 4];
+    decode_markov_row_f32(&mk_raw, GgmlType::F16, 4, 4, 2, &mut mk_row).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 4, "decode_markov_row_f32", e)
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        mk_row == [1.0, 0.75, 0.5, 0.25],
+        "Markov F16 row decode exact",
+        || format!("got={mk_row:?}"),
+    )?;
+    checks += 5;
+
+    let nb = rng.range_usize(1, 3);
+    let k = nb * QK_K;
+    let mut raw_row = vec![0u8; nb * BLOCK_Q2_K_BYTES];
+    for b in 0..nb {
+        let blk = &mut raw_row[b * BLOCK_Q2_K_BYTES..(b + 1) * BLOCK_Q2_K_BYTES];
+        for i in 0..80 {
+            blk[i] = rng.next_u8();
+        }
+        let d = f32_to_f16(0.03125 * (b as f32 + 1.0));
+        let dmin = f32_to_f16(0.015625 * (b as f32 + 1.0));
+        blk[80..82].copy_from_slice(&d.to_le_bytes());
+        blk[82..84].copy_from_slice(&dmin.to_le_bytes());
+    }
+    let mut deq_got = vec![0.0f32; k];
+    dequantize_row_q2_k(&raw_row, &mut deq_got);
+    let deq_oracle = independent_dequant_q2_k_f64(&raw_row, nb);
+    for i in 0..k {
+        check_close_f64(SUITE, scenario, seed, 5, "Q2_K dequant vs f64 oracle", deq_got[i] as f64, deq_oracle[i], 1e-6, 1e-6)?;
+    }
+
+    let m = rng.range_usize(1, 5);
+    let mut ys = vec![vec![BlockQ8K::default(); nb]; m];
+    for t in 0..m {
+        let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(2.0)).collect();
+        quantize_row_q8_k(&x, &mut ys[t]);
+    }
+    let y_refs: Vec<&[BlockQ8K]> = ys.iter().map(|v| v.as_slice()).collect();
+    let mut got_sc = vec![0.0f32; m];
+    let mut got_fast = vec![0.0f32; m];
+    dot_q2_k_q8_k_mt_scalar(&raw_row, &y_refs, &mut got_sc);
+    dot_q2_k_q8_k_mt(&raw_row, &y_refs, &mut got_fast);
+    for t in 0..m {
+        let oracle = dot_f64_with_q8k(&deq_oracle, &ys[t]);
+        check_close_f64(SUITE, scenario, seed, 6, "Q2_K scalar dot vs f64 oracle", got_sc[t] as f64, oracle, 1e-3, 1e-4)?;
+        check_close_f64(SUITE, scenario, seed, 7, "Q2_K fast dot vs scalar", got_fast[t] as f64, got_sc[t] as f64, 1e-4, 1e-5)?;
+    }
+    checks += 3;
+
+    if run_expert {
+        let pool = Dsv41CpuPool::new(2);
+        let n_embd = 256usize;
+        let n_ff = 256usize;
+        let mat_bytes = n_ff * BLOCK_Q2_K_BYTES;
+        let gate_zero = vec![0u8; mat_bytes];
+        let mut up_mat = vec![0u8; mat_bytes];
+        let mut down_mat = vec![0u8; mat_bytes];
+        for r in 0..n_ff {
+            up_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
+                .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
+            down_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
+                .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
+        }
+        let m_exp = m.min(3);
+        let y_sub: Vec<Vec<BlockQ8K>> = ys[..m_exp].iter().map(|v| v[..1].to_vec()).collect();
+        let mut out_down = vec![0.0f32; m_exp * n_embd];
+        eval_routed_expert_dspark_mt(
+            &pool,
+            n_embd,
+            n_ff,
+            GgmlType::Q2_K,
+            &gate_zero,
+            GgmlType::Q2_K,
+            &up_mat,
+            GgmlType::Q2_K,
+            &down_mat,
+            10.0,
+            &y_sub,
+            &mut out_down,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "eval_routed_expert_dspark_mt zero", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            8,
+            out_down.iter().all(|&v| v.abs() < 1e-6),
+            "zero gate yields zero SwiGLU expert output",
+            || "non-zero output on zero gate".to_string(),
+        )?;
+
+        eval_routed_expert_dspark_mt(
+            &pool,
+            n_embd,
+            n_ff,
+            GgmlType::Q2_K,
+            &up_mat,
+            GgmlType::Q2_K,
+            &up_mat,
+            GgmlType::Q2_K,
+            &down_mat,
+            10.0,
+            &y_sub,
+            &mut out_down,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "eval_routed_expert_dspark_mt nonzero", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            9,
+            out_down.iter().all(|v| v.is_finite()) && out_down.iter().any(|&v| v.abs() > 1e-6),
+            "non-zero Q2_K DSpark routed expert produces finite non-zero output",
+            || "unexpected non-finite or all-zero output".to_string(),
+        )?;
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
+fn dummy_dsv41_engram_cfg(rng: &mut SimRng) -> Dsv41Config {
+    let mut token_map = vec![10i32, 11, 2, -1, 40];
+    for _ in 0..8 {
+        if rng.chance(1, 5) {
+            token_map.push(-1);
+        } else {
+            token_map.push(rng.range_i32(50, 200));
+        }
+    }
+    Dsv41Config {
+        block_count: 40,
+        n_embd: 5120,
+        context_length: 1048576,
+        n_head: 64,
+        n_head_kv: 1,
+        n_embd_head_k: 512,
+        n_embd_head_v: 512,
+        n_rot: 64,
+        n_lora_q: 1280,
+        o_lora_rank: 1024,
+        o_group_count: 8,
+        sliding_window: 128,
+        n_expert: 384,
+        n_expert_used: 6,
+        n_expert_shared: 1,
+        n_ff_exp: 2304,
+        expert_gating_func: 4,
+        expert_weights_scale: 1.5,
+        expert_weights_norm: true,
+        swiglu_clamp_exp: vec![10.0; 40],
+        swiglu_clamp_shexp: vec![10.0; 40],
+        rope_freq_base: 10000.0,
+        rope_freq_scale: 1.0 / 16.0,
+        rope_orig_ctx: 65536,
+        yarn_beta_fast: 32.0,
+        yarn_beta_slow: 1.0,
+        rms_eps: 1e-20,
+        indexer_head_count: 32,
+        indexer_key_length: 128,
+        indexer_top_k: 512,
+        compress_ratios: vec![0; 43],
+        compress_rope_freq_base: 160000.0,
+        kv_src: vec![-1; 40],
+        topk_src: vec![-1; 40],
+        cand_src: 20,
+        cand_topk_blocks: 2048,
+        cand_block_size: 8,
+        hc_mult: 4,
+        hc_sinkhorn_iters: 20,
+        hc_eps: 1e-6,
+        ple_layers: vec![1, 14],
+        ple_ngram_size: 4,
+        ple_heads_per_ngram: 2,
+        ple_head_dim: 256,
+        ple_n_heads: 6,
+        ple_layer_multipliers: vec![101, 203, 307, 409, 503, 607, 709, 809],
+        ple_head_offsets: vec![0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100],
+        ple_head_vocab_sizes: vec![97, 89, 83, 79, 73, 71, 67, 61, 59, 53, 47, 43],
+        engram_pad_token_id: 2,
+        engram_token_map: token_map,
+    }
+}
+
+fn run_dsv41_engram_diff(seed: u64, run_pread: bool) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_engram_hash_and_iq4_nl_gather";
+    let mut rng = SimRng::new(seed ^ 0xD541_0003);
+    let cfg = dummy_dsv41_engram_cfg(&mut rng);
+    let seq_len = rng.range_usize(6, 20);
+    let mut tokens = vec![3i32, 4, 0, 1];
+    while tokens.len() < seq_len {
+        tokens.push(rng.range_i32(0, cfg.engram_token_map.len() as i32 - 1));
+    }
+
+    let mut out = vec![0u32; seq_len * cfg.ple_n_heads];
+    engram_hash_sequence(&cfg, 0, &tokens, 0, &mut out);
+
+    let pad_cid = cfg.engram_token_map[cfg.engram_pad_token_id] as u64;
+    let mult = &cfg.ple_layer_multipliers[0..cfg.ple_ngram_size];
+    for pos in 0..seq_len {
+        let mut slots = vec![pad_cid; cfg.ple_ngram_size];
+        let mut blocked = false;
+        for g in 0..cfg.ple_ngram_size {
+            if blocked || pos < g {
+                slots[g] = pad_cid;
+                continue;
+            }
+            let tid = tokens[pos - g];
+            let cid = if tid >= 0 && (tid as usize) < cfg.engram_token_map.len() {
+                cfg.engram_token_map[tid as usize]
+            } else {
+                -1
+            };
+            if cid < 0 {
+                blocked = true;
+                slots[g] = pad_cid;
+            } else {
+                slots[g] = cid as u64;
+            }
+        }
+        let mut h = slots[0].wrapping_mul(mult[0]);
+        for n in 2..=cfg.ple_ngram_size {
+            h ^= slots[n - 1].wrapping_mul(mult[n - 1]);
+            for k in 0..cfg.ple_heads_per_ngram {
+                let h_idx = (n - 2) * cfg.ple_heads_per_ngram + k;
+                let exp = (h % (cfg.ple_head_vocab_sizes[h_idx] as u64)) as u32
+                    + cfg.ple_head_offsets[h_idx];
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    pos as u64,
+                    out[pos * cfg.ple_n_heads + h_idx] == exp,
+                    "dsv41 engram_hash_sequence matches independent blocked-propagation oracle",
+                    || {
+                        format!(
+                            "pos={pos} head={h_idx} got={} exp={exp}",
+                            out[pos * cfg.ple_n_heads + h_idx]
+                        )
+                    },
+                )?;
+            }
+        }
+    }
+
+    let mut tbl = vec![0u8; 8 * 144];
+    for row in 0..8usize {
+        let r = &mut tbl[row * 144..(row + 1) * 144];
+        for b in 0..8usize {
+            let blk = &mut r[b * 18..(b + 1) * 18];
+            let d16 = 0x3800u16 + (row as u16) * 16 + (b as u16);
+            blk[0..2].copy_from_slice(&d16.to_le_bytes());
+            for k in 2..18 {
+                blk[k] = rng.next_u8();
+            }
+        }
+    }
+    let ids: Vec<u32> = (0..64).map(|_| rng.next_usize(8) as u32).collect();
+    let mut gathered = vec![0.0f32; ids.len() * 256];
+    gather_engram_rows_f32(&tbl, 256, &ids, &mut gathered);
+    for (qi, &rid) in ids.iter().enumerate() {
+        let row_bytes = &tbl[(rid as usize) * 144..(rid as usize + 1) * 144];
+        for b in 0..8usize {
+            let blk = &row_bytes[b * 18..(b + 1) * 18];
+            let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+            for j in 0..16 {
+                let lo = KVALUES_IQ4NL[(blk[2 + j] & 0x0f) as usize] as f64;
+                let hi = KVALUES_IQ4NL[(blk[2 + j] >> 4) as usize] as f64;
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    qi as u64,
+                    "IQ4_NL gather low",
+                    gathered[qi * 256 + b * 32 + j] as f64,
+                    d * lo,
+                    1e-5,
+                    1e-5,
+                )?;
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    qi as u64,
+                    "IQ4_NL gather high",
+                    gathered[qi * 256 + b * 32 + 16 + j] as f64,
+                    d * hi,
+                    1e-5,
+                    1e-5,
+                )?;
+            }
+        }
+    }
+    let mut checks = 2u64;
+
+    if run_pread {
+        let guard = TempFileGuard::new("dsv41_eng_pread", seed, "bin");
+        let pad = vec![0xA5u8; 64];
+        {
+            let mut f = std::fs::File::create(guard.path()).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 100, "create pread file", e.to_string())
+            })?;
+            f.write_all(&pad)
+                .and_then(|_| f.write_all(&tbl))
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 100, "write pread file", e.to_string()))?;
+        }
+        let f = std::fs::File::open(guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 101, "open pread file", e.to_string())
+        })?;
+        let pool = Dsv41CpuPool::new(2);
+        let mut pread_out = vec![0.0f32; ids.len() * 256];
+        gather_engram_rows_pread(&f, 64, 256, &ids, &mut pread_out, Some(&pool)).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 101, "gather_engram_rows_pread", e.to_string())
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            101,
+            pread_out == gathered,
+            "gather_engram_rows_pread matches gather_engram_rows_f32 bit-exact",
+            || "pread vs mmap output mismatch".to_string(),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_moe_r4_m1_to_m12_vs_raw_and_f64_oracle";
+    let mut rng = SimRng::new(seed ^ 0xD541_0004);
+    let d = 512usize;
+    let ff = 512usize;
+    let n_exp = 6usize;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+
+    let g_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let u_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+    let d_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+    let mut g_all = Vec::with_capacity(n_exp * ff * g_rb);
+    let mut u_all = Vec::with_capacity(n_exp * ff * u_rb);
+    let mut d_all = Vec::with_capacity(n_exp * d * d_rb);
+    for _ in 0..n_exp * ff {
+        g_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
+        u_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_x, &mut rng));
+    }
+    for _ in 0..n_exp * d {
+        d_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ff, &mut rng));
+    }
+
+    let guard = TempFileGuard::new("dsv41_moe_diff", seed, "gguf");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&3u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 3] = [
+        ("blk.0.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XXS as u32, &g_all),
+        ("blk.0.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XS as u32, &u_all),
+        ("blk.0.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], GgmlType::IQ1_M as u32, &d_all),
+    ];
+    let mut offsets = [0usize; 3];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+    std::fs::write(guard.path(), &buf).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "write moe diff gguf", e.to_string())
+    })?;
+
+    let mut cfg = dummy_dsv41_engram_cfg(&mut rng);
+    cfg.block_count = 1;
+    cfg.n_embd = d;
+    cfg.n_ff_exp = ff;
+    cfg.n_expert = n_exp;
+    cfg.n_expert_used = 6;
+    cfg.swiglu_clamp_exp = vec![7.0];
+    cfg.swiglu_clamp_shexp = vec![7.0];
+
+    let gm = GgufModel::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "open moe diff gguf", e.to_string())
+    })?;
+    let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "from_gguf raw", e.to_string())
+    })?;
+    moe_raw.set_use_r4(false);
+    let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "from_gguf r4", e.to_string())
+    })?;
+    moe_r4.set_use_r4(true);
+    moe_r4.set_r4_limits(usize::MAX, 1, 16);
+
+    let pool = Dsv41CpuPool::new(2);
+    let mut checks = 0u64;
+
+    for m_tok in [1usize, 2, 3, 4, 6, 8, 12] {
+        let cur: Vec<f32> = (0..m_tok * d).map(|_| rng.signed_f32(1.2)).collect();
+        let mut jobs = Vec::new();
+        jobs.push((0usize, (0..m_tok).map(|t| (t, 0.25 + 0.03 * (t as f32))).collect()));
+        if m_tok >= 2 {
+            jobs.push((1usize, (0..m_tok).step_by(2).map(|t| (t, 0.4)).collect()));
+            jobs.push((2usize, vec![(m_tok - 1, 0.35)]));
+        }
+        let mut out_raw = vec![0.0f32; m_tok * d];
+        let mut out_r4 = vec![0.0f32; m_tok * d];
+        let mut out_r4_bg = vec![0.0f32; m_tok * d];
+        moe_raw.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
+        moe_r4.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_r4, &pool);
+        moe_r4.eval_cpu_jobs_bg_sync(0, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
+
+        for i in 0..out_raw.len() {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                m_tok as u64,
+                &format!("M={m_tok} raw vs R4 MoE"),
+                out_r4[i] as f64,
+                out_raw[i] as f64,
+                1e-4,
+                1e-4,
+            )?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                m_tok as u64,
+                out_r4[i].to_bits() == out_r4_bg[i].to_bits(),
+                "MoE R4 bg_sync matches fg bit-exact",
+                || format!("M={m_tok} i={i} fg={} bg={}", out_r4[i], out_r4_bg[i]),
+            )?;
+        }
+
+        if m_tok == 1 {
+            let mut x_q8 = vec![BlockQ8K::default(); nb_x];
+            quantize_row_q8_k(&cur, &mut x_q8);
+            let mut mid_f32 = vec![0.0f32; ff];
+            for r in 0..ff {
+                let g_w = independent_dequant_iq2_xxs_f64(&g_all[r * g_rb..(r + 1) * g_rb], nb_x);
+                let u_w = independent_dequant_iq2_xs_f64(&u_all[r * u_rb..(r + 1) * u_rb], nb_x);
+                let g = dot_f64_with_q8k(&g_w, &x_q8);
+                let u = dot_f64_with_q8k(&u_w, &x_q8).clamp(-7.0, 7.0);
+                let silu_g = (g / (1.0 + (-g).exp())).min(7.0);
+                mid_f32[r] = (silu_g * u) as f32;
+            }
+            let mut mid_q8 = vec![BlockQ8K::default(); nb_ff];
+            quantize_row_q8_k(&mid_f32, &mut mid_q8);
+            for r in 0..d {
+                let dn_w = independent_dequant_iq1_m_f64(&d_all[r * d_rb..(r + 1) * d_rb], nb_ff);
+                let exp_v = 0.25 * dot_f64_with_q8k(&dn_w, &mid_q8);
+                let mut tie_slack = 0.0f64;
+                for k in 0..ff {
+                    let bd = mid_q8[k / QK_K].d as f64;
+                    if bd != 0.0 {
+                        let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                        if (frac - 0.5).abs() < 1e-2 {
+                            tie_slack += 0.25 * bd.abs() * dn_w[k].abs();
+                        }
+                    }
+                }
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    r as u64,
+                    "M=1 R4 MoE vs independent f64 IQ SwiGLU oracle",
+                    out_r4[r] as f64,
+                    exp_v,
+                    5e-3 + tie_slack,
+                    5e-3,
+                )?;
+            }
+        }
+        checks += 1;
+    }
+
+    drop(moe_raw);
+    drop(moe_r4);
+    drop(gm);
+    Ok(checks)
+}
+
+fn make_random_iq_mat(ty: GgmlType, nrows: usize, nb: usize, rng: &mut SimRng) -> (Vec<u8>, usize) {
+    let rb = ty.nbytes(nb * QK_K).unwrap();
+    let mut mat = Vec::with_capacity(nrows * rb);
+    for _ in 0..nrows {
+        mat.extend_from_slice(&make_random_iq_row(ty, nb, rng));
+    }
+    (mat, rb)
+}
+
+fn run_cpu_iq_r4_nolut_and_pool_diff(seed: u64, exhaustive: bool, is_heavy: bool) -> Result<u64, SimFailure> {
+    let scenario = "cpu_iq_packed_r4_nolut_gather_and_pool_diff";
+    let mut rng = SimRng::new(seed ^ 0x4400_0005);
+    let mut checks = 0u64;
+
+    for base in (0..128usize).step_by(8) {
+        let mut lo7 = 0u64;
+        for j in 0..8 {
+            lo7 |= ((base + j) as u64) << (j * 8);
+        }
+        if let Some(got_u64) = avx512_parity_signs_u64(lo7) {
+            let got = got_u64.to_le_bytes();
+            for j in 0..8 {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (base + j) as u64,
+                    got[j] == KSIGNS_IQ2XS[base + j],
+                    "SWAR avx512_parity_signs_u64 matches KSIGNS_IQ2XS",
+                    || format!("idx={} got={} exp={}", base + j, got[j], KSIGNS_IQ2XS[base + j]),
+                )?;
+            }
+        }
+    }
+    checks += 1;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        core::mem::size_of::<BlockIq1MR4Nolut>() == 312,
+        "BlockIq1MR4Nolut exact layout size 312 bytes",
+        || format!("got={}", core::mem::size_of::<BlockIq1MR4Nolut>()),
+    )?;
+    checks += 1;
+
+    if is_heavy {
+        let nb = 4usize;
+        let n = nb * QK_K;
+        let m_pack = 7usize;
+        let mut y_pvecs = Vec::with_capacity(m_pack);
+        for _ in 0..m_pack {
+            let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.4)).collect();
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_pvecs.push(q);
+        }
+        let mut packed7 = vec![BlockQ8K::default(); nb * m_pack];
+        for i in 0..nb {
+            for t in 0..m_pack {
+                packed7[i * m_pack + t] = y_pvecs[t][i];
+            }
+        }
+        let y_prefs: Vec<&[BlockQ8K]> = y_pvecs.iter().map(|v| v.as_slice()).collect();
+
+        for ty in [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M] {
+            let (mat, rb) = make_random_iq_mat(ty, 3, nb, &mut rng);
+            let mut out_ref = vec![0.0f32; m_pack * 3];
+            let mut out_pack = vec![0.0f32; m_pack * 3];
+            matmul_rows_mt(ty, &mat, rb, 0, 3, &y_prefs, &mut out_ref, 3);
+            matmul_rows_packed(ty, &mat, rb, 0, 3, &packed7, nb, m_pack, &mut out_pack, 3);
+            for i in 0..out_ref.len() {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    i as u64,
+                    &format!("{ty:?} matmul_rows_mt vs matmul_rows_packed"),
+                    out_pack[i] as f64,
+                    out_ref[i] as f64,
+                    1e-4,
+                    1e-5,
+                )?;
+            }
+            if let Some((out_g1, out_s1, out_gp)) =
+                avx512_raw_gather_vs_scalar(ty, &mat, rb, 3, &y_pvecs[0], &packed7, nb, m_pack)
+            {
+                for r in 0..3 {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        r as u64,
+                        out_g1[r].to_bits() == out_s1[r].to_bits(),
+                        "AVX-512 raw gather vs scalar LUT m1 bit-exact",
+                        || format!("{ty:?} r={r} g={} s={}", out_g1[r], out_s1[r]),
+                    )?;
+                }
+                for i in 0..out_ref.len() {
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        i as u64,
+                        &format!("{ty:?} raw gather packed vs mt"),
+                        out_gp[i] as f64,
+                        out_ref[i] as f64,
+                        1e-4,
+                        1e-5,
+                    )?;
+                }
+            }
+            checks += 2;
+        }
+
+        let pool = Dsv41CpuPool::new(4);
+        let len = rng.range_usize(32, 96);
+        let (after_bg, after_fg) = pool.run_bg_and_fg_iota_test(len);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            after_bg.len() == len
+                && after_fg.len() == len
+                && (0..len).all(|i| after_bg[i] == i * 3 + 7 && after_fg[i] == i * 3 + 8),
+            "Dsv41CpuPool bg workers + fg parallel_for exact iota",
+            || format!("len={len}"),
+        )?;
+        checks += 1;
+
+        let max_m = 16usize;
+        let mut y_vecs = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.35)).collect();
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_vecs.push(q);
+        }
+
+        let nrows_list: &[usize] = if exhaustive { &[1, 3, 5, 13, 16] } else { &[3, 13] };
+        for ty in [GgmlType::IQ1_M, GgmlType::IQ2_XXS, GgmlType::IQ2_XS] {
+            for &nrows in nrows_list {
+                let (raw, rb) = make_random_iq_mat(ty, nrows, nb, &mut rng);
+                let r4 = AlignedR4Buf::from_raw(ty, &raw, nrows, nb);
+
+                let mut ref_all = vec![0.0f32; max_m * nrows];
+                for t in 0..max_m {
+                    for r in 0..nrows {
+                        let row = &raw[r * rb..(r + 1) * rb];
+                        ref_all[t * nrows + r] = match ty {
+                            GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+
+                let mut out_m1 = vec![99.0f32; nrows];
+                let mut out_m1_sc = vec![0.0f32; nrows];
+                matmul_r4_m1(ty, &r4, nb, 0, nrows, &y_vecs[0], &mut out_m1);
+                matmul_r4_scalar(ty, &r4, nb, 0, nrows, &y_vecs[0], 1, &mut out_m1_sc, nrows);
+                for r in 0..nrows {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        r as u64,
+                        out_m1[r].to_bits() == out_m1_sc[r].to_bits(),
+                        "matmul_r4_m1 matches matmul_r4_scalar bit-exact",
+                        || format!("{ty:?} nrows={nrows} r={r} got={} sc={}", out_m1[r], out_m1_sc[r]),
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        r as u64,
+                        &format!("{ty:?} R4 m1 vs scalar"),
+                        out_m1[r] as f64,
+                        ref_all[r] as f64,
+                        1e-5,
+                        1e-5,
+                    )?;
+                }
+
+                if nrows >= 5 {
+                    let r0 = 1usize;
+                    let r1 = nrows - 1;
+                    let mut sub = vec![-77.0f32; r1 - r0];
+                    matmul_r4_m1(ty, &r4, nb, r0, r1, &y_vecs[0], &mut sub);
+                    for r in r0..r1 {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            r as u64,
+                            sub[r - r0].to_bits() == out_m1_sc[r].to_bits(),
+                            "matmul_r4_m1 subrange matches full slice bit-exact",
+                            || format!("{ty:?} nrows={nrows} r={r}"),
+                        )?;
+                    }
+                }
+
+                let ms: &[usize] = if exhaustive && nrows == 13 {
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16]
+                } else if exhaustive {
+                    &[1, 2, 3, 4, 6, 8]
+                } else {
+                    &[1, 4, 9, 16]
+                };
+                for &m in ms {
+                    let mut packed = vec![BlockQ8K::default(); nb * m];
+                    for i in 0..nb {
+                        for t in 0..m {
+                            packed[i * m + t] = y_vecs[t][i];
+                        }
+                    }
+                    let mut out = vec![-123.0f32; m * nrows];
+                    let mut out_sc = vec![0.0f32; m * nrows];
+                    matmul_r4_packed(ty, &r4, nb, 0, nrows, &packed, m, &mut out, nrows);
+                    matmul_r4_scalar(ty, &r4, nb, 0, nrows, &packed, m, &mut out_sc, nrows);
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let got = out[t * nrows + r];
+                            let sc = out_sc[t * nrows + r];
+                            let exp = ref_all[t * nrows + r];
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                (t * nrows + r) as u64,
+                                got.to_bits() == sc.to_bits(),
+                                "matmul_r4_packed matches matmul_r4_scalar bit-exact",
+                                || format!("{ty:?} nrows={nrows} M={m} t={t} r={r} got={got} sc={sc}"),
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                (t * nrows + r) as u64,
+                                &format!("{ty:?} R4 packed M={m} vs raw scalar"),
+                                got as f64,
+                                exp as f64,
+                                1e-5,
+                                1e-5,
+                            )?;
+                        }
+                    }
+
+                    if nrows == 13 && (m == 1 || m == 4 || m == 6 || m == 12) {
+                        let mut out_sub = vec![-999.0f32; m * nrows];
+                        matmul_r4_packed(ty, &r4, nb, 3, 11, &packed, m, &mut out_sub, nrows);
+                        for t in 0..m {
+                            for r in 0..nrows {
+                                if (3..11).contains(&r) {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        seed,
+                                        (t * nrows + r) as u64,
+                                        out_sub[t * nrows + r].to_bits()
+                                            == out[t * nrows + r].to_bits(),
+                                        "matmul_r4_packed subrange [3..11] bit-exact",
+                                        || format!("{ty:?} M={m} t={t} r={r}"),
+                                    )?;
+                                } else {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        seed,
+                                        (t * nrows + r) as u64,
+                                        out_sub[t * nrows + r] == -999.0,
+                                        "matmul_r4_packed subrange zero out-of-range clobber",
+                                        || format!("{ty:?} M={m} t={t} r={r} got={}", out_sub[t * nrows + r]),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+
+                    if nrows == 13 {
+                        if let Some((out_g, out_s)) =
+                            avx512_r4_gather_vs_scalar(ty, &r4, nb, nrows, &packed, m)
+                        {
+                            for i in 0..out_g.len() {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    i as u64,
+                                    out_g[i].to_bits() == out_s[i].to_bits(),
+                                    "AVX-512 R4 gather vs scalar LUT bit-exact",
+                                    || format!("{ty:?} M={m} i={i} g={} s={}", out_g[i], out_s[i]),
+                                )?;
+                            }
+                        }
+                    }
+                }
+
+                if ty == GgmlType::IQ1_M {
+                    let r4_cmp = AlignedR4Buf::from_raw_ext(GgmlType::IQ1_M, &raw, nrows, nb, false);
+                    let r4_nl = AlignedR4Buf::from_raw_ext(GgmlType::IQ1_M, &raw, nrows, nb, true);
+                    let nl_ms: &[usize] = if exhaustive {
+                        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+                    } else {
+                        &[1, 3, 8, 13, 16]
+                    };
+                    for &m in nl_ms {
+                        let mut packed = vec![BlockQ8K::default(); nb * m];
+                        for i in 0..nb {
+                            for t in 0..m {
+                                packed[i * m + t] = y_vecs[t][i];
+                            }
+                        }
+                        let mut out_cmp = vec![0.0f32; m * nrows];
+                        let mut out_nl = vec![0.0f32; m * nrows];
+                        let mut out_nl_sc = vec![0.0f32; m * nrows];
+                        matmul_r4_packed_ext(
+                            GgmlType::IQ1_M,
+                            &r4_cmp,
+                            nb,
+                            0,
+                            nrows,
+                            &packed,
+                            m,
+                            &mut out_cmp,
+                            nrows,
+                            false,
+                        );
+                        matmul_r4_packed_ext(
+                            GgmlType::IQ1_M,
+                            &r4_nl,
+                            nb,
+                            0,
+                            nrows,
+                            &packed,
+                            m,
+                            &mut out_nl,
+                            nrows,
+                            true,
+                        );
+                        matmul_r4_scalar_ext(
+                            GgmlType::IQ1_M,
+                            &r4_nl,
+                            nb,
+                            0,
+                            nrows,
+                            &packed,
+                            m,
+                            &mut out_nl_sc,
+                            nrows,
+                            true,
+                        );
+                        for t in 0..m {
+                            for r in 0..nrows {
+                                let idx = t * nrows + r;
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    idx as u64,
+                                    out_nl[idx].to_bits() == out_cmp[idx].to_bits()
+                                        && out_nl[idx].to_bits() == out_nl_sc[idx].to_bits(),
+                                    "IQ1_M_R4_NOLUT bit-exact vs COMPACT and NOLUT scalar",
+                                    || {
+                                        format!(
+                                            "nrows={nrows} M={m} t={t} r={r} nl={} cmp={} sc={}",
+                                            out_nl[idx], out_cmp[idx], out_nl_sc[idx]
+                                        )
+                                    },
+                                )?;
+                                check_close_f64(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    idx as u64,
+                                    "IQ1_M_R4_NOLUT vs raw scalar",
+                                    out_nl[idx] as f64,
+                                    ref_all[idx] as f64,
+                                    1e-5,
+                                    1e-5,
+                                )?;
+                            }
+                        }
+                        if m == 1 {
+                            let mut out_m1 = vec![0.0f32; nrows];
+                            matmul_r4_m1_ext(
+                                GgmlType::IQ1_M,
+                                &r4_nl,
+                                nb,
+                                0,
+                                nrows,
+                                &y_vecs[0],
+                                &mut out_m1,
+                                true,
+                            );
+                            for r in 0..nrows {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    r as u64,
+                                    out_m1[r].to_bits() == out_nl[r].to_bits(),
+                                    "IQ1_M_R4_NOLUT m1_ext matches packed bit-exact",
+                                    || format!("nrows={nrows} r={r}"),
+                                )?;
+                            }
+                        }
+                        if nrows == 13 && (m == 1 || m == 4 || m == 13 || m == 16) {
+                            let mut out_sub = vec![-999.0f32; m * nrows];
+                            matmul_r4_packed_ext(
+                                GgmlType::IQ1_M,
+                                &r4_nl,
+                                nb,
+                                3,
+                                11,
+                                &packed,
+                                m,
+                                &mut out_sub,
+                                nrows,
+                                true,
+                            );
+                            for t in 0..m {
+                                for r in 0..nrows {
+                                    let idx = t * nrows + r;
+                                    if (3..11).contains(&r) {
+                                        check_invariant(
+                                            SUITE,
+                                            scenario,
+                                            seed,
+                                            idx as u64,
+                                            out_sub[idx].to_bits() == out_nl[idx].to_bits(),
+                                            "IQ1_M_R4_NOLUT subrange [3..11] bit-exact",
+                                            || format!("M={m} t={t} r={r}"),
+                                        )?;
+                                    } else {
+                                        check_invariant(
+                                            SUITE,
+                                            scenario,
+                                            seed,
+                                            idx as u64,
+                                            out_sub[idx] == -999.0,
+                                            "IQ1_M_R4_NOLUT subrange zero out-of-range clobber",
+                                            || format!("M={m} t={t} r={r}"),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                checks += 3;
+            }
+        }
+    }
+
+    Ok(checks)
+}
+
+fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "moe_fused_m1_general_bg_and_r4_nolut_diff";
+    let mut rng = SimRng::new(seed ^ 0x40E0_0006);
+    let d = 512usize;
+    let ff = 512usize;
+    let n_exp = 6usize;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+
+    let (g_all, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff, nb_x, &mut rng);
+    let (u_all, _) = make_random_iq_mat(GgmlType::IQ2_XS, n_exp * ff, nb_x, &mut rng);
+    let (d_all, _) = make_random_iq_mat(GgmlType::IQ1_M, n_exp * d, nb_ff, &mut rng);
+
+    let mut own_raw = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        GgmlType::IQ2_XXS,
+        g_all.clone(),
+        GgmlType::IQ2_XS,
+        u_all.clone(),
+        GgmlType::IQ1_M,
+        d_all.clone(),
+        false,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "OwnedCpuMoe raw", e))?;
+    let mut own_r4 = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        GgmlType::IQ2_XXS,
+        g_all.clone(),
+        GgmlType::IQ2_XS,
+        u_all.clone(),
+        GgmlType::IQ1_M,
+        d_all.clone(),
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "OwnedCpuMoe r4", e))?;
+    let mut own_nl = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        GgmlType::IQ2_XXS,
+        g_all,
+        GgmlType::IQ2_XS,
+        u_all,
+        GgmlType::IQ1_M,
+        d_all,
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "OwnedCpuMoe nolut", e))?;
+
+    own_r4.moe.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, false);
+    own_nl.moe.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, true);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        !own_r4.moe.r4_iq1m_nolut()
+            && own_nl.moe.r4_iq1m_nolut()
+            && own_r4.moe.r4_repacked_experts() == 0
+            && own_r4.moe.r4_arena_bytes() == 0,
+        "OwnedCpuMoe compact vs nolut mode flags and clean initial state",
+        || format!("cmp_nl={} nl={}", own_r4.moe.r4_iq1m_nolut(), own_nl.moe.r4_iq1m_nolut()),
+    )?;
+
+    let pool = Dsv41CpuPool::new(4);
+    let cur: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.4)).collect();
+    let mut checks = 1u64;
+
+    for n_cpu in [1usize, 2, 3, 4, 5, 6] {
+        let jobs: Vec<(usize, Vec<(usize, f32)>)> = (0..n_cpu)
+            .map(|j| (j, vec![(0usize, 0.1 + 0.07 * (j as f32))]))
+            .collect();
+        let mut out_fused_raw = vec![999.0f32; d];
+        own_raw.moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_fused_raw, &pool);
+
+        let mut out_fused_r4 = vec![888.0f32; d];
+        own_r4.moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_fused_r4, &pool);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            n_cpu as u64,
+            own_r4.moe.r4_repacked_experts() == n_cpu,
+            "fused M=1 repacks exact count of touched experts",
+            || format!("n_cpu={n_cpu} repacked={}", own_r4.moe.r4_repacked_experts()),
+        )?;
+
+        let mut out_bg_r4 = vec![777.0f32; d];
+        own_r4.moe.eval_cpu_jobs_bg_sync(0, &cur, 1, &jobs, 7.0, &mut out_bg_r4, &pool);
+
+        let mut cur2 = Vec::with_capacity(2 * d);
+        cur2.extend_from_slice(&cur);
+        cur2.extend_from_slice(&cur);
+        let mut out_gen = vec![0.0f32; 2 * d];
+        own_raw.moe.eval_cpu_jobs(0, &cur2, 2, &jobs, 7.0, &mut out_gen, &pool);
+
+        for i in 0..d {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                n_cpu as u64,
+                "fused M=1 raw vs general path",
+                out_fused_raw[i] as f64,
+                out_gen[i] as f64,
+                1e-5,
+                1e-5,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                n_cpu as u64,
+                "fused M=1 R4 vs general path",
+                out_fused_r4[i] as f64,
+                out_gen[i] as f64,
+                1e-5,
+                1e-5,
+            )?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                n_cpu as u64,
+                out_bg_r4[i].to_bits() == out_fused_r4[i].to_bits(),
+                "fused M=1 bg_sync matches fg bit-exact",
+                || format!("n_cpu={n_cpu} i={i} bg={} fg={}", out_bg_r4[i], out_fused_r4[i]),
+            )?;
+        }
+        checks += 3;
+    }
+
+    for m_tok in [1usize, 2, 4, 8] {
+        let cur_m: Vec<f32> = (0..m_tok * d).map(|_| rng.signed_f32(1.25)).collect();
+        let jobs: Vec<(usize, Vec<(usize, f32)>)> = if m_tok == 1 {
+            vec![(0, vec![(0, 0.6)]), (1, vec![(0, 0.4)])]
+        } else {
+            vec![
+                (0, (0..m_tok).map(|t| (t, 0.3 + 0.02 * (t as f32))).collect()),
+                (1, (0..m_tok).step_by(2).map(|t| (t, 0.5)).collect()),
+            ]
+        };
+        let mut out_raw = vec![0.0f32; m_tok * d];
+        let mut out_cmp = vec![0.0f32; m_tok * d];
+        let mut out_nl = vec![0.0f32; m_tok * d];
+        let mut out_nl_bg = vec![0.0f32; m_tok * d];
+        own_raw.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_raw, &pool);
+        own_r4.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_cmp, &pool);
+        own_nl.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl, &pool);
+        own_nl.moe.eval_cpu_jobs_bg_sync(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl_bg, &pool);
+
+        for i in 0..out_raw.len() {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                m_tok as u64,
+                "MoE R4 NOLUT vs raw",
+                out_nl[i] as f64,
+                out_raw[i] as f64,
+                1e-5,
+                1e-5,
+            )?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                m_tok as u64,
+                out_cmp[i].to_bits() == out_nl[i].to_bits()
+                    && out_nl[i].to_bits() == out_nl_bg[i].to_bits(),
+                "MoE R4 NOLUT matches compact and bg_sync bit-exact",
+                || {
+                    format!(
+                        "M={m_tok} i={i} cmp={} nl={} bg={}",
+                        out_cmp[i], out_nl[i], out_nl_bg[i]
+                    )
+                },
+            )?;
+        }
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
+fn make_random_q2_k_bytes(nrows: usize, nb: usize, rng: &mut SimRng) -> Vec<u8> {
+    let row_bytes = nb * BLOCK_Q2_K_BYTES;
+    let mut raw = vec![0u8; nrows * row_bytes];
+    for r in 0..nrows {
+        for b in 0..nb {
+            let blk = &mut raw[r * row_bytes + b * BLOCK_Q2_K_BYTES
+                ..r * row_bytes + (b + 1) * BLOCK_Q2_K_BYTES];
+            rng.fill_bytes(&mut blk[0..80]);
+            let d = f32_to_f16(0.02 + 0.005 * (rng.next_usize(7) as f32));
+            let dmin = f32_to_f16(0.01 + 0.003 * (rng.next_usize(5) as f32));
+            blk[80..82].copy_from_slice(&d.to_le_bytes());
+            blk[82..84].copy_from_slice(&dmin.to_le_bytes());
+        }
+    }
+    raw
+}
+
+fn run_dspark_q2k_r4_and_q8_soa_diff(seed: u64, exhaustive: bool, is_heavy: bool) -> Result<u64, SimFailure> {
+    let scenario = "dspark_q2k_r4_q8_soa_argmax_entropy_diff";
+    let mut rng = SimRng::new(seed ^ 0xD594_0007);
+    let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        core::mem::size_of::<BlockQ2KR4>() == 336,
+        "BlockQ2KR4 exact layout size 336 bytes",
+        || format!("got={}", core::mem::size_of::<BlockQ2KR4>()),
+    )?;
+    checks += 1;
+
+    let n_groups = rng.range_usize(2, 6);
+    let blks_per_g = rng.range_usize(2, 5);
+    let total_b = n_groups * blks_per_g;
+    let mut raw_q8 = vec![0u8; total_b * 34];
+    for b in 0..total_b {
+        let off = b * 34;
+        let d_h = f32_to_f16(0.05 + rng.next_f32() * 1.5);
+        raw_q8[off..off + 2].copy_from_slice(&d_h.to_le_bytes());
+        rng.fill_bytes(&mut raw_q8[off + 2..off + 34]);
+    }
+    let mut soa_all = Vec::new();
+    repack_q8_0_to_soa_into(&raw_q8, &mut soa_all);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        soa_all.len() == raw_q8.len()
+            && (0..total_b).all(|b| {
+                soa_all[b * 32..(b + 1) * 32] == raw_q8[b * 34 + 2..(b + 1) * 34]
+                    && soa_all[total_b * 32 + b * 2..total_b * 32 + b * 2 + 2]
+                        == raw_q8[b * 34..b * 34 + 2]
+            }),
+        "repack_q8_0_to_soa_into matches exact SoA byte bijection",
+        || format!("total_b={total_b}"),
+    )?;
+
+    let mut soa_grp = Vec::new();
+    repack_q8_0_grouped_to_soa_into(&raw_q8, n_groups, &mut soa_grp);
+    let grp_bytes = blks_per_g * 34;
+    let mut grp_ok = soa_grp.len() == raw_q8.len();
+    for g in 0..n_groups {
+        let sub = &soa_grp[g * grp_bytes..(g + 1) * grp_bytes];
+        for b in 0..blks_per_g {
+            let src = &raw_q8[(g * blks_per_g + b) * 34..(g * blks_per_g + b + 1) * 34];
+            if sub[b * 32..(b + 1) * 32] != src[2..34]
+                || sub[blks_per_g * 32 + b * 2..blks_per_g * 32 + b * 2 + 2] != src[0..2]
+            {
+                grp_ok = false;
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        grp_ok,
+        "repack_q8_0_grouped_to_soa_into matches per-group SoA layout",
+        || format!("n_groups={n_groups} blks_per_g={blks_per_g}"),
+    )?;
+
+    let mut f16_buf = Vec::new();
+    repack_q8_0_to_f16_into(&raw_q8[..blks_per_g * 34], &mut f16_buf);
+    let mut deq_ref = vec![0.0f32; blks_per_g * 32];
+    dequantize_row_q8_0(&raw_q8[..blks_per_g * 34], &mut deq_ref);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        f16_buf.len() == blks_per_g * 64,
+        "repack_q8_0_to_f16_into output byte length exact",
+        || format!("got={} exp={}", f16_buf.len(), blks_per_g * 64),
+    )?;
+    for i in 0..deq_ref.len() {
+        let h = u16::from_le_bytes([f16_buf[2 * i], f16_buf[2 * i + 1]]);
+        let got = f16_to_f32(h);
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            "repack_q8_0_to_f16_into vs dequantize_row_q8_0",
+            got as f64,
+            deq_ref[i] as f64,
+            2e-3,
+            2e-3,
+        )?;
+    }
+    checks += 3;
+
+    for len in [1usize, 7, 31, 32, 33, 64, 129, 1025] {
+        let mut v: Vec<f32> = (0..len).map(|_| rng.signed_f32(10.0)).collect();
+        if len > 40 {
+            let p1 = rng.range_usize(1, 20);
+            let p2 = len - rng.range_usize(1, 10);
+            v[p1] = 42.5;
+            v[p2] = 42.5;
+        }
+        let got = argmax_f32_fast(&v);
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &x) in v.iter().enumerate() {
+            if x > best_v {
+                best_v = x;
+                best_i = i;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            len as u64,
+            got == best_i,
+            "argmax_f32_fast matches exact scalar first-max oracle including ties",
+            || format!("len={len} got={got} exp={best_i}"),
+        )?;
+    }
+    checks += 1;
+
+    let big_n = 2048usize;
+    let mut big = vec![-10.0f32; big_n];
+    for v in &mut big {
+        *v += rng.next_f32() * 1.3;
+    }
+    let idx0 = rng.next_usize(big_n);
+    let idx1 = (idx0 + 777) % big_n;
+    let idx2 = (idx0 + 1555) % big_n;
+    big[idx0] = 12.0;
+    big[idx1] = 11.5 - rng.next_f32();
+    big[idx2] = 10.2 - rng.next_f32();
+    let temp = 0.5 + rng.next_f32() * 0.8;
+    let h = TargetEntropyGate::logits_entropy_nats(&big, temp);
+    let inv_t = 1.0f32 / temp;
+    let max_l = big.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let cutoff = max_l - 16.0 / inv_t;
+    let mut z = 0.0f64;
+    let mut wx = 0.0f64;
+    for &v in &big {
+        if v >= cutoff {
+            let x = ((v - max_l) * inv_t) as f64;
+            let e = x.exp();
+            z += e;
+            wx += e * x;
+        }
+    }
+    let h_ref = (z.ln() - wx / z).max(0.0);
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        "AVX2 large-vocab logits_entropy_nats vs independent f64 oracle",
+        h as f64,
+        h_ref,
+        1e-5,
+        1e-5,
+    )?;
+    checks += 1;
+
+    if is_heavy {
+        let nb = 4usize;
+        let k = nb * QK_K;
+        let mut ys = vec![vec![BlockQ8K::default(); nb]; 8];
+        for t in 0..8 {
+            let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(2.4)).collect();
+            quantize_row_q8_k(&x, &mut ys[t]);
+        }
+
+        let nrows_list: &[usize] = if exhaustive { &[1, 3, 5, 13, 16] } else { &[3, 13] };
+        let ms_list: &[usize] = if exhaustive { &[1, 2, 3, 4, 5, 6, 7, 8] } else { &[1, 3, 5, 8] };
+        for &nrows in nrows_list {
+            let row_bytes = nb * BLOCK_Q2_K_BYTES;
+            let raw = make_random_q2_k_bytes(nrows, nb, &mut rng);
+            let r4 = repack_q2_k_r4_safe(&raw, nrows, nb);
+
+            for &m in ms_list {
+                let mut y_packed = vec![BlockQ8K::default(); nb * m];
+                for i in 0..nb {
+                    for t in 0..m {
+                        y_packed[i * m + t] = ys[t][i];
+                    }
+                }
+                let y_refs: Vec<&[BlockQ8K]> = ys[..m].iter().map(|v| v.as_slice()).collect();
+
+                let mut out_r4 = vec![0.0f32; m * nrows];
+                let mut out_r4_sc = vec![0.0f32; m * nrows];
+                matmul_q2_k_r4_packed_safe(&r4, nb, 0, nrows, &y_packed, m, &mut out_r4, nrows);
+                matmul_q2_k_r4_scalar_safe(&r4, nb, 0, nrows, &y_packed, m, &mut out_r4_sc, nrows);
+
+                for r in 0..nrows {
+                    let mut ref_row = [0.0f32; 8];
+                    let mut fast_raw = [0.0f32; 8];
+                    dot_q2_k_q8_k_mt_scalar(
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &y_refs,
+                        &mut ref_row[..m],
+                    );
+                    dot_q2_k_q8_k_mt(
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &y_refs,
+                        &mut fast_raw[..m],
+                    );
+                    for t in 0..m {
+                        let got = out_r4[t * nrows + r];
+                        let sc_r4 = out_r4_sc[t * nrows + r];
+                        let sc = ref_row[t];
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (t * nrows + r) as u64,
+                            "Q2_K_R4 scalar vs raw scalar",
+                            sc_r4 as f64,
+                            sc as f64,
+                            1e-4,
+                            1e-4,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (t * nrows + r) as u64,
+                            "Q2_K_R4 packed vs raw scalar",
+                            got as f64,
+                            sc as f64,
+                            1e-4,
+                            1e-4,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (t * nrows + r) as u64,
+                            "Q2_K raw fast vs scalar",
+                            fast_raw[t] as f64,
+                            sc as f64,
+                            1e-4,
+                            1e-4,
+                        )?;
+                    }
+                }
+
+                if nrows == 13 {
+                    let mut out_sub = vec![-777.0f32; m * 8];
+                    matmul_q2_k_r4_packed_safe(&r4, nb, 3, 11, &y_packed, m, &mut out_sub, 8);
+                    for t in 0..m {
+                        for local_r in 0..8 {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                (t * 8 + local_r) as u64,
+                                out_sub[t * 8 + local_r].to_bits()
+                                    == out_r4[t * nrows + (3 + local_r)].to_bits(),
+                                "Q2_K_R4 subrange [3..11] matches full output bit-exact",
+                                || format!("M={m} t={t} local_r={local_r}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            checks += 2;
+        }
+
+        let d = 512usize;
+        let ff = 512usize;
+        let n_exp = 6usize;
+        let b = 5usize;
+        let top_k = 3usize;
+        let nb_d = d / QK_K;
+        let nb_ff = ff / QK_K;
+        let gate_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+        let up_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+        let down_all = make_random_q2_k_bytes(n_exp * d, nb_ff, &mut rng);
+        let host_cur: Vec<f32> = (0..b * d).map(|_| rng.signed_f32(1.1)).collect();
+        let mut host_ids = Vec::with_capacity(b * top_k);
+        let mut host_wts = Vec::with_capacity(b * top_k);
+        let mut uniq_set = BTreeSet::new();
+        for _ in 0..b {
+            let mut chosen = BTreeSet::new();
+            while chosen.len() < top_k {
+                chosen.insert(rng.next_usize(n_exp) as u32);
+            }
+            let mut ws = Vec::with_capacity(top_k);
+            let mut wsum = 0.0f32;
+            for &eid in &chosen {
+                host_ids.push(eid);
+                uniq_set.insert(eid);
+                let w = 0.1 + rng.next_f32();
+                ws.push(w);
+                wsum += w;
+            }
+            for w in ws {
+                host_wts.push(w / wsum);
+            }
+        }
+        let pool = Dsv41CpuPool::new(4);
+        let (uniq, out_raw, out_r4) = eval_dspark_q2_k_layer_raw_and_r4(
+            d,
+            ff,
+            n_exp,
+            b,
+            top_k,
+            10.0,
+            &gate_all,
+            &up_all,
+            &down_all,
+            &host_cur,
+            &host_ids,
+            &host_wts,
+            &pool,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "eval_dspark_q2_k_layer_raw_and_r4", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            uniq == uniq_set.len() && out_raw.len() == b * d && out_r4.len() == b * d,
+            "DSpark Q2_K_R4 layer MoE unique expert count and output length exact",
+            || format!("uniq={uniq} exp={}", uniq_set.len()),
+        )?;
+        for i in 0..out_raw.len() {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                5,
+                "DSpark Q2_K_R4 layer MoE vs raw Q2_K layer MoE",
+                out_r4[i] as f64,
+                out_raw[i] as f64,
+                1e-4,
+                1e-4,
+            )?;
+        }
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
+pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new(SUITE);
+
+    for (idx, &seed) in cfg.seeds.iter().enumerate() {
+        let is_heavy = idx < cfg.heavy_seeds().len();
+        let exhaustive = idx == 0;
+        let mut checks = 0u64;
+        checks += run_iq_quants_and_dot_mt_diff(seed)?;
+        checks += run_cpu_iq_r4_nolut_and_pool_diff(seed, exhaustive, is_heavy)?;
+        checks += run_dspark_math_and_q2_k_diff(seed, is_heavy)?;
+        checks += run_dspark_q2k_r4_and_q8_soa_diff(seed, exhaustive, is_heavy)?;
+        checks += run_dsv41_engram_diff(seed, is_heavy)?;
+        if is_heavy {
+            checks += run_moe_r4_batch_and_f64_oracle_diff(seed)?;
+            checks += run_moe_fused_m1_and_nolut_diff(seed)?;
+        }
+        report.seeds_run += 1;
+        report.ticks_total += 32;
+        report.checks_passed += checks;
+    }
+
+    Ok(report)
+}

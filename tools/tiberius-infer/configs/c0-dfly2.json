@@ -12,14 +12,10 @@
   "run_anthropic": true,
   "log_path": "/tmp/ti_c0_dfly2.log",
   "env": {
-    "CUDA_HOME": "/nix/store/8sp21crsj8kvn8hzhr8n4kfzw09ga7fw-strata-hy4-cuda-home",
-    "CPATH": "/nix/store/8sp21crsj8kvn8hzhr8n4kfzw09ga7fw-strata-hy4-cuda-home/include",
-    "CPLUS_INCLUDE_PATH": "/nix/store/8sp21crsj8kvn8hzhr8n4kfzw09ga7fw-strata-hy4-cuda-home/include",
-    "LD_LIBRARY_PATH": "/nix/store/l3qky03qkjnc50ldy27qbl3ip5nnc8r0-nvidia-x11-595.71.05/lib:/nix/store/8sp21crsj8kvn8hzhr8n4kfzw09ga7fw-strata-hy4-cuda-home/lib",
     "TI_CPU_SPIN_US": "2500"
   },
   "launch_cmd": [
-    "/tmp/tiberius-infer-build/target/release/ti-server",
+    "ti-server",
     "--strata", "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata",
     "--engram", "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
     "--expert-profile", "/optane-pool/hy4-expert-profile.bin",

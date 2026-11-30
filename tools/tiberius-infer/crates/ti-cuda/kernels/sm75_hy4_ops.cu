@@ -1,6 +1,3 @@
-// Phase 3 `sm_75` (RTX 2080 Ti, TU102) full Hy4-Flash runtime kernels.
-// Strictly sm_75 compatible: zero m16n8k16, zero bf16, zero cp.async, SMEM <= 17.5 KiB/CTA.
-
 #include <cuda_fp16.h>
 #include <stdint.h>
 
@@ -34,7 +31,6 @@ __device__ __forceinline__ float block_sum_256(float v, float* sh) {
     return __shfl_sync(0xFFFFFFFFu, r, 0);
 }
 
-// 1. S8_K embedding lookup -> broadcast identically to 4 streams x [M, 4, HID]. Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_embed_s8k_hc_f32(
     const uint8_t* __restrict__ W,
     const int32_t* __restrict__ ids,
@@ -62,7 +58,6 @@ extern "C" __global__ __launch_bounds__(256) void k_embed_s8k_hc_f32(
     }
 }
 
-// 2. RMSNorm rows: out[m, d] = x[m, d] * rsqrt(mean(x^2) + eps) * w[d]. Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_rmsnorm_f32(
     const float* __restrict__ x,
     const float* __restrict__ w_opt,
@@ -90,7 +85,6 @@ extern "C" __global__ __launch_bounds__(256) void k_rmsnorm_f32(
     }
 }
 
-// 3. In-place interleaved 64-dim RoPE: pair (2i, 2i+1). Grid (n_heads, M), Block (32).
 extern "C" __global__ __launch_bounds__(32) void k_rope64_interleaved_f32(
     float* __restrict__ x,
     const int32_t* __restrict__ pos_arr,
@@ -119,7 +113,6 @@ extern "C" __global__ __launch_bounds__(32) void k_rope64_interleaved_f32(
     p[2 * i + 1] = x0 * sn + x1 * cs;
 }
 
-// 4. Engram lookup dequant + per-head RMSNorm96. Grid (M), Block (512).
 extern "C" __global__ __launch_bounds__(512) void k_engram_rows_f32(
     const uint8_t* __restrict__ raw_100,
     const float* __restrict__ lnw_16x96,
@@ -155,8 +148,6 @@ extern "C" __global__ __launch_bounds__(512) void k_engram_rows_f32(
     }
 }
 
-// 5. Engram gated apply across 4 residual streams. Grid (M, 4), Block (256).
-// kv: [5][M][HID] fp32; kvb: [5][HID] fp32; egate: [4][HID] (nk * nq); pre_gamma: [HID]; hcs: [4][HID].
 extern "C" __global__ __launch_bounds__(256) void k_engram_apply_f32(
     float* __restrict__ x,
     const float* __restrict__ kv,
@@ -216,7 +207,6 @@ extern "C" __global__ __launch_bounds__(256) void k_engram_apply_f32(
     }
 }
 
-// 6a. Write MLA KV slot as FP16 [576 x uint16_t = 1152 B/slot]. Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_kv_write_paged_f16(
     const float* __restrict__ kv_a,
     const float* __restrict__ norm_w,
@@ -253,7 +243,6 @@ extern "C" __global__ __launch_bounds__(256) void k_kv_write_paged_f16(
     }
 }
 
-// 6b. Write MLA KV slot as Q8 [512 i8 | 8 fp16 scales | 64 fp16 k_pe = 656 B/slot]. Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_kv_write_paged_q8(
     const float* __restrict__ kv_a,
     const float* __restrict__ norm_w,
@@ -306,7 +295,6 @@ extern "C" __global__ __launch_bounds__(256) void k_kv_write_paged_q8(
     }
 }
 
-// 7a. Shared S_K superblock element decoder (matches ti-cpu S3_K..S8_K bit layouts).
 __device__ __forceinline__ int sk_sb_bytes(int code_id) {
     return (code_id == 3) ? 102
          : (code_id == 4) ? 134
@@ -349,7 +337,6 @@ __device__ __forceinline__ float sk_decode_elem(
     }
 }
 
-// 7. Dequantize S_K [N, K] matrix into FP32 [N, K] (used for kv_b_proj scratch). Grid (N), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f32(
     const uint8_t* __restrict__ W,
     float* __restrict__ out,
@@ -374,7 +361,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f32(
     }
 }
 
-// 7b. Dequantize S_K [N, K] matrix into FP16 [N, K] (reusable cuBLAS prefill staging). Grid (N), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f16(
     const uint8_t* __restrict__ W,
     uint16_t* __restrict__ out_f16,
@@ -400,7 +386,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dequant_sk_matrix_f16(
     }
 }
 
-// 7c. Dequantize Q8_ROW ([N f32 scales] | [N*K i8]) into FP16 [N, K]. Grid ((N*K+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dequant_q8row_f16(
     const uint8_t* __restrict__ W,
     uint16_t* __restrict__ out_f16,
@@ -416,7 +401,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dequant_q8row_f16(
     out_f16[idx] = __half_as_ushort(__float2half((float)qs[idx] * scales[r]));
 }
 
-// 7d. Cast FP32 buffer [n] -> FP16 [n]. Grid ((n+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_f32_to_f16(
     const float* __restrict__ src,
     uint16_t* __restrict__ dst,
@@ -427,7 +411,6 @@ extern "C" __global__ __launch_bounds__(256) void k_f32_to_f16(
     dst[idx] = __half_as_ushort(__float2half(src[idx]));
 }
 
-// 8. MLA prep_q: qa[m, h, 0..512] = q_nope @ wk_b[h], qa[m, h, 512..576] = rope64(q_pe). Grid (NH, M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_f32(
     const float* __restrict__ q_b,
     const float* __restrict__ kv_b_f32,
@@ -475,8 +458,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_f32(
     }
 }
 
-// 8b. Fused S_K / F32 MLA prep_q directly on compressed kv_b_proj, batch-tiled across M <= 8.
-// Grid (NH, 1), Block (256), SMEM = 6144 B (qs[8][192]).
 extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_sk(
     const float* __restrict__ q_b,
     const uint8_t* __restrict__ kv_b_raw,
@@ -563,8 +544,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_prep_q_sk(
     }
 }
 
-// 9. Key-parallel 8-warp FlashDecoding paged / SWA MLA online-sink attention (FP16 or Q8 cache).
-// Grid (NH, M), Block (256), SMEM = 10560 B (<= 17.5 KiB). Zero barriers inside key loop.
 extern "C" __global__ __launch_bounds__(256) void k_mla_paged_attn_f32(
     const float* __restrict__ qa,
     const uint8_t* __restrict__ cache,
@@ -707,8 +686,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_paged_attn_f32(
     dst[256 + tid] = fp16_round ? round_f16_f32(c1) : c1;
 }
 
-// 10. MLA v_up + sigmoid(gate): o[m, h, j] = dot(wv_b[h, j, :], ctx[m, h, :]) * sigmoid(gate[m, h, j]).
-// Grid (NH, M), Block (256), SMEM = 2048 B.
 extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_f32(
     const float* __restrict__ ctx,
     const float* __restrict__ kv_b_f32,
@@ -739,8 +716,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_f32(
     o_out[gi] = fp16_round ? round_f16_f32(val) : val;
 }
 
-// 10b. Warp-coalesced S_K / F32 MLA v_up + sigmoid(gate), batch-tiled for M <= 8.
-// Grid (64, NH), Block (128) = 4 warps/CTA (1 warp per output row j), SMEM = 16384 B (sctx[8][512]).
 extern "C" __global__ __launch_bounds__(128) void k_mla_vup_gate_sk(
     const float* __restrict__ ctx,
     const uint8_t* __restrict__ kv_b_raw,
@@ -818,7 +793,6 @@ extern "C" __global__ __launch_bounds__(128) void k_mla_vup_gate_sk(
     }
 }
 
-// 11a. Unclamped SwiGLU: out[i] = silu(g[i]) * u[i].
 extern "C" __global__ void k_swiglu_unclamped_f32(
     const float* __restrict__ g,
     const float* __restrict__ u,
@@ -831,7 +805,6 @@ extern "C" __global__ void k_swiglu_unclamped_f32(
     out[i] = (gv / (1.0f + expf(-gv))) * u[i];
 }
 
-// 11b. Clamped SwiGLU / fp16 smooth_q divisor for LatentMoE experts.
 extern "C" __global__ void k_swiglu_clamp_div_sq_f32(
     const float* __restrict__ g,
     const float* __restrict__ u,
@@ -850,7 +823,6 @@ extern "C" __global__ void k_swiglu_clamp_div_sq_f32(
     out[i] = (si * uv) / sq;
 }
 
-// 12. Router Top-16 (`E = 512`, tie-break lower index, renorm * scale). Grid (M), Block (256), SMEM = 4160 B.
 extern "C" __global__ __launch_bounds__(256) void k_router_topk16_f32(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
@@ -928,7 +900,6 @@ extern "C" __global__ __launch_bounds__(256) void k_router_topk16_f32(
     }
 }
 
-// 13. Deterministic slot-ordered combine of GPU expert pairs + optional CPU miss output. Grid (M, (D+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_gpu_expert_accumulate_f32(
     const float* __restrict__ y_pairs,
     const int32_t* __restrict__ pos_of,
@@ -953,7 +924,6 @@ extern "C" __global__ __launch_bounds__(256) void k_gpu_expert_accumulate_f32(
     z_out[(size_t)m * D + d] = acc;
 }
 
-// 14. Argmax over logits [M, V] -> out_ids [M]. Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_argmax_f32(
     const float* __restrict__ logits,
     int V,
@@ -1002,7 +972,6 @@ extern "C" __global__ __launch_bounds__(256) void k_argmax_f32(
     }
 }
 
-// 15. Gather rows by index: dst[r, 0..D] = src[tok_idx[r], 0..D]. Grid (M_out, (D+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_gather_rows_f32(
     const float* __restrict__ src,
     const int32_t* __restrict__ tok_idx,
@@ -1017,8 +986,6 @@ extern "C" __global__ __launch_bounds__(256) void k_gather_rows_f32(
     dst[(size_t)r * D + d] = src[(size_t)tok * D + d];
 }
 
-// 16. Write RoPE(q_b[m, h, 192..256]) -> qa_f32[m, h, 512..576] and optionally pack head-major
-// Q_f16 [(h * M + m) * 576 + d] when q_f16_hm != nullptr. Grid (NH, M), Block (256), SMEM = 0 B.
 extern "C" __global__ __launch_bounds__(256) void k_mla_pack_q_rope_f16(
     float* __restrict__ qa_f32,
     const float* __restrict__ q_b,
@@ -1062,7 +1029,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_pack_q_rope_f16(
     }
 }
 
-// 17. Initialize FlashAttention running softmax state and zero ctx. Grid (NH, M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_mla_init_state_f32(
     const float* __restrict__ sinks,
     float* __restrict__ m_state,
@@ -1084,10 +1050,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_init_state_f32(
     dst[256 + tid] = 0.0f;
 }
 
-// 18. Gather & dequantize k_len contiguous KV slots [tile_start..tile_start+k_len] -> K_tile_f16 [k_len, 576].
-// When is_swa && stage_opt != nullptr && kp >= stage_p0, reads staged rows from stage_opt[kp - stage_p0]
-// so prefill chunks >= SWA window (or crossing pos % window == 0) never overwrite live ring history.
-// Grid (k_len), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_kv_gather_f16(
     const uint8_t* __restrict__ cache,
     uint16_t* __restrict__ k_tile_f16,
@@ -1142,8 +1104,6 @@ extern "C" __global__ __launch_bounds__(256) void k_kv_gather_f16(
     }
 }
 
-// 18b. Commit staged SWA KV rows stage[sub_m, slot_bytes] -> swa_kv[phys_swa[r] * slot_bytes].
-// Grid (sub_m), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_swa_commit_stage(
     const uint8_t* __restrict__ stage,
     uint8_t* __restrict__ swa_kv,
@@ -1160,7 +1120,6 @@ extern "C" __global__ __launch_bounds__(256) void k_swa_commit_stage(
     }
 }
 
-// 18c. Zero FP32 buffer dst[0..n]. Grid ((n+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_zero_f32(
     float* __restrict__ dst,
     int n
@@ -1169,9 +1128,6 @@ extern "C" __global__ __launch_bounds__(256) void k_zero_f32(
     if (i < n) dst[i] = 0.0f;
 }
 
-// 18d. Scatter-add one expert's output y_exp[mg, D] into z_out[tok_idx[r], :] with weight tok_w[r].
-// Safe without atomics because Hy4 top-16 router selects distinct experts per token (no duplicate tok_idx[r] within one expert).
-// Grid (mg, (D+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_expert_scatter_add_f32(
     const float* __restrict__ y_exp,
     const int32_t* __restrict__ tok_idx,
@@ -1187,8 +1143,6 @@ extern "C" __global__ __launch_bounds__(256) void k_expert_scatter_add_f32(
     z_out[(size_t)tok * D + d] += tok_w[r] * y_exp[(size_t)r * D + d];
 }
 
-// 19. Tile causal+SWA mask + online softmax over S_tile[hc, M, k_len] -> P_tile[hc, M, k_len] (F16).
-// Grid (hc, M), Block (256), SMEM = 32 B.
 extern "C" __global__ __launch_bounds__(256) void k_mla_tile_softmax_f32_f16(
     const float* __restrict__ s_tile,
     uint16_t* __restrict__ p_tile,
@@ -1268,7 +1222,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_tile_softmax_f32_f16(
     }
 }
 
-// 20. Accumulate ctx[m, h0+h_rel, :] = ctx * tile_corr + ctx_tile[h_rel, m, :]. Grid (hc, M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_mla_accum_ctx_tile_f32(
     float* __restrict__ ctx,
     const float* __restrict__ ctx_tile,
@@ -1290,7 +1243,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_accum_ctx_tile_f32(
     dst[256 + tid] = dst[256 + tid] * corr + src[256 + tid];
 }
 
-// 21. Finalize ctx[m, h, d] /= l_state[h, m] and write FP16 [m, h, d]. Grid (NH, M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_mla_finalize_ctx_f16(
     const float* __restrict__ ctx,
     const float* __restrict__ l_state,
@@ -1316,7 +1268,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_finalize_ctx_f16(
     ctx_f16[off + 256 + tid] = __half_as_ushort(__float2half(c1));
 }
 
-// 22. Multiply out[i] *= sigmoid(gate[i]) (optional fp16_round). Grid ((n+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_mul_sigmoid_gate_f32(
     float* __restrict__ o_out,
     const float* __restrict__ gate,
@@ -1329,7 +1280,6 @@ extern "C" __global__ __launch_bounds__(256) void k_mul_sigmoid_gate_f32(
     o_out[i] = fp16_round ? round_f16_f32(val) : val;
 }
 
-// 23. Single-stream S8_K embedding lookup out[M, HID] (for DFly2). Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_embed_s8k_f32(
     const uint8_t* __restrict__ W,
     const int32_t* __restrict__ ids,
@@ -1354,7 +1304,6 @@ extern "C" __global__ __launch_bounds__(256) void k_embed_s8k_f32(
     }
 }
 
-// 24. DFly2 slot-0 MTP fusion residual: dst[i] += gate[i] * delta[i]. Grid ((D+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dfly_mtp_add_f32(
     float* __restrict__ dst_row,
     const float* __restrict__ gate,
@@ -1366,7 +1315,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dfly_mtp_add_f32(
     dst_row[d] += gate[d] * delta[d];
 }
 
-// 25. DFly2 residual RMSNorm: x[m, d] += rmsnorm(o[m], w)[d]. Grid (M), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dfly_rms_resid_f32(
     float* __restrict__ x,
     const float* __restrict__ o,
@@ -1394,7 +1342,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dfly_rms_resid_f32(
     }
 }
 
-// 26. Elementwise residual add: dst[i] += src[i]. Grid ((n+255)/256), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_add_vec_f32(
     float* __restrict__ dst,
     const float* __restrict__ src,
@@ -1405,7 +1352,6 @@ extern "C" __global__ __launch_bounds__(256) void k_add_vec_f32(
     dst[i] += src[i];
 }
 
-// 27. DFly2 confidence score: out[0] = sigmoid(dot(proj_w, h_corr) + proj_b[0]). Grid (1), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_dfly_conf_score_f32(
     const float* __restrict__ h_corr,
     const float* __restrict__ proj_w,
@@ -1424,8 +1370,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dfly_conf_score_f32(
     }
 }
 
-// 28. DFly2 8-warp FlashDecoding over target DSA KV [0..anchor_pos-1] + draft KV [0..=m].
-// Grid (NH, B), Block (256), SMEM = 10560 B (<= 17.5 KiB).
 extern "C" __global__ __launch_bounds__(256) void k_dfly_paged_attn_f32(
     const float* __restrict__ qa,
     const uint8_t* __restrict__ target_cache,
@@ -1549,7 +1493,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dfly_paged_attn_f32(
     dst[256 + tid] = fp16_round ? round_f16_f32(c1) : c1;
 }
 
-// 29a. Snapshot SWA slots [0..n_slots] across n_swa_layers -> backup. Grid (n_layers, n_slots), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_swa_snapshot_slots(
     const uint8_t* __restrict__ swa_kv,
     uint8_t* __restrict__ backup,
@@ -1570,7 +1513,6 @@ extern "C" __global__ __launch_bounds__(256) void k_swa_snapshot_slots(
     }
 }
 
-// 29b. Restore SWA slots [start_slot..n_slots] from backup -> swa_kv. Grid (n_layers, n_slots - start_slot), Block (256).
 extern "C" __global__ __launch_bounds__(256) void k_swa_restore_slots(
     uint8_t* __restrict__ swa_kv,
     const uint8_t* __restrict__ backup,
@@ -1601,8 +1543,6 @@ __device__ __forceinline__ uint32_t f32_to_ord(float v) {
     return u ^ mask;
 }
 
-// 30. 4-pass 8-bit radix top-N (N <= 256) selection over logits[K, V] -> out_ids[K, N].
-// Grid (K), Block (256), SMEM = 1036 B (<= 17.5 KiB).
 extern "C" __global__ __launch_bounds__(256) void k_dfly_topn_f32(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -1686,7 +1626,6 @@ extern "C" __global__ __launch_bounds__(256) void k_dfly_topn_f32(
     }
 }
 
-// 31. Sparse candidate lm_head scoring (1 warp/row, 8 warps/CTA). Grid ((N+7)/8), Block (256), SMEM = 12288 B.
 extern "C" __global__ __launch_bounds__(256) void k_dfly_cand_score_s8k(
     const uint8_t* __restrict__ W,
     const int32_t* __restrict__ cand_ids,

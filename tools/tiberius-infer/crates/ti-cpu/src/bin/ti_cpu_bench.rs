@@ -1,10 +1,3 @@
-//! `ti-cpu-bench`: Load real `Hy4-Flash-SQ-128.strata` experts into `MADV_HUGEPAGE` DDR4,
-//! verify Cascade Lake AVX-512 BW+VNNI vs `f64` oracle (`rel_err < 1e-4`), and benchmark `M=1, 4, 8`.
-//!
-//! Usage:
-//!   ti-cpu-bench --strata /optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata --layers 41 --threads 12 --reps 7
-//!   ti-cpu-bench --synthetic --threads 4 --reps 5
-
 use std::path::PathBuf;
 use std::time::Instant;
 use ti_cpu::{
@@ -22,7 +15,21 @@ fn median_f64(mut v: Vec<f64>) -> f64 {
     }
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
 fn main() {
+    if let Err(e) = run() {
+        eprintln!("ti-cpu-bench error: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut strata_path: Option<PathBuf> = None;
     let mut max_layers: Option<usize> = None;
@@ -35,20 +42,19 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--strata" => {
-                i += 1;
-                strata_path = Some(PathBuf::from(&args[i]));
+                strata_path = Some(PathBuf::from(next_arg(&args, &mut i, "--strata")?));
             }
             "--layers" => {
-                i += 1;
-                max_layers = Some(args[i].parse().expect("valid --layers"));
+                let raw = next_arg(&args, &mut i, "--layers")?;
+                max_layers = Some(raw.parse().map_err(|_| format!("invalid --layers: {raw}"))?);
             }
             "--threads" => {
-                i += 1;
-                threads = args[i].parse().expect("valid --threads");
+                let raw = next_arg(&args, &mut i, "--threads")?;
+                threads = raw.parse().map_err(|_| format!("invalid --threads: {raw}"))?;
             }
             "--reps" => {
-                i += 1;
-                reps = args[i].parse().expect("valid --reps");
+                let raw = next_arg(&args, &mut i, "--reps")?;
+                reps = raw.parse().map_err(|_| format!("invalid --reps: {raw}"))?;
             }
             "--hi" => hi = true,
             "--synthetic" => synthetic = true,
@@ -56,11 +62,10 @@ fn main() {
                 println!(
                     "Usage: ti-cpu-bench (--strata SQ128.strata | --synthetic) [--layers N] [--threads 12] [--reps 7] [--hi]"
                 );
-                return;
+                return Ok(());
             }
             other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
+                return Err(format!("unknown arg: {other}"));
             }
         }
         i += 1;
@@ -68,11 +73,10 @@ fn main() {
 
     let t_load0 = Instant::now();
     let arena = if synthetic {
-        Hy4ExpertArena::from_synthetic(max_layers.unwrap_or(2), SkCode::S4K, SkCode::S4K, 0xABCD_1234)
-            .expect("create synthetic expert arena")
+        Hy4ExpertArena::from_synthetic(max_layers.unwrap_or(2), SkCode::S4K, SkCode::S4K, 0xABCD_1234)?
     } else {
-        let p = strata_path.expect("--strata is required (or pass --synthetic)");
-        Hy4ExpertArena::load_strata(&p, max_layers).expect("load .strata experts into DDR4 arena")
+        let p = strata_path.ok_or_else(|| "--strata is required (or pass --synthetic)".to_string())?;
+        Hy4ExpertArena::load_strata(&p, max_layers)?
     };
     let load_s = t_load0.elapsed().as_secs_f64();
 
@@ -89,7 +93,6 @@ fn main() {
         if hi { "hi(2xQ8_1)" } else { "q8" }
     );
 
-    // 1. Oracle check on layer 0, M=1 expert 0..15 against f64 reference
     let mut z1 = vec![0.0f32; HY4_D];
     for (idx, v) in z1.iter_mut().enumerate() {
         *v = ((idx as f32) * 0.017).sin() * 0.9;
@@ -97,7 +100,6 @@ fn main() {
     let eids1: Vec<i32> = (0..HY4_TOPK as i32).collect();
     let w1 = vec![1.0f32 / (HY4_TOPK as f32); HY4_TOPK];
     let mut zout1 = vec![0.0f32; HY4_D];
-    // Run with two-term hi=true for the f64 oracle check (< 1e-4 / tight accuracy)
     pool.forward_layer(&arena, 0, 1, &z1, &eids1, &w1, &mut zout1, true, 2);
 
     let mut ref_out = vec![0.0f64; HY4_D];
@@ -118,13 +120,11 @@ fn main() {
     let rel_l2 = (err_l2 / (ref_l2 + 1e-12)).sqrt();
     println!("Oracle parity (layer 0, M=1, hi=2xQ8_1 vs f64): rel_l2={rel_l2:.3e}");
 
-    // 2. Benchmark M = 1, 4, 8 across loaded layers
     let bench_layers = arena.n_layers();
     for &m in &[1usize, 4usize, 8usize] {
         let z = vec![0.25f32; m * HY4_D];
         let mut z_out = vec![0.0f32; m * HY4_D];
         let w = vec![1.0f32 / (HY4_TOPK as f32); m * HY4_TOPK];
-        // Realistic distinct-per-layer pseudo-random routing across 512 experts
         let mut layer_eids = Vec::with_capacity(bench_layers);
         let mut layer_bytes = Vec::with_capacity(bench_layers);
         let mut prng = 0x517C_C1B7_2722_0A95u64 ^ (m as u64);
@@ -150,7 +150,6 @@ fn main() {
         }
         let total_bytes: usize = layer_bytes.iter().sum();
 
-        // Warmup
         for l in 0..bench_layers {
             pool.forward_layer(&arena, l, m, &z, &layer_eids[l], &w, &mut z_out, hi, 2);
         }
@@ -165,7 +164,6 @@ fn main() {
         }
         let med_ms = median_f64(ms_samples);
         let gbps = (total_bytes as f64 / 1e9) / (med_ms * 1e-3);
-        // Scale linearly to 41 MoE layers if testing fewer layers
         let scale_41 = 41.0 / (bench_layers as f64);
         let proj_41_ms = med_ms * scale_41;
         let agg_tok_s = (m as f64) / (proj_41_ms * 1e-3);
@@ -178,4 +176,5 @@ fn main() {
             agg_tok_s
         );
     }
+    Ok(())
 }

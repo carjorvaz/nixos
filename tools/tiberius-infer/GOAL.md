@@ -1,0 +1,110 @@
+# GOAL.md — tiberius-infer Hardware Rooflines, Oracles & Scored Rungs
+
+Machine-checkable performance targets, empirical hardware ceilings, model geometries, oracle tolerances, and hillclimbing rungs for `tools/tiberius-infer/`.
+Every empirical constant below is live-measured (`[M]`) on `tiberius` or derived (`[D]`) directly from `[M]` + model geometry.
+
+## 1. Target Hardware Rooflines (`tiberius`, `[M]`)
+
+### GPU — NVIDIA GeForce RTX 2080 Ti (22 GiB Mod, Turing `sm_75`)
+
+| Parameter | Measured Value | Notes |
+| --- | --- | --- |
+| Architecture / SMs | TU102 (`sm_75`), 68 SMs, 5.50 MiB L2, 64 KiB/SM SMEM | Volatile `turing-unlock`, 280 W cap, stock 2100 SM / 7000 Mem MHz; `infer-tuned` NVML (`28932d3`): `+1200 MHz` GDDR6 (`8000 MHz` P2 / `8200 MHz` P0), `+150 MHz` core V/F (`>= 15 MHz` below clean `+165 MHz`), SM boost floor `1500..2100 MHz`, PCIe ClockPM cleared |
+| VRAM Capacity | `22,528 MiB` total (`22,184 MiB` / `21.66 GiB` CUDA-reported) | Hard watchdog cap: **`<= 21,504 MiB` (`21.0 GiB`)** |
+| VRAM Bandwidth | **`585.75 GB/s`** stock float4 RO (`95.1%` of 616 GB/s); up to **`706.9 GB/s`** EDC-free @ `8200 MHz` P2 (`28932d3`) | Stock `543.39 GB/s` D2D, `499.98 GB/s` float4 copy; `infer-tuned` runs `8000 MHz` P2 with `>= 200 MHz` verified EDC-free headroom |
+| Tensor Core (`turing-unlock`) | **`105.71 / 106.09 TFLOPS`** cuBLAS FP16->FP32 (`4096^3 / 8192^3`) | `92.21–95.19 TFLOPS` prefill, `85.3–128.6 TFLOPS` raw `m16n8k8`, `112.62/113.81` FP16->FP16, `15.33` FP32 SIMT |
+| PCIe Gen3 x16 (pinned, 1 GiB) | **`12.26 GB/s`** H2D / **`13.20 GB/s`** D2H / **`22.67 GB/s`** bidir | 5-ch DDR4 <-> GPU DMA |
+| `sm_75` MoE `__dp4a` INT4 (`16x[1536,1536]`) | `0.054 ms` (`373.0 GB/s`, M=1) -> `0.264 ms` (**`1,214 GB/s`** slot-amortized, M=16) | `q8_max_rel = 1.355e-5` (M=1), `4.097e-5` (M=8) |
+| Forbidden PTX / SMEM Limit | Ban `m16n8k16`, `cp.async`, `.bf16`; max CTA SMEM `<= 17.5 KiB` | Current kernel peak `16,384 B` |
+
+### CPU & Host Memory — Intel Xeon Gold 6246 (Cascade Lake-SP) + 5-Channel DDR4
+
+| Parameter | Measured Value | Notes |
+| --- | --- | --- |
+| CPU Topology & ISA | 1S, 12C/24T, 3.30 base / 4.20 turbo GHz, 24.75 MiB L3 | Has `avx512f/dq/cd/bw/vl/avx512_vnni` (`vpdpbusd`); **ZERO `avx512vbmi`/`avx512vbmi2`**, zero VEX `avxvnni`, zero BF16 |
+| Forbidden x86 Opcodes | `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`, `vpcompressb`, `vpexpandb` | Enforced via `objdump -d` on every release binary |
+| Zero-VBMI VNNI 1T (`ti-roofline --cpu`, `1536x1536`) | `Q8_1 x INT4`: **`22.43 GB/s`** (`44.9 GOPS`, 5.97x scalar); `Q8_1 x INT8`: **`26.51 GB/s`** (`26.5 GOPS`, 3.43x scalar) | 4–6 cores saturate 5-ch DDR4 |
+| Host RAM | `156.86 GiB` 5-ch DDR4 (`MC0: A0,B0`, `MC1: D0,E0,F0`, 5x 32 GiB RDIMMs, THP `[madvise]`) | Hard watchdog cap: **`<= 145.0 GiB`** peak SysRAM; `infer-tuned` `CONFIG_NUMA_EMU=y` (`numa=fake=129G,32G:10,21,21,10`, `28932d3`) isolates 4-ch Zone-A (`127.65 GiB`, Node 0) from 1-ch Zone-B (`32 GiB`, Node 1), preserving Optane SRAT PXMs 1..5 |
+| DDR4 Streaming Read | **`70.70 GB/s`** (2M THP 24T) / `67.79 GB/s` (2M THP 12C) | 4K pages: `66.24` (12C) / `69.68 GB/s` (24T); 3.80x over 1-ch (`18.6 GB/s`); `ti-dsv41` pins `_R4` (`20 GiB` cap) + `DSpark` THP arenas to Zone-A Node 0 via `MPOL_BIND` (`Final SysRSS <= 135 GiB`) |
+
+### Persistent Memory — Optane FSDAX (`/optane-pool`)
+
+| Parameter | Measured Value | Notes |
+| --- | --- | --- |
+| Layout | `496 GiB` (`490 GiB` usable) 4-way 2 MiB `dm-stripe` (`pmem1..4`), XFS `dax=always` | Hard thermal cap: media **`< 78 C`**, `5/5 ok` (`ndctl`) |
+| Sequential Read | **`17.53 GB/s`** (12C warm `MAP_SHARED`) / **`18.18 GB/s`** (24T) | vs `14.61 GB/s` `O_DIRECT` (8T) |
+| Random 64B (`MAP_SHARED`) | **`427.5 ns`** (`2.34M IOPS`, 1T) / **`23.27M IOPS`** (8T) | Random 4K (8T): `16.48 GB/s` `MAP_SHARED` vs `11.05 GB/s` `O_DIRECT` (+49%) |
+| Random 100B Engram (`ti-roofline --io`) | **`9.13M row/s`** (1T) / **`51.06M row/s`** (8T) | Live `ti-engram` on `Hy4-Flash-Engram-Q8.strata` (`62.94 GiB`, `16,500,161` pages, `524,288` seed rows): **`6.60 us/tok`** batched (`9.70M row/s`), **`11.40 us/tok`** `c=1` |
+
+## 2. Hard Watchdog, Thermal & Benchmark Discipline
+
+Every accepted run in `FRONTIER.jsonl` MUST satisfy all of:
+- **Memory & Thermal Caps**: `peak_vram_mib <= 21,504 MiB`, `peak_sys_ram_gib <= 145.0 GiB`, `optane_max_media_c < 78 C` (`5/5` DIMMs healthy), DDR4 DIMM `< 80 C`.
+- **A/B Measurement Protocol**: Idle GPU preflight, median of `>= 6` repetitions, interleaved `control A -> candidate -> control B`.
+- **Acceptance Rule**: Candidate passes ALL functional/oracle gates, beats **BOTH** flanking controls on target metric/score, and regresses **NO** tracked metric (`c1`, `c4`, `c8`, `prefill_4096`, `prefill_32000`) by `> 3%`.
+
+## 3. Model Geometries, Footprints & Physical Ceilings (`[D]`)
+
+### Track Family A — Hy4-Flash (`.strata` v1.0, `SQ-128` & `SQ-96` + `Engram-Q8`)
+
+- **Architecture**: 220B total (`64B` Engram + `156B` backbone), `12B` active, `42` layers (`1` dense + `41` MoE x `512` experts, `top_k=16`, `hidden=3072`, `moe_inter=1536`, `20,992` experts). Hybrid attention: `12` DSA sparse (`kv_lora=512`, `qk_nope=192`, `qk_rope=64`, `heads=32`, `kpool=4`, `index_topk=2048`) + `30` SWA (`win=512`, `heads=64`). `4` Engram layers (`1,11,21,31`, 16 cols = 64 lookups/tok @ 100B/row). Tokenizer: `120,832` vocab, `119,744` merges.
+- **`SQ-128`** (`113.65 GB` / `105.85 GiB`): dense trunk `7.29 GiB` (`6.88 GiB` excl. `dfly2`), expert histogram `(S4_K,S5_K)=5248`, `(S5_K,S6_K)=9184`, `(S6_K,S8_K)=6560` (mean `4.805 MiB`), `3.25 GB/tok` routed.
+  - Physical ceiling (`[D]`): `c=1` **`29.0–36.3 tok/s`** (`h=0.25..0.40`), `c=16` **`36.4–45.5 agg tok/s`**, prefill **`800–1,100 tok/s`**. Ceiling score: **`42.785`**.
+- **`SQ-96`** (`89.58 GB` / `83.43 GiB`): dense trunk `6.12 GiB`, expert histogram `(S3_K,S4_K)=6560`, `(S4_K,S5_K)=9184`, `(S5_K,S6_K)=5248` (mean `3.768 MiB`), `2.50 GB/tok` routed.
+  - Physical ceiling (`[D]`): `c=1` **`37.7–47.1 tok/s`** (`h=0.25..0.40`; at `75–82%` hit + GPU trunk `~24–31 tok/s` draft=off, lifted further by `dfly2`), `c=16` **`47.3–59.1 agg tok/s`**, prefill **`900–1,300 tok/s`**. Ceiling score: **`54.585`**.
+
+### Track Family B — DeepSeek-V4.1-Flash (`IQ2_XXS` GGUF v3 6-shard + `Engram-IQ4_NL`)
+
+- **Architecture**: `763.2B` total (`196.6B` Engram + `551.9B` backbone), `40` MoE layers (`0..39`), `embd=5120`, `ctx=1M` (YaRN 16x), `hc=4` (Sinkhorn 20), `64` heads (`kv=1`, `d=512`, `q_lora=1280`, `o_lora=1024`, `rope=64`, `swa=128`), sparse indexer (`32` heads, `d=128`, `topk=512`, `cand=2048x8` from L20), `kv_source_layers=[2,8,14,20]`, `indexer.source_layers=[2,8,14,20,24,28,32,36]`. MoE: `384` experts, `top_k=6` (`240` evals/tok), `ffn=2304`, `1` shared expert, `scale=1.5`, `clamp=10.0`.
+- **Engram (Mandatory)**: layers `[1, 14]` x `8` heads x `256`, **`103.00 GiB` `IQ4_NL`** resident on `/optane-pool` via `mmap`. **NEVER** run `-lm none` (silent quality destruction).
+- **Tokenizer**: GPT-2 BPE `vocab=129,280`, `merges=127,741`.
+- **Footprints**: Dense GPU trunk **`5.7367 GiB`**, `15,360` routed experts **`123.0029 GiB`** (mean `8.200 MiB/expert`; `IQ1_M=60`, `IQ2_XXS=42`, `IQ2_XS=18`), active routed bytes **`1,968 MiB/tok`** (`2.06 GB/tok`).
+- **Physical Ceilings (`[D]`)**: `c=1` `14–20` (`h=0.40`), `18–26` (`h=0.55`), **`24–35 tok/s`** (`h=0.70`); batched `c=4..8` **`55–70 agg tok/s`**; prefill **`850–1,600 tok/s`**. Ceiling score: **`54.500`**.
+- **Regime B Live M-Curve (`6bdc4ee`, `suffix.rs`)**: `M=1: 33.79 ms (29.59 tok/s)`, `M=2: 54.92 ms (1.63x)`, `M=3: 63.97 ms`, `M=4: 73.76 ms (54.23 agg, 2.18x)`, `M=6: 100.94 ms`, `M=8: 124.94 ms (64.03 agg, 3.70x)`.
+- **Gen 136 Upgrades (`28932d3`, awaiting live end-to-end `bench_dsv41.py` / `ti-dsv41-bench` ledger re-measurement)**:
+  - **Wave-2 GPU `SoA16 v2` MoE kernels**: `0 B` extra VRAM in-place on-upload repack (`8-lane x 4-subgroup`, 16 rows/warp, 4 CTAs/SM, `STG.128`) for `IQ1_M`/`IQ2_XXS`/`IQ2_XS` across M=1 `moe6`, grouped M=2..8, GEMV, and M>8 FP16 dequant (`rel_l2 < 1e-5` GEMV/dequant, `< 1e-4` fused `moe6`/grouped).
+  - **2-hit W-TinyLFU `vcache` admission filter**: rejects 1-hit wonders (`score = 1.25`), hard VRAM cap `20,700 MiB` (`<= 20,900 MiB` peak with M=1..8 CUDA graphs).
+  - **Native `DSpark` (`FLE-DSpark-V4.1-1017-Q2K-Q8.gguf`) `Q2_K_R4` drafter**: **`< 9.3 ms`** draft step latency (`BlockQ2KR4` `336 B/4r`, `0.00%` bloat, eager Zone-A Node-0 THP cache for all 384 routed experts, `0 MiB` routed VRAM, `384 KiB` GPU KV ring, lossless Top-32K pruned draft LM-head + Markov head saving `47.1 MiB` VRAM).
+
+## 4. Exact Oracle & Quality Gates
+
+- **Hy4-Flash Oracle (`/optane-pool/hy4-oracle`, `ti-hy4-parity --gpu`)**:
+  - `8/8` exact greedy tokens: `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]`.
+  - `88/88` activation hooks; `S_K` kernel `rel_l2 <= 4.1e-5` (GPU trunk `<= 1.17e-5`, mHC/MLA `<= 1.6e-7`); 42L GPU logit `cos >= 0.97` (`0.9886–0.9902` non-cuBLAS, `0.9738` cuBLAS).
+  - Server gates (`bench_hy4.py`): `/v1/models` load, chat stop, reasoning separation, tools round-trip, Anthropic SSE streaming, `4K` + `32K` `3/3` needle retrieval, radix prefix cache (`warm_cached_toks > 0`), `greedy_repeat` (`exact == true`, `ratio == 1.0`).
+- **DeepSeek-V4.1-Flash Oracle (`/optane-pool/dsv41-oracle/oracle.json`, `ti-dsv41-parity`)**:
+  - Prompt `prompt_16` -> exact greedy tokens `[76405, 16, 1]` (`" Lisbon"`, `"."`, EOS).
+  - Step-0 oracle top-5 `(id, logprob)`: `[(76405, -0.03148), (554, -5.19755), (33, -5.71763), (1613, -5.80676), (4588, -5.90122)]`.
+  - Strict mode: exact top-5 IDs. `use_trunk_q8_1` mode: exact top-2 IDs, `>= 4/5` top-5 overlap, `lp0_err < 0.05`, `lp1_err < 0.25`.
+  - Batched cuBLAS `M=20` vs `M=1`: `cos > 0.95` (`> 0.99` FP32); `169`-tok long-context predicts `76405`; `4K` + `32K` `3/3` needle retrieval.
+
+## 5. Reward Functions & Scored Rungs
+
+Enforced by `./scripts/frontier.py check` against [`FRONTIER.jsonl`](FRONTIER.jsonl):
+
+- **Hy4 Tracks (`hy4-sq128-off`, `hy4-sq128-dfly2`, `hy4-sq96-off`, `hy4-sq96-dfly2`)**:
+  `score = 0.45 * c1 + 0.25 * c4 + 0.15 * c8 + 0.15 * (0.5 * (p4k / 20) + 0.5 * (p32k / 20))`
+- **DSV41 Track (`dsv41-iq2xxs`)**:
+  `score = 0.50 * c1 + 0.30 * c4 + 0.20 * (0.5 * (p4k / 20) + 0.5 * (p32k / 20))`
+
+### Hy4-Flash Rungs
+
+| Rung | Target Track(s) | Objective & Machine-Checkable Exit Criterion | Status |
+| --- | --- | --- | --- |
+| `H0` | `hy4-sq128-off`, `hy4-sq128-dfly2` | Clean Nix 6-gate baseline beating `strata-hy4` (`score >= 19.0`, `c1 >= 14.4`, `4K >= 515`, `32K >= 445`) | DONE (`19.149` / `18.943`) |
+| `H1` | `hy4-sq96-off`, `hy4-sq96-dfly2` | Clean Nix `SQ-96` 6-gate frontier (`score >= 21.8`, `c1 >= 16.0 / 17.1`, `c8 >= 29.5`, `32K >= 455`) | DONE (`21.830` / `22.022`) |
+| `H2` | `hy4-sq96-off`, `hy4-sq128-off` | Push `vcache` hit-rate & zero-copy CPU/GPU MoE overlap: `hy4-sq96-off` `score >= 25.0` (`c1 >= 18.5`, `c8 >= 35.0`) | OPEN |
+| `H3` | `hy4-sq96-off`, `hy4-sq128-off` | Chunked cuBLAS + PCIe prefill pipelining: `prefill_4096 >= 750 tok/s`, `prefill_32000 >= 650 tok/s` | OPEN |
+| `H4` | `hy4-sq96-dfly2`, `hy4-sq128-dfly2` | `dfly2` tree/adaptive draft verify lifting `sustained_c1 >= 19.0` (`sq96`) and `>= 16.5` (`sq128`) with zero `greedy_repeat` drift | OPEN |
+| `H5` | All `hy4-*` | Close to `>= 65%` of physical roofline (`sq128 score >= 27.8`, `sq96 score >= 35.5`) under `<= 21.0 GiB` VRAM | OPEN |
+
+### DeepSeek-V4.1-Flash Rungs
+
+| Rung | Target Track | Objective & Machine-Checkable Exit Criterion | Status |
+| --- | --- | --- | --- |
+| `D0` | `dsv41-iq2xxs` | Stage 1 `tandem.cpp` reference (`score = 18.050`, `c1 = 18.49`, `startup = 431.8 s`) | DONE (`18.050`) |
+| `D1` | `dsv41-iq2xxs` | Stage 2 native Rust `ti-dsv41` + `sm_75` + zero-VBMI AVX-512 + `ti-dsv41-parity` PASS (`startup < 5 s`, `score >= 26.0`) | DONE (`26.294`) |
+| `D2` | `dsv41-iq2xxs` | Tuned Regime A + Regime B `_R4` CPU MoE + Round-2 `sm_75` + global W-TinyLFU `vcache` (`score >= 35.0`, `c1 >= 29.5`, `c4 >= 54.0`) | DONE (`35.834`) |
+| `D3` | `dsv41-iq2xxs` | End-to-end `ti-server` HTTP qualification of `28932d3` (Wave-2 `SoA16 v2` + `2-hit vcache` + Zone-A `NUMA_EMU` + NVML `8000/+150`) via `bench_dsv41.py` with all 6 gates + `32K 3/3` needles + `greedy_repeat == 1.0` + `score >= 36.5` | OPEN |
+| `D4` | `dsv41-iq2xxs` | Lossless Suffix / `DSpark Q2_K_R4 (<9.3 ms)` speculative decode (`configs/best-dsv41-suffix.json`, `configs/best-dsv41-hybrid.json`) lifting coherent `c1 >= 34.0` (`score >= 39.0`) | OPEN |
+| `D5` | `dsv41-iq2xxs` | Prefill pipeline optimization (`prefill_4096 >= 850 tok/s`, `prefill_32000 >= 750 tok/s`) lifting `score >= 43.0` (`>= 79%` ceiling) | OPEN |

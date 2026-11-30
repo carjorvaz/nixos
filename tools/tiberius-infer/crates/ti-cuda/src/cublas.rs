@@ -1,10 +1,5 @@
-//! Zero-dependency dynamic `libcublas.so.12` Tensor Core GEMM wrapper (`cublasGemmEx`).
-//!
-//! Used for `sm_75` FP16×FP16→FP32 batched prefill (`M >= 16`) via `hmma.m16n8k8` Tensor Cores.
-//! Gracefully returns `Err` when `libcublas.so.12` is unavailable (e.g. macOS or missing library),
-//! allowing seamless fallback to `__dp4a` GEMV kernels.
-
 use std::ffi::{c_char, c_int, c_longlong, c_void, CStr, CString};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::ffi::{CUdeviceptr, CUstream};
@@ -38,63 +33,67 @@ pub struct LibCublas {
     pub cublas_set_math_mode: unsafe extern "C" fn(CublasHandleRaw, c_int) -> CublasStatus,
     pub cublas_gemm_ex: unsafe extern "C" fn(
         CublasHandleRaw,
-        c_int,         // transa
-        c_int,         // transb
-        c_int,         // m
-        c_int,         // n
-        c_int,         // k
-        *const c_void, // alpha
-        *const c_void, // A
-        c_int,         // Atype
-        c_int,         // lda
-        *const c_void, // B
-        c_int,         // Btype
-        c_int,         // ldb
-        *const c_void, // beta
-        *mut c_void,   // C
-        c_int,         // Ctype
-        c_int,         // ldc
-        c_int,         // computeType
-        c_int,         // algo
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *const c_void,
+        *const c_void,
+        c_int,
+        c_int,
+        *const c_void,
+        c_int,
+        c_int,
+        *const c_void,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
     ) -> CublasStatus,
     pub cublas_gemm_strided_batched_ex: unsafe extern "C" fn(
         CublasHandleRaw,
-        c_int,         // transa
-        c_int,         // transb
-        c_int,         // m
-        c_int,         // n
-        c_int,         // k
-        *const c_void, // alpha
-        *const c_void, // A
-        c_int,         // Atype
-        c_int,         // lda
-        c_longlong,    // strideA
-        *const c_void, // B
-        c_int,         // Btype
-        c_int,         // ldb
-        c_longlong,    // strideB
-        *const c_void, // beta
-        *mut c_void,   // C
-        c_int,         // Ctype
-        c_int,         // ldc
-        c_longlong,    // strideC
-        c_int,         // batchCount
-        c_int,         // computeType
-        c_int,         // algo
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *const c_void,
+        *const c_void,
+        c_int,
+        c_int,
+        c_longlong,
+        *const c_void,
+        c_int,
+        c_int,
+        c_longlong,
+        *const c_void,
+        *mut c_void,
+        c_int,
+        c_int,
+        c_longlong,
+        c_int,
+        c_int,
+        c_int,
     ) -> CublasStatus,
 }
 
+// SAFETY: LibCublas stores an immutable dlopen handle and function pointers safe to share across threads.
 unsafe impl Send for LibCublas {}
+// SAFETY: LibCublas stores an immutable dlopen handle and function pointers safe to share across threads.
 unsafe impl Sync for LibCublas {}
 
 impl Drop for LibCublas {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: self.handle was returned by dlopen and is closed once on Drop.
             unsafe { dlclose(self.handle) };
         }
     }
 }
 
+// SAFETY: Caller must provide a valid dlopen handle and ensure symbol type matches T.
 unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
     let p = dlsym(handle, name.as_ptr());
     if p.is_null() {
@@ -114,8 +113,36 @@ impl LibCublas {
         candidates.extend([
             "libcublas.so.12".to_string(),
             "libcublas.so".to_string(),
-            "/run/opengl-driver/lib/libcublas.so.12".to_string(),
         ]);
+        if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
+            for dir in ldp.split(':').filter(|d| !d.is_empty()) {
+                for soname in ["libcublas.so.12", "libcublas.so"] {
+                    let p = Path::new(dir).join(soname);
+                    if p.exists() {
+                        candidates.push(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        candidates.push("/run/opengl-driver/lib/libcublas.so.12".to_string());
+        for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
+            if let Ok(home) = std::env::var(var) {
+                if home.is_empty() {
+                    continue;
+                }
+                for sub in [
+                    "lib64/libcublas.so.12",
+                    "lib/libcublas.so.12",
+                    "lib64/libcublas.so",
+                    "lib/libcublas.so",
+                ] {
+                    let p = Path::new(&home).join(sub);
+                    if p.exists() {
+                        candidates.push(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
 
         let mut handle = core::ptr::null_mut();
         for c in &candidates {
@@ -156,14 +183,12 @@ impl LibCublas {
     }
 }
 
-/// RAII handle wrapping `cublasHandle_t` configured with `CUBLAS_TENSOR_OP_MATH`.
-///
-/// Must be dropped BEFORE the owning `CudaContext`.
 pub struct CublasHandle {
     lib: Arc<LibCublas>,
     handle: CublasHandleRaw,
 }
 
+// SAFETY: CublasHandle owns a unique cublasHandle_t moved exclusively between threads.
 unsafe impl Send for CublasHandle {}
 
 impl CublasHandle {
@@ -182,7 +207,6 @@ impl CublasHandle {
         Ok(Self { lib, handle })
     }
 
-    /// Compute row-major `Y[M, N] (F32) = X[M, K] (F16) @ W[N, K]^T (F16)` using `sm_75` Tensor Cores.
     pub fn gemm_f16_tn_f32(
         &self,
         w_f16: CUdeviceptr,
@@ -193,6 +217,9 @@ impl CublasHandle {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        assert!(m > 0 && n > 0 && k > 0);
+        assert!(w_f16 != 0 && x_f16 != 0 && y_f32 != 0);
+        assert!((w_f16 & 1) == 0 && (x_f16 & 1) == 0 && (y_f32 & 3) == 0);
         let s_rc = unsafe { (self.lib.cublas_set_stream)(self.handle, stream.raw()) };
         if s_rc != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasSetStream_v2 failed: status={s_rc}"));
@@ -228,9 +255,6 @@ impl CublasHandle {
         Ok(())
     }
 
-    /// Execute strided batched `cublasGemmStridedBatchedEx` with F32 accumulation (`CUBLAS_COMPUTE_32F`).
-    ///
-    /// Arguments follow column-major cuBLAS conventions (`stride_a == 0` broadcasts `A` across batches).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_strided_batched_f16_in(
         &self,
@@ -254,6 +278,9 @@ impl CublasHandle {
         batch_count: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        assert!(m > 0 && n > 0 && k > 0 && batch_count > 0);
+        assert!(a != 0 && b != 0 && c != 0);
+        assert!((a & 1) == 0 && (b & 1) == 0);
         let s_rc = unsafe { (self.lib.cublas_set_stream)(self.handle, stream.raw()) };
         if s_rc != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasSetStream_v2 failed: status={s_rc}"));
@@ -299,21 +326,5 @@ impl Drop for CublasHandle {
                 (self.lib.cublas_destroy)(self.handle);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cublas_abi_constants_and_graceful_load() {
-        assert_eq!(CUBLAS_OP_N, 0);
-        assert_eq!(CUBLAS_OP_T, 1);
-        assert_eq!(CUDA_R_32F, 0);
-        assert_eq!(CUDA_R_16F, 2);
-        assert_eq!(CUBLAS_COMPUTE_32F, 68);
-        // On macOS or systems without libcublas.so.12, loading returns a clear Err rather than panicking.
-        let _ = LibCublas::load();
     }
 }

@@ -1,5 +1,3 @@
-//! `Hy4-Flash` Attention layers: 30 `SWA` (`win=512`) + 12 `DSA` sparse MLA (`kv_lora=512`, `learnable_sink_param`).
-
 use ti_cpu::round_f16;
 
 use crate::mhc::{add_rms_post, hc_pre_mix_norm, rmsnorm_rows, sigmoid_f32};
@@ -18,7 +16,6 @@ fn round_slice_f16(s: &mut [f32]) {
     }
 }
 
-/// Exact replica of `k_write_kv_q8`: 8 × 64-element symmetric INT8 groups with FP16 scale.
 fn quantize_kv_q8_64(kv_512: &mut [f32]) {
     debug_assert_eq!(kv_512.len(), 512);
     for grp in kv_512.chunks_exact_mut(64) {
@@ -40,13 +37,12 @@ fn quantize_kv_q8_64(kv_512: &mut [f32]) {
 
 const MLA_KV_LORA: usize = 512;
 const MLA_PE: usize = 64;
-const MLA_ROW: usize = MLA_KV_LORA + MLA_PE; // 576
+const MLA_ROW: usize = MLA_KV_LORA + MLA_PE;
 const MLA_NOPE: usize = 192;
-const MLA_QHEAD: usize = MLA_NOPE + MLA_PE; // 256
+const MLA_QHEAD: usize = MLA_NOPE + MLA_PE;
 const MLA_VHEAD: usize = 256;
-const MLA_ATTN_SCALE: f32 = 0.0625; // 1 / sqrt(256)
+const MLA_ATTN_SCALE: f32 = 0.0625;
 
-/// Interleaved RoPE over a 64-dim slice `(2*i, 2*i+1)` (`mla_attn.hip.cpp:58-65`).
 #[inline]
 pub fn rope64_interleaved(slice64: &mut [f32], pos: usize, theta: f64) {
     debug_assert_eq!(slice64.len(), 64);
@@ -62,13 +58,12 @@ pub fn rope64_interleaved(slice64: &mut [f32], pos: usize, theta: f64) {
     }
 }
 
-/// Per-layer KV (+ sparse indexer) cache.
 pub struct LayerAttnCache {
     pub is_swa: bool,
     pub window: usize,
-    pub kcache: Vec<f32>, // [slots * 576] (for SWA ring buffer size = window; sparse grows dynamically)
-    pub ivg: Vec<f32>,    // sparse only: [pos * 256] (iv[128] | ig[128])
-    pub pooled: Vec<f32>, // sparse only: [groups * 128]
+    pub kcache: Vec<f32>,
+    pub ivg: Vec<f32>,
+    pub pooled: Vec<f32>,
 }
 
 impl LayerAttnCache {
@@ -113,7 +108,6 @@ impl LayerAttnCache {
     }
 }
 
-/// Execute `self_attn` (SWA or DSA MLA) at layer `il` for tokens `p0..p0+t`.
 pub fn attention_layer(
     weights: &Hy4Weights,
     cache: &mut LayerAttnCache,
@@ -146,7 +140,6 @@ pub fn attention_layer(
 
     let cur_dyn = weights.prepare_dyn_act(&cur, t, hid, true);
 
-    // q_a_proj -> rmsnorm(q_a_layernorm) -> q_b_proj
     let mut q_a = vec![0.0f32; t * cfg.q_lora];
     weights.linear(&format!("{pa}.q_a_proj.weight"), &cur, Some(&cur_dyn), t, &mut q_a, true)?;
     let q_a_ln = weights.read_f32_vec(&format!("{pa}.q_a_layernorm.weight"))?;
@@ -159,11 +152,9 @@ pub fn attention_layer(
     let mut q_b = vec![0.0f32; t * nh * MLA_QHEAD];
     weights.linear(&format!("{pa}.q_b_proj.weight"), &qr, None, t, &mut q_b, true)?;
 
-    // linear_gate [T, NH * 256]
     let mut gate = vec![0.0f32; t * nh * MLA_VHEAD];
     weights.linear(&format!("{pa}.linear_gate.weight"), &cur, Some(&cur_dyn), t, &mut gate, true)?;
 
-    // kv_a_proj_with_mqa -> [kv_cmpr[512] | k_pe[64]]
     let mut kv_a = vec![0.0f32; t * MLA_ROW];
     weights.linear(
         &format!("{pa}.kv_a_proj_with_mqa.weight"),
@@ -191,7 +182,6 @@ pub fn attention_layer(
         cache.write_kv_slot(p0 + tok, &kv_normed, &k_pe);
     }
 
-    // Absorb q_nope with wk_b[h][192, 512] -> qa[T, NH, 576]
     let (kvb_rows, kvb_cols, kvb) = weights.dequant_matrix_f32(&format!("{pa}.kv_b_proj.weight"))?;
     assert_eq!(kvb_rows, nh * (MLA_NOPE + MLA_VHEAD));
     assert_eq!(kvb_cols, MLA_KV_LORA);
@@ -220,11 +210,10 @@ pub fn attention_layer(
         }
     }
 
-    // DSA Compressed Indexer (when !is_swa, always maintain ivg + pooled, select sparse list if end_pos > index_topk)
     let mut sparse_keys: Option<Vec<Vec<usize>>> = None;
     if !is_swa {
         let p_idx = format!("{pa}.compressed_indexer");
-        let idx_dim = cfg.idx_dim; // 128
+        let idx_dim = cfg.idx_dim;
         let mut ik_f = vec![0.0f32; t * idx_dim];
         weights.linear(&format!("{p_idx}.token_key_projection.weight"), &cur, Some(&cur_dyn), t, &mut ik_f, true)?;
         let tk_nw = weights.read_f32_vec(&format!("{p_idx}.token_key_norm.weight"))?;
@@ -286,7 +275,7 @@ pub fn attention_layer(
         }
 
         if p0 + t > cfg.index_topk {
-            let n_ih = cfg.n_idx_head; // 16
+            let n_ih = cfg.n_idx_head;
             let mut iq = vec![0.0f32; t * n_ih * idx_dim];
             weights.linear(&format!("{p_idx}.query_projection.weight"), &qr, None, t, &mut iq, true)?;
             let mut hw = vec![0.0f32; t * n_ih];
@@ -337,7 +326,6 @@ pub fn attention_layer(
         }
     }
 
-    // Attention with learnable_sink_param -> ctx [T, NH, 512] -> v_up + sigmoid(gate) -> o [T, NH*256]
     let sinks = weights.read_f32_vec(&format!("{pa}.learnable_sink_param"))?;
     let mut o_buf = vec![0.0f32; t * nh * MLA_VHEAD];
     let mut ctx_h = vec![0.0f32; MLA_KV_LORA];

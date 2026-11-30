@@ -1,6 +1,5 @@
-//! Zero-dependency dynamic `libcuda.so.1` Driver API FFI (`dlopen` / `dlsym`).
-
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::path::Path;
 
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
@@ -99,17 +98,21 @@ pub struct LibCuda {
     pub cu_get_error_string: Option<unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult>,
 }
 
+// SAFETY: LibCuda stores an immutable dlopen handle and function pointers safe to share across threads.
 unsafe impl Send for LibCuda {}
+// SAFETY: LibCuda stores an immutable dlopen handle and function pointers safe to share across threads.
 unsafe impl Sync for LibCuda {}
 
 impl Drop for LibCuda {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: self.handle was returned by dlopen and is closed once on Drop.
             unsafe { dlclose(self.handle) };
         }
     }
 }
 
+// SAFETY: Caller must provide a valid dlopen handle and ensure symbol type matches T.
 unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
     let p = dlsym(handle, name.as_ptr());
     if p.is_null() {
@@ -129,9 +132,30 @@ impl LibCuda {
         candidates.extend([
             "libcuda.so.1".to_string(),
             "libcuda.so".to_string(),
-            "/run/opengl-driver/lib/libcuda.so.1".to_string(),
-            "/usr/lib/x86_64-linux-gnu/libcuda.so.1".to_string(),
         ]);
+        if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
+            for dir in ldp.split(':').filter(|d| !d.is_empty()) {
+                let p = Path::new(dir).join("libcuda.so.1");
+                if p.exists() {
+                    candidates.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        candidates.push("/run/opengl-driver/lib/libcuda.so.1".to_string());
+        for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
+            if let Ok(home) = std::env::var(var) {
+                if home.is_empty() {
+                    continue;
+                }
+                for sub in ["lib64/libcuda.so.1", "lib/libcuda.so.1"] {
+                    let p = Path::new(&home).join(sub);
+                    if p.exists() {
+                        candidates.push(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        candidates.push("/usr/lib/x86_64-linux-gnu/libcuda.so.1".to_string());
 
         let mut handle = core::ptr::null_mut();
         for c in &candidates {

@@ -1,6 +1,3 @@
-//! `ti-hy4-parity`: Run 42-layer `Hy4-Flash` CPU parity against `/optane-pool/hy4-oracle/`
-//! (`--mmap-experts` supported so RSS stays <= 12 GiB while live `IQ3_S + DFlash2` runs).
-
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -44,7 +41,27 @@ fn read_rss_mib() -> f64 {
     0.0
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_arg<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str) -> Result<T, String> {
+    let raw = next_arg(args, i, flag)?;
+    raw.parse::<T>()
+        .map_err(|_| format!("invalid {flag}: {raw}"))
+}
+
 fn main() {
+    if let Err(e) = run() {
+        eprintln!("ti-hy4-parity error: {e}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut strata: Option<PathBuf> = None;
     let mut engram: Option<PathBuf> = None;
@@ -76,16 +93,13 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--strata" => {
-                i += 1;
-                strata = Some(PathBuf::from(&args[i]));
+                strata = Some(PathBuf::from(next_arg(&args, &mut i, "--strata")?));
             }
             "--engram" => {
-                i += 1;
-                engram = Some(PathBuf::from(&args[i]));
+                engram = Some(PathBuf::from(next_arg(&args, &mut i, "--engram")?));
             }
             "--oracle" => {
-                i += 1;
-                oracle = Some(PathBuf::from(&args[i]));
+                oracle = Some(PathBuf::from(next_arg(&args, &mut i, "--oracle")?));
             }
             "--mmap-experts" => mmap_experts = true,
             "--kv-q8" => kv_q8 = true,
@@ -94,95 +108,77 @@ fn main() {
             "--no-cuda-graphs" => use_cuda_graphs = false,
             "--cuda-graphs" => use_cuda_graphs = true,
             "--prefill-chunk" => {
-                i += 1;
-                prefill_chunk = args[i].parse().expect("valid --prefill-chunk");
+                prefill_chunk = parse_arg(&args, &mut i, "--prefill-chunk")?;
             }
             "--prefill-cpu-frac" => {
-                i += 1;
-                prefill_cpu_frac = args[i].parse::<f32>().expect("valid --prefill-cpu-frac").clamp(0.0, 1.0);
+                prefill_cpu_frac = parse_arg::<f32>(&args, &mut i, "--prefill-cpu-frac")?.clamp(0.0, 1.0);
             }
             "--vcache-frac" => {
-                i += 1;
-                vcache_frac = args[i].parse::<f32>().expect("valid --vcache-frac").clamp(0.0, 0.8);
+                vcache_frac = parse_arg::<f32>(&args, &mut i, "--vcache-frac")?.clamp(0.0, 0.8);
             }
             "--vcache-decay" => {
-                i += 1;
-                vcache_decay = args[i].parse::<f64>().expect("valid --vcache-decay");
+                vcache_decay = parse_arg(&args, &mut i, "--vcache-decay")?;
             }
             "--vcache-max-swaps" => {
-                i += 1;
-                vcache_max_swaps = args[i].parse::<usize>().expect("valid --vcache-max-swaps");
+                vcache_max_swaps = parse_arg(&args, &mut i, "--vcache-max-swaps")?;
             }
             "--pcie-miss-frac" => {
-                i += 1;
-                pcie_miss_frac = args[i].parse::<f32>().expect("valid --pcie-miss-frac");
+                pcie_miss_frac = parse_arg(&args, &mut i, "--pcie-miss-frac")?;
             }
             "--moe-act" => {
-                i += 1;
-                match args[i].as_str() {
+                match next_arg(&args, &mut i, "--moe-act")? {
                     "q8" | "Q8" => moe_hi = false,
                     "hi" | "HI" => moe_hi = true,
                     other => {
-                        eprintln!("unknown --moe-act: {other}");
-                        std::process::exit(2);
+                        return Err(format!("unknown --moe-act: {other}"));
                     }
                 }
             }
             "--dfly-max-k" => {
-                i += 1;
-                dfly_max_k = args[i].parse::<usize>().expect("valid --dfly-max-k").clamp(1, DFLY_KMAX);
+                dfly_max_k = parse_arg::<usize>(&args, &mut i, "--dfly-max-k")?.clamp(1, DFLY_KMAX);
             }
             "--draft" => {
-                i += 1;
-                draft_mode = DraftMode::parse(&args[i]).expect("valid --draft off|dfly2");
+                draft_mode = DraftMode::parse(next_arg(&args, &mut i, "--draft")?)?;
             }
             "--dfly-conf" => {
-                i += 1;
-                dfly_conf = args[i].parse().expect("valid --dfly-conf");
+                dfly_conf = parse_arg(&args, &mut i, "--dfly-conf")?;
             }
             "--expert-profile" => {
-                i += 1;
-                expert_profile = Some(PathBuf::from(&args[i]));
+                expert_profile = Some(PathBuf::from(next_arg(&args, &mut i, "--expert-profile")?));
             }
             "--record-expert-profile" => {
-                i += 1;
-                record_expert_profile = Some(PathBuf::from(&args[i]));
+                record_expert_profile =
+                    Some(PathBuf::from(next_arg(&args, &mut i, "--record-expert-profile")?));
             }
             "--vram-experts-mib" => {
-                i += 1;
-                vram_experts_mib = args[i].parse().expect("valid --vram-experts-mib");
+                vram_experts_mib = parse_arg(&args, &mut i, "--vram-experts-mib")?;
             }
             "--max-kv-tokens" => {
-                i += 1;
-                max_kv_tokens = args[i].parse().expect("valid --max-kv-tokens");
+                max_kv_tokens = parse_arg(&args, &mut i, "--max-kv-tokens")?;
             }
             "--gen" => {
-                i += 1;
-                gen_steps = args[i].parse().expect("valid --gen");
+                gen_steps = parse_arg(&args, &mut i, "--gen")?;
             }
             "--threads" => {
-                i += 1;
-                threads = args[i].parse().expect("valid --threads");
+                threads = parse_arg(&args, &mut i, "--threads")?;
             }
             "--swa-wrap-check" => swa_wrap_check = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--prefill-cpu-frac 0.70] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
                 );
-                return;
+                return Ok(());
             }
             other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
+                return Err(format!("unknown arg: {other}"));
             }
         }
         i += 1;
     }
 
-    let strata_path = strata.expect("--strata is required");
-    let oracle_dir = oracle.expect("--oracle is required");
-    let prompt_ids = parse_ids_file(&oracle_dir.join("prompt_ids.txt"))
-        .expect("parse prompt_ids.txt");
+    let strata_path = strata.ok_or_else(|| "--strata is required".to_string())?;
+    let oracle_dir = oracle.ok_or_else(|| "--oracle is required".to_string())?;
+    let prompt_ids = parse_ids_file(&oracle_dir.join("prompt_ids.txt"))?;
     let ref_gen_ids = parse_ids_file(&oracle_dir.join("gen_ids.txt"))
         .unwrap_or_default();
 
@@ -213,8 +209,7 @@ fn main() {
                 expert_profile_path: expert_profile,
                 record_profile_path: record_expert_profile,
             },
-        )
-        .expect("load Hy4GpuRuntime");
+        )?;
         gpu.set_precision(AttnPrecision { kv_q8, fp16_act });
         if swa_wrap_check {
             let synth: Vec<i32> = (0..600)
@@ -223,7 +218,6 @@ fn main() {
             let vocab = gpu.cfg().vocab;
             let orig_chunk = gpu.prefill_chunk;
 
-            // Compare chunk >= 600 (crosses pos=512 inside 1 step) vs chunk = 128 (never crosses pos=512, same cuBLAS path)
             gpu.prefill_chunk = 256;
             let (mut s_256, _) = gpu.kv_pool.allocate_seq(&[]).expect("alloc ref256 seq");
             let mut h_256 = Vec::new();
@@ -260,7 +254,7 @@ fn main() {
                 eprintln!("FAILED SWA wrap parity check (cos {:.6} < {min_cos:.3} or top1 mismatch)!", st.cosine);
                 std::process::exit(1);
             }
-            return;
+            return Ok(());
         }
         let (free_b, total_b) = gpu.ctx.mem_info().unwrap_or((0, 0));
         let used_mib = (total_b.saturating_sub(free_b)) as f64 / (1024.0 * 1024.0);
@@ -440,7 +434,7 @@ fn main() {
         if !ref_gen_ids.is_empty() && matches != ref_gen_ids.len().min(gen_ids.len()) {
             std::process::exit(1);
         }
-        return;
+        return Ok(());
     }
 
     let mut rt = Hy4Runtime::load(
@@ -448,8 +442,7 @@ fn main() {
         engram.as_deref(),
         mmap_experts,
         threads,
-    )
-    .expect("load Hy4Runtime");
+    )?;
     rt.set_precision(AttnPrecision { kv_q8, fp16_act });
     println!(
         "Loaded Hy4Runtime in {:.2} s (mmap_experts={}, kv_q8={}, fp16_act={}, threads={}, ISA={:?}, VmRSS={:.1} MiB, prompt_len={})",
@@ -532,7 +525,6 @@ fn main() {
         read_rss_mib()
     );
 
-    // Greedy decode
     let mut next_tok = {
         let (id, _) = Hy4Runtime::argmax_last(&logits, vocab);
         id
@@ -561,4 +553,5 @@ fn main() {
     if !ref_gen_ids.is_empty() && matches != ref_gen_ids.len().min(gen_ids.len()) {
         std::process::exit(1);
     }
+    Ok(())
 }

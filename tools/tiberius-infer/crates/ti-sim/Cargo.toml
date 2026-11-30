@@ -1,0 +1,21 @@
+[package]
+name = "ti-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ti-sim"
+path = "src/bin/ti_sim.rs"
+
+[dependencies]
+ti-cpu = { path = "../ti-cpu" }
+ti-cuda = { path = "../ti-cuda" }
+ti-dsv41 = { path = "../ti-dsv41" }
+ti-engram = { path = "../ti-engram" }
+ti-format = { path = "../ti-format" }
+ti-hy4 = { path = "../ti-hy4" }
+ti-kv = { path = "../ti-kv" }
+ti-roofline = { path = "../ti-roofline" }
+ti-sched = { path = "../ti-sched" }
+ti-server = { path = "../ti-server" }

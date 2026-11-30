@@ -1,10 +1,3 @@
-//! Phase 0 roofline microbenchmark runner for `tiberius-infer`.
-//!
-//! Usage:
-//!   ti-roofline --cpu                      # Cascade Lake AVX-512 BW+VNNI Q8_1 x INT4/INT8 bench
-//!   ti-roofline --io --file /optane-pool/ti-roofline.bin --size-mib 2048 --pages 65536
-//!   ti-roofline --all --file /optane-pool/ti-roofline.bin
-
 use std::path::PathBuf;
 use std::time::Instant;
 use ti_roofline::{
@@ -24,7 +17,6 @@ fn median_f64(mut v: Vec<f64>) -> f64 {
 }
 
 fn run_cpu_bench(reps: usize) {
-    // Hy4-Flash LatentMoE matrix shape: 1536 x 1536 per projection (1536 = 24 x 64-weight blocks)
     let rows = 1536usize;
     let cols = 1536usize;
     let nb = cols / 64;
@@ -64,7 +56,6 @@ fn run_cpu_bench(reps: usize) {
     quantize_q4_g64(&w_f32, &mut w_q4);
     quantize_q8_g64(&w_f32, &mut w_q8);
 
-    // Oracle check on row 0 before benchmarking
     let r4_fast = dot_q8_1_int4(&w_q4[..nb], &x_q8);
     let r4_ref = dot_q8_1_int4_scalar(&w_q4[..nb], &x_q8);
     let r8_fast = dot_q8_1_int8(&w_q8[..nb], &x_q8);
@@ -116,7 +107,14 @@ fn run_cpu_bench(reps: usize) {
     );
 }
 
-fn main() {
+fn req_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut do_cpu = false;
     let mut do_io = false;
@@ -135,33 +133,33 @@ fn main() {
                 do_io = true;
             }
             "--file" => {
-                i += 1;
-                file_path = PathBuf::from(&args[i]);
+                file_path = PathBuf::from(req_arg(&args, &mut i, "--file")?);
             }
             "--size-mib" => {
-                i += 1;
-                size_mib = args[i].parse().expect("valid --size-mib");
+                let s = req_arg(&args, &mut i, "--size-mib")?;
+                size_mib = s.parse().map_err(|_| format!("invalid --size-mib: {s}"))?;
             }
             "--pages" => {
-                i += 1;
-                pages = args[i].parse().expect("valid --pages");
+                let s = req_arg(&args, &mut i, "--pages")?;
+                pages = s.parse().map_err(|_| format!("invalid --pages: {s}"))?;
             }
             "--reps" => {
-                i += 1;
-                reps = args[i].parse().expect("valid --reps");
+                let s = req_arg(&args, &mut i, "--reps")?;
+                reps = s.parse().map_err(|_| format!("invalid --reps: {s}"))?;
             }
             "-h" | "--help" => {
                 println!(
                     "ti-roofline [--cpu] [--io] [--all] [--file PATH] [--size-mib N] [--pages N] [--reps N]"
                 );
-                return;
+                return Ok(());
             }
-            other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
-            }
+            other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
+    }
+
+    if size_mib == 0 || pages == 0 || reps == 0 {
+        return Err("--size-mib, --pages, and --reps must be >= 1".to_string());
     }
 
     if !do_cpu && !do_io {
@@ -173,11 +171,14 @@ fn main() {
     }
 
     if do_io {
-        let size_bytes = size_mib * 1024 * 1024;
-        ensure_test_file(&file_path, size_bytes).expect("prepare Optane/disk benchmark file");
+        let size_bytes = size_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "size_mib overflow".to_string())?;
+        ensure_test_file(&file_path, size_bytes)
+            .map_err(|e| format!("prepare benchmark file: {e}"))?;
         for &threads in &[1usize, 8usize] {
             let s = benchmark_optane_paths(&file_path, size_bytes, pages, threads, reps)
-                .expect("benchmark_optane_paths failed");
+                .map_err(|e| format!("benchmark_optane_paths failed: {e}"))?;
             println!(
                 "  [IO {}T, direct={}] O_DIRECT 4K: {:.2} ms ({:.2} GB/s) | mmap 4K: {:.2} ms ({:.2} GB/s) | mmap 100B: {:.2} ms ({:.2} M row/s)",
                 s.threads,
@@ -190,5 +191,13 @@ fn main() {
                 s.mmap_100b_miops,
             );
         }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(2);
     }
 }
