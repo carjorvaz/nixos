@@ -15,11 +15,10 @@ use crate::dfly2::{
     DFLY_TOPN_CANDS,
 };
 use crate::engram_layer::EngramRuntime;
-use crate::profile::{
-    load_expert_profile, rank_experts_by_profile, StepProfile, HY4_MOE_LAYERS,
-};
+use crate::profile::{load_expert_profile, StepProfile, HY4_MOE_LAYERS};
 use crate::vcache::{
-    AdaptiveVcache, GpuExpertEntry, VcacheSlotState, VPROM_MAX_PER_LAYER, VPROM_RING,
+    align4k, AdaptiveVcache, GpuExpertEntry, VcacheSlotState, VPROM_MAX_PER_LAYER, VPROM_RING,
+    VPROM_RING_PINNED,
 };
 use crate::weights::{weight_fmt_to_sk, Hy4Weights};
 
@@ -510,6 +509,7 @@ fn init_dfly_state(
     let d_cscore = ctx.alloc_bytes(DFLY_TOPN_CANDS * 4)?;
     let h_cand = ctx.alloc_pinned_bytes(DFLY_TOPN_CANDS * 4)?;
     let h_cscore = ctx.alloc_pinned_bytes(DFLY_TOPN_CANDS * 4)?;
+    let h_conf = ctx.alloc_pinned_bytes(4)?;
     stream.synchronize()?;
 
     let dfly_vram = d_dfly_weights.bytes()
@@ -560,6 +560,7 @@ fn init_dfly_state(
         d_cscore,
         h_cand,
         h_cscore,
+        h_conf,
     })
 }
 
@@ -893,11 +894,16 @@ impl Hy4GpuRuntime {
             ctx.alloc_pinned_bytes(pcie_slot_bytes)?,
             ctx.alloc_pinned_bytes(pcie_slot_bytes)?,
         ];
+        let ev_pcie_h2d_done = [ctx.new_event()?, ctx.new_event()?];
         let ev_pcie_ready = [ctx.new_event()?, ctx.new_event()?];
         let ev_pcie_done = [ctx.new_event()?, ctx.new_event()?];
+        ev_pcie_h2d_done[0].record(&stream_pcie)?;
+        ev_pcie_h2d_done[1].record(&stream_pcie)?;
         ev_pcie_done[0].record(&stream)?;
         ev_pcie_done[1].record(&stream)?;
         let pcie_vram_bytes = d_pcie_scratch[0].bytes() + d_pcie_scratch[1].bytes();
+
+        let (arena_pinned, pinned_ranges, arena_pins) = pin_host_arenas(&weights, &ctx);
 
         let mut d_vram_experts: Option<CudaBuffer> = None;
         let mut vram_experts_loaded = 0usize;
@@ -927,11 +933,26 @@ impl Hy4GpuRuntime {
                     }
                 }
                 let mut ordered_pairs: Vec<(usize, usize)> = Vec::new();
+                let mut profile_counts: Option<Vec<u64>> = None;
                 if let Some(ref prof_path) = opts.expert_profile_path {
                     let counts = load_expert_profile(prof_path)?;
-                    let size_items: Vec<(usize, usize, usize)> =
-                        candidates.iter().map(|c| (c.0, c.1, c.2)).collect();
-                    ordered_pairs = rank_experts_by_profile(&counts, &size_items);
+                    let mut ranked: Vec<(f64, u64, usize, usize, usize)> = candidates
+                        .iter()
+                        .map(|&(ml, eid, body_bytes, _, _, _)| {
+                            let c = counts.get(ml * HY4_E + eid).copied().unwrap_or(0);
+                            let density = (c as f64) / (body_bytes.max(1) as f64);
+                            (density, c, body_bytes, ml, eid)
+                        })
+                        .collect();
+                    ranked.sort_by(|a, b| {
+                        b.0.total_cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                            .then_with(|| a.3.cmp(&b.3))
+                            .then_with(|| a.4.cmp(&b.4))
+                    });
+                    ordered_pairs = ranked.into_iter().map(|(_, _, _, ml, eid)| (ml, eid)).collect();
+                    profile_counts = Some(counts);
                 } else {
                     let vorder = weights.sf.vram_load_order();
                     if !vorder.is_empty() && vorder.len() == moe_layers * HY4_E {
@@ -979,19 +1000,89 @@ impl Hy4GpuRuntime {
                     }
                 }
 
-                let vcache_base = (used + 4095) & !4095;
-                let slot_stride = (max_expert_body + 4095) & !4095;
-                let (n_vcache_slots, total_buf_bytes) =
-                    if vcache_frac > 0.0 && slot_stride > 0 && budget > vcache_base {
-                        let ns = (budget - vcache_base) / slot_stride;
-                        if ns > 0 {
-                            (ns, vcache_base + ns * slot_stride)
-                        } else {
-                            (0, used)
+                let vcache_base = align4k(used);
+                let mut vcache_plan: Vec<(usize, usize, usize, usize, usize, SkCode, SkCode)> =
+                    Vec::new();
+                let mut total_buf_bytes = used;
+                if vcache_frac > 0.0 && budget > vcache_base {
+                    let vcache_budget = budget - vcache_base;
+                    let mut class_counts: BTreeMap<usize, usize> = BTreeMap::new();
+                    let mut total_non_static = 0usize;
+                    for &(ml, eid) in &ordered_pairs {
+                        if is_static[ml * HY4_E + eid] {
+                            continue;
                         }
-                    } else {
-                        (0, used)
-                    };
+                        if let Some((meta, _)) = weights.arena.expert(ml, eid) {
+                            let cap = align4k(meta.body_bytes);
+                            if cap > 0 {
+                                *class_counts.entry(cap).or_insert(0) += 1;
+                                total_non_static += 1;
+                            }
+                        }
+                    }
+                    let mut is_vcache = vec![false; moe_layers * HY4_E];
+                    let mut cursor = vcache_base;
+                    if total_non_static > 0 {
+                        for (&cap, &cc) in &class_counts {
+                            let floor_bytes = ((vcache_budget as f64)
+                                * 0.15
+                                * (cc as f64 / total_non_static as f64))
+                                as usize;
+                            let floor_slots = (floor_bytes / cap).max(1);
+                            let mut taken = 0usize;
+                            for &(ml, eid) in &ordered_pairs {
+                                if taken >= floor_slots || cursor + cap > budget {
+                                    break;
+                                }
+                                let idx = ml * HY4_E + eid;
+                                if is_static[idx] || is_vcache[idx] {
+                                    continue;
+                                }
+                                if let Some((meta, _)) = weights.arena.expert(ml, eid) {
+                                    if align4k(meta.body_bytes) == cap {
+                                        vcache_plan.push((
+                                            ml,
+                                            eid,
+                                            cursor,
+                                            cap,
+                                            meta.dn_off,
+                                            meta.gu_code,
+                                            meta.dn_code,
+                                        ));
+                                        is_vcache[idx] = true;
+                                        cursor += cap;
+                                        taken += 1;
+                                    }
+                                }
+                            }
+                        }
+                        for &(ml, eid) in &ordered_pairs {
+                            let idx = ml * HY4_E + eid;
+                            if is_static[idx] || is_vcache[idx] {
+                                continue;
+                            }
+                            if let Some((meta, _)) = weights.arena.expert(ml, eid) {
+                                let cap = align4k(meta.body_bytes);
+                                if cap > 0 && cursor + cap <= budget {
+                                    vcache_plan.push((
+                                        ml,
+                                        eid,
+                                        cursor,
+                                        cap,
+                                        meta.dn_off,
+                                        meta.gu_code,
+                                        meta.dn_code,
+                                    ));
+                                    is_vcache[idx] = true;
+                                    cursor += cap;
+                                }
+                            }
+                        }
+                    }
+                    if !vcache_plan.is_empty() {
+                        total_buf_bytes = cursor;
+                    }
+                }
 
                 if total_buf_bytes > 0 {
                     let buf = ctx.alloc_bytes(total_buf_bytes)?;
@@ -1009,38 +1100,60 @@ impl Hy4GpuRuntime {
                         }
                     }
 
-                    vcache =
-                        AdaptiveVcache::new(moe_layers, n_vcache_slots, slot_stride, vcache_base);
+                    let slot_offsets: Vec<usize> =
+                        vcache_plan.iter().map(|p| p.2).collect();
+                    let slot_caps: Vec<usize> = vcache_plan.iter().map(|p| p.3).collect();
+                    let max_slot_cap = slot_caps.iter().copied().max().unwrap_or(0);
+                    vcache = AdaptiveVcache::new_with_slots(
+                        moe_layers,
+                        slot_offsets,
+                        slot_caps,
+                        vcache_base,
+                    );
                     vcache.decay = opts.vcache_decay.clamp(0.5, 0.99999);
-                    if n_vcache_slots > 0 {
-                        let mut slot = 0usize;
-                        for &(ml, eid) in &ordered_pairs {
-                            if slot >= n_vcache_slots {
-                                break;
+                    let max_prof_count = profile_counts
+                        .as_ref()
+                        .and_then(|c| c.iter().copied().max())
+                        .unwrap_or(1)
+                        .max(1) as f32;
+                    for (slot, (ml, eid, dev_off, _cap, dn_off, gu_code, dn_code)) in
+                        vcache_plan.into_iter().enumerate()
+                    {
+                        if let Some((_, body)) = weights.arena.expert(ml, eid) {
+                            buf.upload_at_async(dev_off, body, &stream)?;
+                            vram_experts[ml * HY4_E + eid] = Some(GpuExpertEntry {
+                                dev_offset: dev_off,
+                                dn_off,
+                                gu_code,
+                                dn_code,
+                                vcache_slot: slot as i32,
+                            });
+                            vcache.slots[slot] = VcacheSlotState::Ready { ml, eid };
+                            if let Some(ref counts) = profile_counts {
+                                let norm = (counts.get(ml * HY4_E + eid).copied().unwrap_or(0)
+                                    as f32)
+                                    / max_prof_count;
+                                vcache.seed_expert(ml, eid, 1.0 + 3.0 * norm, 2);
+                            } else {
+                                vcache.seed_expert(ml, eid, 0.5, 1);
                             }
-                            if is_static[ml * HY4_E + eid] {
-                                continue;
-                            }
-                            if let Some((meta, body)) = weights.arena.expert(ml, eid) {
-                                if meta.body_bytes <= slot_stride {
-                                    let dev_off = vcache_base + slot * slot_stride;
-                                    buf.upload_at_async(dev_off, body, &stream)?;
-                                    vram_experts[ml * HY4_E + eid] = Some(GpuExpertEntry {
-                                        dev_offset: dev_off,
-                                        dn_off: meta.dn_off,
-                                        gu_code: meta.gu_code,
-                                        dn_code: meta.dn_code,
-                                        vcache_slot: slot as i32,
-                                    });
-                                    vcache.slots[slot] = VcacheSlotState::Ready { ml, eid };
-                                    vram_experts_loaded += 1;
-                                    slot += 1;
-                                }
-                            }
+                            vram_experts_loaded += 1;
                         }
-                        for _ in 0..VPROM_RING {
+                    }
+                    if vcache.n_slots > 0 {
+                        let ring_len = if arena_pinned {
+                            VPROM_RING_PINNED
+                        } else {
+                            VPROM_RING
+                        };
+                        for _ in 0..ring_len {
+                            let h_stage = if arena_pinned {
+                                None
+                            } else {
+                                Some(ctx.alloc_pinned_bytes(max_slot_cap.max(4096))?)
+                            };
                             vprom_ring.push(VpromSlot {
-                                h_stage: ctx.alloc_pinned_bytes(slot_stride)?,
+                                h_stage,
                                 ev_evict_safe: ctx.new_event()?,
                                 ev_done: ctx.new_event()?,
                                 pending: None,
@@ -1056,14 +1169,8 @@ impl Hy4GpuRuntime {
         }
 
         stream.synchronize()?;
-        let (arena_pinned, pinned_ranges, arena_pins) = pin_host_arenas(&weights, &ctx);
-        let pcie_auto = opts.pcie_miss_frac < 0.0;
-        let pcie_miss_frac = if pcie_auto {
-            if arena_pinned {
-                0.15
-            } else {
-                0.0
-            }
+        let pcie_miss_frac = if opts.pcie_miss_frac < 0.0 {
+            0.0
         } else {
             opts.pcie_miss_frac.clamp(0.0, 1.0)
         };
@@ -1088,6 +1195,7 @@ impl Hy4GpuRuntime {
             last_profile: StepProfile::default(),
             total_profile: StepProfile::default(),
             decode_graphs: BTreeMap::new(),
+            dfly_graphs: BTreeMap::new(),
             cublas,
             stream,
             stream_d2h,
@@ -1114,10 +1222,10 @@ impl Hy4GpuRuntime {
             vprom_cursor: 0,
             d_pcie_scratch,
             h_pcie_stage,
+            ev_pcie_h2d_done,
             ev_pcie_ready,
             ev_pcie_done,
             pcie_miss_frac,
-            pcie_auto,
             vcache_max_swaps: opts.vcache_max_swaps,
             pending_d2d_promotes: Vec::with_capacity(VPROM_MAX_PER_LAYER * 2),
             max_w_f16_elems,
@@ -1205,6 +1313,8 @@ impl Hy4GpuRuntime {
             scratch_row_ids: [0u64; ENGRAM_COLS],
             scratch_cpu_seen: [0u8; HY4_E],
             scratch_cpu_unique_eids: Vec::with_capacity(HY4_E),
+            scratch_m1_eids: Vec::with_capacity(128),
+            scratch_m2_eids: Vec::with_capacity(64),
             dfly_cand_ids: vec![0; DFLY_TOPN_CANDS],
             dfly_cand_scores: vec![0.0; DFLY_TOPN_CANDS],
             expert_counts: vec![0u64; HY4_MOE_LAYERS * HY4_E],

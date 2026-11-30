@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
+use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 
 use super::{div_ceil, Dsv41Runtime};
@@ -12,6 +13,22 @@ impl Dsv41Runtime {
         history: &[i32],
         start_pos: usize,
     ) -> Result<Vec<f32>, String> {
+        self.forward_chunk_spec_for_slot(0, tokens, history, start_pos)
+    }
+
+    pub fn forward_chunk_spec_for_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "forward_chunk_spec_for_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
         if tokens.is_empty() || tokens.len() > DSV41_MAX_SPEC_M {
             return Err(format!(
                 "forward_chunk_spec: nt ({}) must be in 1..={DSV41_MAX_SPEC_M}",
@@ -20,7 +37,7 @@ impl Dsv41Runtime {
         }
         let t_sv = Instant::now();
         let res = self
-            .forward_chunk_impl(tokens, history, start_pos, true, true, true)?
+            .forward_chunk_impl_slot(slot, tokens, history, start_pos, true, true, true)?
             .ok_or_else(|| "forward_chunk_spec returned no logits".to_string());
         self.phase_telemetry.spec_verify_us = self
             .phase_telemetry
@@ -30,29 +47,63 @@ impl Dsv41Runtime {
     }
 
     pub fn rewind_kv_even(&mut self, new_seq_len: usize) -> Result<(), String> {
-        if new_seq_len > self.kv.seq_len || (new_seq_len & 1) != 0 {
+        self.rewind_kv_even_slot(0, new_seq_len)
+    }
+
+    pub fn rewind_kv_even_slot(&mut self, slot: usize, new_seq_len: usize) -> Result<(), String> {
+        if slot >= self.max_slots() {
             return Err(format!(
-                "invalid rewind_kv_even({new_seq_len}) for seq_len={}",
-                self.kv.seq_len
+                "rewind_kv_even_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
+        let cur_len = self.kv_slot(slot).seq_len;
+        if new_seq_len > cur_len || (new_seq_len & 1) != 0 {
+            return Err(format!(
+                "invalid rewind_kv_even({new_seq_len}) for slot={slot} seq_len={cur_len}"
             ));
         }
         self.vcache.sync_copy_stream()?;
         self.poll_vcache_and_repack()?;
-        self.kv.seq_len = new_seq_len;
-        for b in &self.kv.state_kv_r2 {
+        let kv = if slot == 0 {
+            &mut self.kv
+        } else {
+            &mut self.extra_kv[slot - 1]
+        };
+        kv.seq_len = new_seq_len;
+        for b in &kv.state_kv_r2 {
             b.memset_zero_async(0, b.bytes(), &self.stream)?;
         }
-        for b in &self.kv.state_score_r2 {
+        for b in &kv.state_score_r2 {
             b.memset_zero_async(0, b.bytes(), &self.stream)?;
         }
         Ok(())
     }
 
     pub fn commit_spec_kv(&mut self, start_pos: usize, new_seq_len: usize) -> Result<(), String> {
+        self.commit_spec_kv_slot(0, start_pos, new_seq_len)
+    }
+
+    pub fn commit_spec_kv_slot(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        new_seq_len: usize,
+    ) -> Result<(), String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "commit_spec_kv_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
         let t_sv = Instant::now();
         self.vcache.sync_copy_stream()?;
         self.poll_vcache_and_repack()?;
-        let res = self.kv.commit_spec_kv(start_pos, new_seq_len, &self.stream);
+        let res = if slot == 0 {
+            self.kv.commit_spec_kv(start_pos, new_seq_len, &self.stream)
+        } else {
+            self.extra_kv[slot - 1].commit_spec_kv(start_pos, new_seq_len, &self.stream)
+        };
         self.phase_telemetry.spec_verify_us = self
             .phase_telemetry
             .spec_verify_us
@@ -63,7 +114,7 @@ impl Dsv41Runtime {
     pub fn enable_dspark_main_hidden_capture(&mut self, enable: bool) -> Result<(), String> {
         let was_enabled = self.dspark_main_hidden.is_some();
         if enable && !was_enabled {
-            let bytes = DSV41_MAX_SPEC_M * 3 * self.cfg.n_embd * 4;
+            let bytes = DSPARK_CAPTURE_MAX_M * 3 * self.cfg.n_embd * 4;
             self.dspark_main_hidden = Some(self.ctx.alloc_bytes(bytes)?);
             self.invalidate_decode_graphs();
         } else if !enable && was_enabled {
@@ -82,9 +133,9 @@ impl Dsv41Runtime {
             .dspark_main_hidden
             .as_ref()
             .ok_or_else(|| "dspark_main_hidden capture is not enabled".to_string())?;
-        if nt == 0 || nt > DSV41_MAX_SPEC_M {
+        if nt == 0 || nt > DSPARK_CAPTURE_MAX_M {
             return Err(format!(
-                "download_dspark_main_hidden: nt={nt} out of range 1..={DSV41_MAX_SPEC_M}"
+                "download_dspark_main_hidden: nt={nt} out of range 1..={DSPARK_CAPTURE_MAX_M}"
             ));
         }
         let mut out = vec![0.0f32; nt * 3 * self.cfg.n_embd];

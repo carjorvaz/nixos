@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use ti_dsv41::dspark::{
-    dspark_prune_vocab_from_env, plan_dspark_prefill_chunks, CascadeDecision, Dspark1017Runner,
-    DsparkBlockOutput, DsparkConfidenceScheduler, HybridDraftCascade, TargetEntropyGate,
+    dspark_prune_vocab_from_env, CascadeDecision, Dspark1017Runner, DsparkBlockOutput,
+    DsparkConfidenceScheduler, HybridDraftCascade, TargetEntropyGate,
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::Dsv41Runtime;
@@ -62,13 +62,17 @@ enum PendingDraftSource {
     },
 }
 
+struct Dsv41SlotState {
+    kv_tokens: Vec<i32>,
+    in_use: bool,
+}
+
 pub struct Dsv41ModelRunner {
     pub dspark: Option<Dspark1017Runner>,
     pub rt: Dsv41Runtime,
     pub spec_mode: Dsv41SpecMode,
     pub cascade: HybridDraftCascade,
-    kv_tokens: Vec<i32>,
-    in_use: bool,
+    slots: Vec<Dsv41SlotState>,
     last_step_metrics: RunnerStepMetrics,
     pending_spec_start_pos: Option<usize>,
     pending_draft_source: PendingDraftSource,
@@ -137,18 +141,29 @@ impl Dsv41ModelRunner {
             None
         };
         let dspark_enabled = dspark.is_some();
+        let n_slots = rt.max_slots();
+        let slots = (0..n_slots)
+            .map(|_| Dsv41SlotState {
+                kv_tokens: Vec::new(),
+                in_use: false,
+            })
+            .collect();
         Self {
             dspark,
             rt,
             spec_mode,
             cascade: HybridDraftCascade::new(suffix, dspark_sched, dspark_enabled),
-            kv_tokens: Vec::new(),
-            in_use: false,
+            slots,
             last_step_metrics: RunnerStepMetrics::default(),
             pending_spec_start_pos: None,
             pending_draft_source: PendingDraftSource::None,
             last_verify_elapsed_ms: None,
         }
+    }
+
+    #[inline]
+    fn active_slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.in_use).count()
     }
 
     pub fn suffix_plan_to_candidates(plan: &SuffixDraftPlan) -> Vec<DraftCandidate> {
@@ -226,9 +241,6 @@ impl ModelRunner for Dsv41ModelRunner {
     }
 
     fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
-        if self.in_use {
-            return Err("Dsv41ModelRunner single KV slot is busy".to_string());
-        }
         if prompt_tokens.len() >= self.rt.max_ctx {
             return Err(format!(
                 "prompt length {} exceeds Dsv41 max_ctx {}",
@@ -236,36 +248,62 @@ impl ModelRunner for Dsv41ModelRunner {
                 self.rt.max_ctx
             ));
         }
-        let mut reuse = Self::compute_safe_prefix_reuse(
-            &self.kv_tokens,
-            prompt_tokens,
-            self.rt.cfg.sliding_window,
-            self.rt.kv.raw_ring_size,
-        );
-        if self.dspark.is_some() && reuse < self.kv_tokens.len() {
-            reuse = 0;
-        }
-        if reuse == 0 {
-            self.rt.reset()?;
-            if let Some(ref mut ds) = self.dspark {
-                ds.reset()?;
+        let mut chosen: Option<(usize, usize)> = None;
+        for (sid, slot) in self.slots.iter().enumerate() {
+            if slot.in_use {
+                continue;
             }
-            self.kv_tokens.clear();
-            self.cascade.suffix.begin_sequence();
-        } else if reuse < self.kv_tokens.len() {
-            self.rt.rewind_kv_even(reuse)?;
-            self.kv_tokens.truncate(reuse);
-            self.cascade.suffix.begin_sequence();
-            self.cascade.suffix.extend_tokens(&self.kv_tokens);
+            let mut reuse = Self::compute_safe_prefix_reuse(
+                &slot.kv_tokens,
+                prompt_tokens,
+                self.rt.cfg.sliding_window,
+                self.rt.kv_slot(sid).raw_ring_size,
+            );
+            if sid == 0 {
+                if let Some(ref ds) = self.dspark {
+                    if reuse > 0 && !ds.can_rewind_kv(reuse, slot.kv_tokens.len()) {
+                        reuse = 0;
+                    }
+                }
+            }
+            if chosen.map_or(true, |(_, best_r)| reuse > best_r) {
+                chosen = Some((sid, reuse));
+            }
         }
-        self.cascade.entropy_gate.reset();
-        self.pending_spec_start_pos = None;
-        self.pending_draft_source = PendingDraftSource::None;
-        assert_eq!(self.rt.kv.seq_len, reuse);
-        assert_eq!(self.kv_tokens.len(), reuse);
-        self.in_use = true;
+        let Some((slot_id, reuse)) = chosen else {
+            return Err("Dsv41ModelRunner all KV slots are busy".to_string());
+        };
+        if reuse == 0 {
+            self.rt.reset_slot(slot_id)?;
+            if slot_id == 0 {
+                if let Some(ref mut ds) = self.dspark {
+                    ds.reset()?;
+                }
+            }
+            self.slots[slot_id].kv_tokens.clear();
+        } else if reuse < self.slots[slot_id].kv_tokens.len() {
+            self.rt.rewind_kv_even_slot(slot_id, reuse)?;
+            if slot_id == 0 {
+                if let Some(ref mut ds) = self.dspark {
+                    ds.rewind_kv(reuse)?;
+                }
+            }
+            self.slots[slot_id].kv_tokens.truncate(reuse);
+        }
+        self.slots[slot_id].in_use = true;
+        if self.active_slot_count() == 1 {
+            self.cascade.suffix.begin_sequence();
+            if !self.slots[slot_id].kv_tokens.is_empty() {
+                self.cascade.suffix.extend_tokens(&self.slots[slot_id].kv_tokens);
+            }
+            self.cascade.entropy_gate.reset();
+            self.pending_spec_start_pos = None;
+            self.pending_draft_source = PendingDraftSource::None;
+        }
+        assert_eq!(self.rt.kv_slot(slot_id).seq_len, reuse);
+        assert_eq!(self.slots[slot_id].kv_tokens.len(), reuse);
         Ok(SeqKvState {
-            swa_ring_id: 0,
+            swa_ring_id: slot_id,
             seq_len: reuse,
             block_table: Vec::new(),
             cached_tokens: reuse,
@@ -290,17 +328,21 @@ impl ModelRunner for Dsv41ModelRunner {
 
     fn commit_prefix(&mut self, _seq: &SeqKvState, _full_tokens: &[i32]) {}
 
-    fn free_seq(&mut self, _seq: SeqKvState) {
-        self.pending_spec_start_pos = None;
-        self.pending_draft_source = PendingDraftSource::None;
-        self.in_use = false;
+    fn free_seq(&mut self, seq: SeqKvState) {
+        if seq.swa_ring_id < self.slots.len() {
+            self.slots[seq.swa_ring_id].in_use = false;
+        }
+        if self.active_slot_count() == 0 {
+            self.pending_spec_start_pos = None;
+            self.pending_draft_source = PendingDraftSource::None;
+        }
     }
 
     fn draft_tokens(
         &mut self,
         anchor_tok: i32,
         anchor_pos: usize,
-        _seq: &SeqKvState,
+        seq: &SeqKvState,
         max_draft: usize,
         sampling: &SamplingParams,
         rng_state: &mut u64,
@@ -308,13 +350,20 @@ impl ModelRunner for Dsv41ModelRunner {
         self.pending_spec_start_pos = None;
         self.pending_draft_source = PendingDraftSource::None;
 
-        if !RUNTIME_MULTI_LOGIT_SPEC_READY || self.spec_mode == Dsv41SpecMode::Off {
+        if !RUNTIME_MULTI_LOGIT_SPEC_READY
+            || self.spec_mode == Dsv41SpecMode::Off
+            || self.active_slot_count() != 1
+        {
+            return Ok(Vec::new());
+        }
+        let slot_id = seq.swa_ring_id;
+        if slot_id >= self.slots.len() {
             return Ok(Vec::new());
         }
         let capped_draft = max_draft.min(DSV41_MAX_SPEC_M - 1);
         if capped_draft == 0
-            || anchor_pos != self.rt.kv.seq_len
-            || !self.rt.kv.is_spec_verify_safe(
+            || anchor_pos != self.rt.kv_slot(slot_id).seq_len
+            || !self.rt.kv_slot(slot_id).is_spec_verify_safe(
                 anchor_pos,
                 1 + capped_draft,
                 self.rt.cfg.sliding_window,
@@ -327,14 +376,14 @@ impl ModelRunner for Dsv41ModelRunner {
         let decision = match self.spec_mode {
             Dsv41SpecMode::Off => CascadeDecision::SkipToBaseline,
             Dsv41SpecMode::Dspark => {
-                if self.dspark.is_some() && self.cascade.entropy_gate.allow_dspark() {
+                if slot_id == 0 && self.dspark.is_some() && self.cascade.entropy_gate.allow_dspark() {
                     CascadeDecision::RunDspark
                 } else {
                     CascadeDecision::SkipToBaseline
                 }
             }
             Dsv41SpecMode::Suffix | Dsv41SpecMode::Hybrid => self.cascade.plan_step(
-                &self.kv_tokens,
+                &self.slots[slot_id].kv_tokens,
                 anchor_tok,
                 capped_draft,
                 sampling.temperature,
@@ -354,6 +403,9 @@ impl ModelRunner for Dsv41ModelRunner {
                 Ok(Self::suffix_plan_to_candidates(&plan))
             }
             CascadeDecision::RunDspark => {
+                if slot_id != 0 {
+                    return Ok(Vec::new());
+                }
                 let Some(ref mut ds) = self.dspark else {
                     return Ok(Vec::new());
                 };
@@ -399,14 +451,18 @@ impl ModelRunner for Dsv41ModelRunner {
         _all_swa_slots: &[usize],
         _rollback_from: usize,
     ) -> Result<(), String> {
+        let slot_id = seq.swa_ring_id;
+        if slot_id >= self.slots.len() {
+            return Err(format!("Dsv41ModelRunner finish_spec_verify invalid slot {slot_id}"));
+        }
         let start_pos = self
             .pending_spec_start_pos
             .take()
             .unwrap_or_else(|| new_len.saturating_sub(1 + accepted_row));
-        if new_len < start_pos || new_len > self.kv_tokens.len() {
+        if new_len < start_pos || new_len > self.slots[slot_id].kv_tokens.len() {
             return Err(format!(
                 "Dsv41ModelRunner finish_spec_verify out of bounds: start_pos={start_pos}, new_len={new_len}, kv_tokens={}",
-                self.kv_tokens.len()
+                self.slots[slot_id].kv_tokens.len()
             ));
         }
 
@@ -442,19 +498,21 @@ impl ModelRunner for Dsv41ModelRunner {
             }
         }
 
-        self.kv_tokens.truncate(new_len);
+        self.slots[slot_id].kv_tokens.truncate(new_len);
         if new_len > start_pos {
             self.cascade
                 .suffix
-                .extend_tokens(&self.kv_tokens[start_pos..new_len]);
+                .extend_tokens(&self.slots[slot_id].kv_tokens[start_pos..new_len]);
         }
         seq.seq_len = new_len;
 
-        self.rt.commit_spec_kv(start_pos, new_len)?;
+        self.rt.commit_spec_kv_slot(slot_id, start_pos, new_len)?;
 
-        if let Some(ref mut ds) = self.dspark {
-            if new_len > start_pos {
-                ds.inject_committed_kv(&self.rt, start_pos, new_len - start_pos)?;
+        if slot_id == 0 {
+            if let Some(ref mut ds) = self.dspark {
+                if new_len > start_pos {
+                    ds.inject_committed_kv(&self.rt, start_pos, new_len - start_pos)?;
+                }
             }
         }
         Ok(())
@@ -465,39 +523,21 @@ impl ModelRunner for Dsv41ModelRunner {
         tokens: &[i32],
         positions: &[i32],
         tok_histories: &[&[i32]],
-        _seq_states: &[&SeqKvState],
+        seq_states: &[&SeqKvState],
         _phys_slots: &[(usize, usize)],
         logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
         assert_eq!(tokens.len(), positions.len());
         assert_eq!(tokens.len(), tok_histories.len());
+        assert_eq!(tokens.len(), seq_states.len());
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let pos0 = positions[0] as usize;
-        if pos0 != self.rt.kv.seq_len {
-            return Err(format!(
-                "Dsv41ModelRunner position mismatch: expected {}, got {pos0}",
-                self.rt.kv.seq_len
-            ));
-        }
-        let full_history = tok_histories[tokens.len() - 1];
-        let want_logits = !logit_rows.is_empty();
-        let is_spec_multi_logit = want_logits && logit_rows.len() > 1;
-        if is_spec_multi_logit {
-            let contiguous_all = logit_rows.len() == tokens.len()
-                && logit_rows.iter().enumerate().all(|(i, &r)| r == i);
-            if !contiguous_all || tokens.len() > DSV41_MAX_SPEC_M {
-                return Err(format!(
-                    "Dsv41ModelRunner spec verify expects logit_rows=0..nt (nt<={DSV41_MAX_SPEC_M}), got nt={} logit_rows={logit_rows:?}",
-                    tokens.len()
-                ));
-            }
-        } else if want_logits && (logit_rows.len() != 1 || logit_rows[0] != tokens.len() - 1) {
-            return Err(format!(
-                "Dsv41ModelRunner expects logit_rows=[last] for single-slot execution, got {logit_rows:?}"
-            ));
-        }
+
+        let slot_ids: Vec<usize> = seq_states.iter().map(|s| s.swa_ring_id).collect();
+        let slot0 = slot_ids[0];
+        let is_single_slot = slot_ids.iter().all(|&s| s == slot0)
+            && positions.windows(2).all(|w| w[1] == w[0] + 1);
 
         let prev_hits = self.rt.vcache.hits;
         let prev_accesses = self.rt.vcache.accesses;
@@ -507,86 +547,109 @@ impl ModelRunner for Dsv41ModelRunner {
         let prev_moe = self.rt.stats.moe_us;
         let prev_trunk = self.rt.stats.trunk_us;
 
-        let t0 = Instant::now();
-        let logits = if is_spec_multi_logit {
-            Some(self.rt.forward_chunk_spec(tokens, full_history, pos0)?)
-        } else if let Some(ref mut ds) = self.dspark {
-            if tokens.len() <= DSV41_MAX_SPEC_M {
+        let logits = if is_single_slot {
+            if slot0 >= self.slots.len() {
+                return Err(format!("Dsv41ModelRunner invalid slot {slot0}"));
+            }
+            let pos0 = positions[0] as usize;
+            if pos0 != self.rt.kv_slot(slot0).seq_len {
+                return Err(format!(
+                    "Dsv41ModelRunner position mismatch: expected {}, got {pos0}",
+                    self.rt.kv_slot(slot0).seq_len
+                ));
+            }
+            let full_history = tok_histories[tokens.len() - 1];
+            let want_logits = !logit_rows.is_empty();
+            let is_spec_multi_logit = want_logits && logit_rows.len() > 1;
+            if is_spec_multi_logit {
+                let contiguous_all = logit_rows.len() == tokens.len()
+                    && logit_rows.iter().enumerate().all(|(i, &r)| r == i);
+                if !contiguous_all || tokens.len() > DSV41_MAX_SPEC_M {
+                    return Err(format!(
+                        "Dsv41ModelRunner spec verify expects logit_rows=0..nt (nt<={DSV41_MAX_SPEC_M}), got nt={} logit_rows={logit_rows:?}",
+                        tokens.len()
+                    ));
+                }
+            } else if want_logits && (logit_rows.len() != 1 || logit_rows[0] != tokens.len() - 1) {
+                return Err(format!(
+                    "Dsv41ModelRunner expects logit_rows=[last] for single-slot execution, got {logit_rows:?}"
+                ));
+            }
+
+            let t0 = Instant::now();
+            let lg_opt = if is_spec_multi_logit {
+                Some(self.rt.forward_chunk_spec_for_slot(slot0, tokens, full_history, pos0)?)
+            } else if slot0 == 0 && self.dspark.is_some() {
                 let lg = self
                     .rt
-                    .forward_chunk(tokens, full_history, pos0, want_logits)?;
-                ds.inject_committed_kv(&self.rt, pos0, tokens.len())?;
+                    .forward_chunk_for_slot(0, tokens, full_history, pos0, want_logits)?;
+                if let Some(ref mut ds) = self.dspark {
+                    ds.inject_committed_kv(&self.rt, pos0, tokens.len())?;
+                }
                 lg
             } else {
-                let (bulk_len, tail_chunks) = plan_dspark_prefill_chunks(
-                    tokens.len(),
-                    ds.model.cfg.sliding_window,
-                    DSV41_MAX_SPEC_M,
-                );
-                if bulk_len > 0 {
-                    let _ = self.rt.forward_chunk(
-                        &tokens[..bulk_len],
-                        &full_history[..pos0 + bulk_len],
-                        pos0,
-                        false,
-                    )?;
-                }
-                let mut out_lg = None;
-                for (ci, &(c0, c1)) in tail_chunks.iter().enumerate() {
-                    let is_last = ci + 1 == tail_chunks.len();
-                    let lg = self.rt.forward_chunk(
-                        &tokens[c0..c1],
-                        &full_history[..pos0 + c1],
-                        pos0 + c0,
-                        is_last && want_logits,
-                    )?;
-                    ds.inject_committed_kv(&self.rt, pos0 + c0, c1 - c0)?;
-                    if is_last {
-                        out_lg = lg;
+                self.rt
+                    .forward_chunk_for_slot(slot0, tokens, full_history, pos0, want_logits)?
+            };
+            let elapsed_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
+            self.slots[slot0].kv_tokens.extend_from_slice(tokens);
+
+            if self.active_slot_count() == 1 {
+                if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
+                    self.cascade.suffix.extend_tokens(tokens);
+                    if tokens.len() <= DSV41_MAX_SPEC_M {
+                        self.cascade
+                            .suffix
+                            .cfg
+                            .cost_model
+                            .observe_ms(tokens.len(), elapsed_ms);
+                        self.cascade
+                            .dspark_sched
+                            .cost_model
+                            .observe_ms(tokens.len(), elapsed_ms);
+                    }
+                    if let Some(ref lg) = lg_opt {
+                        if tokens.len() == 1 {
+                            let h = TargetEntropyGate::logits_entropy_nats(lg, 1.0);
+                            self.cascade.entropy_gate.observe_target_entropy(h);
+                        }
+                    }
+                } else {
+                    self.last_verify_elapsed_ms = Some(elapsed_ms);
+                    self.cascade
+                        .dspark_sched
+                        .cost_model
+                        .observe_ms(tokens.len(), elapsed_ms);
+                    if let Some(ref lg) = lg_opt {
+                        let vocab = self.rt.vocab_size;
+                        if lg.len() >= vocab {
+                            let h = TargetEntropyGate::logits_entropy_nats(&lg[..vocab], 1.0);
+                            self.cascade.entropy_gate.observe_target_entropy(h);
+                        }
                     }
                 }
-                out_lg
             }
+            lg_opt.unwrap_or_default()
         } else {
-            self.rt
-                .forward_chunk(tokens, full_history, pos0, want_logits)?
+            let lg = self.rt.forward_batch_slots(
+                tokens,
+                positions,
+                &slot_ids,
+                tok_histories,
+                logit_rows,
+            )?;
+            for (&tok, &sid) in tokens.iter().zip(slot_ids.iter()) {
+                if sid < self.slots.len() {
+                    self.slots[sid].kv_tokens.push(tok);
+                }
+            }
+            if slot_ids.contains(&0) {
+                if let Some(ref mut ds) = self.dspark {
+                    ds.invalidate_kv();
+                }
+            }
+            lg
         };
-        let elapsed_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
-        self.kv_tokens.extend_from_slice(tokens);
-
-        if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
-            self.cascade.suffix.extend_tokens(tokens);
-            if tokens.len() <= DSV41_MAX_SPEC_M {
-                self.cascade
-                    .suffix
-                    .cfg
-                    .cost_model
-                    .observe_ms(tokens.len(), elapsed_ms);
-                self.cascade
-                    .dspark_sched
-                    .cost_model
-                    .observe_ms(tokens.len(), elapsed_ms);
-            }
-            if let Some(ref lg) = logits {
-                if tokens.len() == 1 {
-                    let h = TargetEntropyGate::logits_entropy_nats(lg, 1.0);
-                    self.cascade.entropy_gate.observe_target_entropy(h);
-                }
-            }
-        } else {
-            self.last_verify_elapsed_ms = Some(elapsed_ms);
-            self.cascade
-                .dspark_sched
-                .cost_model
-                .observe_ms(tokens.len(), elapsed_ms);
-            if let Some(ref lg) = logits {
-                let vocab = self.rt.vocab_size;
-                if lg.len() >= vocab {
-                    let h = TargetEntropyGate::logits_entropy_nats(&lg[..vocab], 1.0);
-                    self.cascade.entropy_gate.observe_target_entropy(h);
-                }
-            }
-        }
 
         let d_hits = self.rt.vcache.hits.saturating_sub(prev_hits);
         let d_acc = self.rt.vcache.accesses.saturating_sub(prev_accesses);
@@ -605,7 +668,7 @@ impl ModelRunner for Dsv41ModelRunner {
             vcache_promotes_total: self.rt.vcache.swaps,
         };
 
-        Ok(logits.unwrap_or_default())
+        Ok(logits)
     }
 }
 

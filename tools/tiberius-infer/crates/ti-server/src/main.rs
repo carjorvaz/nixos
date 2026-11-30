@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
 use ti_format::StrataFile;
@@ -362,6 +363,7 @@ fn run() -> Result<(), (i32, String)> {
             &gp,
             Dsv41RuntimeOptions {
                 max_ctx: max_kv_tokens.min(8192),
+                max_slots: 1,
                 vram_cache_mib: vram_experts_mib,
                 prefill_pcie_frac,
                 expert_profile_path: expert_profile,
@@ -420,14 +422,12 @@ fn run() -> Result<(), (i32, String)> {
         return Err((2, "--strata and --gguf are mutually exclusive".to_string()));
     }
 
-    if gguf_path.is_some() {
-        let gguf_slots = max_slots.unwrap_or(1);
-        if gguf_slots > 1 {
-            return Err((
-                2,
-                format!("--gguf only supports --max-slots 1 (got {gguf_slots})"),
-            ));
-        }
+    let gguf_slots = max_slots.unwrap_or(1);
+    if gguf_path.is_some() && (gguf_slots == 0 || gguf_slots > DSV41_MAX_SPEC_M) {
+        return Err((
+            2,
+            format!("--gguf supports --max-slots 1..={DSV41_MAX_SPEC_M} (got {gguf_slots})"),
+        ));
     }
 
     install_signal_handlers();
@@ -494,6 +494,7 @@ fn run() -> Result<(), (i32, String)> {
             &gp,
             Dsv41RuntimeOptions {
                 max_ctx: max_kv_tokens,
+                max_slots: gguf_slots,
                 vram_cache_mib: vram_experts_mib,
                 prefill_pcie_frac,
                 expert_profile_path: expert_profile,
@@ -511,11 +512,12 @@ fn run() -> Result<(), (i32, String)> {
             .clamp(16, rt.max_chunk);
         let model_id = model_id_override.unwrap_or_else(|| "deepseek-v4.1-flash".to_string());
         eprintln!(
-            "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | queue={} | http://{}",
+            "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | queue={} | http://{}",
             gp.display(),
             model_id,
             total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             vram_experts_loaded,
+            gguf_slots,
             rt.prefill_pcie_frac,
             rt.use_cuda_graphs,
             chunk,
@@ -524,7 +526,7 @@ fn run() -> Result<(), (i32, String)> {
             addr
         );
         let sched_cfg = SchedulerConfig {
-            max_slots: 1,
+            max_slots: gguf_slots,
             max_batch_tokens: chunk,
             prefill_chunk_size: chunk,
             interactive_batch_prefill_cap: 16,

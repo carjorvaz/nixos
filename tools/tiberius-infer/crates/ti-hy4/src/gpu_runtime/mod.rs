@@ -213,7 +213,7 @@ pub(super) struct HeadDevHandles {
 }
 
 pub(super) struct VpromSlot {
-    pub(super) h_stage: CudaPinnedBuffer,
+    pub(super) h_stage: Option<CudaPinnedBuffer>,
     pub(super) ev_evict_safe: CudaEvent,
     pub(super) ev_done: CudaEvent,
     pub(super) pending: Option<VcachePromoteCmd>,
@@ -233,7 +233,18 @@ pub(super) struct DecodeGraphSet {
     pub(super) engram: Vec<Option<CudaGraphExec>>,
     pub(super) part_a: Vec<CudaGraphExec>,
     pub(super) part_b: Vec<Option<CudaGraphExec>>,
+    pub(super) part_c: Vec<Option<CudaGraphExec>>,
     pub(super) head: Option<CudaGraphExec>,
+}
+
+pub(super) struct DflyLayerGraphs {
+    pub(super) pre_attn: CudaGraphExec,
+    pub(super) post_attn_mlp: CudaGraphExec,
+}
+
+pub(super) struct DflyGraphSet {
+    pub(super) layers: Vec<DflyLayerGraphs>,
+    pub(super) final_lm_topn: CudaGraphExec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +273,7 @@ pub struct Hy4GpuRuntime {
     pub total_profile: StepProfile,
 
     pub(super) decode_graphs: BTreeMap<usize, DecodeGraphSet>,
+    pub(super) dfly_graphs: BTreeMap<usize, DflyGraphSet>,
     pub(super) cublas: Option<CublasHandle>,
     pub stream: CudaStream,
     pub(super) stream_d2h: CudaStream,
@@ -291,10 +303,10 @@ pub struct Hy4GpuRuntime {
     pub(super) vprom_cursor: usize,
     pub(super) d_pcie_scratch: [CudaBuffer; 2],
     pub(super) h_pcie_stage: [CudaPinnedBuffer; 2],
+    pub(super) ev_pcie_h2d_done: [CudaEvent; 2],
     pub(super) ev_pcie_ready: [CudaEvent; 2],
     pub(super) ev_pcie_done: [CudaEvent; 2],
     pub(super) pcie_miss_frac: f32,
-    pub(super) pcie_auto: bool,
     pub(super) vcache_max_swaps: usize,
     pub(super) pending_d2d_promotes: Vec<VcachePromoteCmd>,
 
@@ -390,6 +402,8 @@ pub struct Hy4GpuRuntime {
     pub(super) scratch_row_ids: [u64; ENGRAM_COLS],
     pub(super) scratch_cpu_seen: [u8; HY4_E],
     pub(super) scratch_cpu_unique_eids: Vec<usize>,
+    pub(super) scratch_m1_eids: Vec<(usize, usize, usize)>,
+    pub(super) scratch_m2_eids: Vec<usize>,
     pub(super) dfly_cand_ids: Vec<i32>,
     pub(super) dfly_cand_scores: Vec<f32>,
 
@@ -429,6 +443,7 @@ impl Hy4GpuRuntime {
         if self.prec != prec {
             self.prec = prec;
             self.decode_graphs.clear();
+            self.dfly_graphs.clear();
         }
     }
 

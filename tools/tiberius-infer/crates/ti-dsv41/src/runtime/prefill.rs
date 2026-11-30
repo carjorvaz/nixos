@@ -9,8 +9,8 @@ use crate::vcache::VramExpertLoc;
 
 use super::cuda_graphs::GraphCaptureState;
 use super::{
-    align256, div_ceil, pin_mut_slice, pin_slice, Dsv41Runtime, ATTN_SUBCHUNK, FP16_STAGE_BYTES,
-    GPU_MOE_MAX_M,
+    align256, div_ceil, pin_mut_slice, pin_slice, Dsv41Runtime, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES,
+    FP16_STAGE_BYTES, GPU_MOE_MAX_M,
 };
 
 pub(super) struct PrefillProfileState {
@@ -267,7 +267,15 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    pub(super) fn launch_iq_expert_m(&self, loc: VramExpertLoc, m_exp: usize, idxs_p: u64, wts_p: u64, clamp: f32) -> Result<(), String> {
+    pub(super) fn launch_iq_expert_m(
+        &self,
+        loc: VramExpertLoc,
+        m_exp: usize,
+        idxs_p: u64,
+        wts_p: u64,
+        clamp: f32,
+        is_soa: bool,
+    ) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let ff_exp = self.cfg.n_ff_exp;
         let step = if m_exp <= 16 { 8 } else { GPU_MOE_MAX_M };
@@ -303,8 +311,8 @@ impl Dsv41Runtime {
             } else {
                 (self.gpu_moe_x_tmp.as_device_ptr(), false)
             };
-            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, x_in_ptr, is_q8, false, self.gpu_moe_gate.as_device_ptr(), sub_m, ff_exp, d, self.opt_gpu_soa)?;
-            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, x_in_ptr, is_q8, !is_q8, self.gpu_moe_up.as_device_ptr(), sub_m, ff_exp, d, self.opt_gpu_soa)?;
+            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, x_in_ptr, is_q8, false, self.gpu_moe_gate.as_device_ptr(), sub_m, ff_exp, d, is_soa)?;
+            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, x_in_ptr, is_q8, !is_q8, self.gpu_moe_up.as_device_ptr(), sub_m, ff_exp, d, is_soa)?;
             {
                 let n_swi = sub_m * ff_exp;
                 let mut g_p = self.gpu_moe_gate.as_device_ptr();
@@ -333,7 +341,7 @@ impl Dsv41Runtime {
             } else {
                 (self.gpu_moe_gate.as_device_ptr(), false)
             };
-            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, mid_ptr, mid_is_q8, false, self.gpu_moe_down.as_device_ptr(), sub_m, d, ff_exp, self.opt_gpu_soa)?;
+            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, mid_ptr, mid_is_q8, false, self.gpu_moe_down.as_device_ptr(), sub_m, d, ff_exp, is_soa)?;
             {
                 let mut dst_p = self.dev_moe_out.as_device_ptr();
                 let mut src_p = self.gpu_moe_down.as_device_ptr();
@@ -362,7 +370,13 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    pub(super) fn stage_pcie_expert(&mut self, buf: usize, il: usize, eid: usize) -> Result<VramExpertLoc, String> {
+    pub(super) fn stage_pcie_expert(
+        &mut self,
+        buf: usize,
+        il: usize,
+        eid: usize,
+        repack_soa: bool,
+    ) -> Result<VramExpertLoc, String> {
         let t_pcie = Instant::now();
         let lr = &self.moe.layers[il];
         let expert_bytes = (lr.gate_mat_bytes + lr.up_mat_bytes + lr.down_mat_bytes) as u64;
@@ -376,10 +390,23 @@ impl Dsv41Runtime {
 
         {
             let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
+            // SAFETY: pinned staging buffer holds total bytes and eid lies within layer matrices.
             unsafe {
-                core::ptr::copy_nonoverlapping(lr.gate_ptr.add(eid * lr.gate_mat_bytes), sl.as_mut_ptr(), lr.gate_mat_bytes);
-                core::ptr::copy_nonoverlapping(lr.up_ptr.add(eid * lr.up_mat_bytes), sl[up_off..].as_mut_ptr(), lr.up_mat_bytes);
-                core::ptr::copy_nonoverlapping(lr.down_ptr.add(eid * lr.down_mat_bytes), sl[down_off..].as_mut_ptr(), lr.down_mat_bytes);
+                core::ptr::copy_nonoverlapping(
+                    lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+                    sl.as_mut_ptr(),
+                    lr.gate_mat_bytes,
+                );
+                core::ptr::copy_nonoverlapping(
+                    lr.up_ptr.add(eid * lr.up_mat_bytes),
+                    sl[up_off..].as_mut_ptr(),
+                    lr.up_mat_bytes,
+                );
+                core::ptr::copy_nonoverlapping(
+                    lr.down_ptr.add(eid * lr.down_mat_bytes),
+                    sl[down_off..].as_mut_ptr(),
+                    lr.down_mat_bytes,
+                );
             }
         }
         self.d_pcie_scratch[buf].upload_at_async_raw(0, self.h_pcie_stage[buf].as_ptr(), total, &self.stream_pcie)?;
@@ -394,7 +421,7 @@ impl Dsv41Runtime {
             up_ty: lr.up_ty,
             down_ty: lr.down_ty,
         };
-        if self.opt_gpu_soa {
+        if repack_soa && self.opt_gpu_soa {
             Self::launch_repack_expert_soa(
                 &self.kernels,
                 loc,
@@ -423,7 +450,9 @@ impl Dsv41Runtime {
     pub(super) fn run_layer_comp_and_indexer(
         &mut self,
         il: usize,
+        kv_slot_idx: usize,
         sub0: usize,
+        local_off: usize,
         sub_m: usize,
         sub_pos: usize,
         sub_idx: usize,
@@ -431,8 +460,13 @@ impl Dsv41Runtime {
         n_nope: usize,
         spec_mode: bool,
         cand_sub_max: &mut [usize],
+        cur_q8_ready: bool,
     ) -> Result<(u64, u64, u64, usize), String> {
         let d = self.cfg.n_embd;
+        let cur_q8_ptr =
+            self.cur_q8_1.as_device_ptr() + (local_off * (d >> 5) * BLOCK_Q8_1_BYTES) as u64;
+        let qr_ptr = self.qr.as_device_ptr() + (local_off * self.cfg.n_lora_q * 4) as u64;
+        let use_q8 = cur_q8_ready && sub_m <= 8;
         let mut active_comp_cache: u64 = 0;
         let mut active_topk: u64 = 0;
         let mut active_n_vis: u64 = 0;
@@ -451,8 +485,8 @@ impl Dsv41Runtime {
                 let ik_n = lyr.indexer_k_norm.unwrap();
                 let cur_ptr = self.cur_f32.as_device_ptr() + (sub0 * d * 4) as u64;
 
-                if self.use_trunk_q8_1 && sub_m <= 8 {
-                    self.matmul_q8_1(wkv, self.cur_q8_1.as_device_ptr(), cur_ptr, self.comp_kv.as_device_ptr(), sub_m)?;
+                if use_q8 {
+                    self.matmul_q8_1(wkv, cur_q8_ptr, cur_ptr, self.comp_kv.as_device_ptr(), sub_m)?;
                 } else {
                     self.matmul(wkv, cur_ptr, self.comp_kv.as_device_ptr(), sub_m, false)?;
                 }
@@ -463,15 +497,16 @@ impl Dsv41Runtime {
 
                 if ratio == 2 {
                     let wgate = lyr.attn_comp_wgate.unwrap();
-                    if self.use_trunk_q8_1 && sub_m <= 8 {
-                        self.matmul_q8_1(wgate, self.cur_q8_1.as_device_ptr(), cur_ptr, self.comp_score.as_device_ptr(), sub_m)?;
+                    if use_q8 {
+                        self.matmul_q8_1(wgate, cur_q8_ptr, cur_ptr, self.comp_score.as_device_ptr(), sub_m)?;
                     } else {
                         self.matmul(wgate, cur_ptr, self.comp_score.as_device_ptr(), sub_m, false)?;
                     }
 
                     if n_out > 0 {
-                        let mut st_kv = self.kv.state_kv_r2[kv_slot].as_device_ptr();
-                        let mut st_sc = self.kv.state_score_r2[kv_slot].as_device_ptr();
+                        let kv_ref = self.kv_slot(kv_slot_idx);
+                        let mut st_kv = kv_ref.state_kv_r2[kv_slot].as_device_ptr();
+                        let mut st_sc = kv_ref.state_score_r2[kv_slot].as_device_ptr();
                         let mut ch_kv = self.comp_kv.as_device_ptr();
                         let mut ch_sc = self.comp_score.as_device_ptr();
                         let mut cnorm_p = self.weight_bufs[cnorm.buf_idx].as_device_ptr();
@@ -480,6 +515,7 @@ impl Dsv41Runtime {
                         let mut nt_i = sub_m as i32;
                         let mut hd_i = DSV41_HEAD_DIM as i32;
                         let mut eps = self.cfg.rms_eps;
+                        // SAFETY: device pointers and dimensions match k_compress_r2_finish kernel ABI.
                         unsafe {
                             self.kernels.compress_r2_finish.launch(
                                 (n_out as u32, 1, 1),
@@ -503,22 +539,23 @@ impl Dsv41Runtime {
                     }
 
                     if spec_mode {
-                        self.kv.stash_r2_candidates(
-                            kv_slot,
-                            self.comp_kv.as_device_ptr(),
-                            self.comp_score.as_device_ptr(),
-                            sub_m,
-                            &self.stream,
-                        )?;
+                        let ckv_p = self.comp_kv.as_device_ptr();
+                        let csc_p = self.comp_score.as_device_ptr();
+                        if kv_slot_idx == 0 {
+                            self.kv.stash_r2_candidates(kv_slot, ckv_p, csc_p, sub_m, &self.stream)?;
+                        } else {
+                            self.extra_kv[kv_slot_idx - 1].stash_r2_candidates(kv_slot, ckv_p, csc_p, sub_m, &self.stream)?;
+                        }
                     } else if (sub_pos + sub_m) % 2 == 1 {
                         let off = (sub_m - 1) * DSV41_HEAD_DIM * 4;
-                        self.kv.state_kv_r2[kv_slot].copy_from_dev_async(
+                        let kv_ref = self.kv_slot(kv_slot_idx);
+                        kv_ref.state_kv_r2[kv_slot].copy_from_dev_async(
                             0,
                             self.comp_kv.as_device_ptr() + off as u64,
                             DSV41_HEAD_DIM * 4,
                             &self.stream,
                         )?;
-                        self.kv.state_score_r2[kv_slot].copy_from_dev_async(
+                        kv_ref.state_score_r2[kv_slot].copy_from_dev_async(
                             0,
                             self.comp_score.as_device_ptr() + off as u64,
                             DSV41_HEAD_DIM * 4,
@@ -545,16 +582,23 @@ impl Dsv41Runtime {
                         DSV41_IDX_DIM,
                     )?;
 
+                    let comp_pos_dev = self.dev_comp_pos.as_device_ptr() + (sub0 * 4) as u64;
                     {
-                        let cp_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_comp_pos, n_out) };
+                        // SAFETY: sub0 + n_out <= max_chunk fits in pin_comp_pos and is disjoint across subchunks and runs.
+                        let cp_sl = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (self.pin_comp_pos.as_mut_ptr() as *mut i32).add(sub0),
+                                n_out,
+                            )
+                        };
                         for (b, slot) in cp_sl.iter_mut().enumerate() {
                             *slot = ((start_blocks + b) * ratio) as i32;
                         }
-                        self.dev_comp_pos.upload_at_async(0, cp_sl, &self.stream)?;
+                        self.dev_comp_pos.upload_at_async(sub0 * 4, cp_sl, &self.stream)?;
                     }
                     self.apply_rope(
                         self.ik_buf.as_device_ptr(),
-                        self.dev_comp_pos.as_device_ptr(),
+                        comp_pos_dev,
                         n_out,
                         1,
                         DSV41_IDX_DIM,
@@ -564,7 +608,7 @@ impl Dsv41Runtime {
                     )?;
                     self.apply_rope(
                         self.comp_latent.as_device_ptr(),
-                        self.dev_comp_pos.as_device_ptr(),
+                        comp_pos_dev,
                         n_out,
                         1,
                         DSV41_HEAD_DIM,
@@ -575,12 +619,13 @@ impl Dsv41Runtime {
 
                     let mut comp_p = self.comp_latent.as_device_ptr();
                     let mut ik_p = self.ik_buf.as_device_ptr();
-                    let mut cc_p = self.kv.comp_caches[kv_slot].as_device_ptr();
+                    let mut cc_p = self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
                     let mut first_row = start_blocks as i32;
                     let mut n_blk_i = n_out as i32;
                     let mut hd_i = DSV41_HEAD_DIM as i32;
                     let mut id_i = DSV41_IDX_DIM as i32;
                     let mut st_i = DSV41_COMP_STRIDE as i32;
+                    // SAFETY: device pointers and strides match k_pack_comp_cache_f16 kernel ABI.
                     unsafe {
                         self.kernels.pack_comp_cache_f16.launch(
                             (div_ceil(n_out * DSV41_COMP_STRIDE, 256), 1, 1),
@@ -624,7 +669,7 @@ impl Dsv41Runtime {
                         let iq_w = lyr.indexer_attn_q_b.unwrap();
                         let iw_w = lyr.indexer_proj.unwrap();
                         let cur_ptr = self.cur_f32.as_device_ptr() + (sub0 * d * 4) as u64;
-                        self.matmul(iq_w, self.qr.as_device_ptr(), self.iq_buf.as_device_ptr(), sub_m, false)?;
+                        self.matmul(iq_w, qr_ptr, self.iq_buf.as_device_ptr(), sub_m, false)?;
                         self.apply_rope(
                             self.iq_buf.as_device_ptr(),
                             self.dev_pos.as_device_ptr() + (sub0 * 4) as u64,
@@ -635,8 +680,8 @@ impl Dsv41Runtime {
                             true,
                             1.0,
                         )?;
-                        if self.use_trunk_q8_1 && sub_m <= 8 {
-                            self.matmul_q8_1(iw_w, self.cur_q8_1.as_device_ptr(), cur_ptr, self.iw_buf.as_device_ptr(), sub_m)?;
+                        if use_q8 {
+                            self.matmul_q8_1(iw_w, cur_q8_ptr, cur_ptr, self.iw_buf.as_device_ptr(), sub_m)?;
                         } else {
                             self.matmul(iw_w, cur_ptr, self.iw_buf.as_device_ptr(), sub_m, false)?;
                         }
@@ -644,6 +689,7 @@ impl Dsv41Runtime {
                             let mut ptr = self.iw_buf.as_device_ptr();
                             let mut s = 1.0f32 / ((self.cfg.indexer_head_count * DSV41_IDX_DIM) as f32).sqrt();
                             let mut n_i = (sub_m * self.cfg.indexer_head_count) as i32;
+                            // SAFETY: iw_buf holds at least sub_m * indexer_head_count f32 elements.
                             unsafe {
                                 self.kernels.scale_inplace.launch(
                                     (div_ceil(sub_m * self.cfg.indexer_head_count, 256), 1, 1),
@@ -672,7 +718,7 @@ impl Dsv41Runtime {
 
                         {
                             let mut iq_p = self.iq_buf.as_device_ptr();
-                            let mut cc_p = self.kv.comp_caches[kv_slot].as_device_ptr();
+                            let mut cc_p = self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
                             let mut iw_p = self.iw_buf.as_device_ptr();
                             let mut nv_p = n_vis_dev;
                             let mut sc_p = self.idx_scores.as_device_ptr();
@@ -860,31 +906,42 @@ impl Dsv41Runtime {
                     if pick_blk {
                         let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
                         cand_sub_max[sub_idx] = max_n_comp;
-                        let mut sc_p = self.idx_scores.as_device_ptr();
-                        let mut nv_p = n_vis_dev;
-                        let mut cb_out = cand_sub_ptr;
-                        let mut nt_i = sub_m as i32;
+                        let bmax_row_bytes = n_blk_max.max(1) * 4;
+                        assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
+                        let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
+                        let mut bmax_p = self.w_f16_stage.as_device_ptr();
                         let mut mc_i = max_n_comp as i32;
                         let mut bs_i = self.cfg.cand_block_size as i32;
                         let mut tkb_i = self.cfg.cand_topk_blocks as i32;
                         let mut nco_i = n_cand_out as i32;
-                        unsafe {
-                            self.kernels.cand_pool_topk.launch(
-                                (sub_m as u32, 1, 1),
-                                (256, 1, 1),
-                                (n_blk_max * 4) as u32,
-                                &self.stream,
-                                &mut [
-                                    &mut sc_p as *mut _ as *mut c_void,
-                                    &mut nv_p as *mut _ as *mut c_void,
-                                    &mut cb_out as *mut _ as *mut c_void,
-                                    &mut nt_i as *mut _ as *mut c_void,
-                                    &mut mc_i as *mut _ as *mut c_void,
-                                    &mut bs_i as *mut _ as *mut c_void,
-                                    &mut tkb_i as *mut _ as *mut c_void,
-                                    &mut nco_i as *mut _ as *mut c_void,
-                                ],
-                            )?;
+                        let mut t0 = 0usize;
+                        while t0 < sub_m {
+                            let bm = (sub_m - t0).min(max_batch);
+                            let mut sc_p = self.idx_scores.as_device_ptr() + (t0 * max_n_comp * 4) as u64;
+                            let mut nv_p = n_vis_dev + (t0 * 4) as u64;
+                            let mut cb_out = cand_sub_ptr + (t0 * n_cand_out * 4) as u64;
+                            let mut nt_i = bm as i32;
+                            // SAFETY: bmax_p aliases w_f16_stage (unused here) with >= bm * n_blk_max f32 elements.
+                            unsafe {
+                                self.kernels.cand_pool_topk.launch(
+                                    (bm as u32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut sc_p as *mut _ as *mut c_void,
+                                        &mut nv_p as *mut _ as *mut c_void,
+                                        &mut bmax_p as *mut _ as *mut c_void,
+                                        &mut cb_out as *mut _ as *mut c_void,
+                                        &mut nt_i as *mut _ as *mut c_void,
+                                        &mut mc_i as *mut _ as *mut c_void,
+                                        &mut bs_i as *mut _ as *mut c_void,
+                                        &mut tkb_i as *mut _ as *mut c_void,
+                                        &mut nco_i as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                            }
+                            t0 += bm;
                         }
                     }
 
@@ -913,7 +970,7 @@ impl Dsv41Runtime {
                     }
                 }
 
-                active_comp_cache = self.kv.comp_caches[kv_slot].as_device_ptr();
+                active_comp_cache = self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
                 active_topk = topk_sub_ptr;
                 active_n_vis = n_vis_dev;
                 k_sel_layer = max_n_comp.min(self.cfg.indexer_top_k);
@@ -926,7 +983,9 @@ impl Dsv41Runtime {
     pub(super) fn run_layer_attn_prefill_tc(
         &self,
         il: usize,
+        kv_slot_idx: usize,
         sub0: usize,
+        local_off: usize,
         sub_m: usize,
         sub_pos: usize,
         active_comp_cache: u64,
@@ -939,7 +998,8 @@ impl Dsv41Runtime {
         let nh = self.cfg.n_head;
         let hd = DSV41_HEAD_DIM;
         let swa = self.cfg.sliding_window;
-        let rrs = self.kv.raw_ring_size;
+        let kv_ref = self.kv_slot(kv_slot_idx);
+        let rrs = kv_ref.raw_ring_size;
         let has_comp_i: i32 = if active_comp_cache != 0 && active_topk != 0 && active_n_vis != 0 { 1 } else { 0 };
         let mut b0 = 0usize;
         while b0 < sub_m {
@@ -958,8 +1018,8 @@ impl Dsv41Runtime {
             let p_f16_p = s_f32_p + s_bytes as u64;
             let q_f16_p = self.x_f16_stage.as_device_ptr();
 
-            let q_src_p = self.q.as_device_ptr() + (b0 * nh * hd * 4) as u64;
-            let out_dst_p = self.attn_out.as_device_ptr() + (b0 * nh * hd * 4) as u64;
+            let q_src_p = self.q.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
+            let out_dst_p = self.attn_out.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
             let pos_b_p = self.dev_pos.as_device_ptr() + ((sub0 + b0) * 4) as u64;
             let tk_b_p = if has_comp_i != 0 { active_topk + (b0 * k_sel_layer * 4) as u64 } else { 0 };
             let nv_b_p = if has_comp_i != 0 { active_n_vis + (b0 * 4) as u64 } else { 0 };
@@ -967,7 +1027,7 @@ impl Dsv41Runtime {
             self.f32_to_f16(q_src_p, q_f16_p, b_cnt * nh * hd)?;
 
             {
-                let mut ring_p = self.kv.raw_rings[il].as_device_ptr();
+                let mut ring_p = kv_ref.raw_rings[il].as_device_ptr();
                 let mut cc_p = active_comp_cache;
                 let mut tk_p = tk_b_p;
                 let mut nv_p = nv_b_p;
@@ -1095,7 +1155,9 @@ impl Dsv41Runtime {
     pub(super) fn run_layer_attn_f16_fallback(
         &self,
         il: usize,
+        kv_slot_idx: usize,
         sub0: usize,
+        local_off: usize,
         sub_m: usize,
         sub_pos: usize,
         active_comp_cache: u64,
@@ -1104,19 +1166,22 @@ impl Dsv41Runtime {
         k_sel_layer: usize,
         kq_scale: f32,
     ) -> Result<(), String> {
-        let mut q_p = self.q.as_device_ptr();
-        let mut ring_p = self.kv.raw_rings[il].as_device_ptr();
+        let nh = self.cfg.n_head;
+        let hd = DSV41_HEAD_DIM;
+        let kv_ref = self.kv_slot(kv_slot_idx);
+        let mut q_p = self.q.as_device_ptr() + (local_off * nh * hd * 4) as u64;
+        let mut ring_p = kv_ref.raw_rings[il].as_device_ptr();
         let mut cc_p = active_comp_cache;
         let mut tk_p = active_topk;
         let mut nv_p = active_n_vis;
         let mut pos_p = self.dev_pos.as_device_ptr() + (sub0 * 4) as u64;
         let mut sinks_p = self.weight_bufs[self.layers[il].attn_sinks.buf_idx].as_device_ptr();
-        let mut out_p = self.attn_out.as_device_ptr();
+        let mut out_p = self.attn_out.as_device_ptr() + (local_off * nh * hd * 4) as u64;
         let mut nt_i = sub_m as i32;
-        let mut nh_i = self.cfg.n_head as i32;
-        let mut hd_i = DSV41_HEAD_DIM as i32;
+        let mut nh_i = nh as i32;
+        let mut hd_i = hd as i32;
         let mut swa_i = self.cfg.sliding_window as i32;
-        let mut rrs_i = self.kv.raw_ring_size as i32;
+        let mut rrs_i = kv_ref.raw_ring_size as i32;
         let mut cs_i = DSV41_COMP_STRIDE as i32;
         let mut ks_i = k_sel_layer as i32;
         let mut kqs = kq_scale;
@@ -1220,32 +1285,58 @@ impl Dsv41Runtime {
                     .saturating_add((total_gpu_toks * 8) as u64);
             }
 
-            let mut staged_locs: [Option<VramExpertLoc>; 4] = [None; 4];
-            let pre_stage = pcie_spans.len().min(2);
-            for pi in 0..pre_stage {
-                staged_locs[pi] = Some(self.stage_pcie_expert(pi, il, pcie_spans[pi].0)?);
-            }
-            let max_steps = gpu_spans.len().max(pcie_spans.len());
-            for step in 0..max_steps {
-                if step < gpu_spans.len() {
-                    let (loc, sp_off, m_exp) = gpu_spans[step];
+            const PCIE_PREFETCH_DEPTH: usize = 2;
+            let clamp = self.cfg.swiglu_clamp_exp[il];
+            if pcie_spans.is_empty() {
+                for &(loc, sp_off, m_exp) in &gpu_spans {
                     let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
                     let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
-                    self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, self.cfg.swiglu_clamp_exp[il])?;
+                    self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
                 }
-                if step < pcie_spans.len() {
+            } else {
+                let initial_gpu = gpu_spans.len().min(2);
+                for &(loc, sp_off, m_exp) in &gpu_spans[..initial_gpu] {
+                    let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
+                    let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
+                    self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
+                }
+
+                let mut staged_locs: [Option<VramExpertLoc>; 4] = [None; 4];
+                let pre_stage = pcie_spans.len().min(PCIE_PREFETCH_DEPTH);
+                for pi in 0..pre_stage {
+                    staged_locs[pi] = Some(self.stage_pcie_expert(pi, il, pcie_spans[pi].0, self.opt_gpu_soa)?);
+                }
+                let rem_gpu = gpu_spans.len() - initial_gpu;
+                let n_pcie = pcie_spans.len();
+                let mut gpu_cursor = 0usize;
+                for step in 0..n_pcie {
+                    while gpu_cursor * n_pcie < (step + 1) * rem_gpu {
+                        let (loc, sp_off, m_exp) = gpu_spans[initial_gpu + gpu_cursor];
+                        let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
+                        let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
+                        self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
+                        gpu_cursor += 1;
+                    }
                     let buf = step & 3;
                     self.stream.wait_event(&self.ev_pcie_ready[buf])?;
                     let (_, sp_off, m_exp) = pcie_spans[step];
                     let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
                     let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
-                    self.launch_iq_expert_m(staged_locs[buf].unwrap(), m_exp, idxs_p, wts_p, self.cfg.swiglu_clamp_exp[il])?;
+                    if let Some(loc) = staged_locs[buf] {
+                        self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
+                    }
                     self.ev_pcie_done[buf].record(&self.stream)?;
-                    if step + 2 < pcie_spans.len() {
-                        let nb = (step + 2) & 3;
-                        staged_locs[nb] = Some(self.stage_pcie_expert(nb, il, pcie_spans[step + 2].0)?);
+                    if step + PCIE_PREFETCH_DEPTH < n_pcie {
+                        let nb = (step + PCIE_PREFETCH_DEPTH) & 3;
+                        staged_locs[nb] = Some(self.stage_pcie_expert(
+                            nb,
+                            il,
+                            pcie_spans[step + PCIE_PREFETCH_DEPTH].0,
+                            self.opt_gpu_soa,
+                        )?);
                     }
                 }
+                debug_assert_eq!(gpu_cursor, rem_gpu);
             }
         }
         let pcie_delta = self.phase_telemetry.pcie_dma_us.saturating_sub(pcie_us_before);

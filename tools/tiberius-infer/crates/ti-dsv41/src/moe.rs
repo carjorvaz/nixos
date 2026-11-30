@@ -7,11 +7,13 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
-    r4_supported, use_cpu_r4, use_r4_eager, R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
+    r4_block_bytes_ext, r4_supported, use_cpu_r4, use_r4_eager, R4ExpertCache, R4ExpertPtrs,
+    RawLayerDesc,
 };
 use crate::cpu_iq::{
-    matmul_r4_m1_slice_ext, matmul_r4_packed_ptr_ext, matmul_rows_m1_slice, matmul_rows_mt_ptr,
-    matmul_rows_packed_ptr, Dsv41CpuPool, PoolRef,
+    fmadd_scaled_f32, matmul_r4_m1_slice_ext, matmul_r4_packed_ptr_ext, matmul_rows_m1_slice,
+    matmul_rows_mt_ptr, matmul_rows_packed_ptr, matmul_rows_packed_tile_ptr, scale_copy_f32,
+    swiglu_clamp_inplace, Dsv41CpuPool, PoolRef, MAX_PACKED_M,
 };
 use crate::quants::{quantize_row_q8_k, BlockQ8K, QK_K};
 
@@ -201,7 +203,9 @@ impl OwnedCpuMoe {
             flat_pairs: Vec::new(),
             sub_batches: Vec::new(),
             slot_meta: Vec::new(),
-            ys_addrs: Vec::new(),
+            tok_counts: Vec::new(),
+            tok_offsets: Vec::new(),
+            tok_slots: Vec::new(),
             bg_args: Box::new(BgMoeArgs {
                 moe_ptr: 0,
                 il: 0,
@@ -245,7 +249,9 @@ pub struct CpuMoeExperts {
     flat_pairs: Vec<(usize, f32)>,
     sub_batches: Vec<SubBatch>,
     slot_meta: Vec<(usize, usize, usize)>,
-    ys_addrs: Vec<(usize, usize)>,
+    tok_counts: Vec<u32>,
+    tok_offsets: Vec<u32>,
+    tok_slots: Vec<(u32, f32)>,
     bg_args: Box<BgMoeArgs>,
     bg_in_flight: bool,
 }
@@ -316,7 +322,9 @@ impl CpuMoeExperts {
             flat_pairs: Vec::with_capacity(max_slots),
             sub_batches: Vec::with_capacity(max_slots),
             slot_meta: Vec::with_capacity(max_slots),
-            ys_addrs: Vec::with_capacity(max_slots),
+            tok_counts: Vec::with_capacity(max_batch),
+            tok_offsets: Vec::with_capacity(max_batch + 1),
+            tok_slots: Vec::with_capacity(max_slots),
             bg_args: Box::new(BgMoeArgs {
                 moe_ptr: 0,
                 il: 0,
@@ -699,8 +707,6 @@ impl CpuMoeExperts {
             return;
         }
 
-        out_f32.fill(0.0);
-
         let nb_x = d / QK_K;
         let nb_ff = ff / QK_K;
         if self.q8_x.len() < nt * nb_x {
@@ -719,6 +725,7 @@ impl CpuMoeExperts {
                 d,
                 nb_x,
             };
+            // SAFETY: each index t < nt owns disjoint cur_f32 and q8_x slices.
             exec_pool.parallel_for(nt, &qctx, |c, t| unsafe {
                 let x_sl = core::slice::from_raw_parts((c.cur_ptr as *const f32).add(t * c.d), c.d);
                 let q_sl = core::slice::from_raw_parts_mut(
@@ -742,8 +749,9 @@ impl CpuMoeExperts {
         self.r4_reqs.clear();
         let mut slot_toks = 0usize;
         let mut has_mt = false;
+        let fuse_stage1 = ff % QK_K == 0;
         for (eid, pairs) in cpu_jobs {
-            for ch in pairs.chunks(32) {
+            for ch in pairs.chunks(MAX_PACKED_M) {
                 let off = self.flat_pairs.len();
                 self.flat_pairs.extend_from_slice(ch);
                 let m = ch.len();
@@ -757,17 +765,27 @@ impl CpuMoeExperts {
                     mid_off: slot_toks,
                 });
                 self.r4_reqs.push((*eid, m));
-                for local_t in 0..m {
-                    self.slot_meta.push((slot_toks, m, local_t));
+                if !fuse_stage1 {
+                    for local_t in 0..m {
+                        self.slot_meta.push((slot_toks, m, local_t));
+                    }
                 }
                 slot_toks += m;
             }
         }
-        if slot_toks * ff > self.gate_buf.len() {
+        if slot_toks == 0 {
+            out_f32.fill(0.0);
+            return;
+        }
+        if slot_toks * nb_ff > self.q8_mid.len() {
+            self.q8_mid.resize(slot_toks * nb_ff, BlockQ8K::default());
+        }
+        if slot_toks * d > self.down_buf.len() {
+            self.down_buf.resize(slot_toks * d, 0.0);
+        }
+        if !fuse_stage1 && slot_toks * ff > self.gate_buf.len() {
             self.gate_buf.resize(slot_toks * ff, 0.0);
             self.up_buf.resize(slot_toks * ff, 0.0);
-            self.q8_mid.resize(slot_toks * nb_ff, BlockQ8K::default());
-            self.down_buf.resize(slot_toks * d, 0.0);
         }
         if has_mt && slot_toks * nb_x > self.q8_x_packed.len() {
             self.q8_x_packed.resize(slot_toks * nb_x, BlockQ8K::default());
@@ -791,6 +809,7 @@ impl CpuMoeExperts {
                     q8_packed_ptr: self.q8_x_packed.as_mut_ptr() as usize,
                     nb_x,
                 };
+                // SAFETY: each sub_batch owns a disjoint mid_off range in q8_x_packed.
                 exec_pool.parallel_for(self.sub_batches.len(), &pctx, |c, sb_idx| unsafe {
                     let sb = &c.sub_batches[sb_idx];
                     if sb.m <= 1 {
@@ -823,212 +842,378 @@ impl CpuMoeExperts {
             }
         }
 
-        self.ys_addrs.clear();
-        let q8x_base = self.q8_x.as_ptr() as usize;
-        let q8x_stride = nb_x * core::mem::size_of::<BlockQ8K>();
-        for &(t, _) in &self.flat_pairs {
-            self.ys_addrs.push((q8x_base + t * q8x_stride, nb_x));
-        }
-        let ys_x_storage: Vec<&[BlockQ8K]> = self
-            .ys_addrs
-            .iter()
-            .map(|&(p, n)| unsafe { core::slice::from_raw_parts(p as *const BlockQ8K, n) })
-            .collect();
-
         let lr = &self.layers[il];
         let rb_gate = lr.gate_ty.nbytes(d).unwrap();
         let rb_up = lr.up_ty.nbytes(d).unwrap();
         let rb_down = lr.down_ty.nbytes(ff).unwrap();
-
-        let chunk_ff = if self.sub_batches.len() >= 16 { 128usize } else { 64usize };
-        let ff_chunks_per_sb = (ff + chunk_ff - 1) / chunk_ff;
-        let total_gu_items = self.sub_batches.len() * 2 * ff_chunks_per_sb;
-
         let iq1m_nolut = self.r4_iq1m_nolut();
-        struct GateUpCtx<'a> {
-            lr: &'a LayerMoERef,
-            use_r4: bool,
-            iq1m_nolut: bool,
-            r4_ptrs: &'a [R4ExpertPtrs],
-            rb_gate: usize,
-            rb_up: usize,
-            ff: usize,
-            nb_x: usize,
-            chunk_ff: usize,
-            ff_chunks_per_sb: usize,
-            sub_batches: &'a [SubBatch],
-            ys_x: &'a [&'a [BlockQ8K]],
-            q8_x_packed_ptr: usize,
-            gate_ptr: usize,
-            up_ptr: usize,
-        }
-        let gu_ctx = GateUpCtx {
-            lr,
-            use_r4: use_r4_layer,
-            iq1m_nolut,
-            r4_ptrs: &self.r4_ptrs,
-            rb_gate,
-            rb_up,
-            ff,
-            nb_x,
-            chunk_ff,
-            ff_chunks_per_sb,
-            sub_batches: &self.sub_batches,
-            ys_x: &ys_x_storage,
-            q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
-            gate_ptr: self.gate_buf.as_mut_ptr() as usize,
-            up_ptr: self.up_buf.as_mut_ptr() as usize,
-        };
-        exec_pool.parallel_for(total_gu_items, &gu_ctx, |c, item| {
-            let sb_idx = item / (2 * c.ff_chunks_per_sb);
-            let rem = item % (2 * c.ff_chunks_per_sb);
-            let is_up = rem >= c.ff_chunks_per_sb;
-            let ci = rem % c.ff_chunks_per_sb;
-            let sb = &c.sub_batches[sb_idx];
-            let r0 = ci * c.chunk_ff;
-            let r1 = (r0 + c.chunk_ff).min(c.ff);
-            unsafe {
-                let out_base = if !is_up { c.gate_ptr } else { c.up_ptr };
-                let out_p = (out_base as *mut f32).add(sb.mid_off * c.ff);
-                let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
-                if rp.is_valid() {
-                    let (ty, r4_p) = if !is_up {
-                        (c.lr.gate_ty, rp.gate_ptr)
-                    } else {
-                        (c.lr.up_ty, rp.up_ptr)
-                    };
-                    if sb.m > 1 {
-                        let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
-                        matmul_r4_packed_ptr_ext(
-                            ty,
-                            r4_p,
-                            c.nb_x,
-                            r0,
-                            r1,
-                            packed,
-                            sb.m,
-                            out_p,
-                            c.ff,
-                            c.iq1m_nolut,
-                        );
-                    } else {
-                        let out_sl = core::slice::from_raw_parts_mut(out_p.add(r0), r1 - r0);
-                        matmul_r4_m1_slice_ext(
-                            ty,
-                            r4_p,
-                            c.nb_x,
-                            r0,
-                            r1,
-                            c.ys_x[sb.toks_off],
-                            out_sl,
-                            c.iq1m_nolut,
-                        );
-                    }
-                } else {
-                    let (ty, base, mb, rb) = if !is_up {
-                        (c.lr.gate_ty, c.lr.gate_ptr, c.lr.gate_mat_bytes, c.rb_gate)
-                    } else {
-                        (c.lr.up_ty, c.lr.up_ptr, c.lr.up_mat_bytes, c.rb_up)
-                    };
-                    let mat = core::slice::from_raw_parts(base.add(sb.eid * mb), mb);
-                    if sb.m > 1 {
-                        let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
-                        matmul_rows_packed_ptr(ty, mat, rb, r0, r1, packed, c.nb_x, sb.m, out_p, c.ff);
-                    } else {
-                        let ys = &c.ys_x[sb.toks_off..sb.toks_off + 1];
-                        matmul_rows_mt_ptr(ty, mat, rb, r0, r1, ys, out_p, c.ff);
-                    }
-                }
-            }
-        });
 
-        if slot_toks >= 4 {
-            let swi_chunk = if slot_toks >= 16 { 4usize } else { 1usize };
-            let n_swi_items = (slot_toks + swi_chunk - 1) / swi_chunk;
-            struct SwiCtx<'a> {
-                gate_ptr: usize,
-                up_ptr: usize,
-                q8m_ptr: usize,
-                slot_meta: &'a [(usize, usize, usize)],
-                slot_toks: usize,
-                swi_chunk: usize,
-                ff: usize,
+        if fuse_stage1 {
+            let r4_gate_blk = r4_block_bytes_ext(lr.gate_ty, iq1m_nolut).unwrap_or(0);
+            let r4_up_blk = r4_block_bytes_ext(lr.up_ty, iq1m_nolut).unwrap_or(0);
+            struct FusedStage1Ctx<'a> {
+                lr: &'a LayerMoERef,
+                use_r4: bool,
+                iq1m_nolut: bool,
+                r4_ptrs: &'a [R4ExpertPtrs],
+                r4_gate_blk: usize,
+                r4_up_blk: usize,
+                rb_gate: usize,
+                rb_up: usize,
+                nb_x: usize,
                 nb_ff: usize,
                 clamp: f32,
+                sub_batches: &'a [SubBatch],
+                flat_pairs: &'a [(usize, f32)],
+                q8_x_ptr: usize,
+                q8_x_packed_ptr: usize,
+                q8_mid_ptr: usize,
             }
-            let sctx = SwiCtx {
-                gate_ptr: self.gate_buf.as_mut_ptr() as usize,
-                up_ptr: self.up_buf.as_ptr() as usize,
-                q8m_ptr: self.q8_mid.as_mut_ptr() as usize,
-                slot_meta: &self.slot_meta,
-                slot_toks,
-                swi_chunk,
-                ff,
+            let gu_ctx = FusedStage1Ctx {
+                lr,
+                use_r4: use_r4_layer,
+                iq1m_nolut,
+                r4_ptrs: &self.r4_ptrs,
+                r4_gate_blk,
+                r4_up_blk,
+                rb_gate,
+                rb_up,
+                nb_x,
                 nb_ff,
                 clamp,
+                sub_batches: &self.sub_batches,
+                flat_pairs: &self.flat_pairs,
+                q8_x_ptr: self.q8_x.as_ptr() as usize,
+                q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
+                q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
             };
-            exec_pool.parallel_for(n_swi_items, &sctx, |c, ci| unsafe {
-                let s0 = ci * c.swi_chunk;
-                let s1 = (s0 + c.swi_chunk).min(c.slot_toks);
-                let mut tmp_q = [BlockQ8K::default(); 16];
-                let mut tmp_vec = if c.nb_ff > 16 { vec![BlockQ8K::default(); c.nb_ff] } else { Vec::new() };
-                for slot in s0..s1 {
-                    let g_sl = core::slice::from_raw_parts_mut(
-                        (c.gate_ptr as *mut f32).add(slot * c.ff),
-                        c.ff,
-                    );
-                    let u_sl = core::slice::from_raw_parts(
-                        (c.up_ptr as *const f32).add(slot * c.ff),
-                        c.ff,
-                    );
-                    for i in 0..c.ff {
-                        let g = g_sl[i];
-                        let silu = (g / (1.0f32 + (-g).exp())).min(c.clamp);
-                        let u = u_sl[i].clamp(-c.clamp, c.clamp);
-                        g_sl[i] = silu * u;
-                    }
-                    let (mid_off, m, local_t) = c.slot_meta[slot];
-                    let dst_base = (c.q8m_ptr as *mut BlockQ8K).add(mid_off * c.nb_ff);
+            let total_gu_blks = self.sub_batches.len() * nb_ff;
+            exec_pool.parallel_for(total_gu_blks, &gu_ctx, |c, item| {
+                let sb_idx = item / c.nb_ff;
+                let blk = item % c.nb_ff;
+                let sb = &c.sub_batches[sb_idx];
+                let m = sb.m;
+                let r0 = blk * QK_K;
+                let r1 = r0 + QK_K;
+                let mut g_uninit = core::mem::MaybeUninit::<[f32; MAX_PACKED_M * QK_K]>::uninit();
+                let mut u_uninit = core::mem::MaybeUninit::<[f32; MAX_PACKED_M * QK_K]>::uninit();
+                let g_ptr = g_uninit.as_mut_ptr() as *mut f32;
+                let u_ptr = u_uninit.as_mut_ptr() as *mut f32;
+                let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
+                // SAFETY: each (sb_idx, blk) owns disjoint q8_mid blocks and writes all m * QK_K tile floats before read.
+                unsafe {
                     if m == 1 {
-                        let q_sl = core::slice::from_raw_parts_mut(dst_base, c.nb_ff);
-                        quantize_row_q8_k(g_sl, q_sl);
-                    } else {
-                        let q_tmp: &mut [BlockQ8K] = if c.nb_ff <= 16 {
-                            &mut tmp_q[..c.nb_ff]
+                        let tok = c.flat_pairs[sb.toks_off].0;
+                        let y0 = core::slice::from_raw_parts(
+                            (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
+                            c.nb_x,
+                        );
+                        let g_sl = core::slice::from_raw_parts_mut(g_ptr, QK_K);
+                        let u_sl = core::slice::from_raw_parts_mut(u_ptr, QK_K);
+                        if rp.is_valid() {
+                            matmul_r4_m1_slice_ext(
+                                c.lr.gate_ty,
+                                rp.gate_ptr,
+                                c.nb_x,
+                                r0,
+                                r1,
+                                y0,
+                                g_sl,
+                                c.iq1m_nolut,
+                            );
+                            matmul_r4_m1_slice_ext(
+                                c.lr.up_ty,
+                                rp.up_ptr,
+                                c.nb_x,
+                                r0,
+                                r1,
+                                y0,
+                                u_sl,
+                                c.iq1m_nolut,
+                            );
                         } else {
-                            &mut tmp_vec[..c.nb_ff]
-                        };
-                        quantize_row_q8_k(g_sl, q_tmp);
-                        for i in 0..c.nb_ff {
-                            *dst_base.add(i * m + local_t) = q_tmp[i];
+                            let g_mat = core::slice::from_raw_parts(
+                                c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes),
+                                c.lr.gate_mat_bytes,
+                            );
+                            let u_mat = core::slice::from_raw_parts(
+                                c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes),
+                                c.lr.up_mat_bytes,
+                            );
+                            matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, g_sl);
+                            matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, u_sl);
+                        }
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                        let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk);
+                        quantize_row_q8_k(g_sl, core::slice::from_mut(q_dst));
+                    } else {
+                        let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
+                        if rp.is_valid() {
+                            let rg0 = r0 / 4;
+                            matmul_r4_packed_ptr_ext(
+                                c.lr.gate_ty,
+                                rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk),
+                                c.nb_x,
+                                0,
+                                QK_K,
+                                packed,
+                                m,
+                                g_ptr,
+                                QK_K,
+                                c.iq1m_nolut,
+                            );
+                            matmul_r4_packed_ptr_ext(
+                                c.lr.up_ty,
+                                rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk),
+                                c.nb_x,
+                                0,
+                                QK_K,
+                                packed,
+                                m,
+                                u_ptr,
+                                QK_K,
+                                c.iq1m_nolut,
+                            );
+                        } else {
+                            let g_mat = core::slice::from_raw_parts(
+                                c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes),
+                                c.lr.gate_mat_bytes,
+                            );
+                            let u_mat = core::slice::from_raw_parts(
+                                c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes),
+                                c.lr.up_mat_bytes,
+                            );
+                            matmul_rows_packed_tile_ptr(
+                                c.lr.gate_ty,
+                                g_mat,
+                                c.rb_gate,
+                                r0,
+                                r1,
+                                packed,
+                                c.nb_x,
+                                m,
+                                g_ptr,
+                                QK_K,
+                            );
+                            matmul_rows_packed_tile_ptr(
+                                c.lr.up_ty,
+                                u_mat,
+                                c.rb_up,
+                                r0,
+                                r1,
+                                packed,
+                                c.nb_x,
+                                m,
+                                u_ptr,
+                                QK_K,
+                            );
+                        }
+                        let g_sl = core::slice::from_raw_parts_mut(g_ptr, m * QK_K);
+                        let u_sl = core::slice::from_raw_parts(u_ptr, m * QK_K);
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                        let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
+                        let mut q_one = [BlockQ8K::default(); 1];
+                        for local_t in 0..m {
+                            quantize_row_q8_k(&g_sl[local_t * QK_K..(local_t + 1) * QK_K], &mut q_one);
+                            *dst_blk.add(local_t) = q_one[0];
                         }
                     }
                 }
             });
         } else {
-            let mut tmp_q = [BlockQ8K::default(); 16];
-            let mut tmp_vec = if nb_ff > 16 { vec![BlockQ8K::default(); nb_ff] } else { Vec::new() };
-            for slot in 0..slot_toks {
-                let g_sl = &mut self.gate_buf[slot * ff..(slot + 1) * ff];
-                let u_sl = &self.up_buf[slot * ff..(slot + 1) * ff];
-                for i in 0..ff {
-                    let g = g_sl[i];
-                    let silu = (g / (1.0f32 + (-g).exp())).min(clamp);
-                    let u = u_sl[i].clamp(-clamp, clamp);
-                    g_sl[i] = silu * u;
-                }
-                let (mid_off, m, local_t) = self.slot_meta[slot];
-                if m == 1 {
-                    quantize_row_q8_k(g_sl, &mut self.q8_mid[mid_off * nb_ff..(mid_off + 1) * nb_ff]);
-                } else {
-                    let q_tmp: &mut [BlockQ8K] = if nb_ff <= 16 {
-                        &mut tmp_q[..nb_ff]
+            let chunk_ff = if self.sub_batches.len() >= 16 { 128usize } else { 64usize };
+            let ff_chunks_per_sb = (ff + chunk_ff - 1) / chunk_ff;
+            let total_gu_items = self.sub_batches.len() * 2 * ff_chunks_per_sb;
+
+            struct GateUpCtx<'a> {
+                lr: &'a LayerMoERef,
+                use_r4: bool,
+                iq1m_nolut: bool,
+                r4_ptrs: &'a [R4ExpertPtrs],
+                rb_gate: usize,
+                rb_up: usize,
+                ff: usize,
+                nb_x: usize,
+                chunk_ff: usize,
+                ff_chunks_per_sb: usize,
+                sub_batches: &'a [SubBatch],
+                flat_pairs: &'a [(usize, f32)],
+                q8_x_ptr: usize,
+                q8_x_packed_ptr: usize,
+                gate_ptr: usize,
+                up_ptr: usize,
+            }
+            let gu_ctx = GateUpCtx {
+                lr,
+                use_r4: use_r4_layer,
+                iq1m_nolut,
+                r4_ptrs: &self.r4_ptrs,
+                rb_gate,
+                rb_up,
+                ff,
+                nb_x,
+                chunk_ff,
+                ff_chunks_per_sb,
+                sub_batches: &self.sub_batches,
+                flat_pairs: &self.flat_pairs,
+                q8_x_ptr: self.q8_x.as_ptr() as usize,
+                q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
+                gate_ptr: self.gate_buf.as_mut_ptr() as usize,
+                up_ptr: self.up_buf.as_mut_ptr() as usize,
+            };
+            // SAFETY: each (sb_idx, is_up, ci) owns disjoint output slices in gate_buf / up_buf.
+            exec_pool.parallel_for(total_gu_items, &gu_ctx, |c, item| {
+                let sb_idx = item / (2 * c.ff_chunks_per_sb);
+                let rem = item % (2 * c.ff_chunks_per_sb);
+                let is_up = rem >= c.ff_chunks_per_sb;
+                let ci = rem % c.ff_chunks_per_sb;
+                let sb = &c.sub_batches[sb_idx];
+                let r0 = ci * c.chunk_ff;
+                let r1 = (r0 + c.chunk_ff).min(c.ff);
+                unsafe {
+                    let out_base = if !is_up { c.gate_ptr } else { c.up_ptr };
+                    let out_p = (out_base as *mut f32).add(sb.mid_off * c.ff);
+                    let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
+                    if rp.is_valid() {
+                        let (ty, r4_p) = if !is_up {
+                            (c.lr.gate_ty, rp.gate_ptr)
+                        } else {
+                            (c.lr.up_ty, rp.up_ptr)
+                        };
+                        if sb.m > 1 {
+                            let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
+                            matmul_r4_packed_ptr_ext(
+                                ty,
+                                r4_p,
+                                c.nb_x,
+                                r0,
+                                r1,
+                                packed,
+                                sb.m,
+                                out_p,
+                                c.ff,
+                                c.iq1m_nolut,
+                            );
+                        } else {
+                            let tok = c.flat_pairs[sb.toks_off].0;
+                            let y0 = core::slice::from_raw_parts(
+                                (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
+                                c.nb_x,
+                            );
+                            let out_sl = core::slice::from_raw_parts_mut(out_p.add(r0), r1 - r0);
+                            matmul_r4_m1_slice_ext(
+                                ty,
+                                r4_p,
+                                c.nb_x,
+                                r0,
+                                r1,
+                                y0,
+                                out_sl,
+                                c.iq1m_nolut,
+                            );
+                        }
                     } else {
-                        &mut tmp_vec[..nb_ff]
-                    };
-                    quantize_row_q8_k(g_sl, q_tmp);
-                    for i in 0..nb_ff {
-                        self.q8_mid[mid_off * nb_ff + i * m + local_t] = q_tmp[i];
+                        let (ty, base, mb, rb) = if !is_up {
+                            (c.lr.gate_ty, c.lr.gate_ptr, c.lr.gate_mat_bytes, c.rb_gate)
+                        } else {
+                            (c.lr.up_ty, c.lr.up_ptr, c.lr.up_mat_bytes, c.rb_up)
+                        };
+                        let mat = core::slice::from_raw_parts(base.add(sb.eid * mb), mb);
+                        if sb.m > 1 {
+                            let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
+                            matmul_rows_packed_ptr(ty, mat, rb, r0, r1, packed, c.nb_x, sb.m, out_p, c.ff);
+                        } else {
+                            let tok = c.flat_pairs[sb.toks_off].0;
+                            let y0 = core::slice::from_raw_parts(
+                                (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
+                                c.nb_x,
+                            );
+                            let ys = [y0];
+                            matmul_rows_mt_ptr(ty, mat, rb, r0, r1, &ys, out_p, c.ff);
+                        }
+                    }
+                }
+            });
+
+            if slot_toks >= 4 {
+                let swi_chunk = if slot_toks >= 16 { 4usize } else { 1usize };
+                let n_swi_items = (slot_toks + swi_chunk - 1) / swi_chunk;
+                struct SwiCtx<'a> {
+                    gate_ptr: usize,
+                    up_ptr: usize,
+                    q8m_ptr: usize,
+                    slot_meta: &'a [(usize, usize, usize)],
+                    slot_toks: usize,
+                    swi_chunk: usize,
+                    ff: usize,
+                    nb_ff: usize,
+                    clamp: f32,
+                }
+                let sctx = SwiCtx {
+                    gate_ptr: self.gate_buf.as_mut_ptr() as usize,
+                    up_ptr: self.up_buf.as_ptr() as usize,
+                    q8m_ptr: self.q8_mid.as_mut_ptr() as usize,
+                    slot_meta: &self.slot_meta,
+                    slot_toks,
+                    swi_chunk,
+                    ff,
+                    nb_ff,
+                    clamp,
+                };
+                // SAFETY: each slot owns disjoint gate_buf, up_buf, and q8_mid entries.
+                exec_pool.parallel_for(n_swi_items, &sctx, |c, ci| unsafe {
+                    let s0 = ci * c.swi_chunk;
+                    let s1 = (s0 + c.swi_chunk).min(c.slot_toks);
+                    let mut tmp_q = [BlockQ8K::default(); 16];
+                    let mut tmp_vec = if c.nb_ff > 16 { vec![BlockQ8K::default(); c.nb_ff] } else { Vec::new() };
+                    for slot in s0..s1 {
+                        let g_sl = core::slice::from_raw_parts_mut(
+                            (c.gate_ptr as *mut f32).add(slot * c.ff),
+                            c.ff,
+                        );
+                        let u_sl = core::slice::from_raw_parts(
+                            (c.up_ptr as *const f32).add(slot * c.ff),
+                            c.ff,
+                        );
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                        let (mid_off, m, local_t) = c.slot_meta[slot];
+                        let dst_base = (c.q8m_ptr as *mut BlockQ8K).add(mid_off * c.nb_ff);
+                        if m == 1 {
+                            let q_sl = core::slice::from_raw_parts_mut(dst_base, c.nb_ff);
+                            quantize_row_q8_k(g_sl, q_sl);
+                        } else {
+                            let q_tmp: &mut [BlockQ8K] = if c.nb_ff <= 16 {
+                                &mut tmp_q[..c.nb_ff]
+                            } else {
+                                &mut tmp_vec[..c.nb_ff]
+                            };
+                            quantize_row_q8_k(g_sl, q_tmp);
+                            for i in 0..c.nb_ff {
+                                *dst_base.add(i * m + local_t) = q_tmp[i];
+                            }
+                        }
+                    }
+                });
+            } else {
+                let mut tmp_q = [BlockQ8K::default(); 16];
+                let mut tmp_vec = if nb_ff > 16 { vec![BlockQ8K::default(); nb_ff] } else { Vec::new() };
+                for slot in 0..slot_toks {
+                    let g_sl = &mut self.gate_buf[slot * ff..(slot + 1) * ff];
+                    let u_sl = &self.up_buf[slot * ff..(slot + 1) * ff];
+                    swiglu_clamp_inplace(g_sl, u_sl, clamp);
+                    let (mid_off, m, local_t) = self.slot_meta[slot];
+                    if m == 1 {
+                        quantize_row_q8_k(g_sl, &mut self.q8_mid[mid_off * nb_ff..(mid_off + 1) * nb_ff]);
+                    } else {
+                        let q_tmp: &mut [BlockQ8K] = if nb_ff <= 16 {
+                            &mut tmp_q[..nb_ff]
+                        } else {
+                            &mut tmp_vec[..nb_ff]
+                        };
+                        quantize_row_q8_k(g_sl, q_tmp);
+                        for i in 0..nb_ff {
+                            self.q8_mid[mid_off * nb_ff + i * m + local_t] = q_tmp[i];
+                        }
                     }
                 }
             }
@@ -1130,44 +1315,94 @@ impl CpuMoeExperts {
             }
         });
 
-        if slot_toks >= 16 && d >= 256 {
-            const SCATTER_COLS: usize = 256;
-            let n_col_chunks = (d + SCATTER_COLS - 1) / SCATTER_COLS;
-            struct ScatterCtx<'a> {
-                flat_pairs: &'a [(usize, f32)],
+        if self.tok_counts.len() < nt {
+            self.tok_counts.resize(nt, 0);
+        }
+        self.tok_counts[..nt].fill(0);
+        for &(t, _) in &self.flat_pairs {
+            self.tok_counts[t] += 1;
+        }
+        if self.tok_offsets.len() < nt + 1 {
+            self.tok_offsets.resize(nt + 1, 0);
+        }
+        let mut acc_off = 0u32;
+        for t in 0..nt {
+            self.tok_offsets[t] = acc_off;
+            acc_off += self.tok_counts[t];
+            self.tok_counts[t] = self.tok_offsets[t];
+        }
+        self.tok_offsets[nt] = acc_off;
+        if self.tok_slots.len() < slot_toks {
+            self.tok_slots.resize(slot_toks, (0, 0.0));
+        }
+        for (slot, &(t, w)) in self.flat_pairs.iter().enumerate() {
+            let pos = self.tok_counts[t] as usize;
+            self.tok_counts[t] += 1;
+            self.tok_slots[pos] = (slot as u32, w);
+        }
+
+        if nt >= 16 {
+            let tok_chunk = if nt >= 64 { 16usize } else { 1usize };
+            let n_tok_chunks = (nt + tok_chunk - 1) / tok_chunk;
+            struct TokScatterCtx<'a> {
+                tok_offsets: &'a [u32],
+                tok_slots: &'a [(u32, f32)],
                 down_ptr: usize,
                 out_ptr: usize,
                 d: usize,
-                slot_toks: usize,
+                nt: usize,
+                tok_chunk: usize,
             }
-            let sctx = ScatterCtx {
-                flat_pairs: &self.flat_pairs,
+            let sctx = TokScatterCtx {
+                tok_offsets: &self.tok_offsets[..=nt],
+                tok_slots: &self.tok_slots[..slot_toks],
                 down_ptr: self.down_buf.as_ptr() as usize,
                 out_ptr: out_f32.as_mut_ptr() as usize,
                 d,
-                slot_toks,
+                nt,
+                tok_chunk,
             };
-            exec_pool.parallel_for(n_col_chunks, &sctx, |c, ci| unsafe {
-                let col0 = ci * SCATTER_COLS;
-                let col1 = (col0 + SCATTER_COLS).min(c.d);
+            // SAFETY: each token t owns a disjoint d-element row in out_f32 and reads valid down_buf slots.
+            exec_pool.parallel_for(n_tok_chunks, &sctx, |c, ci| unsafe {
+                let t0 = ci * c.tok_chunk;
+                let t1 = (t0 + c.tok_chunk).min(c.nt);
                 let out_p = c.out_ptr as *mut f32;
                 let dn_p = c.down_ptr as *const f32;
-                for slot in 0..c.slot_toks {
-                    let (t, w) = c.flat_pairs[slot];
+                for t in t0..t1 {
+                    let s0 = c.tok_offsets[t] as usize;
+                    let s1 = c.tok_offsets[t + 1] as usize;
                     let dst = out_p.add(t * c.d);
-                    let src = dn_p.add(slot * c.d);
-                    for i in col0..col1 {
-                        *dst.add(i) += w * *src.add(i);
+                    if s0 == s1 {
+                        core::ptr::write_bytes(dst, 0, c.d);
+                    } else {
+                        let (slot0, w0) = c.tok_slots[s0];
+                        scale_copy_f32(dst, dn_p.add((slot0 as usize) * c.d), w0, c.d);
+                        for k in (s0 + 1)..s1 {
+                            let (sk, wk) = c.tok_slots[k];
+                            fmadd_scaled_f32(dst, dn_p.add((sk as usize) * c.d), wk, c.d);
+                        }
                     }
                 }
             });
         } else {
-            for slot in 0..slot_toks {
-                let (t, w) = self.flat_pairs[slot];
-                let dst = &mut out_f32[t * d..(t + 1) * d];
-                let src = &self.down_buf[slot * d..(slot + 1) * d];
-                for i in 0..d {
-                    dst[i] += w * src[i];
+            let out_p = out_f32.as_mut_ptr();
+            let dn_p = self.down_buf.as_ptr();
+            // SAFETY: tok_offsets and tok_slots index within out_f32 (nt * d) and down_buf (slot_toks * d).
+            unsafe {
+                for t in 0..nt {
+                    let s0 = self.tok_offsets[t] as usize;
+                    let s1 = self.tok_offsets[t + 1] as usize;
+                    let dst = out_p.add(t * d);
+                    if s0 == s1 {
+                        core::ptr::write_bytes(dst, 0, d);
+                    } else {
+                        let (slot0, w0) = self.tok_slots[s0];
+                        scale_copy_f32(dst, dn_p.add((slot0 as usize) * d), w0, d);
+                        for k in (s0 + 1)..s1 {
+                            let (sk, wk) = self.tok_slots[k];
+                            fmadd_scaled_f32(dst, dn_p.add((sk as usize) * d), wk, d);
+                        }
+                    }
                 }
             }
         }

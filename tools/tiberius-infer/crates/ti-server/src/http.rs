@@ -918,9 +918,11 @@ fn dispatch_request(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandle)
         }
         ("GET", "/v1/models") => {
             let body = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"tiberius-infer\"}}]}}",
+                "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"tiberius-infer\",\"context_length\":{},\"max_model_len\":{}}}]}}",
                 json_escape(&engine.cfg.model_id),
                 unix_secs(),
+                engine.cfg.max_context,
+                engine.cfg.max_context,
             );
             write_response(w, "200 OK", "application/json", body.as_bytes(), req.close_conn)
         }

@@ -1805,6 +1805,7 @@ __global__ void k_indexer_reduce_relu_w(
     __shared__ uint32_t s_blk_mask[64];
     const int t = blockIdx.y;
     if (t >= nt) return;
+    const int blk0 = (cand_bs > 0) ? (c0 / cand_bs) : 0;
     if (threadIdx.x < 32) {
         s_iw[threadIdx.x] = (threadIdx.x < n_ih) ? iw[(size_t)t * n_ih + threadIdx.x] : 0.0f;
     }
@@ -1816,8 +1817,9 @@ __global__ void k_indexer_reduce_relu_w(
         const int32_t* cb = cand_blocks + (size_t)t * n_cand_blocks;
         for (int b = threadIdx.x; b < n_cand_blocks; b += 64) {
             const int blk = cb[b];
-            if (blk >= 0 && blk < 2048) {
-                atomicOr(&s_blk_mask[blk >> 5], 1u << (blk & 31));
+            const int rel = blk - blk0;
+            if (blk >= 0 && rel >= 0 && rel < 2048) {
+                atomicOr(&s_blk_mask[rel >> 5], 1u << (rel & 31));
             }
         }
         __syncthreads();
@@ -1832,9 +1834,10 @@ __global__ void k_indexer_reduce_relu_w(
     }
     if (cand_blocks != nullptr) {
         const int blk = j / cand_bs;
+        const int rel = blk - blk0;
         bool ok = false;
-        if (blk < 2048) {
-            ok = ((s_blk_mask[blk >> 5] >> (blk & 31)) & 1u) != 0u;
+        if (rel >= 0 && rel < 2048) {
+            ok = ((s_blk_mask[rel >> 5] >> (rel & 31)) & 1u) != 0u;
         } else {
             const int32_t* cb = cand_blocks + (size_t)t * n_cand_blocks;
             for (int b = 0; b < n_cand_blocks; ++b) {
@@ -2063,6 +2066,7 @@ __device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
 __global__ void k_cand_pool_topk(
     const float* __restrict__ scores,
     const int32_t* __restrict__ n_visible,
+    float* __restrict__ bmax_buf,
     int32_t* __restrict__ cand_blocks_out,
     int nt, int max_n_comp, int bs, int top_k_blocks, int n_cand_out
 ) {
@@ -2081,8 +2085,7 @@ __global__ void k_cand_pool_topk(
         return;
     }
 
-    extern __shared__ float smem[];
-    float* bmax = smem;
+    float* bmax = bmax_buf + (size_t)t * n_blk_max;
 
     for (int b = threadIdx.x; b < n_blk_max; b += blockDim.x) {
         if (b >= n_blk_vis) {

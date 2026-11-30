@@ -103,6 +103,7 @@ pub struct DflyDevState {
     pub d_cscore: CudaBuffer,
     pub h_cand: CudaPinnedBuffer,
     pub h_cscore: CudaPinnedBuffer,
+    pub h_conf: CudaPinnedBuffer,
 }
 
 pub fn dfly_tensor_candidates(layer_idx: usize, suffix: &str) -> [String; 2] {

@@ -4,7 +4,10 @@ use std::time::Instant;
 use ti_cuda::{CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
 use ti_format::gguf::GgmlType;
 
-use crate::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
+use crate::dspark::DSPARK_CAPTURE_MAX_M;
+use crate::engram::{
+    engram_hash_histories, engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread,
+};
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::quants::dequantize_row_q5_k;
 use crate::vcache::VramExpertLoc;
@@ -1609,7 +1612,9 @@ impl Dsv41Runtime {
     pub(super) fn launch_attn_mqa(
         &self,
         il: usize,
+        kv_slot_idx: usize,
         sub0: usize,
+        local_off: usize,
         sub_m: usize,
         sub_pos: usize,
         active_comp_cache: u64,
@@ -1621,6 +1626,7 @@ impl Dsv41Runtime {
         let nh = self.cfg.n_head;
         let hd = DSV41_HEAD_DIM;
         let swa = self.cfg.sliding_window;
+        let kv_ref = self.kv_slot(kv_slot_idx);
         let kq_scale = 1.0f32 / (hd as f32).sqrt();
         let max_k_est = (sub_pos + sub_m).min(swa) + k_sel_layer;
         let use_r2_attn = self.opt_r2_attn > 0 && hd == 512;
@@ -1646,8 +1652,8 @@ impl Dsv41Runtime {
         let mut part_m = part_acc + part_acc_bytes as u64;
         let mut part_l = part_m + part_ml_bytes as u64;
 
-        let mut q_p = self.q.as_device_ptr();
-        let mut ring_p = self.kv.raw_rings[il].as_device_ptr();
+        let mut q_p = self.q.as_device_ptr() + (local_off * nh * hd * 4) as u64;
+        let mut ring_p = kv_ref.raw_rings[il].as_device_ptr();
         let mut cc_p = active_comp_cache;
         let mut tk_p = active_topk;
         let mut nv_p = active_n_vis;
@@ -1657,7 +1663,7 @@ impl Dsv41Runtime {
         let mut nh_i = nh as i32;
         let mut hd_i = hd as i32;
         let mut swa_i = swa as i32;
-        let mut rrs_i = self.kv.raw_ring_size as i32;
+        let mut rrs_i = kv_ref.raw_ring_size as i32;
         let mut cs_i = DSV41_COMP_STRIDE as i32;
         let mut ks_i = k_sel_layer as i32;
         let mut kqs = kq_scale;
@@ -1669,6 +1675,7 @@ impl Dsv41Runtime {
             (&self.kernels.dsv41_attn_mqa_f16, div_ceil(nh, 8))
         };
 
+        // SAFETY: device pointers, strides, and split buffers match k_dsv41_attn_mqa* ABI.
         unsafe {
             mqa_fn.launch(
                 (mqa_gx, split_kv as u32, sub_m as u32),
@@ -1709,8 +1716,12 @@ impl Dsv41Runtime {
         let beta_fast = if comp_rope { self.cfg.yarn_beta_fast } else { 0.0 };
         let beta_slow = if comp_rope { self.cfg.yarn_beta_slow } else { 0.0 };
 
-        let mut out_f32 = self.attn_out.as_device_ptr();
-        let mut out_q8 = if fused_rope_q8 { self.x_q8_1.as_device_ptr() } else { 0u64 };
+        let mut out_f32 = self.attn_out.as_device_ptr() + (local_off * nh * hd * 4) as u64;
+        let mut out_q8 = if fused_rope_q8 {
+            self.x_q8_1.as_device_ptr() + (local_off * ((nh * hd) >> 5) * BLOCK_Q8_1_BYTES) as u64
+        } else {
+            0u64
+        };
         let mut nn_i = n_nope as i32;
         let mut nr_i = self.cfg.n_rot as i32;
         let mut fb = freq_base;
@@ -1917,6 +1928,11 @@ impl Dsv41Runtime {
     }
 
     pub(super) fn launch_layer_pre_attn(&self, il: usize, sub0: usize, sub_m: usize, run_engram: bool) -> Result<(), String> {
+        self.launch_layer_pre_attn_proj(il, sub0, sub_m, run_engram)?;
+        self.launch_layer_rope_kv_write_slot(il, 0, sub0, 0, sub_m)
+    }
+
+    pub(super) fn launch_layer_pre_attn_proj(&self, il: usize, sub0: usize, sub_m: usize, run_engram: bool) -> Result<(), String> {
         if run_engram {
             if let Some(ei) = self.cfg.engram_index(il) {
                 self.launch_engram_gpu(il, ei, sub0, sub_m)?;
@@ -1928,10 +1944,6 @@ impl Dsv41Runtime {
         let inp_ptr = self.inp_buf.as_device_ptr() + (sub0 * hc * d * 4) as u64;
         let pre_prev_ptr = self.pre_prev.as_device_ptr() + (sub0 * hc * 4) as u64;
         let cur_ptr = self.cur_f32.as_device_ptr() + (sub0 * d * 4) as u64;
-        let dev_pos_ptr = self.dev_pos.as_device_ptr() + (sub0 * 4) as u64;
-        let ratio = self.cfg.compress_ratios[il] as usize;
-        let comp_rope = ratio != 0;
-        let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
 
         self.hc_mixes(
             inp_ptr,
@@ -1989,6 +2001,7 @@ impl Dsv41Runtime {
                 let mut n1_i = lyr.wq_a.n_out as i32;
                 let mut n2_i = lyr.wkv.n_out as i32;
                 let mut k_i = lyr.wq_a.k_in as i32;
+                // SAFETY: device pointers and shapes match k_gemv_q8_0_soa_pair_m1 ABI.
                 unsafe {
                     self.kernels.gemv_q8_0_soa_pair_m1.launch(
                         (div_ceil(lyr.wq_a.n_out + lyr.wkv.n_out, 4), 1, 1),
@@ -2050,51 +2063,53 @@ impl Dsv41Runtime {
             self.kv_cur.as_device_ptr(),
             sub_m,
             DSV41_HEAD_DIM,
-        )?;
+        )
+    }
+
+    pub(super) fn launch_layer_rope_kv_write_slot(
+        &self,
+        il: usize,
+        kv_slot_idx: usize,
+        tok_off: usize,
+        local_off: usize,
+        run_m: usize,
+    ) -> Result<(), String> {
+        let nh = self.cfg.n_head;
+        let hd = DSV41_HEAD_DIM;
+        let kv_ref = self.kv_slot(kv_slot_idx);
+        let q_ptr = self.q.as_device_ptr() + (local_off * nh * hd * 4) as u64;
+        let kv_ptr = self.kv_cur.as_device_ptr() + (local_off * hd * 4) as u64;
+        let ring_ptr = kv_ref.raw_rings[il].as_device_ptr();
+        let dev_pos_ptr = self.dev_pos.as_device_ptr() + (tok_off * 4) as u64;
+        let comp_rope = self.cfg.compress_ratios[il] != 0;
+        let n_nope = hd - self.cfg.n_rot;
 
         if self.opt_trunk && self.cfg.n_rot <= 64 {
             self.launch_rope_q_kv_write_raw_f16(
-                self.q.as_device_ptr(),
-                self.kv_cur.as_device_ptr(),
-                self.kv.raw_rings[il].as_device_ptr(),
+                q_ptr,
+                kv_ptr,
+                ring_ptr,
                 dev_pos_ptr,
-                sub_m,
-                self.cfg.n_head,
-                DSV41_HEAD_DIM,
+                run_m,
+                nh,
+                hd,
                 n_nope,
                 comp_rope,
             )
         } else {
-            self.apply_rope(
-                self.q.as_device_ptr(),
-                dev_pos_ptr,
-                sub_m,
-                self.cfg.n_head,
-                DSV41_HEAD_DIM,
-                n_nope,
-                comp_rope,
-                1.0,
-            )?;
-            self.apply_rope(
-                self.kv_cur.as_device_ptr(),
-                dev_pos_ptr,
-                sub_m,
-                1,
-                DSV41_HEAD_DIM,
-                n_nope,
-                comp_rope,
-                1.0,
-            )?;
+            self.apply_rope(q_ptr, dev_pos_ptr, run_m, nh, hd, n_nope, comp_rope, 1.0)?;
+            self.apply_rope(kv_ptr, dev_pos_ptr, run_m, 1, hd, n_nope, comp_rope, 1.0)?;
 
-            let mut kv_p = self.kv_cur.as_device_ptr();
-            let mut ring_p = self.kv.raw_rings[il].as_device_ptr();
+            let mut kv_p = kv_ptr;
+            let mut ring_p = ring_ptr;
             let mut pos_p = dev_pos_ptr;
-            let mut nt_i = sub_m as i32;
-            let mut hd_i = DSV41_HEAD_DIM as i32;
-            let mut rs_i = self.kv.raw_ring_size as i32;
+            let mut nt_i = run_m as i32;
+            let mut hd_i = hd as i32;
+            let mut rs_i = kv_ref.raw_ring_size as i32;
+            // SAFETY: device pointers and ring dimensions match k_kv_write_raw_f16 ABI.
             unsafe {
                 self.kernels.kv_write_raw_f16.launch(
-                    (div_ceil(sub_m * DSV41_HEAD_DIM, 256), 1, 1),
+                    (div_ceil(run_m * hd, 256), 1, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
@@ -2849,14 +2864,14 @@ impl Dsv41Runtime {
                 }
                 let mut staged_locs: [Option<VramExpertLoc>; 4] = [None; 4];
                 let first_eid = self.cpu_misses[n_cpu_run].0;
-                staged_locs[0] = Some(self.stage_pcie_expert(0, il, first_eid)?);
+                staged_locs[0] = Some(self.stage_pcie_expert(0, il, first_eid, self.opt_gpu_soa)?);
                 for pi in 0..n_pcie_dec {
                     let buf = pi & 3;
                     let loc = staged_locs[buf].unwrap();
                     if pi + 1 < n_pcie_dec {
                         let nb = (pi + 1) & 3;
                         let neid = self.cpu_misses[n_cpu_run + pi + 1].0;
-                        staged_locs[nb] = Some(self.stage_pcie_expert(nb, il, neid)?);
+                        staged_locs[nb] = Some(self.stage_pcie_expert(nb, il, neid, self.opt_gpu_soa)?);
                     }
                     self.stream.wait_event(&self.ev_pcie_ready[buf])?;
                     let w = self.cpu_misses[n_cpu_run + pi].1[0].1;
@@ -3042,7 +3057,7 @@ impl Dsv41Runtime {
                     gate_ty, up_ty: gate_ty, down_ty,
                 }; 4];
                 for (b, &eid) in batch.iter().enumerate() {
-                    staged[b] = self.stage_pcie_expert(b, il, eid)?;
+                    staged[b] = self.stage_pcie_expert(b, il, eid, self.opt_gpu_soa)?;
                 }
                 for b in 0..batch.len() {
                     self.stream.wait_event(&self.ev_pcie_ready[b])?;
@@ -3160,6 +3175,56 @@ impl Dsv41Runtime {
         Ok(())
     }
 
+    fn choose_prefill_pcie_take(&self, min_toks_pcie: usize) -> usize {
+        const C_VRAM: f32 = 0.16;
+        const C_PCIE: f32 = 0.72;
+        const C_GPU_TOK: f32 = 0.0012;
+        const C_CPU: f32 = 0.33;
+        const C_CPU_TOK: f32 = 0.0465;
+
+        let frac = self.prefill_pcie_frac;
+        if frac <= 0.0 || self.pcie_misses.is_empty() {
+            return 0;
+        }
+        if frac >= 0.9999 {
+            return self
+                .pcie_misses
+                .iter()
+                .take_while(|&&eid| self.exp_pairs[eid].len() >= min_toks_pcie)
+                .count();
+        }
+        let scale = (1.5 * frac) / (1.0 - frac);
+        let mut gpu_load = 0.0f32;
+        for &(_, eid) in &self.gpu_hits {
+            gpu_load += C_VRAM + C_GPU_TOK * (self.exp_pairs[eid].len() as f32);
+        }
+        let mut cpu_load = 0.0f32;
+        for &eid in &self.pcie_misses {
+            cpu_load += C_CPU + C_CPU_TOK * (self.exp_pairs[eid].len() as f32);
+        }
+        let mut take_pcie = 0usize;
+        for &eid in &self.pcie_misses {
+            let m = self.exp_pairs[eid].len();
+            if m < min_toks_pcie {
+                break;
+            }
+            let mf = m as f32;
+            let dg = C_PCIE + C_GPU_TOK * mf;
+            let dc = C_CPU + C_CPU_TOK * mf;
+            let cur_max = gpu_load.max(scale * cpu_load);
+            let nxt_cpu = (cpu_load - dc).max(0.0);
+            let nxt_max = (gpu_load + dg).max(scale * nxt_cpu);
+            if nxt_max < cur_max {
+                gpu_load += dg;
+                cpu_load = nxt_cpu;
+                take_pcie += 1;
+            } else {
+                break;
+            }
+        }
+        take_pcie
+    }
+
     pub fn forward_chunk(
         &mut self,
         tokens: &[i32],
@@ -3167,11 +3232,30 @@ impl Dsv41Runtime {
         start_pos: usize,
         return_logits: bool,
     ) -> Result<Option<Vec<f32>>, String> {
-        self.forward_chunk_impl(tokens, history, start_pos, return_logits, false, false)
+        self.forward_chunk_impl_slot(0, tokens, history, start_pos, return_logits, false, false)
     }
 
-    pub(super) fn forward_chunk_impl(
+    pub fn forward_chunk_for_slot(
         &mut self,
+        slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+        return_logits: bool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "forward_chunk_for_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
+        self.forward_chunk_impl_slot(slot, tokens, history, start_pos, return_logits, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_chunk_impl_slot(
+        &mut self,
+        kv_slot_idx: usize,
         tokens: &[i32],
         history: &[i32],
         start_pos: usize,
@@ -3181,7 +3265,7 @@ impl Dsv41Runtime {
     ) -> Result<Option<Vec<f32>>, String> {
         let nt = tokens.len();
         assert!(nt > 0 && nt <= self.max_chunk);
-        assert_eq!(start_pos, self.kv.seq_len);
+        assert_eq!(start_pos, self.kv_slot(kv_slot_idx).seq_len);
         assert!(start_pos + nt <= self.max_ctx);
         assert!(history.len() >= start_pos + nt);
         for &tid in tokens {
@@ -3201,7 +3285,7 @@ impl Dsv41Runtime {
 
         self.poll_vcache_and_repack()?;
 
-        let use_dg = self.can_use_decode_graphs(nt);
+        let use_dg = kv_slot_idx == 0 && self.can_use_decode_graphs(nt);
         let is_graph_capture = use_dg && self.decode_graphs[nt].is_none();
         let do_gpu_prof = nt == 1 && !is_graph_capture && self.gpu_breakdown.is_some();
         if do_gpu_prof {
@@ -3212,8 +3296,8 @@ impl Dsv41Runtime {
         let hc = self.cfg.hc_mult;
         let ff_exp = self.cfg.n_ff_exp;
         let defer_hc_ffn = self.opt_r2_hc && nt <= 8 && hc == 4 && d == 5120;
-        let dspark_active = self.dspark_main_hidden.is_some()
-            && nt <= DSV41_MAX_SPEC_M
+        let dspark_active = kv_slot_idx == 0
+            && self.dspark_main_hidden.is_some()
             && hc == 4
             && (d & 3) == 0;
         let mut cap = GraphCaptureState::new(is_graph_capture, self.cfg.block_count, defer_hc_ffn);
@@ -3391,18 +3475,23 @@ impl Dsv41Runtime {
 
                 let t_tr = Instant::now();
                 if dspark_active && sub0 == 0 && (37..=39).contains(&il) {
+                    let cap_n = nt.min(DSPARK_CAPTURE_MAX_M);
+                    let cap_off = nt - cap_n;
                     self.launch_pool_mhc_mean(
-                        self.inp_buf.as_device_ptr(),
+                        self.inp_buf.as_device_ptr() + (cap_off * hc * d * 4) as u64,
                         self.dspark_main_hidden.as_ref().unwrap().as_device_ptr(),
-                        nt,
+                        cap_n,
                         il - 37,
                     )?;
                 }
                 if skip_next_pre_attn {
                     skip_next_pre_attn = false;
                     cap.push_skipped_pre();
-                } else {
+                } else if kv_slot_idx == 0 {
                     self.run_or_capture_pre_attn(nt, il, sub0, sub_m, async_engram, use_dg, &mut cap)?;
+                } else {
+                    self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)?;
+                    self.launch_layer_rope_kv_write_slot(il, kv_slot_idx, sub0, 0, sub_m)?;
                 }
                 let tr_us = t_tr.elapsed().as_micros() as u64;
                 if self.profile_phases {
@@ -3418,7 +3507,9 @@ impl Dsv41Runtime {
                 let (active_comp_cache, active_topk, active_n_vis, k_sel_layer) = self
                     .run_layer_comp_and_indexer(
                         il,
+                        kv_slot_idx,
                         sub0,
+                        0,
                         sub_m,
                         sub_pos,
                         sub_idx,
@@ -3426,6 +3517,7 @@ impl Dsv41Runtime {
                         n_nope,
                         spec_mode,
                         &mut cand_sub_max,
+                        self.use_trunk_q8_1 && sub_m <= 8,
                     )?;
 
                 if do_gpu_prof {
@@ -3436,7 +3528,9 @@ impl Dsv41Runtime {
                 if sub_m >= 32 {
                     self.run_layer_attn_prefill_tc(
                         il,
+                        kv_slot_idx,
                         sub0,
+                        0,
                         sub_m,
                         sub_pos,
                         active_comp_cache,
@@ -3448,7 +3542,9 @@ impl Dsv41Runtime {
                 } else if self.opt_attn && sub_m <= 8 {
                     self.launch_attn_mqa(
                         il,
+                        kv_slot_idx,
                         sub0,
+                        0,
                         sub_m,
                         sub_pos,
                         active_comp_cache,
@@ -3460,7 +3556,9 @@ impl Dsv41Runtime {
                 } else {
                     self.run_layer_attn_f16_fallback(
                         il,
+                        kv_slot_idx,
                         sub0,
+                        0,
                         sub_m,
                         sub_pos,
                         active_comp_cache,
@@ -3620,20 +3718,19 @@ impl Dsv41Runtime {
             if allow_pcie_split {
                 let exp_pairs = &self.exp_pairs;
                 self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
-                let frac = if nt >= 64 { self.prefill_pcie_frac } else { self.decode_mt_pcie_frac };
-                let mut want_pcie = ((self.pcie_misses.len() as f32) * frac).round() as usize;
-                if nt <= 8 {
-                    want_pcie = want_pcie.min(8);
-                }
-                let min_toks_pcie = if nt >= 64 { 4usize } else { 1usize };
-                let mut take_pcie = 0usize;
-                for &eid in self.pcie_misses.iter().take(want_pcie) {
-                    if self.exp_pairs[eid].len() >= min_toks_pcie {
-                        take_pcie += 1;
-                    } else {
-                        break;
-                    }
-                }
+                let take_pcie = if nt >= 64 {
+                    self.choose_prefill_pcie_take(4)
+                } else {
+                    let want_pcie =
+                        (((self.pcie_misses.len() as f32) * self.decode_mt_pcie_frac).round()
+                            as usize)
+                            .min(8);
+                    self.pcie_misses
+                        .iter()
+                        .take(want_pcie)
+                        .take_while(|&&eid| !self.exp_pairs[eid].is_empty())
+                        .count()
+                };
                 for &eid in &self.pcie_misses[take_pcie..] {
                     self.cpu_misses[n_cpu].0 = eid;
                     core::mem::swap(&mut self.cpu_misses[n_cpu].1, &mut self.exp_pairs[eid]);
@@ -3723,7 +3820,7 @@ impl Dsv41Runtime {
 
         pf_prof.report(nt, start_pos);
 
-        self.kv.seq_len += nt;
+        self.kv_slot_mut(kv_slot_idx).seq_len += nt;
         self.stats.tokens += nt;
         self.stats.steps += 1;
         self.phase_telemetry.steps = self.phase_telemetry.steps.saturating_add(1);
@@ -3813,5 +3910,727 @@ impl Dsv41Runtime {
             .saturating_add((n_logit_rows * out_vocab * 4) as u64);
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
         Ok(Some(out_vec))
+    }
+
+    fn prefetch_engram_histories_slot(
+        &mut self,
+        ei: usize,
+        tok_histories: &[&[i32]],
+    ) -> Result<(), String> {
+        let nt = tok_histories.len();
+        let n_cols = self.cfg.ple_n_heads;
+        let h_dim = self.cfg.ple_head_dim;
+        self.ev_engram_ready[ei].synchronize()?;
+        engram_hash_histories(
+            &self.cfg,
+            ei,
+            tok_histories,
+            &mut self.host_engram_ids[..nt * n_cols],
+        );
+        // SAFETY: pin_engram_rows[ei] holds ATTN_SUBCHUNK * n_cols * h_dim f32 values and nt <= ATTN_SUBCHUNK.
+        let eng_out = unsafe { pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], nt * n_cols * h_dim) };
+        if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
+            gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..nt * n_cols], eng_out);
+        } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
+            gather_engram_rows_pread(
+                file,
+                base_off,
+                h_dim,
+                &self.host_engram_ids[..nt * n_cols],
+                eng_out,
+                if nt >= 64 { Some(self.pool) } else { None },
+            )
+            .map_err(|e| format!("engram pread failed: {e}"))?;
+        }
+        self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream_pcie)?;
+        self.phase_telemetry.pcie_bytes_moved = self
+            .phase_telemetry
+            .pcie_bytes_moved
+            .saturating_add((nt * n_cols * h_dim * 4) as u64);
+        self.ev_engram_ready[ei].record(&self.stream_pcie)?;
+        Ok(())
+    }
+
+    pub fn forward_batch_slots(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        slot_ids: &[usize],
+        tok_histories: &[&[i32]],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let nt = tokens.len();
+        if nt == 0 {
+            return Ok(Vec::new());
+        }
+        if nt > self.max_chunk {
+            return Err(format!(
+                "forward_batch_slots: nt ({nt}) exceeds max_chunk ({})",
+                self.max_chunk
+            ));
+        }
+        if positions.len() != nt || slot_ids.len() != nt || tok_histories.len() != nt {
+            return Err("forward_batch_slots: mismatched input slice lengths".to_string());
+        }
+        if logit_rows.len() > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "forward_batch_slots: logit_rows ({}) exceeds max ({DSV41_MAX_SPEC_M})",
+                logit_rows.len()
+            ));
+        }
+        for &r in logit_rows {
+            if r >= nt {
+                return Err(format!("forward_batch_slots: logit_row {r} >= nt {nt}"));
+            }
+        }
+        for &tid in tokens {
+            if tid < 0 || (tid as usize) >= self.vocab_size {
+                return Err(format!(
+                    "forward_batch_slots: token_id {tid} out of range 0..{}",
+                    self.vocab_size
+                ));
+            }
+        }
+
+        let n_slots = self.max_slots();
+        let mut expected_pos = [0usize; DSV41_MAX_SPEC_M];
+        for s in 0..n_slots {
+            expected_pos[s] = self.kv_slot(s).seq_len;
+        }
+
+        #[derive(Clone, Copy)]
+        struct SlotSubRun {
+            tok_off: usize,
+            local_off: usize,
+            len: usize,
+            slot: usize,
+            pos0: usize,
+        }
+
+        let n_subchunks = (nt + ATTN_SUBCHUNK - 1) / ATTN_SUBCHUNK;
+        let mut sub_runs: Vec<Vec<SlotSubRun>> = Vec::with_capacity(n_subchunks);
+        let mut total_runs = 0usize;
+        let mut slot_added = [0usize; DSV41_MAX_SPEC_M];
+        let mut decode_tok_cnt = 0u64;
+        let mut prefill_tok_cnt = 0u64;
+
+        let mut sub0 = 0usize;
+        while sub0 < nt {
+            let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+            let mut runs_in_sub: Vec<SlotSubRun> = Vec::new();
+            let mut k = 0usize;
+            while k < sub_m {
+                let g0 = sub0 + k;
+                let s = slot_ids[g0];
+                if s >= n_slots {
+                    return Err(format!("forward_batch_slots: slot {s} out of range 0..{n_slots}"));
+                }
+                let p0 = positions[g0];
+                if p0 < 0 {
+                    return Err(format!("forward_batch_slots: negative position {p0}"));
+                }
+                let p0u = p0 as usize;
+                if p0u != expected_pos[s] {
+                    return Err(format!(
+                        "forward_batch_slots: slot {s} position mismatch: expected {}, got {p0u}",
+                        expected_pos[s]
+                    ));
+                }
+                let mut len = 1usize;
+                while k + len < sub_m
+                    && slot_ids[g0 + len] == s
+                    && positions[g0 + len] == p0 + len as i32
+                {
+                    len += 1;
+                }
+                if p0u + len > self.max_ctx {
+                    return Err(format!(
+                        "forward_batch_slots: slot {s} ctx overflow {} + {} > {}",
+                        p0u, len, self.max_ctx
+                    ));
+                }
+                expected_pos[s] += len;
+                slot_added[s] += len;
+                if len == 1 {
+                    decode_tok_cnt += 1;
+                } else {
+                    prefill_tok_cnt += len as u64;
+                }
+                runs_in_sub.push(SlotSubRun {
+                    tok_off: g0,
+                    local_off: k,
+                    len,
+                    slot: s,
+                    pos0: p0u,
+                });
+                total_runs += 1;
+                k += len;
+            }
+            sub_runs.push(runs_in_sub);
+            sub0 += sub_m;
+        }
+
+        let t_step = Instant::now();
+        let prev_telem = self.phase_telemetry;
+        self.poll_vcache_and_repack()?;
+
+        let d = self.cfg.n_embd;
+        let hc = self.cfg.hc_mult;
+        let ff_exp = self.cfg.n_ff_exp;
+        let defer_hc_ffn = self.opt_r2_hc && nt <= 8 && hc == 4 && d == 5120;
+        let mut cap = GraphCaptureState::new(false, self.cfg.block_count, defer_hc_ffn);
+
+        {
+            let tok_raw = self
+                .model
+                .tensor_bytes("token_embd.weight")
+                .ok_or("missing token_embd.weight")?;
+            let tok_rb = GgmlType::Q5_K.nbytes(d).map_err(|e| e.to_string())?;
+            // SAFETY: pin_emb holds max_chunk * d f32 elements and nt <= max_chunk.
+            let emb_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_emb, nt * d) };
+            for (i, &tid) in tokens.iter().enumerate() {
+                let row = &tok_raw[(tid as usize) * tok_rb..((tid as usize) + 1) * tok_rb];
+                dequantize_row_q5_k(row, &mut emb_sl[i * d..(i + 1) * d]);
+            }
+            let t_emb_h2d = Instant::now();
+            self.cur_f32.upload_at_async(0, emb_sl, &self.stream)?;
+            self.phase_telemetry.pcie_dma_us = self
+                .phase_telemetry
+                .pcie_dma_us
+                .saturating_add(t_emb_h2d.elapsed().as_micros() as u64);
+            self.phase_telemetry.pcie_bytes_moved = self
+                .phase_telemetry
+                .pcie_bytes_moved
+                .saturating_add((nt * d * 4) as u64);
+        }
+
+        {
+            // SAFETY: pin_pos / pin_n_vis_* hold max_chunk i32 elements and nt <= max_chunk.
+            let pos_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_pos, nt) };
+            let r2_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_n_vis_r2, nt) };
+            let r1_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_n_vis_r1, nt) };
+            for i in 0..nt {
+                let p = positions[i];
+                pos_sl[i] = p;
+                r2_sl[i] = (p + 1) / 2;
+                r1_sl[i] = p + 1;
+            }
+            self.dev_pos.upload_at_async(0, pos_sl, &self.stream)?;
+            self.dev_n_vis_r2.upload_at_async(0, r2_sl, &self.stream)?;
+            self.dev_n_vis_r1.upload_at_async(0, r1_sl, &self.stream)?;
+        }
+
+        {
+            let mut x = self.cur_f32.as_device_ptr();
+            let mut out = self.inp_buf.as_device_ptr();
+            let mut nt_i = nt as i32;
+            let mut hc_i = hc as i32;
+            let mut d_i = d as i32;
+            // SAFETY: cur_f32 and inp_buf device buffers cover nt tokens of hc * d floats.
+            unsafe {
+                self.kernels.hc_init.launch(
+                    (div_ceil(nt * hc * d, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut x as *mut _ as *mut c_void,
+                        &mut out as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut hc_i as *mut _ as *mut c_void,
+                        &mut d_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+        }
+
+        let async_engram = self.opt_engram && nt <= ATTN_SUBCHUNK && !self.cfg.ple_layers.is_empty();
+        if async_engram {
+            let te = Instant::now();
+            for ei in 0..self.cfg.ple_layers.len() {
+                if self.cfg.ple_layers[ei] == 0 {
+                    self.prefetch_engram_histories_slot(ei, tok_histories)?;
+                }
+            }
+            let eng_us = te.elapsed().as_micros() as u64;
+            if self.profile_phases {
+                self.stats.engram_us += eng_us;
+            }
+            self.phase_telemetry.engram_us = self.phase_telemetry.engram_us.saturating_add(eng_us);
+        }
+
+        let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
+        let kq_scale = 1.0f32 / (DSV41_HEAD_DIM as f32).sqrt();
+        let mut cand_run_max = vec![0usize; total_runs];
+        let pf_prof = PrefillProfileState::new(&self.ctx, false, n_subchunks)?;
+        let hoist_shexp = nt > ATTN_SUBCHUNK && align256(ff_exp * d * 2) * 3 <= FP16_STAGE_BYTES;
+
+        let trunk_step_bytes = self
+            .trunk_non_shexp_vram_bytes
+            .saturating_mul(n_subchunks as u64)
+            .saturating_add(if hoist_shexp {
+                self.trunk_shexp_vram_bytes
+            } else {
+                self.trunk_shexp_vram_bytes.saturating_mul(n_subchunks as u64)
+            });
+        self.phase_telemetry.vram_bytes_moved = self
+            .phase_telemetry
+            .vram_bytes_moved
+            .saturating_add(trunk_step_bytes);
+
+        let mut pending_promote: Option<(usize, [usize; 48], usize)> = None;
+
+        for il in 0..self.cfg.block_count {
+            let ratio = self.cfg.compress_ratios[il] as usize;
+            let mut global_run_idx = 0usize;
+            let mut sub0 = 0usize;
+            for runs_in_sub in &sub_runs {
+                let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+
+                if async_engram {
+                    if let Some(ei) = self.cfg.engram_index(il) {
+                        self.stream.wait_event(&self.ev_engram_ready[ei])?;
+                    }
+                } else if let Some(ei) = self.cfg.engram_index(il) {
+                    if self.layers[il].engram_kv.is_some() && self.layers[il].engram_gate.is_some() {
+                        let te = Instant::now();
+                        let n_cols = self.cfg.ple_n_heads;
+                        let h_dim = self.cfg.ple_head_dim;
+                        engram_hash_histories(
+                            &self.cfg,
+                            ei,
+                            &tok_histories[sub0..sub0 + sub_m],
+                            &mut self.host_engram_ids[..sub_m * n_cols],
+                        );
+                        {
+                            // SAFETY: sub_m <= ATTN_SUBCHUNK fits in pin_engram_rows[ei].
+                            let eng_out = unsafe {
+                                pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], sub_m * n_cols * h_dim)
+                            };
+                            if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
+                                gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..sub_m * n_cols], eng_out);
+                            } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
+                                gather_engram_rows_pread(
+                                    file,
+                                    base_off,
+                                    h_dim,
+                                    &self.host_engram_ids[..sub_m * n_cols],
+                                    eng_out,
+                                    if sub_m >= 64 { Some(self.pool) } else { None },
+                                )
+                                .map_err(|e| format!("engram pread failed: {e}"))?;
+                            }
+                            self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream)?;
+                            self.phase_telemetry.pcie_bytes_moved = self
+                                .phase_telemetry
+                                .pcie_bytes_moved
+                                .saturating_add((sub_m * n_cols * h_dim * 4) as u64);
+                        }
+                        self.launch_engram_gpu(il, ei, sub0, sub_m)?;
+                        let eng_us = te.elapsed().as_micros() as u64;
+                        if self.profile_phases {
+                            self.stats.engram_us += eng_us;
+                        }
+                        self.phase_telemetry.engram_us = self.phase_telemetry.engram_us.saturating_add(eng_us);
+                    }
+                }
+
+                let t_tr = Instant::now();
+                self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)?;
+                let tr_us = t_tr.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.trunk_us += tr_us;
+                }
+                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(tr_us);
+
+                let t_attn = Instant::now();
+                let cur_q8_ready = self.use_trunk_q8_1 && sub_m <= 8;
+                let fused_rope_q8 = self.opt_attn && self.use_trunk_q8_1 && sub_m <= 8;
+                for run in runs_in_sub {
+                    self.launch_layer_rope_kv_write_slot(il, run.slot, run.tok_off, run.local_off, run.len)?;
+                    let (active_comp_cache, active_topk, active_n_vis, k_sel_layer) = self
+                        .run_layer_comp_and_indexer(
+                            il,
+                            run.slot,
+                            run.tok_off,
+                            run.local_off,
+                            run.len,
+                            run.pos0,
+                            global_run_idx,
+                            ratio,
+                            n_nope,
+                            false,
+                            &mut cand_run_max,
+                            cur_q8_ready,
+                        )?;
+                    if run.len >= 32 {
+                        self.run_layer_attn_prefill_tc(
+                            il,
+                            run.slot,
+                            run.tok_off,
+                            run.local_off,
+                            run.len,
+                            run.pos0,
+                            active_comp_cache,
+                            active_topk,
+                            active_n_vis,
+                            k_sel_layer,
+                            kq_scale,
+                        )?;
+                    } else if self.opt_attn && run.len <= 8 {
+                        self.launch_attn_mqa(
+                            il,
+                            run.slot,
+                            run.tok_off,
+                            run.local_off,
+                            run.len,
+                            run.pos0,
+                            active_comp_cache,
+                            active_topk,
+                            active_n_vis,
+                            k_sel_layer,
+                            fused_rope_q8,
+                        )?;
+                    } else {
+                        self.run_layer_attn_f16_fallback(
+                            il,
+                            run.slot,
+                            run.tok_off,
+                            run.local_off,
+                            run.len,
+                            run.pos0,
+                            active_comp_cache,
+                            active_topk,
+                            active_n_vis,
+                            k_sel_layer,
+                            kq_scale,
+                        )?;
+                    }
+                    let raw_kv_rows = (run.pos0 + run.len).min(self.cfg.sliding_window) as u64;
+                    let kv_read_bytes = raw_kv_rows
+                        .saturating_mul((DSV41_HEAD_DIM * 2) as u64)
+                        .saturating_add((k_sel_layer as u64).saturating_mul((DSV41_COMP_STRIDE * 2) as u64));
+                    self.phase_telemetry.vram_bytes_moved = self
+                        .phase_telemetry
+                        .vram_bytes_moved
+                        .saturating_add(kv_read_bytes);
+                    global_run_idx += 1;
+                }
+                let attn_us = t_attn.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.attn_us += attn_us;
+                }
+                self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(attn_us);
+
+                let t_post = Instant::now();
+                self.launch_layer_post_attn(il, sub0, sub_m, defer_hc_ffn)?;
+                self.ev_router_ready.record(&self.stream)?;
+                self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                let ids_off = sub0 * self.cfg.n_expert_used;
+                let ids_n = sub_m * self.cfg.n_expert_used;
+                let cur_off = sub0 * d;
+                let cur_n = sub_m * d;
+                // SAFETY: pinned D2H buffers are sized for max_chunk tokens and slices are disjoint per subchunk.
+                unsafe {
+                    let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
+                    let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
+                    let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
+                    self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
+                    self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
+                    self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                }
+                self.phase_telemetry.pcie_bytes_moved = self
+                    .phase_telemetry
+                    .pcie_bytes_moved
+                    .saturating_add((ids_n * 8 + cur_n * 4) as u64);
+
+                if !hoist_shexp {
+                    self.launch_layer_shexp(il, sub0, sub_m)?;
+                }
+                let post_us = t_post.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.trunk_us += post_us;
+                }
+                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(post_us);
+                sub0 += sub_m;
+            }
+
+            if hoist_shexp {
+                let t_sh = Instant::now();
+                self.launch_layer_shexp_batched(il, nt)?;
+                let sh_us = t_sh.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.trunk_us += sh_us;
+                }
+                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sh_us);
+            }
+
+            let t_moe = Instant::now();
+            self.ev_d2h_done.record(&self.stream_d2h)?;
+            if il == 0 && async_engram {
+                let te = Instant::now();
+                for ei in 0..self.cfg.ple_layers.len() {
+                    if self.cfg.ple_layers[ei] > 0 {
+                        self.prefetch_engram_histories_slot(ei, tok_histories)?;
+                    }
+                }
+                let eng_us = te.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.engram_us += eng_us;
+                }
+                self.phase_telemetry.engram_us = self.phase_telemetry.engram_us.saturating_add(eng_us);
+            }
+            if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                self.record_and_promote_vcache(
+                    prev_il,
+                    &eids_buf[..eids_len],
+                    true,
+                    0.999,
+                    1.25,
+                )?;
+            }
+            let t_sync = Instant::now();
+            self.ev_d2h_done.synchronize()?;
+            let sync_us = t_sync.elapsed().as_micros() as u64;
+            if self.profile_phases {
+                self.stats.router_sync_us += sync_us;
+            }
+            self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sync_us);
+
+            let ids_len = nt * self.cfg.n_expert_used;
+            let cur_len = nt * d;
+            self.access_eids.clear();
+            self.gpu_hits.clear();
+            self.pcie_misses.clear();
+            for ep in &mut self.exp_pairs {
+                ep.clear();
+            }
+            {
+                // SAFETY: ev_d2h_done.synchronize() completed DMA into pin_ids and pin_weights.
+                let ids_sl = unsafe { pin_slice::<u32>(&self.pin_ids, ids_len) };
+                let wts_sl = unsafe { pin_slice::<f32>(&self.pin_weights, ids_len) };
+                for t in 0..nt {
+                    for k in 0..self.cfg.n_expert_used {
+                        let idx = t * self.cfg.n_expert_used + k;
+                        let eid = ids_sl[idx] as usize;
+                        self.access_eids.push(eid);
+                        self.exp_pairs[eid].push((t, wts_sl[idx]));
+                    }
+                }
+            }
+
+            self.sync_soa_repack_on_main_stream()?;
+            let mut n_cpu = 0usize;
+            let mut layer_vcache_hits = 0u64;
+            let mut layer_vcache_misses = 0u64;
+            for eid in 0..self.cfg.n_expert {
+                if self.exp_pairs[eid].is_empty() {
+                    continue;
+                }
+                let pair_cnt = self.exp_pairs[eid].len() as u64;
+                if let Some(loc) = self.vcache.lookup(il, eid, &self.moe) {
+                    self.gpu_hits.push((loc, eid));
+                    layer_vcache_hits = layer_vcache_hits.saturating_add(pair_cnt);
+                } else {
+                    self.pcie_misses.push(eid);
+                    layer_vcache_misses = layer_vcache_misses.saturating_add(pair_cnt);
+                }
+            }
+            self.phase_telemetry.vcache_hits = self.phase_telemetry.vcache_hits.saturating_add(layer_vcache_hits);
+            self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
+
+            let allow_pcie_split = ((nt >= 64 && self.prefill_pcie_frac > 0.0)
+                || (nt >= 2 && nt <= 8 && self.opt_mt && self.decode_mt_pcie_frac > 0.0))
+                && !self.pcie_misses.is_empty();
+            if allow_pcie_split {
+                let exp_pairs = &self.exp_pairs;
+                self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
+                let take_pcie = if nt >= 64 {
+                    self.choose_prefill_pcie_take(4)
+                } else {
+                    let want_pcie =
+                        (((self.pcie_misses.len() as f32) * self.decode_mt_pcie_frac).round()
+                            as usize)
+                            .min(8);
+                    self.pcie_misses
+                        .iter()
+                        .take(want_pcie)
+                        .take_while(|&&eid| !self.exp_pairs[eid].is_empty())
+                        .count()
+                };
+                for &eid in &self.pcie_misses[take_pcie..] {
+                    self.cpu_misses[n_cpu].0 = eid;
+                    core::mem::swap(&mut self.cpu_misses[n_cpu].1, &mut self.exp_pairs[eid]);
+                    n_cpu += 1;
+                }
+                self.pcie_misses.truncate(take_pcie);
+            } else {
+                for eid in self.pcie_misses.drain(..) {
+                    self.cpu_misses[n_cpu].0 = eid;
+                    core::mem::swap(&mut self.cpu_misses[n_cpu].1, &mut self.exp_pairs[eid]);
+                    n_cpu += 1;
+                }
+            }
+
+            if nt == 1 {
+                self.run_moe_decode_m1(il, n_cpu, cur_len, defer_hc_ffn, false, false, &mut cap)?;
+            } else if self.opt_mt
+                && nt <= 8
+                && self.moe.layers[il].gate_ty == self.moe.layers[il].up_ty
+                && matches!(self.moe.layers[il].gate_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+                && matches!(self.moe.layers[il].down_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+            {
+                self.run_moe_decode_mt_grouped(il, nt, n_cpu, cur_len, defer_hc_ffn, false, &mut cap)?;
+            } else {
+                self.run_moe_batched_general(il, nt, n_cpu, cur_len, defer_hc_ffn, false, &mut cap, &pf_prof)?;
+            }
+
+            let t_ffn = Instant::now();
+            let mut f0 = 0usize;
+            while f0 < nt {
+                let fm = (nt - f0).min(ATTN_SUBCHUNK);
+                self.launch_layer_ffn_post(f0, fm)?;
+                f0 += fm;
+            }
+            self.phase_telemetry.gpu_trunk_us = self
+                .phase_telemetry
+                .gpu_trunk_us
+                .saturating_add(t_ffn.elapsed().as_micros() as u64);
+
+            if let Some(ref mut counts) = self.profile_counts {
+                let base = il * self.cfg.n_expert;
+                for &eid in &self.access_eids {
+                    if eid < self.cfg.n_expert {
+                        counts[base + eid] += 1;
+                    }
+                }
+            }
+            if nt <= 8 && self.access_eids.len() <= 48 {
+                let mut ebuf = [0usize; 48];
+                let elen = self.access_eids.len();
+                ebuf[..elen].copy_from_slice(&self.access_eids);
+                pending_promote = Some((il, ebuf, elen));
+            } else {
+                let eids = core::mem::take(&mut self.access_eids);
+                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, 1.25);
+                self.access_eids = eids;
+                res?;
+            }
+            if self.profile_phases {
+                self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
+            }
+        }
+
+        for s in 0..n_slots {
+            if slot_added[s] > 0 {
+                self.kv_slot_mut(s).seq_len += slot_added[s];
+            }
+        }
+        self.stats.tokens += nt;
+        self.stats.steps += 1;
+        self.phase_telemetry.steps = self.phase_telemetry.steps.saturating_add(1);
+        self.phase_telemetry.decode_tokens = self.phase_telemetry.decode_tokens.saturating_add(decode_tok_cnt);
+        self.phase_telemetry.prefill_tokens = self.phase_telemetry.prefill_tokens.saturating_add(prefill_tok_cnt);
+
+        if logit_rows.is_empty() {
+            if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                self.record_and_promote_vcache(
+                    prev_il,
+                    &eids_buf[..eids_len],
+                    true,
+                    0.999,
+                    1.25,
+                )?;
+            }
+            let t_tail = Instant::now();
+            self.stream.synchronize()?;
+            self.phase_telemetry.gpu_trunk_us = self
+                .phase_telemetry
+                .gpu_trunk_us
+                .saturating_add(t_tail.elapsed().as_micros() as u64);
+            self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
+            return Ok(Vec::new());
+        }
+
+        let t_head = Instant::now();
+        let out_vocab = self.output_weight.n_out;
+        let n_logit_rows = logit_rows.len();
+        let all_contiguous = n_logit_rows == nt && logit_rows.iter().enumerate().all(|(i, &r)| r == i);
+        if all_contiguous {
+            self.launch_head(nt, true)?;
+        } else if logit_rows.windows(2).all(|w| w[0] < w[1]) {
+            let inp_row_bytes = hc * d * 4;
+            let pre_row_bytes = hc * 4;
+            let inp_base = self.inp_buf.as_device_ptr();
+            let pre_base = self.pre_prev.as_device_ptr();
+            for (out_i, &r) in logit_rows.iter().enumerate() {
+                if r != out_i {
+                    self.inp_buf.copy_from_dev_async(
+                        out_i * inp_row_bytes,
+                        inp_base + (r * inp_row_bytes) as u64,
+                        inp_row_bytes,
+                        &self.stream,
+                    )?;
+                    self.pre_prev.copy_from_dev_async(
+                        out_i * pre_row_bytes,
+                        pre_base + (r * pre_row_bytes) as u64,
+                        pre_row_bytes,
+                        &self.stream,
+                    )?;
+                }
+            }
+            self.launch_head(n_logit_rows, true)?;
+        } else {
+            for (out_i, &r) in logit_rows.iter().enumerate() {
+                let inp_p = self.inp_buf.as_device_ptr() + (r * hc * d * 4) as u64;
+                let pre_p = self.pre_prev.as_device_ptr() + (r * hc * 4) as u64;
+                let dst_p = self.dev_logits.as_device_ptr() + (out_i * out_vocab * 4) as u64;
+                self.hc_pre(inp_p, pre_p, self.cur_f32.as_device_ptr(), 1)?;
+                self.rms_norm(
+                    self.cur_f32.as_device_ptr(),
+                    self.weight_bufs[self.output_norm.buf_idx].as_device_ptr(),
+                    self.cur_f32.as_device_ptr(),
+                    1,
+                    d,
+                )?;
+                self.matmul(self.output_weight, self.cur_f32.as_device_ptr(), dst_p, 1, false)?;
+            }
+        }
+
+        let out_vec = {
+            {
+                // SAFETY: pin_logits holds DSV41_MAX_SPEC_M * out_vocab f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
+                let log_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
+                self.dev_logits.download_at_async(0, log_sl, &self.stream)?;
+            }
+            if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                self.record_and_promote_vcache(
+                    prev_il,
+                    &eids_buf[..eids_len],
+                    true,
+                    0.999,
+                    1.25,
+                )?;
+            }
+            self.stream.synchronize()?;
+            // SAFETY: stream.synchronize() completed DMA into pin_logits.
+            let log_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
+            log_sl.to_vec()
+        };
+        let head_us = t_head.elapsed().as_micros() as u64;
+        if self.profile_phases {
+            self.stats.trunk_us += head_us;
+        }
+        self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(head_us);
+        self.phase_telemetry.vram_bytes_moved = self
+            .phase_telemetry
+            .vram_bytes_moved
+            .saturating_add(self.output_head_vram_bytes);
+        self.phase_telemetry.pcie_bytes_moved = self
+            .phase_telemetry
+            .pcie_bytes_moved
+            .saturating_add((n_logit_rows * out_vocab * 4) as u64);
+        self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
+        Ok(out_vec)
     }
 }

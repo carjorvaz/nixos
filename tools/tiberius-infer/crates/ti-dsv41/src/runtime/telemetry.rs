@@ -1193,7 +1193,7 @@ impl Dsv41Runtime {
                         ])?;
                     }
                 }
-                self.launch_attn_mqa(0, 0, 1, 63, 0, 0, 0, 0, false)?;
+                self.launch_attn_mqa(0, 0, 0, 0, 1, 63, 0, 0, 0, 0, false)?;
                 let mut ha_r = vec![0.0f32; nh * hd];
                 let mut ha_m = vec![0.0f32; nh * hd];
                 out_ref.download_at_async(0, &mut ha_r, &self.stream)?;
@@ -1225,7 +1225,7 @@ impl Dsv41Runtime {
                         ])?;
                     }
                 }
-                self.launch_attn_mqa(0, 0, 1, 63, 0, 0, 0, 0, true)?;
+                self.launch_attn_mqa(0, 0, 0, 0, 1, 63, 0, 0, 0, 0, true)?;
                 {
                     let mut wp = self.weight_bufs[l0.wo_a.buf_idx].as_device_ptr();
                     let mut xq = self.x_q8_1.as_device_ptr();
@@ -1492,7 +1492,7 @@ impl Dsv41Runtime {
                     }
                 }
                 self.launch_attn_mqa(
-                    0, 0, 1, 31, dev_cc.as_device_ptr(), dev_tk.as_device_ptr(), dev_nv.as_device_ptr(), k_sel, false,
+                    0, 0, 0, 0, 1, 31, dev_cc.as_device_ptr(), dev_tk.as_device_ptr(), dev_nv.as_device_ptr(), k_sel, false,
                 )?;
                 let mut hc_r = vec![0.0f32; nh * hd];
                 let mut hc_m = vec![0.0f32; nh * hd];
@@ -2563,7 +2563,7 @@ impl Dsv41Runtime {
         })?;
         self.dev_pos.upload_at_async(0, &[127i32], &self.stream)?;
         bench_40("attn_mqa (active@128)", nl * 128 * DSV41_HEAD_DIM * 2, &mut |il| {
-            self.launch_attn_mqa(il, 0, 1, 127, 0, 0, 0, 0, true)
+            self.launch_attn_mqa(il, 0, 0, 0, 1, 127, 0, 0, 0, 0, true)
         })?;
         Ok(())
     }

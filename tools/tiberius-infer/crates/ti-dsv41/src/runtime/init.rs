@@ -189,6 +189,7 @@ impl Dsv41Runtime {
             model_path,
             Dsv41RuntimeOptions {
                 max_ctx,
+                max_slots: 1,
                 vram_cache_mib,
                 prefill_pcie_frac: None,
                 expert_profile_path: rt_cfg.expert_profile_path,
@@ -205,6 +206,12 @@ impl Dsv41Runtime {
         let max_ctx = opts.max_ctx;
         if max_ctx == 0 || max_ctx > 1_048_576 {
             return Err(format!("invalid max_ctx {max_ctx} (expected 1..=1048576)"));
+        }
+        let max_slots = opts.max_slots;
+        if max_slots == 0 || max_slots > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "invalid max_slots {max_slots} (expected 1..={DSV41_MAX_SPEC_M})"
+            ));
         }
         let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
@@ -403,6 +410,12 @@ impl Dsv41Runtime {
         let raw_ring_size = cfg.sliding_window + ATTN_SUBCHUNK + 32;
         let mut kv = Dsv41KvCache::new(&ctx, max_ctx, raw_ring_size)?;
         kv.reset(&stream)?;
+        let mut extra_kv = Vec::with_capacity(max_slots - 1);
+        for _ in 1..max_slots {
+            let mut slot_kv = Dsv41KvCache::new(&ctx, max_ctx, raw_ring_size)?;
+            slot_kv.reset(&stream)?;
+            extra_kv.push(slot_kv);
+        }
 
         let d = cfg.n_embd;
         let hc = cfg.hc_mult;
@@ -471,7 +484,7 @@ impl Dsv41Runtime {
         let dev_moe_out = ctx.alloc_bytes(max_chunk * d * 4)?;
         let dev_logits = ctx.alloc_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
         let dev_pos = ctx.alloc_bytes(max_chunk * 4)?;
-        let dev_comp_pos = ctx.alloc_bytes(ATTN_SUBCHUNK * 4)?;
+        let dev_comp_pos = ctx.alloc_bytes(max_chunk * 4)?;
         let dev_n_vis_r2 = ctx.alloc_bytes(max_chunk * 4)?;
         let dev_n_vis_r1 = ctx.alloc_bytes(max_chunk * 4)?;
         let n_ple = cfg.ple_layers.len().max(1);
@@ -489,7 +502,7 @@ impl Dsv41Runtime {
 
         let pin_emb = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
-        let pin_comp_pos = ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * 4)?;
+        let pin_comp_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let pin_n_vis_r2 = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let pin_n_vis_r1 = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let pin_row_idxs = ctx.alloc_pinned_bytes(max_chunk * cfg.n_expert_used * 4)?;
@@ -588,12 +601,15 @@ impl Dsv41Runtime {
             .map(|_| (0, Vec::with_capacity(64)))
             .collect::<Vec<_>>();
 
+        let kv_vram_bytes = kv.total_vram_bytes()
+            + extra_kv.iter().map(|k| k.total_vram_bytes()).sum::<usize>();
         eprintln!(
-            "[ti-dsv41] loaded {} in {:.2}s (trunk={:.3} GiB, kv={:.1} MiB, vcache={:.2} GiB / {} exps, graphs={}, trunk_q8_1={}, f32_splitk={}, pcie_frac={:.2}, dec_pcie_min={}, opts=m{}/mt{}/tr{}/at{}/en{}, r2=m{}/q5{}/hc{}/at{}/q8{}, gpu_soa={})",
+            "[ti-dsv41] loaded {} in {:.2}s (trunk={:.3} GiB, kv={:.1} MiB x{}, vcache={:.2} GiB / {} exps, graphs={}, trunk_q8_1={}, f32_splitk={}, pcie_frac={:.2}, dec_pcie_min={}, opts=m{}/mt{}/tr{}/at{}/en{}, r2=m{}/q5{}/hc{}/at{}/q8{}, gpu_soa={})",
             model_path.display(),
             t0.elapsed().as_secs_f64(),
             (trunk_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-            (kv.total_vram_bytes() as f64) / (1024.0 * 1024.0),
+            (kv_vram_bytes as f64) / (1024.0 * 1024.0),
+            max_slots,
             (vcache.total_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
             vcache.resident_experts,
             use_cuda_graphs,
@@ -680,6 +696,7 @@ impl Dsv41Runtime {
             _module: module,
             weight_bufs,
             kv,
+            extra_kv,
             d_iq1s_grid,
             d_iq2xxs_grid,
             d_iq2xs_grid,
@@ -774,7 +791,8 @@ impl Dsv41Runtime {
     }
 
     pub fn total_vram_bytes(&self) -> usize {
-        self.trunk_vram_bytes + self.kv.total_vram_bytes() + self.vcache.total_vram_bytes
+        let extra_kv_bytes: usize = self.extra_kv.iter().map(|k| k.total_vram_bytes()).sum();
+        self.trunk_vram_bytes + self.kv.total_vram_bytes() + extra_kv_bytes + self.vcache.total_vram_bytes
     }
 
     pub fn set_deterministic(&mut self, deterministic: bool) {
@@ -912,6 +930,23 @@ impl Dsv41Runtime {
     pub fn reset(&mut self) -> Result<(), String> {
         self.vcache.sync_copy_stream()?;
         self.poll_vcache_and_repack()?;
-        self.kv.reset(&self.stream)
+        self.kv.reset(&self.stream)?;
+        for slot_kv in &mut self.extra_kv {
+            slot_kv.reset(&self.stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= self.max_slots() {
+            return Err(format!("reset_slot: slot {slot} out of range 0..{}", self.max_slots()));
+        }
+        self.vcache.sync_copy_stream()?;
+        self.poll_vcache_and_repack()?;
+        if slot == 0 {
+            self.kv.reset(&self.stream)
+        } else {
+            self.extra_kv[slot - 1].reset(&self.stream)
+        }
     }
 }

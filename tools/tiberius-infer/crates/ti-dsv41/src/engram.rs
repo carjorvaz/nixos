@@ -79,6 +79,61 @@ pub fn engram_hash_sequence(
     }
 }
 
+pub fn engram_hash_histories(
+    cfg: &Dsv41Config,
+    engram_idx: usize,
+    tok_histories: &[&[i32]],
+    out_ids: &mut [u32],
+) {
+    let n_gram = cfg.ple_ngram_size;
+    let n_head = cfg.ple_heads_per_ngram;
+    let n_cols = cfg.ple_n_heads;
+    assert!(engram_idx < cfg.ple_layers.len());
+    assert!(n_gram >= 2);
+    let n_tok = tok_histories.len();
+    assert_eq!(out_ids.len(), n_tok * n_cols);
+
+    let mult = &cfg.ple_layer_multipliers[engram_idx * n_gram..(engram_idx + 1) * n_gram];
+    let primes = &cfg.ple_head_vocab_sizes[engram_idx * n_cols..(engram_idx + 1) * n_cols];
+    let offs = &cfg.ple_head_offsets[engram_idx * n_cols..(engram_idx + 1) * n_cols];
+    let tm = &cfg.engram_token_map;
+    let pad = (tm[cfg.engram_pad_token_id] as i64) as u64;
+
+    let cid = |t: i32| -> i64 {
+        if t < 0 || (t as usize) >= tm.len() {
+            ENGRAM_DEAD
+        } else {
+            tm[t as usize] as i64
+        }
+    };
+
+    let mut slots = [0u64; 8];
+    debug_assert!(n_gram <= slots.len());
+
+    for (i, hist) in tok_histories.iter().enumerate() {
+        assert!(!hist.is_empty());
+        let p = hist.len() - 1;
+        let mut c = cid(hist[p]);
+        let mut blocked = c == ENGRAM_DEAD;
+        slots[0] = if blocked { pad } else { c as u64 };
+        for s in 1..n_gram {
+            c = if p < s { ENGRAM_DEAD } else { cid(hist[p - s]) };
+            blocked = blocked || c == ENGRAM_DEAD;
+            slots[s] = if blocked { pad } else { c as u64 };
+        }
+
+        let mut rolling = slots[0].wrapping_mul(mult[0]);
+        for o in 1..n_gram {
+            rolling ^= slots[o].wrapping_mul(mult[o]);
+            for h in 0..n_head {
+                let col = (o - 1) * n_head + h;
+                let bucket = (rolling % (primes[col] as u64)) as u32;
+                out_ids[i * n_cols + col] = bucket + offs[col];
+            }
+        }
+    }
+}
+
 pub fn gather_engram_rows_f32(table_bytes: &[u8], head_dim: usize, row_ids: &[u32], out_f32: &mut [f32]) {
     assert_eq!(head_dim, 256);
     let row_bytes = (head_dim / 32) * 18;

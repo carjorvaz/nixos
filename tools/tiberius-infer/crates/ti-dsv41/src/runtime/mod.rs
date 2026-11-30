@@ -280,6 +280,7 @@ pub struct Dsv41Runtime {
     _module: CudaModule,
     weight_bufs: Vec<CudaBuffer>,
     pub kv: Dsv41KvCache,
+    pub extra_kv: Vec<Dsv41KvCache>,
 
     d_iq1s_grid: CudaBuffer,
     d_iq2xxs_grid: CudaBuffer,
@@ -382,6 +383,7 @@ pub struct Dsv41Runtime {
 #[derive(Clone, Debug)]
 pub struct Dsv41RuntimeOptions {
     pub max_ctx: usize,
+    pub max_slots: usize,
     pub vram_cache_mib: Option<usize>,
     pub prefill_pcie_frac: Option<f32>,
     pub expert_profile_path: Option<PathBuf>,
@@ -392,10 +394,36 @@ impl Default for Dsv41RuntimeOptions {
     fn default() -> Self {
         Self {
             max_ctx: 8192,
+            max_slots: 1,
             vram_cache_mib: None,
             prefill_pcie_frac: None,
             expert_profile_path: None,
             record_profile_path: None,
+        }
+    }
+}
+
+impl Dsv41Runtime {
+    #[inline]
+    pub fn max_slots(&self) -> usize {
+        1 + self.extra_kv.len()
+    }
+
+    #[inline]
+    pub fn kv_slot(&self, slot: usize) -> &Dsv41KvCache {
+        if slot == 0 {
+            &self.kv
+        } else {
+            &self.extra_kv[slot - 1]
+        }
+    }
+
+    #[inline]
+    pub fn kv_slot_mut(&mut self, slot: usize) -> &mut Dsv41KvCache {
+        if slot == 0 {
+            &mut self.kv
+        } else {
+            &mut self.extra_kv[slot - 1]
         }
     }
 }

@@ -15,9 +15,44 @@ use crate::profile::StepProfile;
 use crate::weights::weight_fmt_to_sk;
 
 use super::telemetry::{classify_step_tokens, Hy4PhaseTelemetry};
-use super::{BatchTokenStep, DecodeGraphSet, Hy4GpuRuntime, ATTN_SUBCHUNK, MAX_LOGIT_ROWS};
+use super::{
+    BatchTokenStep, DecodeGraphSet, DflyGraphSet, DflyLayerGraphs, Hy4GpuRuntime, ATTN_SUBCHUNK,
+    MAX_LOGIT_ROWS,
+};
 
 impl Hy4GpuRuntime {
+    fn prefetch_engram_host(
+        &mut self,
+        step: &BatchTokenStep<'_>,
+        il: usize,
+    ) -> Result<bool, String> {
+        let (Some(ref eng), Some(mo)) = (&self.engram, self.engram_layer_map[il]) else {
+            return Ok(false);
+        };
+        let ecfg = &self.weights.manifest.engram;
+        let m = step.tokens.len();
+        let raw_dst = &mut self.h_eng_raw.as_mut_slice()[..m * ENGRAM_COLS * ENGRAM_ROW_BYTES];
+        let val_dst = &mut self.h_eng_valid.as_mut_slice()[..m * ENGRAM_COLS];
+        for i in 0..m {
+            let pos = step.positions[i] as usize;
+            engram_hash(
+                ecfg,
+                mo,
+                step.tok_histories[i],
+                pos,
+                pos + 1,
+                &mut self.scratch_row_ids,
+                &mut val_dst[i * ENGRAM_COLS..(i + 1) * ENGRAM_COLS],
+            );
+            eng.reader.fetch_raw(
+                &self.scratch_row_ids,
+                &mut raw_dst[i * ENGRAM_COLS * ENGRAM_ROW_BYTES
+                    ..(i + 1) * ENGRAM_COLS * ENGRAM_ROW_BYTES],
+            )?;
+        }
+        Ok(true)
+    }
+
     pub fn step_batch(&mut self, step: &BatchTokenStep<'_>) -> Result<Vec<f32>, String> {
         let m = step.tokens.len();
         if m == 0 {
@@ -187,7 +222,7 @@ impl Hy4GpuRuntime {
         }
 
         let t_emb = Instant::now();
-        let is_graph_size = self.use_cuda_graphs && matches!(m, 1 | 2 | 4 | 8);
+        let is_graph_size = self.use_cuda_graphs && (1..=8).contains(&m);
         let mut capture_set: Option<DecodeGraphSet> =
             if is_graph_size && !self.decode_graphs.contains_key(&m) {
                 Some(DecodeGraphSet {
@@ -201,6 +236,7 @@ impl Hy4GpuRuntime {
                     engram: Vec::with_capacity(cfg.n_layers),
                     part_a: Vec::with_capacity(cfg.n_layers),
                     part_b: Vec::with_capacity(cfg.n_layers),
+                    part_c: Vec::with_capacity(cfg.n_layers),
                     head: None,
                 })
             } else {
@@ -220,11 +256,17 @@ impl Hy4GpuRuntime {
             .saturating_add((m * cfg.hidden) as u64);
 
         let has_graph_ready = is_graph_size && self.decode_graphs.contains_key(&m);
+        let mut prefetched_engram_layer: Option<usize> = None;
+        let mut engram_upload_pending_sync = false;
 
         for il in 0..cfg.n_layers {
-            if let (Some(ref eng), Some(mo)) = (&self.engram, self.engram_layer_map[il]) {
-                let ecfg = &self.weights.manifest.engram;
+            if self.engram.is_some() && self.engram_layer_map[il].is_some() {
                 let t_eng = Instant::now();
+                if prefetched_engram_layer == Some(il) {
+                    prefetched_engram_layer = None;
+                } else {
+                    self.prefetch_engram_host(step, il)?;
+                }
                 let mut sub0 = 0usize;
                 while sub0 < m {
                     let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
@@ -233,28 +275,11 @@ impl Hy4GpuRuntime {
                         let r_end = (sub0 + sub_m) * ENGRAM_COLS * ENGRAM_ROW_BYTES;
                         let v_base = sub0 * ENGRAM_COLS;
                         let v_end = (sub0 + sub_m) * ENGRAM_COLS;
-                        let raw_dst = &mut self.h_eng_raw.as_mut_slice()[r_base..r_end];
-                        let val_dst = &mut self.h_eng_valid.as_mut_slice()[v_base..v_end];
-                        for i in 0..sub_m {
-                            let tok_i = sub0 + i;
-                            let pos = step.positions[tok_i] as usize;
-                            engram_hash(
-                                ecfg,
-                                mo,
-                                step.tok_histories[tok_i],
-                                pos,
-                                pos + 1,
-                                &mut self.scratch_row_ids,
-                                &mut val_dst[i * ENGRAM_COLS..(i + 1) * ENGRAM_COLS],
-                            );
-                            eng.reader.fetch_raw(
-                                &self.scratch_row_ids,
-                                &mut raw_dst[i * ENGRAM_COLS * ENGRAM_ROW_BYTES
-                                    ..(i + 1) * ENGRAM_COLS * ENGRAM_ROW_BYTES],
-                            )?;
-                        }
+                        let raw_dst = &self.h_eng_raw.as_slice()[r_base..r_end];
+                        let val_dst = &self.h_eng_valid.as_slice()[v_base..v_end];
                         self.d_eng_raw.upload_async(raw_dst, &self.stream)?;
                         self.d_eng_valid.upload_async(val_dst, &self.stream)?;
+                        engram_upload_pending_sync = true;
                     }
 
                     if has_graph_ready {
@@ -286,6 +311,11 @@ impl Hy4GpuRuntime {
                 cs.engram.push(None);
             }
 
+            let use_hoisted_prefill = !has_graph_ready
+                && capture_set.is_none()
+                && contig_prefill.is_some()
+                && self.can_hoist_prefill_layer(il, m);
+
             let t_ar = Instant::now();
             if has_graph_ready {
                 self.decode_graphs[&m].part_a[il].launch(&self.stream)?;
@@ -303,6 +333,19 @@ impl Hy4GpuRuntime {
                 let g = self.stream.end_capture_instantiate()?;
                 g.launch(&self.stream)?;
                 cs.part_a.push(g);
+            } else if let Some((p0_all, swa_ring)) =
+                contig_prefill.filter(|_| use_hoisted_prefill)
+            {
+                self.launch_layer_part_a_hoisted(
+                    il,
+                    m,
+                    max_blocks,
+                    hi,
+                    fp16_i,
+                    kv_q8_i,
+                    p0_all,
+                    swa_ring,
+                )?;
             } else {
                 let mut sub0 = 0usize;
                 while sub0 < m {
@@ -336,10 +379,24 @@ impl Hy4GpuRuntime {
             if il == 0 {
                 if let Some(ref mut cs) = capture_set {
                     cs.part_b.push(None);
+                    cs.part_c.push(None);
                 }
                 let ar_us = t_ar.elapsed().as_micros() as u64;
                 prof.attn_router_us += ar_us;
                 step_telem.kv_attn_us = step_telem.kv_attn_us.saturating_add(ar_us);
+                if !engram_upload_pending_sync
+                    && cfg.n_layers > 1
+                    && self.engram.is_some()
+                    && self.engram_layer_map[1].is_some()
+                {
+                    let t_pf = Instant::now();
+                    if self.prefetch_engram_host(step, 1)? {
+                        prefetched_engram_layer = Some(1);
+                    }
+                    let pf_us = t_pf.elapsed().as_micros() as u64;
+                    prof.engram_us += pf_us;
+                    step_telem.engram_us = step_telem.engram_us.saturating_add(pf_us);
+                }
                 continue;
             }
 
@@ -374,6 +431,8 @@ impl Hy4GpuRuntime {
                 let g = self.stream.end_capture_instantiate()?;
                 g.launch(&self.stream)?;
                 cs.part_b.push(Some(g));
+            } else if use_hoisted_prefill {
+                self.launch_layer_part_b_shared_hoisted(il, m)?;
             } else {
                 let mut sub0 = 0usize;
                 while sub0 < m {
@@ -383,7 +442,22 @@ impl Hy4GpuRuntime {
                 }
             }
 
+            if !engram_upload_pending_sync
+                && il + 1 < cfg.n_layers
+                && self.engram.is_some()
+                && self.engram_layer_map[il + 1].is_some()
+            {
+                let t_pf = Instant::now();
+                if self.prefetch_engram_host(step, il + 1)? {
+                    prefetched_engram_layer = Some(il + 1);
+                }
+                let pf_us = t_pf.elapsed().as_micros() as u64;
+                prof.engram_us += pf_us;
+                step_telem.engram_us = step_telem.engram_us.saturating_add(pf_us);
+            }
+
             self.ev_d2h_done.synchronize()?;
+            engram_upload_pending_sync = false;
             let ar_us = t_ar.elapsed().as_micros() as u64;
             prof.attn_router_us += ar_us;
             step_telem.kv_attn_us = step_telem.kv_attn_us.saturating_add(ar_us);
@@ -394,6 +468,7 @@ impl Hy4GpuRuntime {
             let base_ml = ml * HY4_E;
             let mut has_cpu = false;
             let mut total_gpu_pairs = 0usize;
+            let mut active_mask = [0u64; 8];
             {
                 // SAFETY: ev_d2h_done synchronized; h_eids holds n_pairs valid i32s.
                 let eids_host = unsafe {
@@ -404,12 +479,8 @@ impl Hy4GpuRuntime {
                     core::slice::from_raw_parts(self.h_ew.as_ptr() as *const f32, n_pairs)
                 };
                 self.scratch_cpu_eids[..n_pairs].copy_from_slice(eids_host);
-                if !is_prefill {
-                    self.scratch_pos_of[..n_pairs].fill(-1);
-                }
                 self.scratch_gpu_eids.clear();
                 self.scratch_pcie_eids.clear();
-                self.scratch_gpu_q_flat.clear();
                 self.scratch_layer_misses.clear();
 
                 let use_pcie_decode = !is_prefill && self.pcie_miss_frac > 0.0;
@@ -418,6 +489,9 @@ impl Hy4GpuRuntime {
                 for q in 0..n_pairs {
                     let e = eids_host[q] as usize;
                     let ew = ew_host[q];
+                    if e < HY4_E {
+                        active_mask[e >> 6] |= 1u64 << (e & 63);
+                    }
                     if record_prof && e < HY4_E {
                         self.expert_counts[base_ml + e] += 1;
                     }
@@ -440,7 +514,7 @@ impl Hy4GpuRuntime {
                         has_cpu = true;
                         prof.cpu_misses += 1;
                         step_telem.vcache_misses = step_telem.vcache_misses.saturating_add(1);
-                        if self.vcache.n_slots > 0 && e < HY4_E {
+                        if !is_prefill && self.vcache.n_slots > 0 && e < HY4_E {
                             self.scratch_layer_misses.push((e, ew));
                         }
                         if (use_pcie_decode || use_pcie_prefill)
@@ -457,33 +531,56 @@ impl Hy4GpuRuntime {
                 if !self.scratch_pcie_eids.is_empty() {
                     self.scratch_pcie_scores.clear();
                     if is_prefill {
+                        let mut total_miss_bytes = 0usize;
                         for &e in &self.scratch_pcie_eids {
+                            let body_bytes = self
+                                .weights
+                                .arena
+                                .expert(ml, e)
+                                .map_or(0, |(mt, _)| mt.body_bytes);
+                            total_miss_bytes = total_miss_bytes.saturating_add(body_bytes);
                             let cnt = self.scratch_miss_counts[e];
-                            if cnt >= 16 {
-                                self.scratch_pcie_scores.push((e, cnt as f32));
+                            if cnt >= 16 && body_bytes > 0 {
+                                self.scratch_pcie_scores
+                                    .push((e, (cnt as f32) / (body_bytes as f32)));
                             } else {
                                 self.scratch_miss_counts[e] = 0;
                             }
                         }
                         self.scratch_pcie_scores
                             .sort_by(|a, b| b.1.total_cmp(&a.1));
-                        let n_miss = self.scratch_pcie_eids.len();
-                        let n_cpu = ((n_miss as f32) * self.prefill_cpu_frac).round() as usize;
-                        let n_pcie = n_miss
-                            .saturating_sub(n_cpu)
-                            .min(self.scratch_pcie_scores.len());
+                        let pcie_byte_budget = ((total_miss_bytes as f64)
+                            * (1.0 - self.prefill_cpu_frac as f64))
+                            .round() as usize;
                         self.scratch_pcie_eids.clear();
-                        for &(e, _) in self.scratch_pcie_scores.iter().take(n_pcie) {
-                            self.scratch_pcie_eids.push(e);
-                        }
-                        for &(e, _) in self.scratch_pcie_scores.iter().skip(n_pcie) {
-                            self.scratch_miss_counts[e] = 0;
+                        let mut pcie_bytes = 0usize;
+                        for &(e, _) in &self.scratch_pcie_scores {
+                            let body_bytes = self
+                                .weights
+                                .arena
+                                .expert(ml, e)
+                                .map_or(0, |(mt, _)| mt.body_bytes);
+                            if body_bytes > 0
+                                && (pcie_bytes + body_bytes <= pcie_byte_budget
+                                    || (pcie_bytes == 0 && pcie_byte_budget > 0))
+                            {
+                                self.scratch_pcie_eids.push(e);
+                                pcie_bytes = pcie_bytes.saturating_add(body_bytes);
+                            } else {
+                                self.scratch_miss_counts[e] = 0;
+                            }
                         }
                     } else {
                         for &e in &self.scratch_pcie_eids {
-                            if !self.pcie_auto || self.scratch_miss_counts[e] >= 2 {
-                                let s = (self.scratch_miss_counts[e] as f32) * 100.0
-                                    + self.vcache.score(ml, e);
+                            let body_bytes = self
+                                .weights
+                                .arena
+                                .expert(ml, e)
+                                .map_or(0, |(mt, _)| mt.body_bytes);
+                            if body_bytes > 0 {
+                                let s = ((self.scratch_miss_counts[e] as f32) * 100.0
+                                    + self.vcache.score(ml, e))
+                                    / (body_bytes as f32);
                                 self.scratch_pcie_scores.push((e, s));
                             } else {
                                 self.scratch_miss_counts[e] = 0;
@@ -524,8 +621,57 @@ impl Hy4GpuRuntime {
                         }
                     }
                 }
+            }
+
+            let t_cpu_start = Instant::now();
+            let cpu_gen = if has_cpu {
+                // SAFETY: ev_d2h_done synchronized; h_z_in holds m * HY4_D valid f32s.
+                let zin_host = unsafe {
+                    core::slice::from_raw_parts(self.h_z_in.as_ptr() as *const f32, m * HY4_D)
+                };
+                // SAFETY: ev_d2h_done synchronized; h_ew holds n_pairs valid f32s.
+                let ew_host = unsafe {
+                    core::slice::from_raw_parts(self.h_ew.as_ptr() as *const f32, n_pairs)
+                };
+                // SAFETY: h_z_cpu is exclusively owned by CPU MoE pool until wait_layer completes.
+                let zcpu_host = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.h_z_cpu.as_mut_ptr() as *mut f32,
+                        m * HY4_D,
+                    )
+                };
+                Some(self.moe_pool.submit_layer_async(
+                    &self.weights.arena,
+                    ml,
+                    m,
+                    zin_host,
+                    &self.scratch_cpu_eids[..n_pairs],
+                    ew_host,
+                    zcpu_host,
+                    self.moe_hi,
+                    2,
+                ))
+            } else {
+                None
+            };
+
+            {
+                // SAFETY: ev_d2h_done synchronized; h_eids holds n_pairs valid i32s.
+                let eids_host = unsafe {
+                    core::slice::from_raw_parts(self.h_eids.as_ptr() as *const i32, n_pairs)
+                };
+                // SAFETY: ev_d2h_done synchronized; h_ew holds n_pairs valid f32s.
+                let ew_host = unsafe {
+                    core::slice::from_raw_parts(self.h_ew.as_ptr() as *const f32, n_pairs)
+                };
+                if !is_prefill {
+                    self.scratch_pos_of[..n_pairs].fill(-1);
+                }
+                self.scratch_gpu_q_flat.clear();
                 self.scratch_gpu_tok_idx.clear();
                 self.scratch_gpu_tok_w.clear();
+                self.scratch_m1_eids.clear();
+                self.scratch_m2_eids.clear();
                 if total_gpu_pairs > 0 {
                     self.scratch_gpu_eids.sort_unstable();
                     let mut off = 0usize;
@@ -560,6 +706,16 @@ impl Hy4GpuRuntime {
                             self.scratch_pos_of[q] = p_cur as i32;
                             self.scratch_gpu_tok_idx[p_cur] = (q / HY4_TOPK) as i32;
                         }
+                        for &eid in &self.scratch_gpu_eids {
+                            let mg = self.scratch_gpu_counts[eid];
+                            if mg == 1 {
+                                let p_off = self.scratch_gpu_offsets[eid];
+                                let tok = self.scratch_gpu_tok_idx[p_off] as usize;
+                                self.scratch_m1_eids.push((eid, tok, p_off));
+                            } else {
+                                self.scratch_m2_eids.push(eid);
+                            }
+                        }
                     }
                 }
             }
@@ -585,61 +741,29 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            let t_cpu_start = Instant::now();
-            let cpu_gen = if has_cpu {
-                // SAFETY: ev_d2h_done synchronized; h_z_in holds m * HY4_D valid f32s.
-                let zin_host = unsafe {
-                    core::slice::from_raw_parts(self.h_z_in.as_ptr() as *const f32, m * HY4_D)
-                };
-                // SAFETY: ev_d2h_done synchronized; h_ew holds n_pairs valid f32s.
-                let ew_host = unsafe {
-                    core::slice::from_raw_parts(self.h_ew.as_ptr() as *const f32, n_pairs)
-                };
-                // SAFETY: h_z_cpu is exclusively owned by CPU MoE pool until wait_layer completes.
-                let zcpu_host = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        self.h_z_cpu.as_mut_ptr() as *mut f32,
-                        m * HY4_D,
-                    )
-                };
-                Some(self.moe_pool.submit_layer_async(
-                    &self.weights.arena,
-                    ml,
-                    m,
-                    zin_host,
-                    &self.scratch_cpu_eids[..n_pairs],
-                    ew_host,
-                    zcpu_host,
-                    self.moe_hi,
-                    2,
-                ))
-            } else {
-                // SAFETY: h_z_cpu holds m * HY4_D f32s with no active async transfers.
-                let zcpu_host = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        self.h_z_cpu.as_mut_ptr() as *mut f32,
-                        m * HY4_D,
-                    )
-                };
-                zcpu_host.fill(0.0);
-                None
-            };
-
             let n_gp = self.scratch_gpu_eids.len();
             let n_pcie = self.scratch_pcie_eids.len();
             if total_gpu_pairs > 0 {
-                // SAFETY: h_gpu_tok_idx holds at least max_chunk * HY4_TOPK i32 elements.
-                let idx_host = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        self.h_gpu_tok_idx.as_mut_ptr() as *mut i32,
-                        self.scratch_gpu_tok_idx.len(),
-                    )
-                };
-                idx_host.copy_from_slice(&self.scratch_gpu_tok_idx);
-                self.d_gpu_tok_idx.upload_async(idx_host, &self.stream)?;
-                step_telem.pcie_bytes_moved = step_telem
-                    .pcie_bytes_moved
-                    .saturating_add((self.scratch_gpu_tok_idx.len() * 4) as u64);
+                let need_tok_idx_h2d = is_prefill
+                    || !self.scratch_m2_eids.is_empty()
+                    || self
+                        .scratch_pcie_eids
+                        .iter()
+                        .any(|&e| self.scratch_miss_counts[e] > 1);
+                if need_tok_idx_h2d {
+                    // SAFETY: h_gpu_tok_idx holds at least max_chunk * HY4_TOPK i32 elements.
+                    let idx_host = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.h_gpu_tok_idx.as_mut_ptr() as *mut i32,
+                            self.scratch_gpu_tok_idx.len(),
+                        )
+                    };
+                    idx_host.copy_from_slice(&self.scratch_gpu_tok_idx);
+                    self.d_gpu_tok_idx.upload_async(idx_host, &self.stream)?;
+                    step_telem.pcie_bytes_moved = step_telem
+                        .pcie_bytes_moved
+                        .saturating_add((self.scratch_gpu_tok_idx.len() * 4) as u64);
+                }
                 if is_prefill {
                     // SAFETY: h_gpu_tok_w holds at least max_chunk * HY4_TOPK f32 elements.
                     let w_host = unsafe {
@@ -669,141 +793,366 @@ impl Hy4GpuRuntime {
                             &mut a,
                         )?;
                     }
+                } else {
+                    // SAFETY: h_pos_of holds at least ATTN_SUBCHUNK * HY4_TOPK i32 elements.
+                    let pos_of_s = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.h_pos_of.as_mut_ptr() as *mut i32,
+                            n_pairs,
+                        )
+                    };
+                    pos_of_s.copy_from_slice(&self.scratch_pos_of[..n_pairs]);
+                    self.d_pos_of.upload_async(pos_of_s, &self.stream)?;
+                    step_telem.pcie_bytes_moved = step_telem
+                        .pcie_bytes_moved
+                        .saturating_add((n_pairs * 4) as u64);
                 }
             }
-            if n_pcie > 0 {
-                let t_pcie_first = Instant::now();
-                let first_eid = self.scratch_pcie_eids[0];
-                let first_bytes = self.enqueue_pcie_upload(0, ml, first_eid)?;
-                step_telem.pcie_bytes_moved =
-                    step_telem.pcie_bytes_moved.saturating_add(first_bytes);
-                step_telem.pcie_dma_us = step_telem
-                    .pcie_dma_us
-                    .saturating_add(t_pcie_first.elapsed().as_micros() as u64);
-            }
-            if n_gp > 0 {
-                let t_vram_exp = Instant::now();
-                if let Some(base) = self.d_vram_experts.as_ref().map(|b| b.as_device_ptr()) {
-                    let y_base = self.d_y_pairs.as_device_ptr();
-                    for gi in 0..n_gp {
-                        let eid = self.scratch_gpu_eids[gi];
-                        let mg = self.scratch_gpu_counts[eid];
+
+            let mut d2d_swaps = 0usize;
+            if is_prefill {
+                let vram_base_opt = self.d_vram_experts.as_ref().map(|b| b.as_device_ptr());
+                let y_base = self.d_y_pairs.as_device_ptr();
+                if n_pcie > 0 {
+                    let t_pcie_loop = Instant::now();
+                    let first_eid = self.scratch_pcie_eids[0];
+                    let b0 = self.enqueue_pcie_upload(0, ml, first_eid)?;
+                    step_telem.pcie_bytes_moved = step_telem.pcie_bytes_moved.saturating_add(b0);
+                    if n_pcie > 1 {
+                        let second_eid = self.scratch_pcie_eids[1];
+                        let b1 = self.enqueue_pcie_upload(1, ml, second_eid)?;
+                        step_telem.pcie_bytes_moved =
+                            step_telem.pcie_bytes_moved.saturating_add(b1);
+                    }
+                    let mut gi = 0usize;
+                    if vram_base_opt.is_none() {
+                        for &eid in &self.scratch_gpu_eids {
+                            self.scratch_gpu_counts[eid] = 0;
+                        }
+                        gi = n_gp;
+                    } else if n_gp > 0 {
+                        let base = vram_base_opt.unwrap_or(0);
+                        let target0 = (n_gp / (n_pcie + 1)).max(1).min(n_gp);
+                        while gi < target0 {
+                            let eid = self.scratch_gpu_eids[gi];
+                            let mg = self.scratch_gpu_counts[eid];
+                            let p_off = self.scratch_gpu_offsets[eid];
+                            self.scratch_gpu_counts[eid] = 0;
+                            let ge = self.vram_experts[base_ml + eid].ok_or_else(|| {
+                                format!("missing vram expert entry ml={ml} eid={eid}")
+                            })?;
+                            if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
+                                step_telem.vram_bytes_moved = step_telem
+                                    .vram_bytes_moved
+                                    .saturating_add(meta.body_bytes as u64);
+                            }
+                            self.launch_one_gpu_expert(
+                                base,
+                                ge.dev_offset,
+                                ge.dn_off,
+                                ge.gu_code,
+                                ge.dn_code,
+                                mg,
+                                p_off,
+                                y_base,
+                                cfg.swiglu_limit,
+                            )?;
+                            self.scatter_add_gpu_expert(mg, p_off)?;
+                            gi += 1;
+                        }
+                    }
+
+                    for pi in 0..n_pcie {
+                        let buf = pi & 1;
+                        let eid = self.scratch_pcie_eids[pi];
+                        let mg = self.scratch_miss_counts[eid];
                         let p_off = self.scratch_gpu_offsets[eid];
-                        self.scratch_gpu_counts[eid] = 0;
-                        let ge = self.vram_experts[base_ml + eid].ok_or_else(|| {
-                            format!("missing vram expert entry ml={ml} eid={eid}")
-                        })?;
-                        if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
+                        self.scratch_miss_counts[eid] = 0;
+                        self.stream.wait_event(&self.ev_pcie_ready[buf])?;
+                        if let Some((body_bytes, dn_off, gu_code, dn_code)) = self
+                            .weights
+                            .arena
+                            .expert(ml, eid)
+                            .map(|(mt, _)| (mt.body_bytes, mt.dn_off, mt.gu_code, mt.dn_code))
+                        {
+                            let scratch_ptr = self.d_pcie_scratch[buf].as_device_ptr();
                             step_telem.vram_bytes_moved = step_telem
                                 .vram_bytes_moved
-                                .saturating_add(meta.body_bytes as u64);
-                        }
-                        let y_out = if is_prefill {
-                            y_base
-                        } else {
-                            y_base + (p_off * HY4_D * 4) as u64
-                        };
-                        self.launch_one_gpu_expert(
-                            base,
-                            ge.dev_offset,
-                            ge.dn_off,
-                            ge.gu_code,
-                            ge.dn_code,
-                            mg,
-                            p_off,
-                            y_out,
-                            cfg.swiglu_limit,
-                        )?;
-                        if is_prefill {
-                            self.scatter_add_gpu_expert(mg, p_off)?;
-                        }
-                    }
-                } else {
-                    for &eid in &self.scratch_gpu_eids {
-                        self.scratch_gpu_counts[eid] = 0;
-                    }
-                }
-                step_telem.gpu_trunk_us = step_telem
-                    .gpu_trunk_us
-                    .saturating_add(t_vram_exp.elapsed().as_micros() as u64);
-            }
-            let mut d2d_swaps = 0usize;
-            if n_pcie > 0 {
-                let t_pcie_loop = Instant::now();
-                let y_base = self.d_y_pairs.as_device_ptr();
-                for pi in 0..n_pcie {
-                    let buf = pi & 1;
-                    let eid = self.scratch_pcie_eids[pi];
-                    let mg = self.scratch_miss_counts[eid];
-                    let p_off = self.scratch_gpu_offsets[eid];
-                    self.scratch_miss_counts[eid] = 0;
-                    if pi + 1 < n_pcie {
-                        let next_eid = self.scratch_pcie_eids[pi + 1];
-                        let next_bytes = self.enqueue_pcie_upload((pi + 1) & 1, ml, next_eid)?;
-                        step_telem.pcie_bytes_moved =
-                            step_telem.pcie_bytes_moved.saturating_add(next_bytes);
-                    }
-                    let Some((body_bytes, dn_off, gu_code, dn_code)) = self
-                        .weights
-                        .arena
-                        .expert(ml, eid)
-                        .map(|(mt, _)| (mt.body_bytes, mt.dn_off, mt.gu_code, mt.dn_code))
-                    else {
-                        continue;
-                    };
-                    self.stream.wait_event(&self.ev_pcie_ready[buf])?;
-                    let scratch_ptr = self.d_pcie_scratch[buf].as_device_ptr();
-                    let y_out = if is_prefill {
-                        y_base
-                    } else {
-                        y_base + (p_off * HY4_D * 4) as u64
-                    };
-                    step_telem.vram_bytes_moved = step_telem
-                        .vram_bytes_moved
-                        .saturating_add(body_bytes as u64);
-                    self.launch_one_gpu_expert(
-                        scratch_ptr,
-                        0,
-                        dn_off,
-                        gu_code,
-                        dn_code,
-                        mg,
-                        p_off,
-                        y_out,
-                        cfg.swiglu_limit,
-                    )?;
-                    if is_prefill {
-                        self.scatter_add_gpu_expert(mg, p_off)?;
-                    } else if self.vcache.n_slots > 0 && d2d_swaps < self.vcache_max_swaps {
-                        if let Some(ref vram_buf) = self.d_vram_experts {
-                            if let Some(cmd) = self.vcache.try_promote_eid(
-                                ml,
-                                eid,
-                                &mut self.vram_experts,
-                                body_bytes,
+                                .saturating_add(body_bytes as u64);
+                            self.launch_one_gpu_expert(
+                                scratch_ptr,
+                                0,
                                 dn_off,
                                 gu_code,
                                 dn_code,
-                            ) {
-                                vram_buf.copy_from_dev_async(
-                                    cmd.dev_offset,
-                                    scratch_ptr,
-                                    body_bytes,
-                                    &self.stream,
+                                mg,
+                                p_off,
+                                y_base,
+                                cfg.swiglu_limit,
+                            )?;
+                            self.scatter_add_gpu_expert(mg, p_off)?;
+                        }
+                        self.ev_pcie_done[buf].record(&self.stream)?;
+                        if pi + 2 < n_pcie {
+                            let next_eid = self.scratch_pcie_eids[pi + 2];
+                            let next_bytes = self.enqueue_pcie_upload(buf, ml, next_eid)?;
+                            step_telem.pcie_bytes_moved =
+                                step_telem.pcie_bytes_moved.saturating_add(next_bytes);
+                        }
+                        if let Some(base) = vram_base_opt {
+                            let target_gi = (((pi + 2) * n_gp) / (n_pcie + 1)).min(n_gp);
+                            while gi < target_gi {
+                                let geid = self.scratch_gpu_eids[gi];
+                                let gmg = self.scratch_gpu_counts[geid];
+                                let gp_off = self.scratch_gpu_offsets[geid];
+                                self.scratch_gpu_counts[geid] = 0;
+                                let ge = self.vram_experts[base_ml + geid].ok_or_else(|| {
+                                    format!("missing vram expert entry ml={ml} eid={geid}")
+                                })?;
+                                if let Some((meta, _)) = self.weights.arena.expert(ml, geid) {
+                                    step_telem.vram_bytes_moved = step_telem
+                                        .vram_bytes_moved
+                                        .saturating_add(meta.body_bytes as u64);
+                                }
+                                self.launch_one_gpu_expert(
+                                    base,
+                                    ge.dev_offset,
+                                    ge.dn_off,
+                                    ge.gu_code,
+                                    ge.dn_code,
+                                    gmg,
+                                    gp_off,
+                                    y_base,
+                                    cfg.swiglu_limit,
                                 )?;
-                                step_telem.vram_bytes_moved = step_telem
-                                    .vram_bytes_moved
-                                    .saturating_add(body_bytes as u64);
-                                self.pending_d2d_promotes.push(cmd);
-                                d2d_swaps += 1;
+                                self.scatter_add_gpu_expert(gmg, gp_off)?;
+                                gi += 1;
                             }
                         }
                     }
-                    self.ev_pcie_done[buf].record(&self.stream)?;
+
+                    if let Some(base) = vram_base_opt {
+                        while gi < n_gp {
+                            let geid = self.scratch_gpu_eids[gi];
+                            let gmg = self.scratch_gpu_counts[geid];
+                            let gp_off = self.scratch_gpu_offsets[geid];
+                            self.scratch_gpu_counts[geid] = 0;
+                            let ge = self.vram_experts[base_ml + geid].ok_or_else(|| {
+                                format!("missing vram expert entry ml={ml} eid={geid}")
+                            })?;
+                            if let Some((meta, _)) = self.weights.arena.expert(ml, geid) {
+                                step_telem.vram_bytes_moved = step_telem
+                                    .vram_bytes_moved
+                                    .saturating_add(meta.body_bytes as u64);
+                            }
+                            self.launch_one_gpu_expert(
+                                base,
+                                ge.dev_offset,
+                                ge.dn_off,
+                                ge.gu_code,
+                                ge.dn_code,
+                                gmg,
+                                gp_off,
+                                y_base,
+                                cfg.swiglu_limit,
+                            )?;
+                            self.scatter_add_gpu_expert(gmg, gp_off)?;
+                            gi += 1;
+                        }
+                    }
+                    step_telem.pcie_dma_us = step_telem
+                        .pcie_dma_us
+                        .saturating_add(t_pcie_loop.elapsed().as_micros() as u64);
+                } else if n_gp > 0 {
+                    let t_vram_exp = Instant::now();
+                    if let Some(base) = vram_base_opt {
+                        for gi in 0..n_gp {
+                            let eid = self.scratch_gpu_eids[gi];
+                            let mg = self.scratch_gpu_counts[eid];
+                            let p_off = self.scratch_gpu_offsets[eid];
+                            self.scratch_gpu_counts[eid] = 0;
+                            let ge = self.vram_experts[base_ml + eid].ok_or_else(|| {
+                                format!("missing vram expert entry ml={ml} eid={eid}")
+                            })?;
+                            if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
+                                step_telem.vram_bytes_moved = step_telem
+                                    .vram_bytes_moved
+                                    .saturating_add(meta.body_bytes as u64);
+                            }
+                            self.launch_one_gpu_expert(
+                                base,
+                                ge.dev_offset,
+                                ge.dn_off,
+                                ge.gu_code,
+                                ge.dn_code,
+                                mg,
+                                p_off,
+                                y_base,
+                                cfg.swiglu_limit,
+                            )?;
+                            self.scatter_add_gpu_expert(mg, p_off)?;
+                        }
+                    } else {
+                        for &eid in &self.scratch_gpu_eids {
+                            self.scratch_gpu_counts[eid] = 0;
+                        }
+                    }
+                    step_telem.gpu_trunk_us = step_telem
+                        .gpu_trunk_us
+                        .saturating_add(t_vram_exp.elapsed().as_micros() as u64);
                 }
-                step_telem.pcie_dma_us = step_telem
-                    .pcie_dma_us
-                    .saturating_add(t_pcie_loop.elapsed().as_micros() as u64);
+            } else {
+                if n_pcie > 0 {
+                    let t_pcie_first = Instant::now();
+                    let first_eid = self.scratch_pcie_eids[0];
+                    let first_bytes = self.enqueue_pcie_upload(0, ml, first_eid)?;
+                    step_telem.pcie_bytes_moved =
+                        step_telem.pcie_bytes_moved.saturating_add(first_bytes);
+                    if n_pcie > 1 {
+                        let second_eid = self.scratch_pcie_eids[1];
+                        let second_bytes = self.enqueue_pcie_upload(1, ml, second_eid)?;
+                        step_telem.pcie_bytes_moved =
+                            step_telem.pcie_bytes_moved.saturating_add(second_bytes);
+                    }
+                    step_telem.pcie_dma_us = step_telem
+                        .pcie_dma_us
+                        .saturating_add(t_pcie_first.elapsed().as_micros() as u64);
+                }
+                if n_gp > 0 {
+                    let t_vram_exp = Instant::now();
+                    if let Some(base) = self.d_vram_experts.as_ref().map(|b| b.as_device_ptr()) {
+                        for &(eid, _, _) in &self.scratch_m1_eids {
+                            self.scratch_gpu_counts[eid] = 0;
+                            if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
+                                step_telem.vram_bytes_moved = step_telem
+                                    .vram_bytes_moved
+                                    .saturating_add(meta.body_bytes as u64);
+                            }
+                        }
+                        if !self.scratch_m1_eids.is_empty() {
+                            self.launch_m1_gpu_experts_batched(base, ml, m, cfg.swiglu_limit)?;
+                        }
+                        let y_base = self.d_y_pairs.as_device_ptr();
+                        for gi in 0..self.scratch_m2_eids.len() {
+                            let eid = self.scratch_m2_eids[gi];
+                            let mg = self.scratch_gpu_counts[eid];
+                            let p_off = self.scratch_gpu_offsets[eid];
+                            self.scratch_gpu_counts[eid] = 0;
+                            let ge = self.vram_experts[base_ml + eid].ok_or_else(|| {
+                                format!("missing vram expert entry ml={ml} eid={eid}")
+                            })?;
+                            if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
+                                step_telem.vram_bytes_moved = step_telem
+                                    .vram_bytes_moved
+                                    .saturating_add(meta.body_bytes as u64);
+                            }
+                            let y_out = y_base + (p_off * HY4_D * 4) as u64;
+                            self.launch_one_gpu_expert(
+                                base,
+                                ge.dev_offset,
+                                ge.dn_off,
+                                ge.gu_code,
+                                ge.dn_code,
+                                mg,
+                                p_off,
+                                y_out,
+                                cfg.swiglu_limit,
+                            )?;
+                        }
+                    } else {
+                        for &eid in &self.scratch_gpu_eids {
+                            self.scratch_gpu_counts[eid] = 0;
+                        }
+                    }
+                    step_telem.gpu_trunk_us = step_telem
+                        .gpu_trunk_us
+                        .saturating_add(t_vram_exp.elapsed().as_micros() as u64);
+                }
+                if n_pcie > 0 {
+                    let t_pcie_loop = Instant::now();
+                    let y_base = self.d_y_pairs.as_device_ptr();
+                    for pi in 0..n_pcie {
+                        let buf = pi & 1;
+                        let eid = self.scratch_pcie_eids[pi];
+                        let mg = self.scratch_miss_counts[eid];
+                        let p_off = self.scratch_gpu_offsets[eid];
+                        self.scratch_miss_counts[eid] = 0;
+                        self.stream.wait_event(&self.ev_pcie_ready[buf])?;
+                        if let Some((body_bytes, dn_off, gu_code, dn_code)) = self
+                            .weights
+                            .arena
+                            .expert(ml, eid)
+                            .map(|(mt, _)| (mt.body_bytes, mt.dn_off, mt.gu_code, mt.dn_code))
+                        {
+                            let scratch_ptr = self.d_pcie_scratch[buf].as_device_ptr();
+                            let y_out = y_base + (p_off * HY4_D * 4) as u64;
+                            step_telem.vram_bytes_moved = step_telem
+                                .vram_bytes_moved
+                                .saturating_add(body_bytes as u64);
+                            if mg == 1 {
+                                let tok = self.scratch_gpu_tok_idx[p_off] as usize;
+                                self.launch_one_gpu_expert_m1_direct(
+                                    scratch_ptr,
+                                    0,
+                                    dn_off,
+                                    gu_code,
+                                    dn_code,
+                                    tok,
+                                    y_out,
+                                    cfg.swiglu_limit,
+                                )?;
+                            } else {
+                                self.launch_one_gpu_expert(
+                                    scratch_ptr,
+                                    0,
+                                    dn_off,
+                                    gu_code,
+                                    dn_code,
+                                    mg,
+                                    p_off,
+                                    y_out,
+                                    cfg.swiglu_limit,
+                                )?;
+                            }
+                            if self.vcache.n_slots > 0 && d2d_swaps < self.vcache_max_swaps {
+                                if let Some(ref vram_buf) = self.d_vram_experts {
+                                    if let Some(cmd) = self.vcache.try_promote_eid_with_active(
+                                        ml,
+                                        eid,
+                                        &mut self.vram_experts,
+                                        body_bytes,
+                                        dn_off,
+                                        gu_code,
+                                        dn_code,
+                                        Some(&active_mask),
+                                    ) {
+                                        vram_buf.copy_from_dev_async(
+                                            cmd.dev_offset,
+                                            scratch_ptr,
+                                            body_bytes,
+                                            &self.stream,
+                                        )?;
+                                        step_telem.vram_bytes_moved = step_telem
+                                            .vram_bytes_moved
+                                            .saturating_add(body_bytes as u64);
+                                        self.pending_d2d_promotes.push(cmd);
+                                        d2d_swaps += 1;
+                                    }
+                                }
+                            }
+                        }
+                        self.ev_pcie_done[buf].record(&self.stream)?;
+                        if pi + 2 < n_pcie {
+                            let next_eid = self.scratch_pcie_eids[pi + 2];
+                            let next_bytes = self.enqueue_pcie_upload(buf, ml, next_eid)?;
+                            step_telem.pcie_bytes_moved =
+                                step_telem.pcie_bytes_moved.saturating_add(next_bytes);
+                        }
+                    }
+                    step_telem.pcie_dma_us = step_telem
+                        .pcie_dma_us
+                        .saturating_add(t_pcie_loop.elapsed().as_micros() as u64);
+                }
             }
             prof.gpu_moe_us += t_gpu_moe.elapsed().as_micros() as u64;
 
@@ -814,7 +1163,11 @@ impl Hy4GpuRuntime {
                 && !self.scratch_layer_misses.is_empty()
             {
                 let t_vprom = Instant::now();
-                let prom_bytes = self.schedule_vcache_decode_promotes(ml, rem_swaps)?;
+                let prom_bytes = self.schedule_vcache_decode_promotes_with_active(
+                    ml,
+                    rem_swaps,
+                    &active_mask,
+                )?;
                 step_telem.pcie_bytes_moved =
                     step_telem.pcie_bytes_moved.saturating_add(prom_bytes);
                 step_telem.pcie_dma_us = step_telem
@@ -833,7 +1186,7 @@ impl Hy4GpuRuntime {
             }
 
             let t_up = Instant::now();
-            {
+            if has_cpu {
                 // SAFETY: wait_layer finished writing h_z_cpu with m * HY4_D f32s.
                 let zcpu_host = unsafe {
                     core::slice::from_raw_parts(self.h_z_cpu.as_ptr() as *const f32, m * HY4_D)
@@ -844,12 +1197,31 @@ impl Hy4GpuRuntime {
                     .saturating_add((m * HY4_D * 4) as u64);
             }
             if total_gpu_pairs == 0 {
-                self.d_z_out.copy_from_dev_async(
-                    0,
-                    self.d_z_cpu.as_device_ptr(),
-                    m * HY4_D * 4,
-                    &self.stream,
-                )?;
+                if has_cpu {
+                    self.d_z_out.copy_from_dev_async(
+                        0,
+                        self.d_z_cpu.as_device_ptr(),
+                        m * HY4_D * 4,
+                        &self.stream,
+                    )?;
+                } else {
+                    let mut n_z = (m * HY4_D) as i32;
+                    let mut pzo = self.d_z_out.as_device_ptr();
+                    // SAFETY: d_z_out holds m * HY4_D f32 elements within allocated device buffer.
+                    unsafe {
+                        let mut a: [*mut c_void; 2] = [
+                            &mut pzo as *mut _ as *mut c_void,
+                            &mut n_z as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_zero_f32.launch(
+                            (((m * HY4_D + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                }
             } else if is_prefill {
                 if has_cpu {
                     let mut n_add = (m * HY4_D) as i32;
@@ -874,23 +1246,15 @@ impl Hy4GpuRuntime {
                     }
                 }
             } else {
-                // SAFETY: h_pos_of holds at least ATTN_SUBCHUNK * HY4_TOPK i32 elements.
-                let pos_of_s = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        self.h_pos_of.as_mut_ptr() as *mut i32,
-                        n_pairs,
-                    )
-                };
-                pos_of_s.copy_from_slice(&self.scratch_pos_of[..n_pairs]);
-                self.d_pos_of.upload_async(pos_of_s, &self.stream)?;
-                step_telem.pcie_bytes_moved = step_telem
-                    .pcie_bytes_moved
-                    .saturating_add((n_pairs * 4) as u64);
                 let (mut pyp, mut ppo, mut pew, mut pcpu, mut pzout) = (
                     self.d_y_pairs.as_device_ptr(),
                     self.d_pos_of.as_device_ptr(),
                     self.d_ew.as_device_ptr(),
-                    self.d_z_cpu.as_device_ptr(),
+                    if has_cpu {
+                        self.d_z_cpu.as_device_ptr()
+                    } else {
+                        0u64
+                    },
                     self.d_z_out.as_device_ptr(),
                 );
                 let (mut m_i, mut tk_i, mut d_i) = (m as i32, HY4_TOPK as i32, HY4_D as i32);
@@ -916,28 +1280,43 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            let l_routed_up = self.layers[il]
-                .routed_up
-                .ok_or_else(|| format!("missing routed_up on layer {il}"))?;
-            let l_comb_norm = self.layers[il].combine_norm_ptr;
-            let mut sub0 = 0usize;
-            while sub0 < m {
-                let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
-                self.trunk_linear_t(
-                    &l_routed_up,
-                    self.d_z_out.as_device_ptr() + (sub0 * HY4_D * 4) as u64,
-                    self.d_f2.as_device_ptr(),
-                    sub_m,
-                    hi,
-                )?;
-                self.launch_hc_post_slice(
-                    self.d_f2.as_device_ptr(),
-                    self.d_f3m.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64,
-                    l_comb_norm,
-                    sub0,
-                    sub_m,
-                )?;
-                sub0 += sub_m;
+            if has_graph_ready {
+                self.decode_graphs[&m].part_c[il]
+                    .as_ref()
+                    .ok_or_else(|| format!("missing part_c graph m={m} layer={il}"))?
+                    .launch(&self.stream)?;
+            } else if let Some(ref mut cs) = capture_set {
+                self.stream.begin_capture()?;
+                self.launch_layer_part_c(il, m, hi)?;
+                let g = self.stream.end_capture_instantiate()?;
+                g.launch(&self.stream)?;
+                cs.part_c.push(Some(g));
+            } else if use_hoisted_prefill {
+                self.launch_layer_part_c_hoisted(il, m)?;
+            } else {
+                let l_routed_up = self.layers[il]
+                    .routed_up
+                    .ok_or_else(|| format!("missing routed_up on layer {il}"))?;
+                let l_comb_norm = self.layers[il].combine_norm_ptr;
+                let mut sub0 = 0usize;
+                while sub0 < m {
+                    let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
+                    self.trunk_linear_t(
+                        &l_routed_up,
+                        self.d_z_out.as_device_ptr() + (sub0 * HY4_D * 4) as u64,
+                        self.d_f2.as_device_ptr(),
+                        sub_m,
+                        hi,
+                    )?;
+                    self.launch_hc_post_slice(
+                        self.d_f2.as_device_ptr(),
+                        self.d_f3m.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64,
+                        l_comb_norm,
+                        sub0,
+                        sub_m,
+                    )?;
+                    sub0 += sub_m;
+                }
             }
             let up_us = t_up.elapsed().as_micros() as u64;
             prof.up_post_us += up_us;
@@ -1224,7 +1603,6 @@ impl Hy4GpuRuntime {
                         &mut a,
                     )?;
                 }
-                self.stream.synchronize()?;
             }
         }
         self.kv_pool.rollback_seq(seq, new_len);
@@ -1233,6 +1611,435 @@ impl Hy4GpuRuntime {
                 .telemetry
                 .dfly2_us
                 .saturating_add(t_dfly.elapsed().as_micros() as u64);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dfly_layer_pre_attn(
+        &self,
+        d: usize,
+        b: usize,
+        sb: usize,
+        hi: bool,
+        fp16_i: i32,
+        kv_q8_i: i32,
+        theta_sparse: f32,
+    ) -> Result<(), String> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| "missing dfly state".to_string())?;
+        let cfg = self.cfg();
+        let dl = &dfly.layers[d];
+        let draft_kv_ptr = dfly.d_draft_kv.as_device_ptr() + (d * DFLY_BMAX * sb) as u64;
+
+        {
+            let (mut px, mut pw, mut po) = (
+                dfly.d_h.as_device_ptr(),
+                dl.input_norm_ptr,
+                self.d_cur.as_device_ptr(),
+            );
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
+            // SAFETY: dfly.d_h, input_norm_ptr, and d_cur hold b rows of DFLY_HIDDEN.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_rmsnorm.launch(
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+
+        let prep_attn = self.prepare_linear_input(self.d_cur.as_device_ptr(), b, dl.q_a.k, hi)?;
+        self.desc_linear_prepared_t(
+            prep_attn,
+            &dl.q_a,
+            self.d_cur.as_device_ptr(),
+            self.d_q_a.as_device_ptr(),
+            b,
+            hi,
+        )?;
+        self.desc_linear_prepared_t(
+            prep_attn,
+            &dl.linear_gate,
+            self.d_cur.as_device_ptr(),
+            self.d_gate.as_device_ptr(),
+            b,
+            hi,
+        )?;
+        self.desc_linear_prepared_t(
+            prep_attn,
+            &dl.kv_a,
+            self.d_cur.as_device_ptr(),
+            self.d_kv_a.as_device_ptr(),
+            b,
+            hi,
+        )?;
+        {
+            let (mut px, mut pw, mut po) = (
+                self.d_q_a.as_device_ptr(),
+                dl.q_a_norm_ptr,
+                self.d_qr.as_device_ptr(),
+            );
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_Q_LORA as i32, b as i32, cfg.rms_eps, fp16_i);
+            // SAFETY: d_q_a, q_a_norm_ptr, and d_qr hold b rows of DFLY_Q_LORA.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_rmsnorm.launch(
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        self.desc_linear_t(
+            &dl.q_b,
+            self.d_qr.as_device_ptr(),
+            self.d_q_b.as_device_ptr(),
+            b,
+            hi,
+        )?;
+
+        {
+            let (mut pkva, mut pnw, mut pc, mut psl, mut ppos) = (
+                self.d_kv_a.as_device_ptr(),
+                dl.kv_a_norm_ptr,
+                draft_kv_ptr,
+                dfly.d_draft_slots.as_device_ptr(),
+                self.d_pos.as_device_ptr(),
+            );
+            let (mut m_i, mut th, mut eps) = (b as i32, theta_sparse, cfg.rms_eps);
+            // SAFETY: draft_kv_ptr and d_draft_slots cover b <= DFLY_BMAX draft KV slots.
+            unsafe {
+                let mut a: [*mut c_void; 8] = [
+                    &mut pkva as *mut _ as *mut c_void,
+                    &mut pnw as *mut _ as *mut c_void,
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut ppos as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut th as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                let f = if kv_q8_i != 0 {
+                    &self.kernels.k_kv_write_q8
+                } else {
+                    &self.kernels.k_kv_write_f16
+                };
+                f.launch((b as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+            }
+        }
+
+        {
+            let (mut pqb, mut pkvb, mut ppos, mut pqa) = (
+                self.d_q_b.as_device_ptr(),
+                dl.kv_b.dev_ptr,
+                self.d_pos.as_device_ptr(),
+                self.d_qa.as_device_ptr(),
+            );
+            let (mut m_i, mut nh_i, mut th, mut fr, mut cid) =
+                (b as i32, DFLY_NH as i32, theta_sparse, fp16_i, dl.kv_b_code);
+            // SAFETY: d_q_b, dl.kv_b, d_pos, and d_qa cover b x DFLY_NH MLA queries.
+            unsafe {
+                let mut a: [*mut c_void; 9] = [
+                    &mut pqb as *mut _ as *mut c_void,
+                    &mut pkvb as *mut _ as *mut c_void,
+                    &mut ppos as *mut _ as *mut c_void,
+                    &mut pqa as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void,
+                    &mut th as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                    &mut cid as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_mla_prep_q_sk.launch(
+                    (DFLY_NH as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_dfly_layer_post_attn(
+        &self,
+        d: usize,
+        b: usize,
+        hi: bool,
+        fp16_i: i32,
+    ) -> Result<(), String> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| "missing dfly state".to_string())?;
+        let cfg = self.cfg();
+        let dl = &dfly.layers[d];
+
+        {
+            let (mut pctx, mut pkvb, mut pgate, mut po) = (
+                self.d_ctx.as_device_ptr(),
+                dl.kv_b.dev_ptr,
+                self.d_gate.as_device_ptr(),
+                self.d_o_buf.as_device_ptr(),
+            );
+            let (mut nh_i, mut m_i, mut fr, mut cid) =
+                (DFLY_NH as i32, b as i32, fp16_i, dl.kv_b_code);
+            // SAFETY: d_ctx, dl.kv_b, d_gate, and d_o_buf cover b x DFLY_NH outputs.
+            unsafe {
+                let mut a: [*mut c_void; 8] = [
+                    &mut pctx as *mut _ as *mut c_void,
+                    &mut pkvb as *mut _ as *mut c_void,
+                    &mut pgate as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                    &mut cid as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_mla_vup_gate_sk.launch(
+                    (64, DFLY_NH as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+
+        self.desc_linear_t(
+            &dl.o_proj,
+            self.d_o_buf.as_device_ptr(),
+            self.d_o_proj.as_device_ptr(),
+            b,
+            hi,
+        )?;
+
+        {
+            let (mut px, mut po, mut pnw) = (
+                dfly.d_h.as_device_ptr(),
+                self.d_o_proj.as_device_ptr(),
+                dl.post_proj_norm_ptr,
+            );
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
+            // SAFETY: dfly.d_h, d_o_proj, and post_proj_norm_ptr cover b rows of DFLY_HIDDEN.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut pnw as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_dfly_rms_resid.launch(
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+
+        {
+            let (mut px, mut pw, mut po) = (
+                dfly.d_h.as_device_ptr(),
+                dl.post_attn_norm_ptr,
+                self.d_cur.as_device_ptr(),
+            );
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
+            // SAFETY: dfly.d_h, post_attn_norm_ptr, and d_cur hold b rows of DFLY_HIDDEN.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_rmsnorm.launch(
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        let prep_mlp =
+            self.prepare_linear_input(self.d_cur.as_device_ptr(), b, dl.mlp_gate.k, hi)?;
+        self.desc_linear_prepared_t(
+            prep_mlp,
+            &dl.mlp_gate,
+            self.d_cur.as_device_ptr(),
+            self.d_mlp_g.as_device_ptr(),
+            b,
+            hi,
+        )?;
+        self.desc_linear_prepared_t(
+            prep_mlp,
+            &dl.mlp_up,
+            self.d_cur.as_device_ptr(),
+            self.d_mlp_u.as_device_ptr(),
+            b,
+            hi,
+        )?;
+        {
+            let mut n_sw = (b * DFLY_MLP_INTER) as i32;
+            let (mut pg, mut pu, mut ph) = (
+                self.d_mlp_g.as_device_ptr(),
+                self.d_mlp_u.as_device_ptr(),
+                self.d_mlp_h.as_device_ptr(),
+            );
+            // SAFETY: d_mlp_{g,u,h} hold at least b * DFLY_MLP_INTER elements.
+            unsafe {
+                let mut a: [*mut c_void; 4] = [
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pu as *mut _ as *mut c_void,
+                    &mut ph as *mut _ as *mut c_void,
+                    &mut n_sw as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_swiglu_unclamped.launch(
+                    (((b * DFLY_MLP_INTER + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        self.desc_linear_t(
+            &dl.mlp_down,
+            self.d_mlp_h.as_device_ptr(),
+            self.d_o_proj.as_device_ptr(),
+            b,
+            hi,
+        )?;
+        {
+            let mut n_add = (b * DFLY_HIDDEN) as i32;
+            let (mut pd, mut ps) = (dfly.d_h.as_device_ptr(), self.d_o_proj.as_device_ptr());
+            // SAFETY: dfly.d_h and d_o_proj hold b * DFLY_HIDDEN f32 elements.
+            unsafe {
+                let mut a: [*mut c_void; 3] = [
+                    &mut pd as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut n_add as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_add_vec.launch(
+                    (((b * DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_dfly_final_topn(
+        &self,
+        b: usize,
+        k_req: usize,
+        cand_n: usize,
+        has_lm_code: bool,
+        hi: bool,
+        fp16_i: i32,
+    ) -> Result<(), String> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| "missing dfly state".to_string())?;
+        let cfg = self.cfg();
+        {
+            let (mut px, mut pw, mut po) = (
+                dfly.d_h.as_device_ptr(),
+                dfly.final_norm_ptr,
+                dfly.d_hf.as_device_ptr(),
+            );
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
+            // SAFETY: dfly.d_h, final_norm_ptr, and dfly.d_hf hold b rows of DFLY_HIDDEN.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_rmsnorm.launch(
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        if has_lm_code && cand_n > 0 {
+            let hf_draft_ptr = dfly.d_hf.as_device_ptr() + (DFLY_HIDDEN * 4) as u64;
+            self.trunk_linear_t(
+                &self.head.lm_head,
+                hf_draft_ptr,
+                self.d_logits.as_device_ptr(),
+                k_req,
+                hi,
+            )?;
+            let (mut plog, mut pcand) =
+                (self.d_logits.as_device_ptr(), dfly.d_cand.as_device_ptr());
+            let (mut v_i, mut k_i, mut n_i) = (cfg.vocab as i32, k_req as i32, cand_n as i32);
+            // SAFETY: d_logits holds k_req * vocab f32s and dfly.d_cand holds k_req * cand_n i32s.
+            unsafe {
+                let mut a: [*mut c_void; 5] = [
+                    &mut plog as *mut _ as *mut c_void,
+                    &mut pcand as *mut _ as *mut c_void,
+                    &mut v_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_dfly_topn.launch(
+                    (k_req as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1247,15 +2054,19 @@ impl Hy4GpuRuntime {
         rng_state: &mut u64,
     ) -> Result<Vec<DraftCandidate>, String> {
         let k_req = max_draft.min(self.dfly_max_k).min(DFLY_KMAX);
-        let Some(ref dfly) = self.dfly else {
-            return Ok(Vec::new());
-        };
-        if k_req == 0
+        if self.dfly.is_none()
+            || k_req == 0
             || self.layers.len() <= DFLY_TARGET_KV_LAYERS[DFLY_NUM_LAYERS - 1]
-            || seq.swa_ring_id >= dfly.has_hidden.len()
-            || !dfly.has_hidden[seq.swa_ring_id]
         {
             return Ok(Vec::new());
+        }
+        {
+            let Some(ref dfly) = self.dfly else {
+                return Ok(Vec::new());
+            };
+            if seq.swa_ring_id >= dfly.has_hidden.len() || !dfly.has_hidden[seq.swa_ring_id] {
+                return Ok(Vec::new());
+            }
         }
 
         let t_dfly = Instant::now();
@@ -1306,501 +2117,14 @@ impl Hy4GpuRuntime {
             }
         }
 
-        {
-            let (mut pw, mut pids, mut pout) = (
-                self.head.embed_ptr,
-                self.d_ids.as_device_ptr(),
-                dfly.d_h.as_device_ptr(),
-            );
-            let (mut m_i, mut hid_i) = (b as i32, DFLY_HIDDEN as i32);
-            // SAFETY: embed_ptr, d_ids, and dfly.d_h hold b <= DFLY_BMAX rows of DFLY_HIDDEN.
-            unsafe {
-                let mut a: [*mut c_void; 5] = [
-                    &mut pw as *mut _ as *mut c_void,
-                    &mut pids as *mut _ as *mut c_void,
-                    &mut pout as *mut _ as *mut c_void,
-                    &mut m_i as *mut _ as *mut c_void,
-                    &mut hid_i as *mut _ as *mut c_void,
-                ];
-                self.kernels.k_embed_s8k.launch(
-                    (b as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut a,
-                )?;
-            }
-        }
-
-        {
-            let (mut px, mut pw, mut po) = (
-                dfly.d_h.as_device_ptr(),
-                dfly.mtp_enorm_ptr,
-                dfly.d_hcin.as_device_ptr(),
-            );
-            let (mut d_i, mut m_i, mut eps, mut fr) =
-                (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
-            // SAFETY: dfly.d_h, mtp_enorm_ptr, and dfly.d_hcin hold DFLY_HIDDEN elements.
-            unsafe {
-                let mut a: [*mut c_void; 7] = [
-                    &mut px as *mut _ as *mut c_void,
-                    &mut pw as *mut _ as *mut c_void,
-                    &mut po as *mut _ as *mut c_void,
-                    &mut d_i as *mut _ as *mut c_void,
-                    &mut m_i as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
-                    &mut fr as *mut _ as *mut c_void,
-                ];
-                self.kernels
-                    .k_rmsnorm
-                    .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-            }
-            let (mut ph, mut pnw, mut po2) = (
-                dfly.d_h_slots.as_device_ptr() + (seq.swa_ring_id * DFLY_HIDDEN * 4) as u64,
-                dfly.mtp_hnorm_ptr,
-                dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
-            );
-            // SAFETY: dfly.d_h_slots[swa_ring_id], mtp_hnorm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
-            unsafe {
-                let mut a: [*mut c_void; 7] = [
-                    &mut ph as *mut _ as *mut c_void,
-                    &mut pnw as *mut _ as *mut c_void,
-                    &mut po2 as *mut _ as *mut c_void,
-                    &mut d_i as *mut _ as *mut c_void,
-                    &mut m_i as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
-                    &mut fr as *mut _ as *mut c_void,
-                ];
-                self.kernels
-                    .k_rmsnorm
-                    .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-            }
-            self.desc_linear_t(
-                &dfly.mtp_eh_proj,
-                dfly.d_hcin.as_device_ptr(),
-                self.d_cur.as_device_ptr(),
-                1,
-                hi,
-            )?;
-            let (mut pdst, mut pgate, mut pdel) = (
-                dfly.d_h.as_device_ptr(),
-                dfly.mtp_gate_ptr,
-                self.d_cur.as_device_ptr(),
-            );
-            let mut d_i = DFLY_HIDDEN as i32;
-            // SAFETY: dfly.d_h, mtp_gate_ptr, and d_cur hold DFLY_HIDDEN elements.
-            unsafe {
-                let mut a: [*mut c_void; 4] = [
-                    &mut pdst as *mut _ as *mut c_void,
-                    &mut pgate as *mut _ as *mut c_void,
-                    &mut pdel as *mut _ as *mut c_void,
-                    &mut d_i as *mut _ as *mut c_void,
-                ];
-                self.kernels.k_dfly_mtp_add.launch(
-                    (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut a,
-                )?;
-            }
-        }
-
-        for d in 0..DFLY_NUM_LAYERS {
-            let dl = &dfly.layers[d];
-            let target_kv_ptr = self.layers[DFLY_TARGET_KV_LAYERS[d]].kv_cache_ptr;
-            let draft_kv_ptr = dfly.d_draft_kv.as_device_ptr() + (d * DFLY_BMAX * sb) as u64;
-
-            {
-                let (mut px, mut pw, mut po) = (
-                    dfly.d_h.as_device_ptr(),
-                    dl.input_norm_ptr,
-                    self.d_cur.as_device_ptr(),
-                );
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
-                // SAFETY: dfly.d_h, input_norm_ptr, and d_cur hold b rows of DFLY_HIDDEN.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_rmsnorm.launch(
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-
-            let prep_attn =
-                self.prepare_linear_input(self.d_cur.as_device_ptr(), b, dl.q_a.k, hi)?;
-            self.desc_linear_prepared_t(
-                prep_attn,
-                &dl.q_a,
-                self.d_cur.as_device_ptr(),
-                self.d_q_a.as_device_ptr(),
-                b,
-                hi,
-            )?;
-            self.desc_linear_prepared_t(
-                prep_attn,
-                &dl.linear_gate,
-                self.d_cur.as_device_ptr(),
-                self.d_gate.as_device_ptr(),
-                b,
-                hi,
-            )?;
-            self.desc_linear_prepared_t(
-                prep_attn,
-                &dl.kv_a,
-                self.d_cur.as_device_ptr(),
-                self.d_kv_a.as_device_ptr(),
-                b,
-                hi,
-            )?;
-            {
-                let (mut px, mut pw, mut po) = (
-                    self.d_q_a.as_device_ptr(),
-                    dl.q_a_norm_ptr,
-                    self.d_qr.as_device_ptr(),
-                );
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (DFLY_Q_LORA as i32, b as i32, cfg.rms_eps, fp16_i);
-                // SAFETY: d_q_a, q_a_norm_ptr, and d_qr hold b rows of DFLY_Q_LORA.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_rmsnorm.launch(
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-            self.desc_linear_t(
-                &dl.q_b,
-                self.d_qr.as_device_ptr(),
-                self.d_q_b.as_device_ptr(),
-                b,
-                hi,
-            )?;
-
-            {
-                let (mut pkva, mut pnw, mut pc, mut psl, mut ppos) = (
-                    self.d_kv_a.as_device_ptr(),
-                    dl.kv_a_norm_ptr,
-                    draft_kv_ptr,
-                    dfly.d_draft_slots.as_device_ptr(),
-                    self.d_pos.as_device_ptr(),
-                );
-                let (mut m_i, mut th, mut eps) = (b as i32, theta_sparse, cfg.rms_eps);
-                // SAFETY: draft_kv_ptr and d_draft_slots cover b <= DFLY_BMAX draft KV slots.
-                unsafe {
-                    let mut a: [*mut c_void; 8] = [
-                        &mut pkva as *mut _ as *mut c_void,
-                        &mut pnw as *mut _ as *mut c_void,
-                        &mut pc as *mut _ as *mut c_void,
-                        &mut psl as *mut _ as *mut c_void,
-                        &mut ppos as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut th as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                    ];
-                    let f = if kv_q8_i != 0 {
-                        &self.kernels.k_kv_write_q8
-                    } else {
-                        &self.kernels.k_kv_write_f16
-                    };
-                    f.launch((b as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                }
-            }
-
-            {
-                let (mut pqb, mut pkvb, mut ppos, mut pqa) = (
-                    self.d_q_b.as_device_ptr(),
-                    dl.kv_b.dev_ptr,
-                    self.d_pos.as_device_ptr(),
-                    self.d_qa.as_device_ptr(),
-                );
-                let (mut m_i, mut nh_i, mut th, mut fr, mut cid) =
-                    (b as i32, DFLY_NH as i32, theta_sparse, fp16_i, dl.kv_b_code);
-                // SAFETY: d_q_b, dl.kv_b, d_pos, and d_qa cover b x DFLY_NH MLA queries.
-                unsafe {
-                    let mut a: [*mut c_void; 9] = [
-                        &mut pqb as *mut _ as *mut c_void,
-                        &mut pkvb as *mut _ as *mut c_void,
-                        &mut ppos as *mut _ as *mut c_void,
-                        &mut pqa as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut nh_i as *mut _ as *mut c_void,
-                        &mut th as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                        &mut cid as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_mla_prep_q_sk.launch(
-                        (DFLY_NH as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-
-            {
-                let (mut pqa, mut ptc, mut pdc, mut ps, mut pctx, mut pbt) = (
-                    self.d_qa.as_device_ptr(),
-                    target_kv_ptr,
-                    draft_kv_ptr,
-                    dl.sinks_ptr,
-                    self.d_ctx.as_device_ptr(),
-                    self.d_block_tables.as_device_ptr(),
-                );
-                let (mut bs_i, mut ap_i, mut kq8_i, mut fr, mut nh_i, mut b_i) = (
-                    KV_BLOCK_SIZE as i32,
-                    anchor_pos as i32,
-                    kv_q8_i,
-                    fp16_i,
-                    DFLY_NH as i32,
-                    b as i32,
-                );
-                // SAFETY: target_kv_ptr, draft_kv_ptr, block table, and d_ctx match reserved KV and b x DFLY_NH.
-                unsafe {
-                    let mut a: [*mut c_void; 12] = [
-                        &mut pqa as *mut _ as *mut c_void,
-                        &mut ptc as *mut _ as *mut c_void,
-                        &mut pdc as *mut _ as *mut c_void,
-                        &mut ps as *mut _ as *mut c_void,
-                        &mut pctx as *mut _ as *mut c_void,
-                        &mut pbt as *mut _ as *mut c_void,
-                        &mut bs_i as *mut _ as *mut c_void,
-                        &mut ap_i as *mut _ as *mut c_void,
-                        &mut kq8_i as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                        &mut nh_i as *mut _ as *mut c_void,
-                        &mut b_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_dfly_paged_attn.launch(
-                        (DFLY_NH as u32, b as u32, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-
-            {
-                let (mut pctx, mut pkvb, mut pgate, mut po) = (
-                    self.d_ctx.as_device_ptr(),
-                    dl.kv_b.dev_ptr,
-                    self.d_gate.as_device_ptr(),
-                    self.d_o_buf.as_device_ptr(),
-                );
-                let (mut nh_i, mut m_i, mut fr, mut cid) =
-                    (DFLY_NH as i32, b as i32, fp16_i, dl.kv_b_code);
-                // SAFETY: d_ctx, dl.kv_b, d_gate, and d_o_buf cover b x DFLY_NH outputs.
-                unsafe {
-                    let mut a: [*mut c_void; 8] = [
-                        &mut pctx as *mut _ as *mut c_void,
-                        &mut pkvb as *mut _ as *mut c_void,
-                        &mut pgate as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut nh_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                        &mut cid as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_mla_vup_gate_sk.launch(
-                        (64, DFLY_NH as u32, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-
-            self.desc_linear_t(
-                &dl.o_proj,
-                self.d_o_buf.as_device_ptr(),
-                self.d_o_proj.as_device_ptr(),
-                b,
-                hi,
-            )?;
-
-            {
-                let (mut px, mut po, mut pnw) = (
-                    dfly.d_h.as_device_ptr(),
-                    self.d_o_proj.as_device_ptr(),
-                    dl.post_proj_norm_ptr,
-                );
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
-                // SAFETY: dfly.d_h, d_o_proj, and post_proj_norm_ptr cover b rows of DFLY_HIDDEN.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut pnw as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_dfly_rms_resid.launch(
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-
-            {
-                let (mut px, mut pw, mut po) = (
-                    dfly.d_h.as_device_ptr(),
-                    dl.post_attn_norm_ptr,
-                    self.d_cur.as_device_ptr(),
-                );
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
-                // SAFETY: dfly.d_h, post_attn_norm_ptr, and d_cur hold b rows of DFLY_HIDDEN.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_rmsnorm.launch(
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-            let prep_mlp =
-                self.prepare_linear_input(self.d_cur.as_device_ptr(), b, dl.mlp_gate.k, hi)?;
-            self.desc_linear_prepared_t(
-                prep_mlp,
-                &dl.mlp_gate,
-                self.d_cur.as_device_ptr(),
-                self.d_mlp_g.as_device_ptr(),
-                b,
-                hi,
-            )?;
-            self.desc_linear_prepared_t(
-                prep_mlp,
-                &dl.mlp_up,
-                self.d_cur.as_device_ptr(),
-                self.d_mlp_u.as_device_ptr(),
-                b,
-                hi,
-            )?;
-            {
-                let mut n_sw = (b * DFLY_MLP_INTER) as i32;
-                let (mut pg, mut pu, mut ph) = (
-                    self.d_mlp_g.as_device_ptr(),
-                    self.d_mlp_u.as_device_ptr(),
-                    self.d_mlp_h.as_device_ptr(),
-                );
-                // SAFETY: d_mlp_{g,u,h} hold at least b * DFLY_MLP_INTER elements.
-                unsafe {
-                    let mut a: [*mut c_void; 4] = [
-                        &mut pg as *mut _ as *mut c_void,
-                        &mut pu as *mut _ as *mut c_void,
-                        &mut ph as *mut _ as *mut c_void,
-                        &mut n_sw as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_swiglu_unclamped.launch(
-                        (((b * DFLY_MLP_INTER + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-            self.desc_linear_t(
-                &dl.mlp_down,
-                self.d_mlp_h.as_device_ptr(),
-                self.d_o_proj.as_device_ptr(),
-                b,
-                hi,
-            )?;
-            {
-                let mut n_add = (b * DFLY_HIDDEN) as i32;
-                let (mut pd, mut ps) = (dfly.d_h.as_device_ptr(), self.d_o_proj.as_device_ptr());
-                // SAFETY: dfly.d_h and d_o_proj hold b * DFLY_HIDDEN f32 elements.
-                unsafe {
-                    let mut a: [*mut c_void; 3] = [
-                        &mut pd as *mut _ as *mut c_void,
-                        &mut ps as *mut _ as *mut c_void,
-                        &mut n_add as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_add_vec.launch(
-                        (((b * DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
-        }
-
-        {
-            let (mut px, mut pw, mut po) = (
-                dfly.d_h.as_device_ptr(),
-                dfly.final_norm_ptr,
-                dfly.d_hf.as_device_ptr(),
-            );
-            let (mut d_i, mut m_i, mut eps, mut fr) =
-                (DFLY_HIDDEN as i32, b as i32, cfg.rms_eps, fp16_i);
-            // SAFETY: dfly.d_h, final_norm_ptr, and dfly.d_hf hold b rows of DFLY_HIDDEN.
-            unsafe {
-                let mut a: [*mut c_void; 7] = [
-                    &mut px as *mut _ as *mut c_void,
-                    &mut pw as *mut _ as *mut c_void,
-                    &mut po as *mut _ as *mut c_void,
-                    &mut d_i as *mut _ as *mut c_void,
-                    &mut m_i as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
-                    &mut fr as *mut _ as *mut c_void,
-                ];
-                self.kernels.k_rmsnorm.launch(
-                    (b as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut a,
-                )?;
-            }
-        }
+        let has_dfly_graph = self.use_cuda_graphs && self.dfly_graphs.contains_key(&k_req);
+        let mut cap_layers: Option<Vec<DflyLayerGraphs>> =
+            if self.use_cuda_graphs && !has_dfly_graph {
+                Some(Vec::with_capacity(DFLY_NUM_LAYERS))
+            } else {
+                None
+            };
+        let mut cap_graph_set: Option<DflyGraphSet> = None;
 
         let lm_code_opt = if self.head.lm_head.format == WeightFormat::F32 {
             Some(0i32)
@@ -1811,35 +2135,217 @@ impl Hy4GpuRuntime {
         };
         let cand_n = DFLY_TOPN_CANDS.min(cfg.vocab);
         let mut lm_head_reads = 0u64;
-        if lm_code_opt.is_some() && cand_n > 0 {
-            let hf_draft_ptr = dfly.d_hf.as_device_ptr() + (DFLY_HIDDEN * 4) as u64;
-            self.trunk_linear_t(
-                &self.head.lm_head,
-                hf_draft_ptr,
-                self.d_logits.as_device_ptr(),
-                k_req,
-                hi,
-            )?;
-            lm_head_reads = lm_head_reads.saturating_add(self.head.lm_head.bytes as u64);
-            let (mut plog, mut pcand) = (self.d_logits.as_device_ptr(), dfly.d_cand.as_device_ptr());
-            let (mut v_i, mut k_i, mut n_i) = (cfg.vocab as i32, k_req as i32, cand_n as i32);
-            // SAFETY: d_logits holds k_req * vocab f32s and dfly.d_cand holds k_req * cand_n i32s.
-            unsafe {
-                let mut a: [*mut c_void; 5] = [
-                    &mut plog as *mut _ as *mut c_void,
-                    &mut pcand as *mut _ as *mut c_void,
-                    &mut v_i as *mut _ as *mut c_void,
-                    &mut k_i as *mut _ as *mut c_void,
-                    &mut n_i as *mut _ as *mut c_void,
-                ];
-                self.kernels.k_dfly_topn.launch(
-                    (k_req as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut a,
-                )?;
+
+        {
+            let dfly = self
+                .dfly
+                .as_ref()
+                .ok_or_else(|| "missing dfly state".to_string())?;
+            {
+                let (mut pw, mut pids, mut pout) = (
+                    self.head.embed_ptr,
+                    self.d_ids.as_device_ptr(),
+                    dfly.d_h.as_device_ptr(),
+                );
+                let (mut m_i, mut hid_i) = (b as i32, DFLY_HIDDEN as i32);
+                // SAFETY: embed_ptr, d_ids, and dfly.d_h hold b <= DFLY_BMAX rows of DFLY_HIDDEN.
+                unsafe {
+                    let mut a: [*mut c_void; 5] = [
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut pids as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut hid_i as *mut _ as *mut c_void,
+                    ];
+                    self.kernels.k_embed_s8k.launch(
+                        (b as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut a,
+                    )?;
+                }
             }
+
+            {
+                let (mut px, mut pw, mut po) = (
+                    dfly.d_h.as_device_ptr(),
+                    dfly.mtp_enorm_ptr,
+                    dfly.d_hcin.as_device_ptr(),
+                );
+                let (mut d_i, mut m_i, mut eps, mut fr) =
+                    (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
+                // SAFETY: dfly.d_h, mtp_enorm_ptr, and dfly.d_hcin hold DFLY_HIDDEN elements.
+                unsafe {
+                    let mut a: [*mut c_void; 7] = [
+                        &mut px as *mut _ as *mut c_void,
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut d_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut fr as *mut _ as *mut c_void,
+                    ];
+                    self.kernels
+                        .k_rmsnorm
+                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                }
+                let (mut ph, mut pnw, mut po2) = (
+                    dfly.d_h_slots.as_device_ptr() + (seq.swa_ring_id * DFLY_HIDDEN * 4) as u64,
+                    dfly.mtp_hnorm_ptr,
+                    dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
+                );
+                // SAFETY: dfly.d_h_slots[swa_ring_id], mtp_hnorm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
+                unsafe {
+                    let mut a: [*mut c_void; 7] = [
+                        &mut ph as *mut _ as *mut c_void,
+                        &mut pnw as *mut _ as *mut c_void,
+                        &mut po2 as *mut _ as *mut c_void,
+                        &mut d_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut fr as *mut _ as *mut c_void,
+                    ];
+                    self.kernels
+                        .k_rmsnorm
+                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                }
+                self.desc_linear_t(
+                    &dfly.mtp_eh_proj,
+                    dfly.d_hcin.as_device_ptr(),
+                    self.d_cur.as_device_ptr(),
+                    1,
+                    hi,
+                )?;
+                let (mut pdst, mut pgate, mut pdel) = (
+                    dfly.d_h.as_device_ptr(),
+                    dfly.mtp_gate_ptr,
+                    self.d_cur.as_device_ptr(),
+                );
+                let mut d_i = DFLY_HIDDEN as i32;
+                // SAFETY: dfly.d_h, mtp_gate_ptr, and d_cur hold DFLY_HIDDEN elements.
+                unsafe {
+                    let mut a: [*mut c_void; 4] = [
+                        &mut pdst as *mut _ as *mut c_void,
+                        &mut pgate as *mut _ as *mut c_void,
+                        &mut pdel as *mut _ as *mut c_void,
+                        &mut d_i as *mut _ as *mut c_void,
+                    ];
+                    self.kernels.k_dfly_mtp_add.launch(
+                        (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut a,
+                    )?;
+                }
+            }
+
+            for d in 0..DFLY_NUM_LAYERS {
+                let dl = &dfly.layers[d];
+                let target_kv_ptr = self.layers[DFLY_TARGET_KV_LAYERS[d]].kv_cache_ptr;
+                let draft_kv_ptr = dfly.d_draft_kv.as_device_ptr() + (d * DFLY_BMAX * sb) as u64;
+
+                let cap_pre = if has_dfly_graph {
+                    self.dfly_graphs[&k_req].layers[d]
+                        .pre_attn
+                        .launch(&self.stream)?;
+                    None
+                } else if cap_layers.is_some() {
+                    self.stream.begin_capture()?;
+                    self.launch_dfly_layer_pre_attn(d, b, sb, hi, fp16_i, kv_q8_i, theta_sparse)?;
+                    let g = self.stream.end_capture_instantiate()?;
+                    g.launch(&self.stream)?;
+                    Some(g)
+                } else {
+                    self.launch_dfly_layer_pre_attn(d, b, sb, hi, fp16_i, kv_q8_i, theta_sparse)?;
+                    None
+                };
+
+                {
+                    let (mut pqa, mut ptc, mut pdc, mut ps, mut pctx, mut pbt) = (
+                        self.d_qa.as_device_ptr(),
+                        target_kv_ptr,
+                        draft_kv_ptr,
+                        dl.sinks_ptr,
+                        self.d_ctx.as_device_ptr(),
+                        self.d_block_tables.as_device_ptr(),
+                    );
+                    let (mut bs_i, mut ap_i, mut kq8_i, mut fr, mut nh_i, mut b_i) = (
+                        KV_BLOCK_SIZE as i32,
+                        anchor_pos as i32,
+                        kv_q8_i,
+                        fp16_i,
+                        DFLY_NH as i32,
+                        b as i32,
+                    );
+                    // SAFETY: target_kv_ptr, draft_kv_ptr, block table, and d_ctx match reserved KV and b x DFLY_NH.
+                    unsafe {
+                        let mut a: [*mut c_void; 12] = [
+                            &mut pqa as *mut _ as *mut c_void,
+                            &mut ptc as *mut _ as *mut c_void,
+                            &mut pdc as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                            &mut pctx as *mut _ as *mut c_void,
+                            &mut pbt as *mut _ as *mut c_void,
+                            &mut bs_i as *mut _ as *mut c_void,
+                            &mut ap_i as *mut _ as *mut c_void,
+                            &mut kq8_i as *mut _ as *mut c_void,
+                            &mut fr as *mut _ as *mut c_void,
+                            &mut nh_i as *mut _ as *mut c_void,
+                            &mut b_i as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_dfly_paged_attn.launch(
+                            (DFLY_NH as u32, b as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                }
+
+                if has_dfly_graph {
+                    self.dfly_graphs[&k_req].layers[d]
+                        .post_attn_mlp
+                        .launch(&self.stream)?;
+                } else if let (Some(ref mut cl), Some(pre_attn)) = (&mut cap_layers, cap_pre) {
+                    self.stream.begin_capture()?;
+                    self.launch_dfly_layer_post_attn(d, b, hi, fp16_i)?;
+                    let post_attn_mlp = self.stream.end_capture_instantiate()?;
+                    post_attn_mlp.launch(&self.stream)?;
+                    cl.push(DflyLayerGraphs {
+                        pre_attn,
+                        post_attn_mlp,
+                    });
+                } else {
+                    self.launch_dfly_layer_post_attn(d, b, hi, fp16_i)?;
+                }
+            }
+
+            if has_dfly_graph {
+                self.dfly_graphs[&k_req]
+                    .final_lm_topn
+                    .launch(&self.stream)?;
+            } else if let Some(cl) = cap_layers.take() {
+                self.stream.begin_capture()?;
+                self.launch_dfly_final_topn(b, k_req, cand_n, lm_code_opt.is_some(), hi, fp16_i)?;
+                let final_lm_topn = self.stream.end_capture_instantiate()?;
+                final_lm_topn.launch(&self.stream)?;
+                cap_graph_set = Some(DflyGraphSet {
+                    layers: cl,
+                    final_lm_topn,
+                });
+            } else {
+                self.launch_dfly_final_topn(b, k_req, cand_n, lm_code_opt.is_some(), hi, fp16_i)?;
+            }
+        }
+
+        if let Some(gs) = cap_graph_set {
+            self.dfly_graphs.insert(k_req, gs);
+        }
+        if lm_code_opt.is_some() && cand_n > 0 {
+            lm_head_reads = lm_head_reads.saturating_add(self.head.lm_head.bytes as u64);
         }
 
         let mut prev_tok = anchor_tok;
@@ -1854,200 +2360,219 @@ impl Hy4GpuRuntime {
                 ids_s[0] = prev_tok;
                 self.d_ids.upload_async(ids_s, &self.stream)?;
             }
+            let check_conf = self.dfly_conf_threshold > 0.0 && j > 1;
             {
-                let (mut pw, mut pids, mut pout) = (
-                    self.head.embed_ptr,
-                    self.d_ids.as_device_ptr(),
-                    dfly.d_ec.as_device_ptr(),
-                );
-                let (mut m_i, mut hid_i) = (1i32, DFLY_HIDDEN as i32);
-                // SAFETY: embed_ptr, d_ids, and dfly.d_ec hold 1 row of DFLY_HIDDEN.
-                unsafe {
-                    let mut a: [*mut c_void; 5] = [
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut pids as *mut _ as *mut c_void,
-                        &mut pout as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut hid_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels
-                        .k_embed_s8k
-                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                let dfly = self
+                    .dfly
+                    .as_ref()
+                    .ok_or_else(|| "missing dfly state".to_string())?;
+                {
+                    let (mut pw, mut pids, mut pout) = (
+                        self.head.embed_ptr,
+                        self.d_ids.as_device_ptr(),
+                        dfly.d_ec.as_device_ptr(),
+                    );
+                    let (mut m_i, mut hid_i) = (1i32, DFLY_HIDDEN as i32);
+                    // SAFETY: embed_ptr, d_ids, and dfly.d_ec hold 1 row of DFLY_HIDDEN.
+                    unsafe {
+                        let mut a: [*mut c_void; 5] = [
+                            &mut pw as *mut _ as *mut c_void,
+                            &mut pids as *mut _ as *mut c_void,
+                            &mut pout as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
+                            &mut hid_i as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_embed_s8k.launch(
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
                 }
-            }
-            let hfj_ptr = dfly.d_hf.as_device_ptr() + (j * DFLY_HIDDEN * 4) as u64;
-            {
-                let (mut px, mut pw, mut po) =
-                    (hfj_ptr, dfly.hc_hidden_norm_ptr, dfly.d_hcin.as_device_ptr());
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
-                // SAFETY: hfj_ptr, hc_hidden_norm_ptr, and first half of d_hcin hold DFLY_HIDDEN elements.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels
-                        .k_rmsnorm
-                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                let hfj_ptr = dfly.d_hf.as_device_ptr() + (j * DFLY_HIDDEN * 4) as u64;
+                {
+                    let (mut px, mut pw, mut po) =
+                        (hfj_ptr, dfly.hc_hidden_norm_ptr, dfly.d_hcin.as_device_ptr());
+                    let (mut d_i, mut m_i, mut eps, mut fr) =
+                        (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
+                    // SAFETY: hfj_ptr, hc_hidden_norm_ptr, and first half of d_hcin hold DFLY_HIDDEN elements.
+                    unsafe {
+                        let mut a: [*mut c_void; 7] = [
+                            &mut px as *mut _ as *mut c_void,
+                            &mut pw as *mut _ as *mut c_void,
+                            &mut po as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
+                            &mut eps as *mut _ as *mut c_void,
+                            &mut fr as *mut _ as *mut c_void,
+                        ];
+                        self.kernels
+                            .k_rmsnorm
+                            .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                    }
+                    let (mut pe, mut pew, mut po2) = (
+                        dfly.d_ec.as_device_ptr(),
+                        dfly.hc_embed_norm_ptr,
+                        dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
+                    );
+                    // SAFETY: dfly.d_ec, hc_embed_norm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
+                    unsafe {
+                        let mut a: [*mut c_void; 7] = [
+                            &mut pe as *mut _ as *mut c_void,
+                            &mut pew as *mut _ as *mut c_void,
+                            &mut po2 as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
+                            &mut eps as *mut _ as *mut c_void,
+                            &mut fr as *mut _ as *mut c_void,
+                        ];
+                        self.kernels
+                            .k_rmsnorm
+                            .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+                    }
                 }
-                let (mut pe, mut pew, mut po2) = (
-                    dfly.d_ec.as_device_ptr(),
-                    dfly.hc_embed_norm_ptr,
-                    dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
-                );
-                // SAFETY: dfly.d_ec, hc_embed_norm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut pe as *mut _ as *mut c_void,
-                        &mut pew as *mut _ as *mut c_void,
-                        &mut po2 as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels
-                        .k_rmsnorm
-                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                }
-            }
-            let prep_hc =
-                self.prepare_linear_input(dfly.d_hcin.as_device_ptr(), 1, dfly.hc_gate.k, hi)?;
-            self.desc_linear_prepared_t(
-                prep_hc,
-                &dfly.hc_gate,
-                dfly.d_hcin.as_device_ptr(),
-                self.d_mlp_g.as_device_ptr(),
-                1,
-                hi,
-            )?;
-            self.desc_linear_prepared_t(
-                prep_hc,
-                &dfly.hc_up,
-                dfly.d_hcin.as_device_ptr(),
-                self.d_mlp_u.as_device_ptr(),
-                1,
-                hi,
-            )?;
-            {
-                let mut n_sw = DFLY_HIDDEN as i32;
-                let (mut pg, mut pu, mut ph) = (
+                let prep_hc =
+                    self.prepare_linear_input(dfly.d_hcin.as_device_ptr(), 1, dfly.hc_gate.k, hi)?;
+                self.desc_linear_prepared_t(
+                    prep_hc,
+                    &dfly.hc_gate,
+                    dfly.d_hcin.as_device_ptr(),
                     self.d_mlp_g.as_device_ptr(),
+                    1,
+                    hi,
+                )?;
+                self.desc_linear_prepared_t(
+                    prep_hc,
+                    &dfly.hc_up,
+                    dfly.d_hcin.as_device_ptr(),
                     self.d_mlp_u.as_device_ptr(),
+                    1,
+                    hi,
+                )?;
+                {
+                    let mut n_sw = DFLY_HIDDEN as i32;
+                    let (mut pg, mut pu, mut ph) = (
+                        self.d_mlp_g.as_device_ptr(),
+                        self.d_mlp_u.as_device_ptr(),
+                        self.d_mlp_h.as_device_ptr(),
+                    );
+                    // SAFETY: d_mlp_{g,u,h} hold at least DFLY_HIDDEN elements.
+                    unsafe {
+                        let mut a: [*mut c_void; 4] = [
+                            &mut pg as *mut _ as *mut c_void,
+                            &mut pu as *mut _ as *mut c_void,
+                            &mut ph as *mut _ as *mut c_void,
+                            &mut n_sw as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_swiglu_unclamped.launch(
+                            (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                }
+                self.desc_linear_t(
+                    &dfly.hc_down,
                     self.d_mlp_h.as_device_ptr(),
-                );
-                // SAFETY: d_mlp_{g,u,h} hold at least DFLY_HIDDEN elements.
-                unsafe {
-                    let mut a: [*mut c_void; 4] = [
-                        &mut pg as *mut _ as *mut c_void,
-                        &mut pu as *mut _ as *mut c_void,
-                        &mut ph as *mut _ as *mut c_void,
-                        &mut n_sw as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_swiglu_unclamped.launch(
-                        (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
+                    self.d_o_proj.as_device_ptr(),
+                    1,
+                    hi,
+                )?;
+                dfly.d_hcorr
+                    .copy_from_dev_async(0, hfj_ptr, DFLY_HIDDEN * 4, &self.stream)?;
+                {
+                    let mut n_add = DFLY_HIDDEN as i32;
+                    let (mut pd, mut ps) =
+                        (dfly.d_hcorr.as_device_ptr(), self.d_o_proj.as_device_ptr());
+                    // SAFETY: dfly.d_hcorr and d_o_proj hold DFLY_HIDDEN f32 elements.
+                    unsafe {
+                        let mut a: [*mut c_void; 3] = [
+                            &mut pd as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                            &mut n_add as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_add_vec.launch(
+                            (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
                 }
-            }
-            self.desc_linear_t(
-                &dfly.hc_down,
-                self.d_mlp_h.as_device_ptr(),
-                self.d_o_proj.as_device_ptr(),
-                1,
-                hi,
-            )?;
-            dfly.d_hcorr
-                .copy_from_dev_async(0, hfj_ptr, DFLY_HIDDEN * 4, &self.stream)?;
-            {
-                let mut n_add = DFLY_HIDDEN as i32;
-                let (mut pd, mut ps) = (dfly.d_hcorr.as_device_ptr(), self.d_o_proj.as_device_ptr());
-                // SAFETY: dfly.d_hcorr and d_o_proj hold DFLY_HIDDEN f32 elements.
-                unsafe {
-                    let mut a: [*mut c_void; 3] = [
-                        &mut pd as *mut _ as *mut c_void,
-                        &mut ps as *mut _ as *mut c_void,
-                        &mut n_add as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_add_vec.launch(
-                        (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
 
-            if self.dfly_conf_threshold > 0.0 && j > 1 {
-                let (mut phc, mut pw, mut pb, mut po) = (
-                    dfly.d_hcorr.as_device_ptr(),
-                    dfly.conf_w_ptr,
-                    dfly.conf_b_ptr,
-                    dfly.d_conf.as_device_ptr(),
-                );
-                let mut d_i = DFLY_HIDDEN as i32;
-                // SAFETY: dfly.d_hcorr, conf_w/b, and dfly.d_conf are valid device allocations.
-                unsafe {
-                    let mut a: [*mut c_void; 5] = [
-                        &mut phc as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut pb as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels
-                        .k_dfly_conf_score
-                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                }
-                let mut conf_val = 0.0f32;
-                dfly.d_conf
-                    .download_at_async(0, core::slice::from_mut(&mut conf_val), &self.stream)?;
-                self.stream.synchronize()?;
-                if conf_val < self.dfly_conf_threshold {
-                    break;
+                if check_conf {
+                    let (mut phc, mut pw, mut pb, mut po) = (
+                        dfly.d_hcorr.as_device_ptr(),
+                        dfly.conf_w_ptr,
+                        dfly.conf_b_ptr,
+                        dfly.d_conf.as_device_ptr(),
+                    );
+                    let mut d_i = DFLY_HIDDEN as i32;
+                    // SAFETY: dfly.d_hcorr, conf_w/b, and dfly.d_conf are valid device allocations.
+                    unsafe {
+                        let mut a: [*mut c_void; 5] = [
+                            &mut phc as *mut _ as *mut c_void,
+                            &mut pw as *mut _ as *mut c_void,
+                            &mut pb as *mut _ as *mut c_void,
+                            &mut po as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_dfly_conf_score.launch(
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
+                    // SAFETY: dfly.h_conf holds 1 f32 in pinned host memory exclusively used by this D2H copy.
+                    let conf_s = unsafe {
+                        core::slice::from_raw_parts_mut(dfly.h_conf.as_ptr() as *mut f32, 1)
+                    };
+                    dfly.d_conf.download_at_async(0, conf_s, &self.stream)?;
                 }
             }
 
             let cand_res = if let Some(lm_code_i) = lm_code_opt.filter(|_| cand_n > 0) {
-                let cand_off = (j - 1) * cand_n * 4;
-                let (mut pw, mut pcand, mut px, mut pout) = (
-                    self.head.lm_head.dev_ptr,
-                    dfly.d_cand.as_device_ptr() + cand_off as u64,
-                    dfly.d_hcorr.as_device_ptr(),
-                    dfly.d_cscore.as_device_ptr(),
-                );
-                let (mut n_i, mut hid_i, mut cid_i) =
-                    (cand_n as i32, DFLY_HIDDEN as i32, lm_code_i);
-                // SAFETY: lm_head, dfly.d_cand slice, dfly.d_hcorr, and dfly.d_cscore hold cand_n candidates.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut pcand as *mut _ as *mut c_void,
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pout as *mut _ as *mut c_void,
-                        &mut n_i as *mut _ as *mut c_void,
-                        &mut hid_i as *mut _ as *mut c_void,
-                        &mut cid_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_dfly_cand_score.launch(
-                        (((cand_n + 7) / 8) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
+                let mut stop_low_conf = false;
                 {
+                    let dfly = self
+                        .dfly
+                        .as_ref()
+                        .ok_or_else(|| "missing dfly state".to_string())?;
+                    let cand_off = (j - 1) * cand_n * 4;
+                    let (mut pw, mut pcand, mut px, mut pout) = (
+                        self.head.lm_head.dev_ptr,
+                        dfly.d_cand.as_device_ptr() + cand_off as u64,
+                        dfly.d_hcorr.as_device_ptr(),
+                        dfly.d_cscore.as_device_ptr(),
+                    );
+                    let (mut n_i, mut hid_i, mut cid_i) =
+                        (cand_n as i32, DFLY_HIDDEN as i32, lm_code_i);
+                    // SAFETY: lm_head, dfly.d_cand slice, dfly.d_hcorr, and dfly.d_cscore hold cand_n candidates.
+                    unsafe {
+                        let mut a: [*mut c_void; 7] = [
+                            &mut pw as *mut _ as *mut c_void,
+                            &mut pcand as *mut _ as *mut c_void,
+                            &mut px as *mut _ as *mut c_void,
+                            &mut pout as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut hid_i as *mut _ as *mut c_void,
+                            &mut cid_i as *mut _ as *mut c_void,
+                        ];
+                        self.kernels.k_dfly_cand_score.launch(
+                            (((cand_n + 7) / 8) as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
                     // SAFETY: dfly.h_cand holds DFLY_TOPN_CANDS >= cand_n i32 elements.
                     let c_ids = unsafe {
                         core::slice::from_raw_parts_mut(dfly.h_cand.as_ptr() as *mut i32, cand_n)
@@ -2063,8 +2588,20 @@ impl Hy4GpuRuntime {
                         .download_at_async(cand_off, c_ids, &self.stream)?;
                     dfly.d_cscore.download_at_async(0, c_sc, &self.stream)?;
                     self.stream.synchronize()?;
-                    self.dfly_cand_ids[..cand_n].copy_from_slice(c_ids);
-                    self.dfly_cand_scores[..cand_n].copy_from_slice(c_sc);
+                    if check_conf {
+                        // SAFETY: stream synchronized; dfly.h_conf holds 1 valid f32 written by d_conf D2H.
+                        let conf_val = unsafe { *(dfly.h_conf.as_ptr() as *const f32) };
+                        if conf_val < self.dfly_conf_threshold {
+                            stop_low_conf = true;
+                        }
+                    }
+                    if !stop_low_conf {
+                        self.dfly_cand_ids[..cand_n].copy_from_slice(c_ids);
+                        self.dfly_cand_scores[..cand_n].copy_from_slice(c_sc);
+                    }
+                }
+                if stop_low_conf {
+                    break;
                 }
                 if greedy {
                     let mut best_i = 0usize;
@@ -2092,9 +2629,27 @@ impl Hy4GpuRuntime {
                     }
                 }
             } else {
+                if check_conf {
+                    self.stream.synchronize()?;
+                    let dfly = self
+                        .dfly
+                        .as_ref()
+                        .ok_or_else(|| "missing dfly state".to_string())?;
+                    // SAFETY: stream synchronized; dfly.h_conf holds 1 valid f32 written by d_conf D2H.
+                    let conf_val = unsafe { *(dfly.h_conf.as_ptr() as *const f32) };
+                    if conf_val < self.dfly_conf_threshold {
+                        break;
+                    }
+                }
+                let hcorr_ptr = self
+                    .dfly
+                    .as_ref()
+                    .ok_or_else(|| "missing dfly state".to_string())?
+                    .d_hcorr
+                    .as_device_ptr();
                 self.trunk_linear_t(
                     &self.head.lm_head,
-                    dfly.d_hcorr.as_device_ptr(),
+                    hcorr_ptr,
                     self.d_logits.as_device_ptr(),
                     1,
                     hi,

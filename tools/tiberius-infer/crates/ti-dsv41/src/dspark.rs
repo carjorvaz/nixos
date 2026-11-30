@@ -35,6 +35,8 @@ pub const DSPARK_MAIN_HIDDEN_DIM: usize = DSPARK_NUM_LAYERS * DSPARK_HIDDEN;
 pub const DSPARK_CONF_PROJ_DIM: usize = DSPARK_HIDDEN + DSPARK_MARKOV_RANK;
 pub const DSPARK_VOCAB_SIZE: usize = 129_280;
 pub const DSPARK_PRUNED_VOCAB_SIZE: usize = 32_768;
+pub const DSPARK_CAPTURE_MAX_M: usize = 256;
+pub const DSPARK_HISTORY_RING_SLOTS: usize = 512;
 pub const DSPARK_KV_RING_BYTES: usize =
     DSPARK_NUM_LAYERS * DSPARK_SLIDING_WINDOW * DSV41_HEAD_DIM * 2;
 
@@ -3491,6 +3493,8 @@ pub fn estimate_dspark_vram_reserve_mib(gguf_path: &Path, prune_vocab: usize) ->
         + mw2_eff_bytes
         + out_eff_bytes
         + DSPARK_KV_RING_BYTES
+        + DSPARK_CAPTURE_MAX_M * DSPARK_MAIN_HIDDEN_DIM * 4
+        + DSPARK_HISTORY_RING_SLOTS * DSPARK_NUM_LAYERS * DSV41_HEAD_DIM * 2
         + 16 * 1024 * 1024
         + 64 * 1024 * 1024;
     Ok((total_bytes + (1024 * 1024 - 1)) / (1024 * 1024))
@@ -3716,6 +3720,8 @@ pub struct Dspark1017Runner {
     dev_markov_e_q8_1: CudaBuffer,
     dev_base_logits: CudaBuffer,
     dev_markov_delta: CudaBuffer,
+    kv_history_rings: [CudaBuffer; DSPARK_NUM_LAYERS],
+    kv_history_valid_from: usize,
 
     pin_emb: CudaPinnedBuffer,
     pin_cur: CudaPinnedBuffer,
@@ -4042,13 +4048,22 @@ impl Dspark1017Runner {
         let dev_topk_ids = rt.ctx.alloc_bytes(b * cfg.n_expert_used * 4)?;
         let dev_topk_weights = rt.ctx.alloc_bytes(b * cfg.n_expert_used * 4)?;
         let dev_cpu_moe_out = rt.ctx.alloc_bytes(b * d * 4)?;
-        let dev_pos = rt.ctx.alloc_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let dev_pos = rt.ctx.alloc_bytes(DSPARK_CAPTURE_MAX_M * 4)?;
         let dev_markov_e = rt.ctx.alloc_bytes(cfg.markov_rank * 4)?;
         let dev_markov_e_q8_1 = rt
             .ctx
             .alloc_bytes((cfg.markov_rank / 32).max(1) * BLOCK_Q8_1_BYTES)?;
         let dev_base_logits = rt.ctx.alloc_bytes(b * eff_vocab_size * 4)?;
         let dev_markov_delta = rt.ctx.alloc_bytes(eff_vocab_size * 4)?;
+        let hist_ring_bytes = DSPARK_HISTORY_RING_SLOTS * hd * 2;
+        let kv_history_rings = [
+            rt.ctx.alloc_bytes(hist_ring_bytes)?,
+            rt.ctx.alloc_bytes(hist_ring_bytes)?,
+            rt.ctx.alloc_bytes(hist_ring_bytes)?,
+        ];
+        for r in &kv_history_rings {
+            r.memset_zero_async(0, r.bytes(), &stream)?;
+        }
 
         let mut pin_emb = rt.ctx.alloc_pinned_bytes(b * d * 4)?;
         unsafe {
@@ -4070,7 +4085,7 @@ impl Dspark1017Runner {
         let pin_logits_row = rt.ctx.alloc_pinned_bytes(eff_vocab_size * 4)?;
         let pin_topk_ids = rt.ctx.alloc_pinned_bytes(b * cfg.n_expert_used.max(4) * 4)?;
         let pin_topk_wts = rt.ctx.alloc_pinned_bytes(b * cfg.n_expert_used.max(4) * 4)?;
-        let pin_pos = rt.ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let pin_pos = rt.ctx.alloc_pinned_bytes(DSPARK_CAPTURE_MAX_M * 4)?;
         let pin_markov_e = rt.ctx.alloc_pinned_bytes(cfg.markov_rank * 4)?;
 
         let scratch_bytes = cur_f32.bytes()
@@ -4104,7 +4119,8 @@ impl Dspark1017Runner {
             + dev_markov_e.bytes()
             + dev_markov_e_q8_1.bytes()
             + dev_base_logits.bytes()
-            + dev_markov_delta.bytes();
+            + dev_markov_delta.bytes()
+            + 3 * hist_ring_bytes;
         let total_vram_bytes = model.total_vram_bytes + draft_output_weight.bytes() + scratch_bytes;
 
         stream.synchronize()?;
@@ -4208,6 +4224,8 @@ impl Dspark1017Runner {
             dev_markov_e_q8_1,
             dev_base_logits,
             dev_markov_delta,
+            kv_history_rings,
+            kv_history_valid_from: 0,
             pin_emb,
             pin_cur,
             pin_h_collapsed,
@@ -4231,7 +4249,68 @@ impl Dspark1017Runner {
 
     pub fn reset(&mut self) -> Result<(), String> {
         self.model.reset_kv(&self.stream)?;
+        for r in &self.kv_history_rings {
+            r.memset_zero_async(0, r.bytes(), &self.stream)?;
+        }
+        self.kv_history_valid_from = 0;
         self.stream.synchronize()
+    }
+
+    pub fn invalidate_kv(&mut self) {
+        self.model.committed_seq_len = 0;
+        self.kv_history_valid_from = usize::MAX;
+    }
+
+    pub fn can_rewind_kv(&self, new_seq_len: usize, slot_seq_len: usize) -> bool {
+        if self.model.committed_seq_len != slot_seq_len || new_seq_len > slot_seq_len {
+            return false;
+        }
+        if new_seq_len == slot_seq_len {
+            return true;
+        }
+        let need_start = new_seq_len.saturating_sub(self.model.cfg.sliding_window);
+        need_start >= self.kv_history_valid_from
+    }
+
+    pub fn rewind_kv(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if new_seq_len == self.model.committed_seq_len {
+            return Ok(());
+        }
+        let swa = self.model.cfg.sliding_window;
+        let need_start = new_seq_len.saturating_sub(swa);
+        if new_seq_len > self.model.committed_seq_len || need_start < self.kv_history_valid_from {
+            return Err(format!(
+                "DSpark rewind_kv({new_seq_len}) out of history range [{}..={}]",
+                self.kv_history_valid_from, self.model.committed_seq_len
+            ));
+        }
+        if new_seq_len == 0 {
+            return self.reset();
+        }
+        let row_bytes = DSV41_HEAD_DIM * 2;
+        let mut pos = need_start;
+        while pos < new_seq_len {
+            let dst_slot = pos % swa;
+            let src_slot = pos % DSPARK_HISTORY_RING_SLOTS;
+            let seg = (new_seq_len - pos)
+                .min(swa - dst_slot)
+                .min(DSPARK_HISTORY_RING_SLOTS - src_slot);
+            let nbytes = seg * row_bytes;
+            for il in 0..self.model.cfg.block_count {
+                let src_ptr =
+                    self.kv_history_rings[il].as_device_ptr() + (src_slot * row_bytes) as u64;
+                self.model.mtp_kv_rings[il].copy_from_dev_async(
+                    dst_slot * row_bytes,
+                    src_ptr,
+                    nbytes,
+                    &self.stream,
+                )?;
+            }
+            pos += seg;
+        }
+        self.stream.synchronize()?;
+        self.model.committed_seq_len = new_seq_len;
+        Ok(())
     }
 
     fn rms_norm(&self, x_dev: u64, w_dev: u64, y_dev: u64, rows: usize, dim: usize) -> Result<(), String> {
@@ -4651,11 +4730,22 @@ impl Dspark1017Runner {
     }
 
     fn apply_rope(&self, x_dev: u64, nt: usize, n_heads: usize, sin_sign: f32) -> Result<(), String> {
+        self.apply_rope_at(x_dev, self.dev_pos.as_device_ptr(), nt, n_heads, sin_sign)
+    }
+
+    fn apply_rope_at(
+        &self,
+        x_dev: u64,
+        pos_dev: u64,
+        nt: usize,
+        n_heads: usize,
+        sin_sign: f32,
+    ) -> Result<(), String> {
         let hd = DSV41_HEAD_DIM;
         let n_rot = self.model.cfg.n_rot;
         let n_nope = hd - n_rot;
         let mut x = x_dev;
-        let mut pos = self.dev_pos.as_device_ptr();
+        let mut pos = pos_dev;
         let mut nt_i = nt as i32;
         let mut nh_i = n_heads as i32;
         let mut hd_i = hd as i32;
@@ -4669,6 +4759,7 @@ impl Dspark1017Runner {
         let mut bf = 0.0f32;
         let mut bs = 0.0f32;
         let mut ss = sin_sign;
+        // SAFETY: device pointers and rope parameters match k_rope_dsv41 ABI.
         unsafe {
             self.kernels.rope_dsv41.launch(
                 (n_heads as u32, nt as u32, 1),
@@ -5525,11 +5616,6 @@ impl Dspark1017Runner {
         if n_committed == 0 {
             return Ok(());
         }
-        if n_committed > DSV41_MAX_SPEC_M {
-            return Err(format!(
-                "inject_committed_kv: n_committed={n_committed} > {DSV41_MAX_SPEC_M}"
-            ));
-        }
         let main_hidden_ptr = rt
             .dspark_main_hidden_device_ptr()
             .ok_or("rt.dspark_main_hidden capture is not enabled")?;
@@ -5537,94 +5623,136 @@ impl Dspark1017Runner {
         let d = self.model.cfg.n_embd;
         let hd = DSV41_HEAD_DIM;
         let swa = self.model.cfg.sliding_window;
+        let cap_n = n_committed.min(DSPARK_CAPTURE_MAX_M);
+        let cap_start_pos = start_pos + (n_committed - cap_n);
+        let end_pos = start_pos + n_committed;
 
+        // SAFETY: pin_pos and dev_pos hold DSPARK_CAPTURE_MAX_M i32 elements and cap_n <= DSPARK_CAPTURE_MAX_M.
         unsafe {
-            let pos_sl = pin_mut_slice::<i32>(&mut self.pin_pos, n_committed);
-            for j in 0..n_committed {
-                pos_sl[j] = (start_pos + j) as i32;
+            let pos_sl = pin_mut_slice::<i32>(&mut self.pin_pos, cap_n);
+            for j in 0..cap_n {
+                pos_sl[j] = (cap_start_pos + j) as i32;
             }
             self.dev_pos
-                .upload_at_async(0, pin_slice::<i32>(&self.pin_pos, n_committed), &self.stream)?;
+                .upload_at_async(0, pin_slice::<i32>(&self.pin_pos, cap_n), &self.stream)?;
         }
 
         let fc_ptr = self.model.weight_bufs[self.model.fc.buf_idx].as_device_ptr();
-        self.matmul_dev(
-            fc_ptr,
-            self.model.fc.ty,
-            self.model.fc.is_q8_0_soa,
-            main_hidden_ptr,
-            self.x_q8_1.as_device_ptr(),
-            self.cur_f32.as_device_ptr(),
-            n_committed,
-            d,
-            DSPARK_MAIN_HIDDEN_DIM,
-            false,
-        )?;
-        self.rms_norm(
-            self.cur_f32.as_device_ptr(),
-            self.model.weight_bufs[self.model.enc_output_norm.buf_idx].as_device_ptr(),
-            self.cur_f32.as_device_ptr(),
-            n_committed,
-            d,
-        )?;
-        self.quantize_q8_1(
-            self.cur_f32.as_device_ptr(),
-            self.x_q8_1.as_device_ptr(),
-            n_committed,
-            d,
-        )?;
+        let mut off = 0usize;
+        while off < cap_n {
+            let chunk = (cap_n - off).min(DSV41_MAX_SPEC_M);
+            let chunk_hidden_ptr =
+                main_hidden_ptr + (off * DSPARK_MAIN_HIDDEN_DIM * 4) as u64;
+            let chunk_pos_ptr = self.dev_pos.as_device_ptr() + (off * 4) as u64;
 
-        for il in 0..self.model.cfg.block_count {
-            let lyr = &self.model.layers[il];
-            let wkv_ptr = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
             self.matmul_dev(
-                wkv_ptr,
-                lyr.wkv.ty,
-                lyr.wkv.is_q8_0_soa,
-                self.cur_f32.as_device_ptr(),
+                fc_ptr,
+                self.model.fc.ty,
+                self.model.fc.is_q8_0_soa,
+                chunk_hidden_ptr,
                 self.x_q8_1.as_device_ptr(),
-                self.kv_blk.as_device_ptr(),
-                n_committed,
-                hd,
+                self.cur_f32.as_device_ptr(),
+                chunk,
                 d,
-                true,
+                DSPARK_MAIN_HIDDEN_DIM,
+                false,
             )?;
             self.rms_norm(
-                self.kv_blk.as_device_ptr(),
-                self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
-                self.kv_blk.as_device_ptr(),
-                n_committed,
-                hd,
+                self.cur_f32.as_device_ptr(),
+                self.model.weight_bufs[self.model.enc_output_norm.buf_idx].as_device_ptr(),
+                self.cur_f32.as_device_ptr(),
+                chunk,
+                d,
             )?;
-            self.apply_rope(self.kv_blk.as_device_ptr(), n_committed, 1, 1.0)?;
+            self.quantize_q8_1(
+                self.cur_f32.as_device_ptr(),
+                self.x_q8_1.as_device_ptr(),
+                chunk,
+                d,
+            )?;
 
-            let mut kvp = self.kv_blk.as_device_ptr();
-            let mut ringp = self.model.mtp_kv_rings[il].as_device_ptr();
-            let mut posp = self.dev_pos.as_device_ptr();
-            let mut nt_i = n_committed as i32;
-            let mut hd_i = hd as i32;
-            let mut rs_i = swa as i32;
-            unsafe {
-                self.kernels.kv_write_raw_f16.launch(
-                    (div_ceil(n_committed * hd, 256), 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut [
-                        &mut kvp as *mut _ as *mut c_void,
-                        &mut ringp as *mut _ as *mut c_void,
-                        &mut posp as *mut _ as *mut c_void,
-                        &mut nt_i as *mut _ as *mut c_void,
-                        &mut hd_i as *mut _ as *mut c_void,
-                        &mut rs_i as *mut _ as *mut c_void,
-                    ],
+            for il in 0..self.model.cfg.block_count {
+                let lyr = &self.model.layers[il];
+                let wkv_ptr = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
+                self.matmul_dev(
+                    wkv_ptr,
+                    lyr.wkv.ty,
+                    lyr.wkv.is_q8_0_soa,
+                    self.cur_f32.as_device_ptr(),
+                    self.x_q8_1.as_device_ptr(),
+                    self.kv_blk.as_device_ptr(),
+                    chunk,
+                    hd,
+                    d,
+                    true,
                 )?;
+                self.rms_norm(
+                    self.kv_blk.as_device_ptr(),
+                    self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
+                    self.kv_blk.as_device_ptr(),
+                    chunk,
+                    hd,
+                )?;
+                self.apply_rope_at(self.kv_blk.as_device_ptr(), chunk_pos_ptr, chunk, 1, 1.0)?;
+
+                let mut kvp = self.kv_blk.as_device_ptr();
+                let mut ringp = self.model.mtp_kv_rings[il].as_device_ptr();
+                let mut posp = chunk_pos_ptr;
+                let mut nt_i = chunk as i32;
+                let mut hd_i = hd as i32;
+                let mut rs_i = swa as i32;
+                // SAFETY: device pointers and ring size match k_kv_write_raw_f16 ABI.
+                unsafe {
+                    self.kernels.kv_write_raw_f16.launch(
+                        (div_ceil(chunk * hd, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut kvp as *mut _ as *mut c_void,
+                            &mut ringp as *mut _ as *mut c_void,
+                            &mut posp as *mut _ as *mut c_void,
+                            &mut nt_i as *mut _ as *mut c_void,
+                            &mut hd_i as *mut _ as *mut c_void,
+                            &mut rs_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+
+                let mut hringp = self.kv_history_rings[il].as_device_ptr();
+                let mut hrs_i = DSPARK_HISTORY_RING_SLOTS as i32;
+                // SAFETY: kv_history_rings holds DSPARK_HISTORY_RING_SLOTS rows of hd f16 elements.
+                unsafe {
+                    self.kernels.kv_write_raw_f16.launch(
+                        (div_ceil(chunk * hd, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut kvp as *mut _ as *mut c_void,
+                            &mut hringp as *mut _ as *mut c_void,
+                            &mut posp as *mut _ as *mut c_void,
+                            &mut nt_i as *mut _ as *mut c_void,
+                            &mut hd_i as *mut _ as *mut c_void,
+                            &mut hrs_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
             }
+            off += chunk;
         }
         self.stream.synchronize()?;
-        self.model.committed_seq_len = start_pos + n_committed;
+        if cap_start_pos != self.model.committed_seq_len
+            || self.kv_history_valid_from > cap_start_pos
+        {
+            self.kv_history_valid_from = cap_start_pos;
+        }
+        self.kv_history_valid_from = self
+            .kv_history_valid_from
+            .max(end_pos.saturating_sub(DSPARK_HISTORY_RING_SLOTS));
+        self.model.committed_seq_len = end_pos;
         self.stats.inject_calls += 1;
-        self.stats.inject_tokens += n_committed as u64;
+        self.stats.inject_tokens += cap_n as u64;
         self.stats.inject_us += t0.elapsed().as_micros() as u64;
         Ok(())
     }
@@ -5639,19 +5767,17 @@ impl Dspark1017Runner {
         }
         rt.reset()?;
         self.reset()?;
-        let (bulk_len, tail_chunks) =
-            plan_dspark_prefill_chunks(prompt.len(), self.model.cfg.sliding_window, DSV41_MAX_SPEC_M);
-        if bulk_len > 0 {
-            let _ = rt.forward_chunk(&prompt[..bulk_len], &prompt[..bulk_len], 0, false)?;
-        }
         let mut last_logits = Vec::new();
-        for (idx, &(c0, c1)) in tail_chunks.iter().enumerate() {
-            let is_last = idx + 1 == tail_chunks.len();
-            let lg = rt.forward_chunk(&prompt[c0..c1], &prompt[..c1], c0, is_last)?;
-            self.inject_committed_kv(rt, c0, c1 - c0)?;
+        let mut off = 0usize;
+        while off < prompt.len() {
+            let take = (prompt.len() - off).min(rt.max_chunk);
+            let is_last = off + take == prompt.len();
+            let lg = rt.forward_chunk(&prompt[off..off + take], &prompt[..off + take], off, is_last)?;
+            self.inject_committed_kv(rt, off, take)?;
             if is_last {
                 last_logits = lg.unwrap_or_default();
             }
+            off += take;
         }
         Ok(last_logits)
     }
