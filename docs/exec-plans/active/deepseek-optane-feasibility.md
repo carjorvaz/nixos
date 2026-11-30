@@ -332,3 +332,69 @@ and 139.8 GB** against GSQ IQ1_M's 120.7 GB — IQ1_S is the byte-neutral pick (
 and still scores 83.53 against 81.78 on Unsloth's 6-task average (Aider 36.5 vs
 29.8). Upstream v0.2.9 reads Unsloth `UD-IQ1_S`/`UD-IQ1_M` and the 4-shard DeepSeek
 layout, so no fork is needed to load them.
+
+## 11. 2026-11-01 — the BIOS-lever union is dead (measured)
+
+One controlled pass over every memory knob this BIOS exposes, on the lone-module
+config that fails:
+
+- BIOS **V7.206.B80** exposes `Enforce POR`, `PPR Type`, **`Memory Frequency`**,
+  `MRC Promote Warnings`, `Promote Warnings`, `ECC Checking`, the NVDIMM entries,
+  `Memory Topology` and `Memory RAS Configuration`. It does **not** expose
+  **Data Scrambling** or **MRC Fast Boot** (Common RefCode is MMCFG/MMIO/NUMA only).
+- `Memory RAS Configuration` already had **ADDDC Sparing**, Patrol Scrub and Rank
+  Sparing **disabled**; nothing to change there.
+- Control boot with the 8 GB: `dmidecode` reports **Configured Memory Speed
+  1866 MT/s** on A0 and A1, i.e. the setting applied. Topology reads
+  `A0 2400MT/s Micron SRx4 8GB RDIMM`, `A1 2400MT/s Intel SRx4 126GB AEP-DIMM`
+  (the DCPMM trains at the DRAM speed, not its 2666 rated bin).
+- 32 GB `PC4-19200R 2Rx4` alone in A0, Optane removed, at **1866**: **no POST,
+  no video signal, no network** — identical to the Auto/2133/2400 attempts. The
+  frequency bin is not the cause; the module never reaches training. Both
+  `MRC Promote Warnings` and `Promote Warnings` were **enabled** for this attempt
+  (so a promoted warning would have shown) and the screen still produced nothing.
+- Reverted the same session: `Memory Frequency` back to `Auto`, both warning
+  toggles back to `Disabled`; `dmidecode` confirms **2400 MT/s** on A0/A1 and the
+  strata lane active.
+
+**BMC caveat recorded for future sessions:** `/api/system_inventory/dimm_info` is
+SMBIOS-populated at POST, not a live SMBus scan. After `mc reset cold` every slot
+reads `DEVPRESENCE 0` until a successful POST, so an empty entry is *not* evidence
+that a module's SPD is unreadable. The earlier "BMC can characterise the stick"
+plan is therefore void on this firmware.
+
+**What is left:** the batch's EEPROM (CH341A read of one module) and one
+validated 32 GB RDIMM (factory P/N, returnable). The former is read-only and
+cheap; the latter is the only test that yields a working lane if the modules are
+incompatible.
+
+## 12. Next session — the SPD read (gear ordered 2026-11-01)
+
+Ordered on AliExpress: a 288-pin DDR4 SPD socket (its reviews confirm it is
+CH341A-specific), a CH341A with SOIC8 clip, an ANENG DT830B, and Dupont M-F and
+F-F 20 cm leads. The 9 V battery comes from Mauser locally.
+
+Procedure when it lands:
+
+1. With nothing attached, meter the CH341A: VCC and idle SDA should read 3.3 V,
+   not 5 — the common clone drives 5 V even with the jumper at 3.3 V.
+2. Seat one 32 GB module in the socket and meter VDDSPD on the adapter header.
+   Expect 2.5-3.3 V. DDR4 SPD EEPROMs (EE1004-1 class; M34E04/TSE2004) are often
+   2.5 V nominal, so check the chip marking before powering if it reads higher.
+3. Read **both** pages: 512 B total as two 256-byte halves at 0x50 and 0x51
+   (`ch341eeprom` or `imsprog` from nixpkgs — libusb, works on macOS and on
+   tiberius, no Windows).
+4. Verdict: a coherent DDR4 RDIMM structure (byte 2 = 0x0C, byte 3 = 0x01, sane
+   timing block, a real JEDEC manufacturer ID and part number in the second page)
+   means the modules are genuine and the board/MRC is the problem. 0xFF/0x00 runs
+   or a blank manufacturing block means the batch's EEPROM is the fault.
+
+Host notes for a fresh session:
+
+- tiberius' BMC moved to **192.168.1.128** (DHCP), root/root. IPMI works; SOL
+  wedges after the first activation ("SOL session closed by BMC") until the next
+  power cycle, and the web KVM is the legacy Java JViewer (port 7578).
+- `/api/system_inventory/dimm_info` is SMBIOS-populated at POST, not a live SMBus
+  scan — do not read an empty slot as evidence about a module.
+- Box left as found: 2400 MT/s on A0/A1, 7.4 GiB, strata lane serving (262144 ctx,
+  ~90 tok/s at 99% hit).
