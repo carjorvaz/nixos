@@ -5,11 +5,24 @@
   ...
 }:
 
-# tiberius-infer (Hy4-Flash-SQ-128 / SQ-96 + Engram-Q8) systemd service module.
-# Disabled by default; intended for explicit operator switchover on tiberius
-# (conflicts with tiberius-strata and fallback engines so only one holds GPU VRAM).
+# tiberius-infer (Hy4-Flash-SQ-128 / SQ-96 + Engram-Q8, and DeepSeek-V4.1-Flash GGUF)
+# systemd service module. Disabled by default; intended for explicit operator
+# switchover on tiberius (conflicts bidirectionally with tiberius-strata and
+# fallback engines so only one holds GPU VRAM).
 let
   cfg = config.services.tiberius-infer;
+
+  hy4DraftModes = [
+    "off"
+    "dfly2"
+  ];
+
+  dsv41DraftModes = [
+    "off"
+    "suffix"
+    "dspark"
+    "hybrid"
+  ];
 
   modelSpecs = {
     sq128 = {
@@ -80,7 +93,16 @@ let
 
   isDsv41 = cfg.model == "dsv41";
   selectedModel = modelSpecs.${if isDsv41 then "sq128" else cfg.model};
-  selectedDraft = selectedModel.draftPresets.${cfg.draftMode};
+  selectedDraft =
+    selectedModel.draftPresets.${
+      if builtins.hasAttr cfg.draftMode selectedModel.draftPresets then cfg.draftMode else "off"
+    };
+  usesDspark =
+    isDsv41
+    && builtins.elem cfg.draftMode [
+      "dspark"
+      "hybrid"
+    ];
 in
 {
   options.services.tiberius-infer = {
@@ -102,9 +124,19 @@ in
       type = lib.types.enum [
         "off"
         "dfly2"
+        "suffix"
+        "dspark"
+        "hybrid"
       ];
-      default = "dfly2";
-      description = "Speculative decoding mode (`off` or `dfly2`).";
+      default = if cfg.model == "dsv41" then "off" else "dfly2";
+      defaultText = lib.literalExpression ''if config.services.tiberius-infer.model == "dsv41" then "off" else "dfly2"'';
+      description = "Speculative decoding mode (`off` or `dfly2` for Hy4-Flash `sq128`/`sq96`; `off`, `suffix`, `dspark`, or `hybrid` for `dsv41`).";
+    };
+
+    dsparkGgufPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Path to the DSpark-1017 GGUF drafter when `model = \"dsv41\"` and `draftMode` is `dspark` or `hybrid`.";
     };
 
     host = lib.mkOption {
@@ -145,6 +177,25 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = isDsv41 || builtins.elem cfg.draftMode hy4DraftModes;
+        message = "services.tiberius-infer.draftMode = \"${cfg.draftMode}\" is not supported for model = \"${cfg.model}\" (expected \"off\" or \"dfly2\").";
+      }
+      {
+        assertion = !isDsv41 || builtins.elem cfg.draftMode dsv41DraftModes;
+        message = "services.tiberius-infer.draftMode = \"${cfg.draftMode}\" is not supported for model = \"dsv41\" (expected \"off\", \"suffix\", \"dspark\", or \"hybrid\").";
+      }
+      {
+        assertion = !usesDspark || (cfg.dsparkGgufPath != null && cfg.dsparkGgufPath != "");
+        message = "services.tiberius-infer.dsparkGgufPath must be set when model = \"dsv41\" and draftMode is \"${cfg.draftMode}\".";
+      }
+      {
+        assertion = cfg.dsparkGgufPath == null || usesDspark;
+        message = "services.tiberius-infer.dsparkGgufPath is only used when model = \"dsv41\" and draftMode is \"dspark\" or \"hybrid\".";
+      }
+    ];
+
     systemd.services.tiberius-infer = {
       description = "tiberius-infer (${cfg.model}, draft=${cfg.draftMode}) on RTX 2080 Ti / Optane";
       wantedBy = [ "multi-user.target" ];
@@ -162,35 +213,58 @@ in
         "tiberius-qwen38-uncensored.service"
         "tiberius-ninfer.service"
       ];
-      unitConfig.WantsMountsFor =
-        if isDsv41 then
-          [
-            "/optane-pool"
-            "/data"
-          ]
-        else
-          [ "/optane-pool" ];
+      unitConfig = {
+        WantsMountsFor =
+          if isDsv41 then
+            [
+              "/optane-pool"
+              "/data"
+            ]
+          else
+            [ "/optane-pool" ];
+        StartLimitIntervalSec = 600;
+        StartLimitBurst = 5;
+      };
       environment = {
         LD_LIBRARY_PATH = "${config.hardware.nvidia.package}/lib";
         TI_CPU_SPIN_US = "2500";
-      };
+      }
+      // lib.optionalAttrs isDsv41 (
+        {
+          TI_DSV41_THREADS = toString cfg.threads;
+          TI_DSV41_CPU_THREADS = toString cfg.threads;
+          TI_DSV41_SPEC_MODE = cfg.draftMode;
+        }
+        // lib.optionalAttrs (usesDspark && cfg.dsparkGgufPath != null) {
+          TI_DSV41_DSPARK_GGUF = cfg.dsparkGgufPath;
+        }
+      );
       serviceConfig = {
         Type = "exec";
         LimitMEMLOCK = "infinity";
         CapabilityBoundingSet = [ "CAP_SYS_ADMIN" ];
         AmbientCapabilities = [ "CAP_SYS_ADMIN" ];
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
         Restart = "on-failure";
         RestartSec = "10s";
+        TimeoutStopSec = "30s";
         ExecStartPre =
           if isDsv41 then
             [
               "${pkgs.coreutils}/bin/test -f ${dsv41Spec.ggufPath}"
               "${pkgs.coreutils}/bin/test -f ${dsv41Spec.profilePath}"
             ]
+            ++ lib.optional (
+              usesDspark && cfg.dsparkGgufPath != null
+            ) "${pkgs.coreutils}/bin/test -f ${lib.escapeShellArg cfg.dsparkGgufPath}"
           else
             [
               "${pkgs.coreutils}/bin/test -f ${selectedModel.strataPath}"
-              "${pkgs.coreutils}/bin/test -f ${cfg.engramPath}"
+              "${pkgs.coreutils}/bin/test -f ${lib.escapeShellArg cfg.engramPath}"
               "${pkgs.coreutils}/bin/test -f ${selectedModel.profilePath}"
             ];
         ExecStart = lib.escapeShellArgs (

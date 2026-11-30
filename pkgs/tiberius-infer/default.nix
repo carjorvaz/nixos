@@ -10,9 +10,26 @@
 }:
 
 # tiberius-infer: Rust + hand-written sm_75 PTX inference engine for Hy4-Flash
-# on RTX 2080 Ti (22 GiB VRAM) + Cascade Lake-SP (AVX2/FMA/VNNI, 0 AVX512-VBMI).
+# and DeepSeek-V4.1-Flash on RTX 2080 Ti (22 GiB VRAM) + Cascade Lake-SP
+# (AVX2/FMA/VNNI, 0 AVX512-VBMI).
 let
   c = cudaPackages;
+
+  binaries = [
+    "ti-server"
+    "ti-hy4-parity"
+    "ti-inspect"
+    "ti-roofline"
+    "ti-dsv41-bench"
+    "ti-dsv41-parity"
+    "ti-dsv41-cpubench"
+    "ti-gguf-inspect"
+    "ti-cpu-bench"
+    "ti-cuda-smoke"
+    "ti-cuda-trunk-bench"
+    "ti-engram-bench"
+    "ti-sim"
+  ];
 
   cudaHome = symlinkJoin {
     name = "tiberius-infer-cuda-home";
@@ -88,13 +105,8 @@ stdenv.mkDerivation {
     cargo test --workspace --offline --locked
 
     if objdump -d \
-      target/release/ti-server \
-      target/release/ti-hy4-parity \
-      target/release/ti-dsv41-bench \
-      target/release/ti-dsv41-parity \
-      target/release/ti-dsv41-cpubench \
-      target/release/ti-gguf-inspect \
-      | grep -qE 'vpermb|vpermi2b|vpermt2b|vpmultishiftqb'; then
+      ${lib.concatMapStringsSep " \\\n      " (bin: "target/release/${bin}") binaries} \
+      | grep -qE '(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb)([[:space:]]|$)'; then
       echo "ERROR: AVX512-VBMI opcode leaked into Cascade Lake binary" >&2
       exit 1
     fi
@@ -111,28 +123,12 @@ stdenv.mkDerivation {
     runHook preInstall
 
     mkdir -p "$out/bin" "$out/share/tiberius-infer/ptx"
-    for bin in \
-      ti-server \
-      ti-hy4-parity \
-      ti-inspect \
-      ti-roofline \
-      ti-dsv41-bench \
-      ti-dsv41-parity \
-      ti-dsv41-cpubench \
-      ti-gguf-inspect; do
+    for bin in ${lib.concatStringsSep " " binaries}; do
       install -m755 "target/release/$bin" "$out/bin/$bin"
     done
     install -m644 ptx_out/*.ptx "$out/share/tiberius-infer/ptx/"
 
-    for bin in \
-      ti-server \
-      ti-hy4-parity \
-      ti-inspect \
-      ti-roofline \
-      ti-dsv41-bench \
-      ti-dsv41-parity \
-      ti-dsv41-cpubench \
-      ti-gguf-inspect; do
+    for bin in ${lib.concatStringsSep " " binaries}; do
       wrapProgram "$out/bin/$bin" \
         --prefix PATH : "${lib.makeBinPath [ zstd ]}" \
         --set-default TI_PTX_DIR "$out/share/tiberius-infer/ptx" \
@@ -146,6 +142,10 @@ stdenv.mkDerivation {
 
     runHook postInstall
   '';
+
+  passthru = {
+    inherit binaries;
+  };
 
   meta = {
     description = "tiberius-infer Hy4-Flash & DeepSeek-V4.1-Flash inference server and diagnostics (CUDA sm_75, Cascade Lake-SP)";

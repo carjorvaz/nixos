@@ -365,11 +365,13 @@ in
         after = [
           "network-online.target"
           "nvidia-persistenced.service"
+          "tiberius-infer.service"
           "tiberius-qwen38.service"
           "tiberius-qwen38-uncensored.service"
           "tiberius-ninfer.service"
         ];
         conflicts = [
+          "tiberius-infer.service"
           "tiberius-qwen38.service"
           "tiberius-qwen38-uncensored.service"
           "tiberius-ninfer.service"

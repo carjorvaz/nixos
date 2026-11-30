@@ -110,6 +110,7 @@ in
       tiberius-qwen38-uncensored = {
         description = "Qwen3.8-27B uncensored on the RTX 2080 Ti (alternative lane)";
         conflicts = [
+          "tiberius-infer.service"
           "tiberius-qwen38.service"
           "tiberius-ninfer.service"
         ];
@@ -117,6 +118,7 @@ in
         after = [
           "tiberius-qwen38-uncensored-prepare.service"
           "nvidia-persistenced.service"
+          "tiberius-infer.service"
           "tiberius-ninfer.service"
           "tiberius-strata.service"
         ];
@@ -223,6 +225,7 @@ in
         description = "Qwen3.8-27B on the RTX 2080 Ti (vLLM)";
         wantedBy = lib.mkForce [ ];
         conflicts = [
+          "tiberius-infer.service"
           "tiberius-ninfer.service"
           "tiberius-qwen38-uncensored.service"
         ];
@@ -230,6 +233,7 @@ in
         after = [
           "tiberius-qwen38-prepare.service"
           "nvidia-persistenced.service"
+          "tiberius-infer.service"
           "tiberius-ninfer.service"
           "tiberius-strata.service"
         ];

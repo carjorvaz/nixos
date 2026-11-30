@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/validate [--dry-run-checks] [--host HOST]...
+Usage: scripts/validate [--dry-run-checks] [--verify-infer] [--host HOST]...
 
 Public-safe, non-mutating repository validation. This command does not SSH to
 hosts, deploy, decrypt secrets, switch systems, or print full evaluated host
@@ -12,6 +12,8 @@ configs.
 Options:
   --dry-run-checks  Also run nix build --dry-run --no-link for every
                     checks.x86_64-linux attribute.
+  --verify-infer    Also run tools/tiberius-infer/scripts/verify.sh --fast
+                    (for hosts with the Rust/Python toolchain).
   --host HOST       Limit NixOS toplevel evaluation to the given host. May be
                     repeated. Defaults to all NixOS hosts in this repo.
   -h, --help        Show this help.
@@ -19,12 +21,17 @@ USAGE
 }
 
 run_dry_checks=0
+run_verify_infer=0
 hosts=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run-checks)
       run_dry_checks=1
+      shift
+      ;;
+    --verify-infer)
+      run_verify_infer=1
       shift
       ;;
     --host)
@@ -132,7 +139,18 @@ run nix eval --raw '.#darwinConfigurations.air.system'
 current_system=$(nix eval --raw --impure --expr 'builtins.currentSystem')
 run nix eval --json ".#checks.${current_system}" --apply 'builtins.attrNames'
 run nix build --no-link ".#checks.${current_system}.repo-harness-docs"
+run nix build --no-link ".#checks.${current_system}.tiberius-infer-swarm-harness"
 run nix eval --json '.#checks.x86_64-linux' --apply 'builtins.attrNames'
+run nix eval --raw '.#packages.x86_64-linux.tiberius-infer.drvPath'
+run nix eval --raw '.#checks.x86_64-linux.tiberius-infer-module-eval.drvPath'
+
+if [[ "$run_verify_infer" -eq 1 ]]; then
+  if [[ ! -x tools/tiberius-infer/scripts/verify.sh ]]; then
+    echo "error: tools/tiberius-infer/scripts/verify.sh not found or not executable" >&2
+    exit 1
+  fi
+  run ./tools/tiberius-infer/scripts/verify.sh --fast
+fi
 
 if [[ "$run_dry_checks" -eq 1 ]]; then
   require python3

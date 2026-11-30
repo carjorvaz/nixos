@@ -423,10 +423,14 @@
                 overlays = [ localPackagesOverlay ];
               };
             in
-            import ./checks/repository-harness.nix {
+            (import ./checks/repository-harness.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
-            };
+            })
+            // (import ./checks/tiberius-infer.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+            });
         in
         inputs.nixpkgs.lib.genAttrs [
           "aarch64-darwin"
@@ -456,6 +460,11 @@
               pius = self.nixosConfigurations.pius;
             })
             // (import ./checks/strata.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+              tiberius = self.nixosConfigurations.tiberius;
+            })
+            // (import ./checks/tiberius-infer.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
               tiberius = self.nixosConfigurations.tiberius;

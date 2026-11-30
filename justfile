@@ -16,6 +16,10 @@ validate-host host:
 validate-dry:
     ./scripts/validate --dry-run-checks
 
+# Run the tiberius-infer local verification harness (pass --fast, --full, --gpu, --seeds N, etc.)
+verify-infer *args:
+    ./tools/tiberius-infer/scripts/verify.sh {{args}}
+
 # Show flake outputs without writing the lock file
 show:
     nix flake show --allow-import-from-derivation --no-write-lock-file

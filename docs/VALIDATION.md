@@ -1237,30 +1237,30 @@ Rollback: boot generation 121 (the fallback entry until this boot; 122 is now th
 or set `hardware.turingUnlock.enable = false;` and rebuild (the unlock is volatile and a
 power cycle re-locks either way).
 
-### DeepSeek-V4.1-Flash IQ1_M: not runnable on this fleet (checked 2026-10-24)
+### DeepSeek-V4.1-Flash & `tiberius-infer` on `tiberius` (updated 2026-11-30)
 
-The smallest official set (`ist-das-1.75bpw`, ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF)
-needs a **239.30 GB download** (120.72 GB IQ1_M backbone + 110.60 GB shared Engram + 7.98 GB
-DSpark drafter + metadata) and roughly the same on disk after packing; setup adds 6 GB of
-headroom, so ~245 GB must be free in one folder. It also needs **>=34 GB RAM** for the tight
-IQ1_M RAM store (46 GB measured on an RTX 3060, 64 GB comfortable), a **>=8 GB (12 GB measured)
-GPU**, and the separate `strata-dsv41` 0.1.49.2 engine. That engine's signed CUDA packages
-contain `sm_86`/`sm_120`/`compute_120` only (RTX 30/40/50; HIP covers gfx1200/gfx1201); the
-source can be built for `sm_75` with `-DSTRATA_BUILD_DSV41=ON`, but that path is outside the
-validated matrix and does not remove the disk or RAM blockers.
+The earlier 2026-10-24 "not runnable on this fleet" verdict (recorded when `tiberius` had 7.4 GB
+RAM, 35 GB free disk, and only upstream `strata-dsv41` binaries without `sm_75` support) is
+superseded. Following the 156 GiB 5-channel DDR4 + `/optane-pool` + `/data` upgrades, `tiberius`
+now runs both **Hy4-Flash** (`sq128` / `sq96`, `.strata`) and **DeepSeek-V4.1-Flash** (`dsv41`,
+IQ2_XXS GGUF) natively via `tools/tiberius-infer/` (`pkgs/tiberius-infer`,
+`profiles/nixos/tiberius-infer.nix`), a zero-dependency Rust + hand-written `sm_75` PTX +
+Cascade Lake AVX-512 VNNI (zero-VBMI) engine.
 
-| Host | Hardware | Verdict | Binding constraint |
+| Host | Hardware | Verdict | Notes |
 |---|---|---|---|
-| tiberius | RTX 2080 Ti 22 GB (sm_75), 7.4 GB RAM, 35 GB largest free filesystem | **no** | disk (239 GB needed), then RAM (7.4 vs 34 GB); official package has no sm_75 |
-| trajanus | 30 GB RAM, no NVIDIA GPU | **no** | no supported GPU; RAM below the 34 GB tight mode |
-| pius | 62 GB RAM, no NVIDIA GPU | **no** | no supported GPU |
-| Mac | Apple silicon | **no** | no DeepSeek engine on macOS |
+| tiberius | RTX 2080 Ti 22 GB (`sm_75`), 156 GiB DDR4, `/optane-pool` + `/data` | **yes** | Native `tiberius-infer` (`sq128`, `sq96`, `dsv41`); opt-in service conflicting bidirectionally with `tiberius-strata` / `tiberius-qwen38*` and stopped by `tiberius-gpu-xid-watch` |
+| trajanus | 30 GB RAM, no NVIDIA GPU | **build/CPU tests only** | Fast `x86_64-linux` Rust/DST compile & test host (`cargo test --workspace` / `ti-sim`) |
+| pius | 62 GB RAM, no NVIDIA GPU | **no GPU** | No NVIDIA GPU |
+| air (Mac) | Apple silicon | **eval/lint only** | Nix evaluation, formatting, and swarm-harness checks only |
 
-The only locally runnable DeepSeek artifacts are random-tensor kernel/plumbing tests
-(`ds4_gg_bench`, `ds4_iq_test`, `ds4_gguf_test`); they do not load the model and do not cover
-IQ1_M. **Conclusion: blocked on hardware; do not download the 239 GB set.** A runnable
-configuration needs one host with >=245 GB free on an NVMe filesystem, >=34-46 GB RAM and an
-RTX 30/40/50 or RDNA4 card, or a rented/remote host.
+Operational invariants, hardware rooflines, and verification entry points live directly beside
+the engine:
+
+- `tools/tiberius-infer/AGENTS.md` — hard ISA/PTX/TigerStyle invariants and verification rules.
+- `tools/tiberius-infer/GOAL.md` — scored performance/parity rungs and RTX 2080 Ti + DDR4 + Optane rooflines.
+- `tools/tiberius-infer/scripts/verify.sh` (or `just verify-infer`) — local offline verification loop (`tiger_check.py`, `cargo test --workspace` / `ti-sim` DST & differential suites, VBMI `objdump` and `sm_75` PTX audits, and opt-in `--gpu` parity/benchmarks on `tiberius`).
+- `checks/tiberius-infer.nix` — NixOS evaluation checks for `tiberius-infer` unit wiring, presets, assertions, Xid-watchdog stop coverage, bidirectional GPU service conflicts, and swarm-harness files.
 
 Live checks are explicitly opt-in and must not run in public CI. During a
 maintenance window, use a loopback SSH tunnel to port 8080 and confirm:
