@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Verify that the Quad9 DoH profile is active and that Tailscale MagicDNS
+# still resolves. Run after installing profiles/darwin/dns/quad9-doh.mobileconfig.
+#
+# Note: use dscacheutil here, not dig/host/nslookup. Those read
+# /etc/resolv.conf (which Tailscale owns) and bypass the system resolver,
+# so they never exercise an encrypted DNS profile.
+
+set -uo pipefail
+
+profile_id="one.vaz.air.dns"
+tailnet_domain="tail01b8d.ts.net"
+tailnet_name="pius.${tailnet_domain}"
+tailnet_addr="100.121.87.116"
+
+fail=0
+ok() { printf 'ok    %s\n' "$*"; }
+bad() { printf 'FAIL  %s\n' "$*"; fail=1; }
+note() { printf 'note  %s\n' "$*"; }
+
+printf '== Resolvers (scutil --dns) ==\n'
+scutil --dns | sed -n '1,40p'
+printf '\n'
+
+if scutil --dns | grep -Eq "nameserver\\[[0-9]+\\] : (9\\.9\\.9\\.9|149\\.112\\.112\\.112|2620:fe::fe|2620:fe::9)$"; then
+    ok "Quad9 is listed as a system resolver"
+else
+    bad "Quad9 is not listed as a system resolver (profile not installed?)"
+fi
+
+if scutil --dns | grep -A4 "domain *: ${tailnet_domain}\\." | grep -q '100\.100\.100\.100'; then
+    ok "${tailnet_domain} still has Tailscale's split resolver (100.100.100.100)"
+else
+    bad "${tailnet_domain} split resolver is missing"
+fi
+
+printf '\n== MagicDNS ==\n'
+out=$(dscacheutil -q host -a name "$tailnet_name" 2>&1)
+printf '%s\n' "$out" | sed 's/^/  /'
+if printf '%s' "$out" | grep -q "$tailnet_addr"; then
+    ok "$tailnet_name -> $tailnet_addr"
+else
+    bad "$tailnet_name did not resolve; MagicDNS is being intercepted"
+fi
+
+printf '\n== Public DNS ==\n'
+if dscacheutil -q host -a name example.com 2>&1 | grep -q 'ip_address'; then
+    ok "example.com resolves through the system resolver"
+else
+    bad "example.com did not resolve"
+fi
+
+printf '\n== DoH transport ==\n'
+if netstat -an 2>/dev/null | grep -Eq '(9\.9\.9\.9|149\.112\.112\.112)\.443[[:space:]]|(2620:fe::fe|2620:fe::9)\.443[[:space:]]'; then
+    ok "established connection to Quad9:443 (DoH is carrying queries)"
+else
+    note "no Quad9:443 connection visible; run 'dscacheutil -q host -a name example.com' and re-check"
+fi
+
+printf '\n'
+if [ "$fail" -eq 0 ]; then
+    printf 'PASS  encrypted DNS is active and MagicDNS still resolves.\n'
+else
+    printf 'FAIL  remove the profile with: just mac-dns-off\n'
+fi
+printf 'Profile identifier: %s\n' "$profile_id"
+exit "$fail"

@@ -43,3 +43,18 @@ fmt-check:
 # Run lightweight Nix static analysis; deadnix + nixfmt are already in validate
 lint-nix:
     statix check .
+
+# Open the Quad9 DoH profile for installation (macOS requires the System Settings pane)
+mac-dns-install:
+    open profiles/darwin/dns/quad9-doh.mobileconfig
+
+# Verify Quad9 DoH is active and Tailscale MagicDNS still resolves
+mac-dns-check:
+    ./scripts/mac-dns-check
+
+# Remove the Quad9 DoH profile and fall back to DHCP DNS (offline-safe, e.g. captive portals)
+mac-dns-off:
+    -sudo profiles remove -identifier=one.vaz.air.dns
+    sudo dscacheutil -flushcache
+    sudo killall -HUP mDNSResponder
+    @echo "Profile removed; reinstall with: just mac-dns-install"
