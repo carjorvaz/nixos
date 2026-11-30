@@ -26,9 +26,6 @@ use crate::quants::{
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 use crate::vcache::{madvise_dontneed, Dsv41Vcache, VramExpertLoc};
 
-const DEFAULT_CUBLAS_PATH: &str =
-    "/nix/store/ihwlr6nicwzklmildgisw07227iccl9v-cuda12.9-libcublas-12.9.1.4-lib/lib/libcublas.so.12";
-
 const FP16_STAGE_BYTES: usize = 80 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK: usize = 4096;
 const ATTN_SUBCHUNK: usize = 256;
@@ -385,6 +382,29 @@ struct Kernels {
     moe6_iq2_xs_down_p4_r2: CudaFunction,
     pool_mhc_mean: CudaFunction,
     dspark_attn_bidir_swa: CudaFunction,
+
+    // Wave-2 0-VRAM GPU On-Upload SoA16 MoE kernels
+    repack_iq1_m_soa16: CudaFunction,
+    repack_iq2_xxs_soa16: CudaFunction,
+    repack_iq2_xs_soa16: CudaFunction,
+    moe6_iq1_m_soa16_gate_up_swiglu_q8: CudaFunction,
+    moe6_iq1_m_soa16_down_p4: CudaFunction,
+    moe6_iq2_xxs_soa16_gate_up_swiglu_q8: CudaFunction,
+    moe6_iq2_xxs_soa16_down_p4: CudaFunction,
+    moe6_iq2_xs_soa16_gate_up_swiglu_q8: CudaFunction,
+    moe6_iq2_xs_soa16_down_p4: CudaFunction,
+    moe_grouped_iq1_m_soa16_gate_up_swiglu_q8: CudaFunction,
+    moe_grouped_iq1_m_soa16_down_scatter_add: CudaFunction,
+    moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8: CudaFunction,
+    moe_grouped_iq2_xxs_soa16_down_scatter_add: CudaFunction,
+    moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8: CudaFunction,
+    moe_grouped_iq2_xs_soa16_down_scatter_add: CudaFunction,
+    gemv_iq1_m_soa16_q8_1: CudaFunction,
+    gemv_iq2_xxs_soa16_q8_1: CudaFunction,
+    gemv_iq2_xs_soa16_q8_1: CudaFunction,
+    dequant_iq1_m_soa16_f16: CudaFunction,
+    dequant_iq2_xxs_soa16_f16: CudaFunction,
+    dequant_iq2_xs_soa16_f16: CudaFunction,
 }
 
 impl Kernels {
@@ -501,6 +521,28 @@ impl Kernels {
             moe6_iq2_xs_down_p4_r2: m.function("k_moe6_iq2_xs_down_p4_r2")?,
             pool_mhc_mean: m.function("k_pool_mhc_mean")?,
             dspark_attn_bidir_swa: m.function("k_dspark_attn_bidir_swa")?,
+
+            repack_iq1_m_soa16: m.function("k_repack_iq1_m_soa16")?,
+            repack_iq2_xxs_soa16: m.function("k_repack_iq2_xxs_soa16")?,
+            repack_iq2_xs_soa16: m.function("k_repack_iq2_xs_soa16")?,
+            moe6_iq1_m_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq1_m_soa16_gate_up_swiglu_q8")?,
+            moe6_iq1_m_soa16_down_p4: m.function("k_moe6_iq1_m_soa16_down_p4")?,
+            moe6_iq2_xxs_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq2_xxs_soa16_gate_up_swiglu_q8")?,
+            moe6_iq2_xxs_soa16_down_p4: m.function("k_moe6_iq2_xxs_soa16_down_p4")?,
+            moe6_iq2_xs_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq2_xs_soa16_gate_up_swiglu_q8")?,
+            moe6_iq2_xs_soa16_down_p4: m.function("k_moe6_iq2_xs_soa16_down_p4")?,
+            moe_grouped_iq1_m_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq1_m_soa16_gate_up_swiglu_q8")?,
+            moe_grouped_iq1_m_soa16_down_scatter_add: m.function("k_moe_grouped_iq1_m_soa16_down_scatter_add")?,
+            moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8")?,
+            moe_grouped_iq2_xxs_soa16_down_scatter_add: m.function("k_moe_grouped_iq2_xxs_soa16_down_scatter_add")?,
+            moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8")?,
+            moe_grouped_iq2_xs_soa16_down_scatter_add: m.function("k_moe_grouped_iq2_xs_soa16_down_scatter_add")?,
+            gemv_iq1_m_soa16_q8_1: m.function("k_gemv_iq1_m_soa16_q8_1")?,
+            gemv_iq2_xxs_soa16_q8_1: m.function("k_gemv_iq2_xxs_soa16_q8_1")?,
+            gemv_iq2_xs_soa16_q8_1: m.function("k_gemv_iq2_xs_soa16_q8_1")?,
+            dequant_iq1_m_soa16_f16: m.function("k_dequant_iq1_m_soa16_f16")?,
+            dequant_iq2_xxs_soa16_f16: m.function("k_dequant_iq2_xxs_soa16_f16")?,
+            dequant_iq2_xs_soa16_f16: m.function("k_dequant_iq2_xs_soa16_f16")?,
         })
     }
 }
@@ -530,6 +572,7 @@ pub struct Dsv41Runtime {
     pub opt_r2_hc: bool,
     pub opt_r2_attn: u8,
     pub opt_r2_q80: bool,
+    pub opt_gpu_soa: bool,
     pub decode_mt_pcie_frac: f32,
 
     // Order matters: drop CUDA objects BEFORE ctx!
@@ -540,8 +583,11 @@ pub struct Dsv41Runtime {
     stream: CudaStream,
     stream_d2h: CudaStream,
     stream_pcie: CudaStream,
+    stream_soa_repack: CudaStream,
     ev_router_ready: CudaEvent,
     ev_d2h_done: CudaEvent,
+    ev_soa_repack: CudaEvent,
+    soa_repack_in_flight: bool,
     ev_pcie_ready: [CudaEvent; 4],
     ev_pcie_done: [CudaEvent; 4],
     ev_pcie_h2d_done: [CudaEvent; 4],
@@ -638,6 +684,7 @@ pub struct Dsv41Runtime {
     cpu_misses: Vec<(usize, Vec<(usize, f32)>)>,
     access_eids: Vec<usize>,
     host_engram_ids: Vec<u32>,
+    pub vcache_soa_repacks: u64,
 
     // Optional TIEXPROF routing histogram recorder
     profile_counts: Option<Vec<u64>>,
@@ -753,52 +800,6 @@ impl Dsv41Runtime {
         let max_ctx = opts.max_ctx;
         let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
-        if std::env::var("CUDA_DRIVER_LIB").unwrap_or_default().is_empty() {
-            let mut found = false;
-            if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
-                for dir in ldp.split(':') {
-                    if dir.is_empty() {
-                        continue;
-                    }
-                    let cand = Path::new(dir).join("libcuda.so.1");
-                    if cand.exists() {
-                        std::env::set_var("CUDA_DRIVER_LIB", &cand);
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if !found {
-                for cand in [
-                    "/run/opengl-driver/lib/libcuda.so.1",
-                    "/nix/store/ss98wc4qpvf7f3p0xkv9f4hyhli5i1g5-nvidia-x11-595.71.05/lib/libcuda.so.1",
-                ] {
-                    if Path::new(cand).exists() {
-                        std::env::set_var("CUDA_DRIVER_LIB", cand);
-                        break;
-                    }
-                }
-            }
-        }
-        if std::env::var("CUBLAS_LIB").unwrap_or_default().is_empty() {
-            let mut found = false;
-            if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
-                for dir in ldp.split(':') {
-                    if dir.is_empty() {
-                        continue;
-                    }
-                    let cand = Path::new(dir).join("libcublas.so.12");
-                    if cand.exists() {
-                        std::env::set_var("CUBLAS_LIB", &cand);
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if !found && Path::new(DEFAULT_CUBLAS_PATH).exists() {
-                std::env::set_var("CUBLAS_LIB", DEFAULT_CUBLAS_PATH);
-            }
-        }
 
         let model = GgufModel::open(model_path)
             .map_err(|e| format!("failed opening GGUF {}: {e}", model_path.display()))?;
@@ -810,8 +811,10 @@ impl Dsv41Runtime {
         let stream = ctx.new_stream()?;
         let stream_d2h = ctx.new_stream()?;
         let stream_pcie = ctx.new_stream()?;
+        let stream_soa_repack = ctx.new_stream()?;
         let ev_router_ready = ctx.new_event()?;
         let ev_d2h_done = ctx.new_event()?;
+        let ev_soa_repack = ctx.new_event()?;
         let ev_pcie_ready = [ctx.new_event()?, ctx.new_event()?, ctx.new_event()?, ctx.new_event()?];
         let ev_pcie_done = [ctx.new_event()?, ctx.new_event()?, ctx.new_event()?, ctx.new_event()?];
         let ev_pcie_h2d_done = [ctx.new_event()?, ctx.new_event()?, ctx.new_event()?, ctx.new_event()?];
@@ -852,6 +855,19 @@ impl Dsv41Runtime {
             .and_then(|s| s.parse::<u8>().ok())
             .unwrap_or(2);
         let opt_r2_q80 = std::env::var("TI_DSV41_R2_Q80").ok().as_deref() != Some("0");
+        let opt_gpu_soa_req = std::env::var("TI_DSV41_OPT_GPU_SOA").ok().as_deref() != Some("0");
+        let opt_gpu_soa = opt_gpu_soa_req
+            && (cfg.n_ff_exp & 63) == 0
+            && (cfg.n_embd & 63) == 0
+            && (cfg.n_embd & 255) == 0
+            && (cfg.n_ff_exp & 255) == 0
+            && 16 * (cfg.n_embd >> 8) * 74 <= 49152
+            && 16 * (cfg.n_ff_exp >> 8) * 74 <= 49152
+            && moe.layers.iter().all(|l| {
+                matches!(l.gate_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+                    && matches!(l.up_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+                    && matches!(l.down_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+            });
 
         let mut weight_bufs = Vec::new();
         let mut trunk_vram_bytes = 0usize;
@@ -1111,6 +1127,31 @@ impl Dsv41Runtime {
             pool,
             initial_profile.as_deref(),
         )?;
+        let mut vcache_soa_repacks = 0u64;
+        if opt_gpu_soa && vcache.enabled {
+            let t_soa = Instant::now();
+            for il in 0..cfg.block_count {
+                let eids = vcache.first_resident_eids(il, cfg.n_expert);
+                for eid in eids {
+                    if let Some(loc) = vcache.lookup(il, eid, &moe) {
+                        Self::launch_repack_expert_soa(
+                            &kernels,
+                            loc,
+                            ff_exp,
+                            d,
+                            &stream,
+                        )?;
+                        vcache_soa_repacks += 1;
+                    }
+                }
+            }
+            stream.synchronize()?;
+            eprintln!(
+                "[ti-dsv41] repacked {} resident vcache experts to SoA16 in {:.1} ms (0 B extra VRAM)",
+                vcache_soa_repacks,
+                t_soa.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let profile_counts = if opts.record_profile_path.is_some() {
             Some(vec![0u64; cfg.block_count * cfg.n_expert])
         } else {
@@ -1158,7 +1199,7 @@ impl Dsv41Runtime {
             .collect::<Vec<_>>();
 
         eprintln!(
-            "[ti-dsv41] loaded {} in {:.2}s (trunk={:.3} GiB, kv={:.1} MiB, vcache={:.2} GiB / {} exps, graphs={}, trunk_q8_1={}, f32_splitk={}, pcie_frac={:.2}, dec_pcie_min={}, opts=m{}/mt{}/tr{}/at{}/en{}, r2=m{}/q5{}/hc{}/at{}/q8{})",
+            "[ti-dsv41] loaded {} in {:.2}s (trunk={:.3} GiB, kv={:.1} MiB, vcache={:.2} GiB / {} exps, graphs={}, trunk_q8_1={}, f32_splitk={}, pcie_frac={:.2}, dec_pcie_min={}, opts=m{}/mt{}/tr{}/at{}/en{}, r2=m{}/q5{}/hc{}/at{}/q8{}, gpu_soa={})",
             model_path.display(),
             t0.elapsed().as_secs_f64(),
             (trunk_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
@@ -1180,6 +1221,7 @@ impl Dsv41Runtime {
             opt_r2_hc as u8,
             opt_r2_attn,
             opt_r2_q80 as u8,
+            opt_gpu_soa as u8,
         );
 
         Ok(Self {
@@ -1207,6 +1249,7 @@ impl Dsv41Runtime {
             opt_r2_hc,
             opt_r2_attn,
             opt_r2_q80,
+            opt_gpu_soa,
             decode_mt_pcie_frac,
             decode_graphs: [None, None, None, None, None, None, None, None, None],
             gpu_breakdown,
@@ -1215,8 +1258,11 @@ impl Dsv41Runtime {
             stream,
             stream_d2h,
             stream_pcie,
+            stream_soa_repack,
             ev_router_ready,
             ev_d2h_done,
+            ev_soa_repack,
+            soa_repack_in_flight: false,
             ev_pcie_ready,
             ev_pcie_done,
             ev_pcie_h2d_done,
@@ -1306,6 +1352,7 @@ impl Dsv41Runtime {
             cpu_misses,
             access_eids: Vec::with_capacity(max_chunk * cfg.n_expert_used),
             host_engram_ids: vec![0; ATTN_SUBCHUNK * ple_n_heads],
+            vcache_soa_repacks,
             profile_counts,
             record_profile_path: opts.record_profile_path,
             vocab_size,
@@ -1316,6 +1363,132 @@ impl Dsv41Runtime {
 
     pub fn total_vram_bytes(&self) -> usize {
         self.trunk_vram_bytes + self.kv.total_vram_bytes() + self.vcache.total_vram_bytes
+    }
+
+    fn launch_repack_iq_soa(
+        kernels: &Kernels,
+        ty: GgmlType,
+        w_ptr: u64,
+        n_out: usize,
+        k_in: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        debug_assert_eq!(n_out & 15, 0);
+        debug_assert_eq!(k_in & 255, 0);
+        let nb = k_in >> 8;
+        let (func, blk_bytes) = match ty {
+            GgmlType::IQ1_M => (&kernels.repack_iq1_m_soa16, 56usize),
+            GgmlType::IQ2_XXS => (&kernels.repack_iq2_xxs_soa16, 66usize),
+            GgmlType::IQ2_XS => (&kernels.repack_iq2_xs_soa16, 74usize),
+            other => return Err(format!("unsupported SoA16 repack type {other:?}")),
+        };
+        let smem_bytes = (16 * nb * blk_bytes) as u32;
+        debug_assert!(smem_bytes <= 49152);
+        let mut wp = w_ptr;
+        let mut n_i = n_out as i32;
+        let mut k_i = k_in as i32;
+        unsafe {
+            func.launch(
+                ((n_out >> 4) as u32, 1, 1),
+                (256, 1, 1),
+                smem_bytes,
+                stream,
+                &mut [
+                    &mut wp as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                ],
+            )
+        }
+    }
+
+    fn launch_repack_expert_soa(
+        kernels: &Kernels,
+        loc: VramExpertLoc,
+        ff_exp: usize,
+        d: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_repack_iq_soa(kernels, loc.gate_ty, loc.gate_ptr, ff_exp, d, stream)?;
+        Self::launch_repack_iq_soa(kernels, loc.up_ty, loc.up_ptr, ff_exp, d, stream)?;
+        Self::launch_repack_iq_soa(kernels, loc.down_ty, loc.down_ptr, d, ff_exp, stream)
+    }
+
+    fn repack_pending_vcache_slots(&mut self) -> Result<(), String> {
+        if !self.opt_gpu_soa || !self.vcache.enabled {
+            return Ok(());
+        }
+        let newly = self.vcache.drain_newly_resident();
+        if newly.is_empty() {
+            return Ok(());
+        }
+        let ff_exp = self.cfg.n_ff_exp;
+        let d = self.cfg.n_embd;
+        for (il, eid) in newly {
+            if let Some(loc) = self.vcache.lookup(il, eid, &self.moe) {
+                Self::launch_repack_expert_soa(
+                    &self.kernels,
+                    loc,
+                    ff_exp,
+                    d,
+                    &self.stream_soa_repack,
+                )?;
+                self.vcache_soa_repacks += 1;
+                self.soa_repack_in_flight = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_soa_repack_on_main_stream(&mut self) -> Result<(), String> {
+        if self.soa_repack_in_flight {
+            self.ev_soa_repack.record(&self.stream_soa_repack)?;
+            self.stream.wait_event(&self.ev_soa_repack)?;
+            self.soa_repack_in_flight = false;
+        }
+        Ok(())
+    }
+
+    fn poll_vcache_and_repack(&mut self) -> Result<(), String> {
+        self.vcache.poll_completions(&self.moe)?;
+        self.repack_pending_vcache_slots()?;
+        self.sync_soa_repack_on_main_stream()
+    }
+
+    fn record_and_promote_vcache(
+        &mut self,
+        il: usize,
+        eids: &[usize],
+        allow_promote: bool,
+        decay: f32,
+        hysteresis: f32,
+    ) -> Result<(), String> {
+        if !self.opt_gpu_soa || !self.vcache.enabled {
+            return self.vcache.record_and_maybe_promote(
+                il,
+                eids,
+                &self.moe,
+                &self.stream,
+                self.pool,
+                allow_promote,
+                decay,
+                hysteresis,
+            );
+        }
+        self.vcache.poll_completions(&self.moe)?;
+        self.repack_pending_vcache_slots()?;
+        self.sync_soa_repack_on_main_stream()?;
+        self.vcache.record_and_maybe_promote(
+            il,
+            eids,
+            &self.moe,
+            &self.stream,
+            self.pool,
+            allow_promote,
+            decay,
+            hysteresis,
+        )?;
+        self.repack_pending_vcache_slots()
     }
 
     pub fn flush_expert_profile(&self) -> Result<(), String> {
@@ -1334,7 +1507,7 @@ impl Dsv41Runtime {
             ));
         }
         self.vcache.sync_copy_stream()?;
-        self.vcache.poll_completions(&self.moe)?;
+        self.poll_vcache_and_repack()?;
         self.kv.seq_len = new_seq_len;
         for b in &self.kv.state_kv_r2 {
             b.memset_zero_async(0, b.bytes(), &self.stream)?;
@@ -1347,13 +1520,13 @@ impl Dsv41Runtime {
 
     pub fn commit_spec_kv(&mut self, start_pos: usize, new_seq_len: usize) -> Result<(), String> {
         self.vcache.sync_copy_stream()?;
-        self.vcache.poll_completions(&self.moe)?;
+        self.poll_vcache_and_repack()?;
         self.kv.commit_spec_kv(start_pos, new_seq_len, &self.stream)
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
         self.vcache.sync_copy_stream()?;
-        self.vcache.poll_completions(&self.moe)?;
+        self.poll_vcache_and_repack()?;
         self.kv.reset(&self.stream)
     }
 
@@ -1930,6 +2103,7 @@ impl Dsv41Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matmul_iq_vram(
         &self,
         ty: GgmlType,
@@ -1941,6 +2115,7 @@ impl Dsv41Runtime {
         m: usize,
         n_out: usize,
         k_in: usize,
+        is_soa: bool,
     ) -> Result<(), String> {
         if m <= 8 && is_q8_1 {
             let mut wp = w_ptr;
@@ -1950,6 +2125,31 @@ impl Dsv41Runtime {
             let mut n_i = n_out as i32;
             let mut k_i = k_in as i32;
             let mut ks = self.d_ksigns_iq2xs.as_device_ptr();
+            if is_soa {
+                let (func, mut gr) = match ty {
+                    GgmlType::IQ2_XXS => (&self.kernels.gemv_iq2_xxs_soa16_q8_1, self.d_iq2xxs_grid.as_device_ptr()),
+                    GgmlType::IQ2_XS => (&self.kernels.gemv_iq2_xs_soa16_q8_1, self.d_iq2xs_grid.as_device_ptr()),
+                    GgmlType::IQ1_M => (&self.kernels.gemv_iq1_m_soa16_q8_1, self.d_iq1s_grid.as_device_ptr()),
+                    other => return Err(format!("unsupported SoA16 IQ type {other:?}")),
+                };
+                return unsafe {
+                    func.launch(
+                        (div_ceil(n_out, 128), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xp as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut gr as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut k_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                };
+            }
             match ty {
                 GgmlType::IQ2_XXS => unsafe {
                     let mut gr = self.d_iq2xxs_grid.as_device_ptr();
@@ -2016,11 +2216,17 @@ impl Dsv41Runtime {
             let mut k_i = k_in as i32;
             let mut ks = self.d_ksigns_iq2xs.as_device_ptr();
             let nb = k_in >> 8;
-            match ty {
-                GgmlType::IQ2_XXS => unsafe {
-                    let mut gr = self.d_iq2xxs_grid.as_device_ptr();
-                    self.kernels.dequant_iq2_xxs_f16.launch(
-                        (div_ceil(n_out * nb, 8), 1, 1),
+            if is_soa {
+                let n_tile_blks = (n_out >> 4) * nb;
+                let (func, mut gr) = match ty {
+                    GgmlType::IQ2_XXS => (&self.kernels.dequant_iq2_xxs_soa16_f16, self.d_iq2xxs_grid.as_device_ptr()),
+                    GgmlType::IQ2_XS => (&self.kernels.dequant_iq2_xs_soa16_f16, self.d_iq2xs_grid.as_device_ptr()),
+                    GgmlType::IQ1_M => (&self.kernels.dequant_iq1_m_soa16_f16, self.d_iq1s_grid.as_device_ptr()),
+                    other => return Err(format!("unsupported SoA16 IQ type {other:?}")),
+                };
+                unsafe {
+                    func.launch(
+                        (div_ceil(n_tile_blks, 8), 1, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -2028,46 +2234,65 @@ impl Dsv41Runtime {
                             &mut wp as *mut _ as *mut c_void,
                             &mut wf as *mut _ as *mut c_void,
                             &mut gr as *mut _ as *mut c_void,
-                            &mut ks as *mut _ as *mut c_void,
                             &mut n_i as *mut _ as *mut c_void,
                             &mut k_i as *mut _ as *mut c_void,
                         ],
                     )?;
-                },
-                GgmlType::IQ2_XS => unsafe {
-                    let mut gr = self.d_iq2xs_grid.as_device_ptr();
-                    self.kernels.dequant_iq2_xs_f16.launch(
-                        (div_ceil(n_out * nb, 8), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut wf as *mut _ as *mut c_void,
-                            &mut gr as *mut _ as *mut c_void,
-                            &mut ks as *mut _ as *mut c_void,
-                            &mut n_i as *mut _ as *mut c_void,
-                            &mut k_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                },
-                GgmlType::IQ1_M => unsafe {
-                    let mut gr = self.d_iq1s_grid.as_device_ptr();
-                    self.kernels.dequant_iq1_m_f16.launch(
-                        (div_ceil(n_out * nb, 16), 1, 1),
-                        (512, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut wf as *mut _ as *mut c_void,
-                            &mut gr as *mut _ as *mut c_void,
-                            &mut n_i as *mut _ as *mut c_void,
-                            &mut k_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                },
-                other => return Err(format!("unsupported IQ type {other:?}")),
+                }
+            } else {
+                match ty {
+                    GgmlType::IQ2_XXS => unsafe {
+                        let mut gr = self.d_iq2xxs_grid.as_device_ptr();
+                        self.kernels.dequant_iq2_xxs_f16.launch(
+                            (div_ceil(n_out * nb, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut wf as *mut _ as *mut c_void,
+                                &mut gr as *mut _ as *mut c_void,
+                                &mut ks as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    },
+                    GgmlType::IQ2_XS => unsafe {
+                        let mut gr = self.d_iq2xs_grid.as_device_ptr();
+                        self.kernels.dequant_iq2_xs_f16.launch(
+                            (div_ceil(n_out * nb, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut wf as *mut _ as *mut c_void,
+                                &mut gr as *mut _ as *mut c_void,
+                                &mut ks as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    },
+                    GgmlType::IQ1_M => unsafe {
+                        let mut gr = self.d_iq1s_grid.as_device_ptr();
+                        self.kernels.dequant_iq1_m_f16.launch(
+                            (div_ceil(n_out * nb, 16), 1, 1),
+                            (512, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut wf as *mut _ as *mut c_void,
+                                &mut gr as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    },
+                    other => return Err(format!("unsupported IQ type {other:?}")),
+                }
             }
             let xf = self.x_f16_stage.as_device_ptr();
             if !x_already_f16 {
@@ -2193,6 +2418,7 @@ impl Dsv41Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_moe6_gate_up_swiglu_q8(
         &self,
         ty: GgmlType,
@@ -2202,6 +2428,7 @@ impl Dsv41Runtime {
         ff_exp: usize,
         k_in: usize,
         clamp: f32,
+        is_soa: bool,
     ) -> Result<(), String> {
         let (mut g0, mut g1, mut g2, mut g3, mut g4, mut g5) = (g_ptrs[0], g_ptrs[1], g_ptrs[2], g_ptrs[3], g_ptrs[4], g_ptrs[5]);
         let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5) = (u_ptrs[0], u_ptrs[1], u_ptrs[2], u_ptrs[3], u_ptrs[4], u_ptrs[5]);
@@ -2211,6 +2438,33 @@ impl Dsv41Runtime {
         let mut ff_i = ff_exp as i32;
         let mut k_i = k_in as i32;
         let mut cl = clamp;
+        if is_soa {
+            let (func, mut gr) = match ty {
+                GgmlType::IQ1_M => (&self.kernels.moe6_iq1_m_soa16_gate_up_swiglu_q8, self.d_iq1s_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe6_iq2_xxs_soa16_gate_up_swiglu_q8, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XS => (&self.kernels.moe6_iq2_xs_soa16_gate_up_swiglu_q8, self.d_iq2xs_grid.as_device_ptr()),
+                other => return Err(format!("unsupported SoA16 moe6 gate IQ type {other:?}")),
+            };
+            let grid_x = (n_hits * (ff_exp >> 6)).min(272).max(1) as u32;
+            return unsafe {
+                func.launch(
+                    (grid_x, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut g0 as *mut _ as *mut c_void, &mut g1 as *mut _ as *mut c_void, &mut g2 as *mut _ as *mut c_void,
+                        &mut g3 as *mut _ as *mut c_void, &mut g4 as *mut _ as *mut c_void, &mut g5 as *mut _ as *mut c_void,
+                        &mut u0 as *mut _ as *mut c_void, &mut u1 as *mut _ as *mut c_void, &mut u2 as *mut _ as *mut c_void,
+                        &mut u3 as *mut _ as *mut c_void, &mut u4 as *mut _ as *mut c_void, &mut u5 as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void, &mut midq as *mut _ as *mut c_void,
+                        &mut gr as *mut _ as *mut c_void,
+                        &mut nh_i as *mut _ as *mut c_void, &mut ff_i as *mut _ as *mut c_void,
+                        &mut k_i as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
+                    ],
+                )
+            };
+        }
         if ty != GgmlType::IQ1_M {
             self.launch_moe6_gate_up_swiglu(ty, g_ptrs, u_ptrs, n_hits, ff_exp, k_in, clamp)?;
             return self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), n_hits, ff_exp);
@@ -2243,6 +2497,7 @@ impl Dsv41Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_moe6_down_add_opt(
         &self,
         ty: GgmlType,
@@ -2252,6 +2507,7 @@ impl Dsv41Runtime {
         n_out: usize,
         k_in: usize,
         dst_cur: u64,
+        is_soa: bool,
     ) -> Result<(), String> {
         let (mut d0, mut d1, mut d2, mut d3, mut d4, mut d5) = (d_ptrs[0], d_ptrs[1], d_ptrs[2], d_ptrs[3], d_ptrs[4], d_ptrs[5]);
         let (mut w0, mut w1, mut w2, mut w3, mut w4, mut w5) = (weights[0], weights[1], weights[2], weights[3], weights[4], weights[5]);
@@ -2261,6 +2517,46 @@ impl Dsv41Runtime {
         let mut nh_i = n_hits as i32;
         let mut n_i = n_out as i32;
         let mut k_i = k_in as i32;
+
+        if is_soa && matches!(ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS) {
+            let (func, mut gr) = match ty {
+                GgmlType::IQ1_M => (&self.kernels.moe6_iq1_m_soa16_down_p4, self.d_iq1s_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe6_iq2_xxs_soa16_down_p4, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XS => (&self.kernels.moe6_iq2_xs_soa16_down_p4, self.d_iq2xs_grid.as_device_ptr()),
+                _ => unreachable!(),
+            };
+            let grid_x = (n_hits * div_ceil(n_out, 128) as usize).min(272).max(1) as u32;
+            let block_x = 256u32;
+            return unsafe {
+                func.launch(
+                    (grid_x, 1, 1),
+                    (block_x, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut d0 as *mut _ as *mut c_void, &mut d1 as *mut _ as *mut c_void, &mut d2 as *mut _ as *mut c_void,
+                        &mut d3 as *mut _ as *mut c_void, &mut d4 as *mut _ as *mut c_void, &mut d5 as *mut _ as *mut c_void,
+                        &mut w0 as *mut _ as *mut c_void, &mut w1 as *mut _ as *mut c_void, &mut w2 as *mut _ as *mut c_void,
+                        &mut w3 as *mut _ as *mut c_void, &mut w4 as *mut _ as *mut c_void, &mut w5 as *mut _ as *mut c_void,
+                        &mut midq as *mut _ as *mut c_void, &mut tmp_down as *mut _ as *mut c_void,
+                        &mut gr as *mut _ as *mut c_void,
+                        &mut nh_i as *mut _ as *mut c_void, &mut n_i as *mut _ as *mut c_void, &mut k_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+                self.kernels.moe6_reduce_add.launch(
+                    (div_ceil(n_out >> 2, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut dst as *mut _ as *mut c_void,
+                        &mut tmp_down as *mut _ as *mut c_void,
+                        &mut nh_i as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                    ],
+                )
+            };
+        }
 
         if self.opt_r2_moe6 && matches!(ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS) {
             let (func, mut gr, grid_x, block_x) = match ty {
@@ -2365,10 +2661,11 @@ impl Dsv41Runtime {
         d: usize,
         clamp: f32,
         dst_cur: u64,
+        is_soa: bool,
     ) -> Result<(), String> {
-        if self.opt_moe6 > 0 {
-            self.launch_moe6_gate_up_swiglu_q8(gate_ty, g_ptrs, u_ptrs, n_hits, ff_exp, d, clamp)?;
-            self.launch_moe6_down_add_opt(down_ty, d_ptrs, weights, n_hits, d, ff_exp, dst_cur)
+        if is_soa || self.opt_moe6 > 0 {
+            self.launch_moe6_gate_up_swiglu_q8(gate_ty, g_ptrs, u_ptrs, n_hits, ff_exp, d, clamp, is_soa)?;
+            self.launch_moe6_down_add_opt(down_ty, d_ptrs, weights, n_hits, d, ff_exp, dst_cur, is_soa)
         } else {
             self.launch_moe6_gate_up_swiglu(gate_ty, g_ptrs, u_ptrs, n_hits, ff_exp, d, clamp)?;
             self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), n_hits, ff_exp)?;
@@ -2387,6 +2684,7 @@ impl Dsv41Runtime {
         d: usize,
         clamp: f32,
         dst_cur: u64,
+        is_soa: bool,
     ) -> Result<(), String> {
         if n_descs == 0 {
             return Ok(());
@@ -2400,17 +2698,27 @@ impl Dsv41Runtime {
         let mut d_i = d as i32;
         let mut cl = clamp;
 
-        let (gu_fn, mut gu_gr) = match gate_ty {
-            GgmlType::IQ1_M => (&self.kernels.moe_grouped_iq1_m_gate_up_swiglu_q8, self.d_iq1s_grid.as_device_ptr()),
-            GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_gate_up_swiglu_q8, self.d_iq2xxs_grid.as_device_ptr()),
-            GgmlType::IQ2_XS => (&self.kernels.moe_grouped_iq2_xs_gate_up_swiglu_q8, self.d_iq2xs_grid.as_device_ptr()),
-            other => return Err(format!("unsupported grouped MoE gate IQ type {other:?}")),
+        let (gu_fn, mut gu_gr, gu_grid, gu_blk) = if is_soa {
+            let (f, g) = match gate_ty {
+                GgmlType::IQ1_M => (&self.kernels.moe_grouped_iq1_m_soa16_gate_up_swiglu_q8, self.d_iq1s_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XS => (&self.kernels.moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8, self.d_iq2xs_grid.as_device_ptr()),
+                other => return Err(format!("unsupported SoA16 grouped MoE gate IQ type {other:?}")),
+            };
+            (f, g, (n_descs * (ff_exp >> 6)).min(272).max(1) as u32, 256u32)
+        } else {
+            let (f, g) = match gate_ty {
+                GgmlType::IQ1_M => (&self.kernels.moe_grouped_iq1_m_gate_up_swiglu_q8, self.d_iq1s_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_gate_up_swiglu_q8, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XS => (&self.kernels.moe_grouped_iq2_xs_gate_up_swiglu_q8, self.d_iq2xs_grid.as_device_ptr()),
+                other => return Err(format!("unsupported grouped MoE gate IQ type {other:?}")),
+            };
+            (f, g, (n_descs * (ff_exp >> 5)).min(68).max(1) as u32, 1024u32)
         };
-        let gu_grid = (n_descs * (ff_exp >> 5)).min(68).max(1) as u32;
         unsafe {
             gu_fn.launch(
                 (gu_grid, 1, 1),
-                (1024, 1, 1),
+                (gu_blk, 1, 1),
                 0,
                 &self.stream,
                 &mut [
@@ -2426,26 +2734,36 @@ impl Dsv41Runtime {
             )?;
         }
 
-        let (dn_fn, mut dn_gr, dn_grid, dn_blk) = match down_ty {
-            GgmlType::IQ1_M => (
-                &self.kernels.moe_grouped_iq1_m_down_scatter_add,
-                self.d_iq1s_grid.as_device_ptr(),
-                (n_descs * div_ceil(d, 16) as usize).min(136).max(1) as u32,
-                512u32,
-            ),
-            GgmlType::IQ2_XXS => (
-                &self.kernels.moe_grouped_iq2_xxs_down_scatter_add,
-                self.d_iq2xxs_grid.as_device_ptr(),
-                (n_descs * div_ceil(d, 8) as usize).min(272).max(1) as u32,
-                256u32,
-            ),
-            GgmlType::IQ2_XS => (
-                &self.kernels.moe_grouped_iq2_xs_down_scatter_add,
-                self.d_iq2xs_grid.as_device_ptr(),
-                (n_descs * div_ceil(d, 8) as usize).min(272).max(1) as u32,
-                256u32,
-            ),
-            other => return Err(format!("unsupported grouped MoE down IQ type {other:?}")),
+        let (dn_fn, mut dn_gr, dn_grid, dn_blk) = if is_soa {
+            let (f, g) = match down_ty {
+                GgmlType::IQ1_M => (&self.kernels.moe_grouped_iq1_m_soa16_down_scatter_add, self.d_iq1s_grid.as_device_ptr()),
+                GgmlType::IQ2_XXS => (&self.kernels.moe_grouped_iq2_xxs_soa16_down_scatter_add, self.d_iq2xxs_grid.as_device_ptr()),
+                GgmlType::IQ2_XS => (&self.kernels.moe_grouped_iq2_xs_soa16_down_scatter_add, self.d_iq2xs_grid.as_device_ptr()),
+                other => return Err(format!("unsupported SoA16 grouped MoE down IQ type {other:?}")),
+            };
+            (f, g, (n_descs * div_ceil(d, 128) as usize).min(272).max(1) as u32, 256u32)
+        } else {
+            match down_ty {
+                GgmlType::IQ1_M => (
+                    &self.kernels.moe_grouped_iq1_m_down_scatter_add,
+                    self.d_iq1s_grid.as_device_ptr(),
+                    (n_descs * div_ceil(d, 16) as usize).min(136).max(1) as u32,
+                    512u32,
+                ),
+                GgmlType::IQ2_XXS => (
+                    &self.kernels.moe_grouped_iq2_xxs_down_scatter_add,
+                    self.d_iq2xxs_grid.as_device_ptr(),
+                    (n_descs * div_ceil(d, 8) as usize).min(272).max(1) as u32,
+                    256u32,
+                ),
+                GgmlType::IQ2_XS => (
+                    &self.kernels.moe_grouped_iq2_xs_down_scatter_add,
+                    self.d_iq2xs_grid.as_device_ptr(),
+                    (n_descs * div_ceil(d, 8) as usize).min(272).max(1) as u32,
+                    256u32,
+                ),
+                other => return Err(format!("unsupported grouped MoE down IQ type {other:?}")),
+            }
         };
         unsafe {
             dn_fn.launch(
@@ -2848,7 +3166,7 @@ impl Dsv41Runtime {
             dev_u.upload_async(mat_u, &self.stream)?;
             dev_d.upload_async(mat_d, &self.stream)?;
 
-            self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), true, false, dev_iq_out.as_device_ptr(), 1, ff_exp, d)?;
+            self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), true, false, dev_iq_out.as_device_ptr(), 1, ff_exp, d, false)?;
             let mut gpu_y = vec![0.0f32; ff_exp];
             dev_iq_out.download_at_async(0, &mut gpu_y, &self.stream)?;
             self.stream.synchronize()?;
@@ -2868,7 +3186,7 @@ impl Dsv41Runtime {
             eprintln!("[dp4a-check] {expected_ty:?} vs Q8_K rel_l2={rel:.5}");
             assert!(rel < 0.015, "{expected_ty:?} dp4a rel_l2={rel}");
 
-            self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), dev_x.as_device_ptr(), false, false, dev_iq_f16_out.as_device_ptr(), 1, ff_exp, d)?;
+            self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), dev_x.as_device_ptr(), false, false, dev_iq_f16_out.as_device_ptr(), 1, ff_exp, d, false)?;
             let mut f16_y = vec![0.0f32; ff_exp];
             dev_iq_f16_out.download_at_async(0, &mut f16_y, &self.stream)?;
             self.stream.synchronize()?;
@@ -2884,7 +3202,7 @@ impl Dsv41Runtime {
             f_down.memset_zero_async(0, d * 4, &self.stream)?;
 
             let clamp = self.cfg.swiglu_clamp_exp[il];
-            self.matmul_iq_vram(lr.up_ty, dev_u.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), true, false, ref_up.as_device_ptr(), 1, ff_exp, d)?;
+            self.matmul_iq_vram(lr.up_ty, dev_u.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), true, false, ref_up.as_device_ptr(), 1, ff_exp, d, false)?;
             {
                 let mut gp = dev_iq_out.as_device_ptr();
                 let mut up = ref_up.as_device_ptr();
@@ -2907,7 +3225,7 @@ impl Dsv41Runtime {
                 }
             }
             self.quantize_q8_1(dev_iq_out.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, ff_exp)?;
-            self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), self.x_q8_1.as_device_ptr(), true, false, ref_down.as_device_ptr(), 1, d, ff_exp)?;
+            self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), self.x_q8_1.as_device_ptr(), true, false, ref_down.as_device_ptr(), 1, d, ff_exp, false)?;
 
             let g_ptrs = [dev_g.as_device_ptr(); 6];
             let u_ptrs = [dev_u.as_device_ptr(); 6];
@@ -2942,8 +3260,8 @@ impl Dsv41Runtime {
 
             // Verify persistent IQ1_M moe6 (fused gate_up_swiglu -> Q8_1 + 4-row/warp persistent down_add_p4)
             f_down.memset_zero_async(0, d * 4, &self.stream)?;
-            self.launch_moe6_gate_up_swiglu_q8(lr.gate_ty, &g_ptrs, &u_ptrs, 6, ff_exp, d, clamp)?;
-            self.launch_moe6_down_add_opt(lr.down_ty, &d_ptrs, &wts6, 6, d, ff_exp, f_down.as_device_ptr())?;
+            self.launch_moe6_gate_up_swiglu_q8(lr.gate_ty, &g_ptrs, &u_ptrs, 6, ff_exp, d, clamp, false)?;
+            self.launch_moe6_down_add_opt(lr.down_ty, &d_ptrs, &wts6, 6, d, ff_exp, f_down.as_device_ptr(), false)?;
             let mut fup_h = vec![0.0f32; d];
             f_down.download_at_async(0, &mut fup_h, &self.stream)?;
             self.stream.synchronize()?;
@@ -2998,6 +3316,7 @@ impl Dsv41Runtime {
                     d,
                     clamp,
                     dev_y4.as_device_ptr(),
+                    false,
                 )?;
                 let mut grp_y0 = vec![0.0f32; d];
                 dev_y4.download_at_async(0, &mut grp_y0, &self.stream)?;
@@ -3006,8 +3325,73 @@ impl Dsv41Runtime {
                 let rel_gm = Self::rel_diff(&ref_g0, &grp_y0);
                 eprintln!("[moe-grp-check] {expected_ty:?} grouped(M=4, 2 descs) tok0 rel_l2={rel_gm:.6}");
                 assert!(rel_gm < 1e-4, "{expected_ty:?} grouped MoE mismatch rel_l2={rel_gm}");
-                // Restore single-token gpu_moe_q8_x for next loop iteration!
+
+                // Wave-2 SoA16 in-place repack + full kernel parity check (GEMV, dequant+cuBLAS, moe6 h=1/h=6, grouped M=4)!
+                Self::launch_repack_iq_soa(&self.kernels, lr.gate_ty, dev_g.as_device_ptr(), ff_exp, d, &self.stream)?;
+                Self::launch_repack_iq_soa(&self.kernels, lr.up_ty, dev_u.as_device_ptr(), ff_exp, d, &self.stream)?;
+                Self::launch_repack_iq_soa(&self.kernels, lr.down_ty, dev_d.as_device_ptr(), d, ff_exp, &self.stream)?;
+
+                // 1. SoA16 grouped M=4 vs raw grouped reference
+                dev_y4.memset_zero_async(0, 4 * d * 4, &self.stream)?;
+                self.launch_moe_grouped_full(
+                    lr.gate_ty,
+                    lr.down_ty,
+                    self.dev_moe_descs.as_device_ptr(),
+                    descs.len(),
+                    ff_exp,
+                    d,
+                    clamp,
+                    dev_y4.as_device_ptr(),
+                    true,
+                )?;
+                let mut soa_grp_y0 = vec![0.0f32; d];
+                dev_y4.download_at_async(0, &mut soa_grp_y0, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_soa_grp = Self::rel_diff(&grp_y0, &soa_grp_y0);
+                eprintln!("[soa16-check] {expected_ty:?} grouped(M=4) vs raw rel_l2={rel_soa_grp:.7}");
+                assert!(rel_soa_grp < 1e-4, "{expected_ty:?} SoA16 grouped mismatch rel_l2={rel_soa_grp}");
+
+                // Restore single-token gpu_moe_q8_x for single-token SoA16 checks & next loop iteration!
                 self.quantize_q8_1(dev_x.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), 1, d)?;
+
+                // 2. SoA16 GEMV Q8_1 vs raw GPU GEMV
+                self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), true, false, dev_iq_out.as_device_ptr(), 1, ff_exp, d, true)?;
+                let mut soa_y = vec![0.0f32; ff_exp];
+                dev_iq_out.download_at_async(0, &mut soa_y, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_soa_g = Self::rel_diff(&gpu_y, &soa_y);
+                eprintln!("[soa16-check] {expected_ty:?} gemv_q8_1 vs raw rel_l2={rel_soa_g:.7}");
+                assert!(rel_soa_g < 1e-5, "{expected_ty:?} SoA16 gemv mismatch rel_l2={rel_soa_g}");
+
+                // 3. SoA16 dequant_f16 + cuBLAS vs raw dequant_f16 + cuBLAS
+                self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), dev_x.as_device_ptr(), false, false, dev_iq_f16_out.as_device_ptr(), 1, ff_exp, d, true)?;
+                let mut soa_f16_y = vec![0.0f32; ff_exp];
+                dev_iq_f16_out.download_at_async(0, &mut soa_f16_y, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_soa_f16 = Self::rel_diff(&f16_y, &soa_f16_y);
+                eprintln!("[soa16-check] {expected_ty:?} dequant_f16+cublas vs raw rel_l2={rel_soa_f16:.7}");
+                assert!(rel_soa_f16 < 1e-5, "{expected_ty:?} SoA16 dequant_f16 mismatch rel_l2={rel_soa_f16}");
+
+                // 4. SoA16 moe6 (h=1 and h=6) vs raw reference
+                f_down.memset_zero_async(0, d * 4, &self.stream)?;
+                self.launch_moe6_gate_up_swiglu_q8(lr.gate_ty, &g_ptrs, &u_ptrs, 1, ff_exp, d, clamp, true)?;
+                self.launch_moe6_down_add_opt(lr.down_ty, &d_ptrs, &wts, 1, d, ff_exp, f_down.as_device_ptr(), true)?;
+                let mut soa_m1 = vec![0.0f32; d];
+                f_down.download_at_async(0, &mut soa_m1, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_soa_h1 = Self::rel_diff(&ref_h, &soa_m1);
+                eprintln!("[soa16-check] {expected_ty:?} moe6(h=1) vs raw rel_l2={rel_soa_h1:.7}");
+                assert!(rel_soa_h1 < 1e-4, "{expected_ty:?} SoA16 moe6(h=1) mismatch rel_l2={rel_soa_h1}");
+
+                f_down.memset_zero_async(0, d * 4, &self.stream)?;
+                self.launch_moe6_gate_up_swiglu_q8(lr.gate_ty, &g_ptrs, &u_ptrs, 6, ff_exp, d, clamp, true)?;
+                self.launch_moe6_down_add_opt(lr.down_ty, &d_ptrs, &wts6, 6, d, ff_exp, f_down.as_device_ptr(), true)?;
+                let mut soa_m6 = vec![0.0f32; d];
+                f_down.download_at_async(0, &mut soa_m6, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_soa_h6 = Self::rel_diff(&ref6_h, &soa_m6);
+                eprintln!("[soa16-check] {expected_ty:?} moe6(h=6) vs raw rel_l2={rel_soa_h6:.7}");
+                assert!(rel_soa_h6 < 1e-4, "{expected_ty:?} SoA16 moe6(h=6) mismatch rel_l2={rel_soa_h6}");
             }
         }
 
@@ -4533,30 +4917,34 @@ impl Dsv41Runtime {
                 dn_bytes += 6 * self.moe.layers[il].down_mat_bytes;
             }
             let wts = [0.2f32; 6];
-            bench_40("moe6 gate_up (old)", gu_bytes, &mut |il| {
-                self.launch_moe6_gate_up_swiglu(self.moe.layers[il].gate_ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)
+            if !self.opt_gpu_soa {
+                bench_40("moe6 gate_up (old)", gu_bytes, &mut |il| {
+                    self.launch_moe6_gate_up_swiglu(self.moe.layers[il].gate_ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)
+                })?;
+                bench_40("moe6 quant_mid (old)", 6 * nl * ff_exp * 4, &mut |_il| {
+                    self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 6, ff_exp)
+                })?;
+                bench_40("moe6 down_add (old)", dn_bytes, &mut |il| {
+                    self.launch_moe6_down_add(self.moe.layers[il].down_ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())
+                })?;
+            }
+            let gu_lbl = if self.opt_gpu_soa { "moe6_p gu_q8 (soa16)" } else { "moe6_p gu_q8 (new)" };
+            let dn_lbl = if self.opt_gpu_soa { "moe6_p dn_p4 (soa16)" } else { "moe6_p down_p4 (new)" };
+            bench_40(gu_lbl, gu_bytes, &mut |il| {
+                self.launch_moe6_gate_up_swiglu_q8(self.moe.layers[il].gate_ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0, self.opt_gpu_soa)
             })?;
-            bench_40("moe6 quant_mid (old)", 6 * nl * ff_exp * 4, &mut |_il| {
-                self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 6, ff_exp)
-            })?;
-            bench_40("moe6 down_add (old)", dn_bytes, &mut |il| {
-                self.launch_moe6_down_add(self.moe.layers[il].down_ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())
-            })?;
-            bench_40("moe6_p gu_q8 (new)", gu_bytes, &mut |il| {
-                self.launch_moe6_gate_up_swiglu_q8(self.moe.layers[il].gate_ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)
-            })?;
-            bench_40("moe6_p down_p4 (new)", dn_bytes, &mut |il| {
-                self.launch_moe6_down_add_opt(self.moe.layers[il].down_ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())
+            bench_40(dn_lbl, dn_bytes, &mut |il| {
+                self.launch_moe6_down_add_opt(self.moe.layers[il].down_ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr(), self.opt_gpu_soa)
             })?;
 
-            // Per-IQ-format moe6 breakdown (active opt_moe6 path!)
+            // Per-IQ-format moe6 breakdown (active opt_moe6 / opt_gpu_soa path!)
             for (tag, ty) in [("IQ1_M", GgmlType::IQ1_M), ("IQ2_XXS", GgmlType::IQ2_XXS), ("IQ2_XS", GgmlType::IQ2_XS)] {
                 let gu_layers: Vec<usize> = (0..nl).filter(|&il| self.moe.layers[il].gate_ty == ty).collect();
                 if !gu_layers.is_empty() {
                     let b_tot: usize = gu_layers.iter().map(|&il| 6 * (self.moe.layers[il].gate_mat_bytes + self.moe.layers[il].up_mat_bytes)).sum();
                     for &il in &gu_layers {
-                        if self.opt_moe6 > 0 {
-                            self.launch_moe6_gate_up_swiglu_q8(ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)?;
+                        if self.opt_gpu_soa || self.opt_moe6 > 0 {
+                            self.launch_moe6_gate_up_swiglu_q8(ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0, self.opt_gpu_soa)?;
                         } else {
                             self.launch_moe6_gate_up_swiglu(ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)?;
                         }
@@ -4565,8 +4953,8 @@ impl Dsv41Runtime {
                     ev0.record(&self.stream)?;
                     for _ in 0..reps {
                         for &il in &gu_layers {
-                            if self.opt_moe6 > 0 {
-                                self.launch_moe6_gate_up_swiglu_q8(ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)?;
+                            if self.opt_gpu_soa || self.opt_moe6 > 0 {
+                                self.launch_moe6_gate_up_swiglu_q8(ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0, self.opt_gpu_soa)?;
                             } else {
                                 self.launch_moe6_gate_up_swiglu(ty, &g_all[il], &u_all[il], 6, ff_exp, d, 7.0)?;
                             }
@@ -4581,8 +4969,8 @@ impl Dsv41Runtime {
                 if !dn_layers.is_empty() {
                     let b_tot: usize = dn_layers.iter().map(|&il| 6 * self.moe.layers[il].down_mat_bytes).sum();
                     for &il in &dn_layers {
-                        if self.opt_moe6 > 0 {
-                            self.launch_moe6_down_add_opt(ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())?;
+                        if self.opt_gpu_soa || self.opt_moe6 > 0 {
+                            self.launch_moe6_down_add_opt(ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr(), self.opt_gpu_soa)?;
                         } else {
                             self.launch_moe6_down_add(ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())?;
                         }
@@ -4591,8 +4979,8 @@ impl Dsv41Runtime {
                     ev0.record(&self.stream)?;
                     for _ in 0..reps {
                         for &il in &dn_layers {
-                            if self.opt_moe6 > 0 {
-                                self.launch_moe6_down_add_opt(ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())?;
+                            if self.opt_gpu_soa || self.opt_moe6 > 0 {
+                                self.launch_moe6_down_add_opt(ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr(), self.opt_gpu_soa)?;
                             } else {
                                 self.launch_moe6_down_add(ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr())?;
                             }
@@ -6442,8 +6830,8 @@ impl Dsv41Runtime {
             } else {
                 (self.gpu_moe_x_tmp.as_device_ptr(), false)
             };
-            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, x_in_ptr, is_q8, false, self.gpu_moe_gate.as_device_ptr(), sub_m, ff_exp, d)?;
-            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, x_in_ptr, is_q8, !is_q8, self.gpu_moe_up.as_device_ptr(), sub_m, ff_exp, d)?;
+            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, x_in_ptr, is_q8, false, self.gpu_moe_gate.as_device_ptr(), sub_m, ff_exp, d, self.opt_gpu_soa)?;
+            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, x_in_ptr, is_q8, !is_q8, self.gpu_moe_up.as_device_ptr(), sub_m, ff_exp, d, self.opt_gpu_soa)?;
             {
                 let n_swi = sub_m * ff_exp;
                 let mut g_p = self.gpu_moe_gate.as_device_ptr();
@@ -6472,7 +6860,7 @@ impl Dsv41Runtime {
             } else {
                 (self.gpu_moe_gate.as_device_ptr(), false)
             };
-            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, mid_ptr, mid_is_q8, false, self.gpu_moe_down.as_device_ptr(), sub_m, d, ff_exp)?;
+            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, mid_ptr, mid_is_q8, false, self.gpu_moe_down.as_device_ptr(), sub_m, d, ff_exp, self.opt_gpu_soa)?;
             {
                 let mut dst_p = self.dev_moe_out.as_device_ptr();
                 let mut src_p = self.gpu_moe_down.as_device_ptr();
@@ -6522,18 +6910,28 @@ impl Dsv41Runtime {
             }
         }
         self.d_pcie_scratch[buf].upload_at_async_raw(0, self.h_pcie_stage[buf].as_ptr(), total, &self.stream_pcie)?;
-        self.ev_pcie_ready[buf].record(&self.stream_pcie)?;
         self.ev_pcie_h2d_done[buf].record(&self.stream_pcie)?;
 
         let dev_base = self.d_pcie_scratch[buf].as_device_ptr();
-        Ok(VramExpertLoc {
+        let loc = VramExpertLoc {
             gate_ptr: dev_base,
             up_ptr: dev_base + up_off as u64,
             down_ptr: dev_base + down_off as u64,
             gate_ty: lr.gate_ty,
             up_ty: lr.up_ty,
             down_ty: lr.down_ty,
-        })
+        };
+        if self.opt_gpu_soa {
+            Self::launch_repack_expert_soa(
+                &self.kernels,
+                loc,
+                self.cfg.n_ff_exp,
+                self.cfg.n_embd,
+                &self.stream_pcie,
+            )?;
+        }
+        self.ev_pcie_ready[buf].record(&self.stream_pcie)?;
+        Ok(loc)
     }
 
     pub fn forward_chunk(
@@ -6579,7 +6977,7 @@ impl Dsv41Runtime {
             assert!(nt <= DSV41_MAX_SPEC_M);
         }
 
-        self.vcache.poll_completions(&self.moe)?;
+        self.poll_vcache_and_repack()?;
 
         let use_dg = self.use_cuda_graphs && (nt == 1 || (self.opt_mt && nt <= 8));
         let is_graph_capture = use_dg && self.decode_graphs[nt].is_none();
@@ -7626,12 +8024,9 @@ impl Dsv41Runtime {
             }
             // Hide previous layer's vcache promotion memcpy inside this layer's GPU trunk/attn/shexp window!
             if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
-                self.vcache.record_and_maybe_promote(
+                self.record_and_promote_vcache(
                     prev_il,
                     &eids_buf[..eids_len],
-                    &self.moe,
-                    &self.stream,
-                    self.pool,
                     true,
                     0.999,
                     1.25,
@@ -7664,6 +8059,7 @@ impl Dsv41Runtime {
                 }
             }
 
+            self.sync_soa_repack_on_main_stream()?;
             let mut n_cpu = 0usize;
             for eid in 0..self.cfg.n_expert {
                 if self.exp_pairs[eid].is_empty() {
@@ -7741,12 +8137,13 @@ impl Dsv41Runtime {
                             d,
                             self.cfg.swiglu_clamp_exp[il],
                             self.dev_moe_out.as_device_ptr(),
+                            self.opt_gpu_soa,
                         )?;
                     } else {
                         for &(loc, eid) in &self.gpu_hits {
                             let w = self.exp_pairs[eid][0].1;
-                            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_gate.as_device_ptr(), 1, ff_exp, d)?;
-                            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_up.as_device_ptr(), 1, ff_exp, d)?;
+                            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_gate.as_device_ptr(), 1, ff_exp, d, self.opt_gpu_soa)?;
+                            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_up.as_device_ptr(), 1, ff_exp, d, self.opt_gpu_soa)?;
                             let mut gp = self.gpu_moe_gate.as_device_ptr();
                             let mut up = self.gpu_moe_up.as_device_ptr();
                             let mut ni = ff_exp as i32;
@@ -7755,7 +8152,7 @@ impl Dsv41Runtime {
                                 self.kernels.swiglu_clamp.launch((div_ceil(ff_exp, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [&mut gp as *mut _ as *mut c_void, &mut up as *mut _ as *mut c_void, &mut gp as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void])?;
                             }
                             self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 1, ff_exp)?;
-                            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, self.gpu_moe_q8_mid.as_device_ptr(), true, false, self.gpu_moe_down.as_device_ptr(), 1, d, ff_exp)?;
+                            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, self.gpu_moe_q8_mid.as_device_ptr(), true, false, self.gpu_moe_down.as_device_ptr(), 1, d, ff_exp, self.opt_gpu_soa)?;
                             self.dev_row_idxs.upload_at_async(0, &[0i32], &self.stream)?;
                             self.dev_row_weights.upload_at_async(0, &[w], &self.stream)?;
                             let mut dst_p = self.dev_moe_out.as_device_ptr();
@@ -7833,10 +8230,11 @@ impl Dsv41Runtime {
                                     d,
                                     self.cfg.swiglu_clamp_exp[il],
                                     self.dev_moe_out.as_device_ptr(),
+                                    self.opt_gpu_soa,
                                 )?;
                             } else {
-                                self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_gate.as_device_ptr(), 1, ff_exp, d)?;
-                                self.matmul_iq_vram(loc.up_ty, loc.up_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_up.as_device_ptr(), 1, ff_exp, d)?;
+                                self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_gate.as_device_ptr(), 1, ff_exp, d, self.opt_gpu_soa)?;
+                                self.matmul_iq_vram(loc.up_ty, loc.up_ptr, self.gpu_moe_q8_x.as_device_ptr(), true, false, self.gpu_moe_up.as_device_ptr(), 1, ff_exp, d, self.opt_gpu_soa)?;
                                 let mut gp = self.gpu_moe_gate.as_device_ptr();
                                 let mut up = self.gpu_moe_up.as_device_ptr();
                                 let mut ni = ff_exp as i32;
@@ -7845,7 +8243,7 @@ impl Dsv41Runtime {
                                     self.kernels.swiglu_clamp.launch((div_ceil(ff_exp, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [&mut gp as *mut _ as *mut c_void, &mut up as *mut _ as *mut c_void, &mut gp as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void])?;
                                 }
                                 self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 1, ff_exp)?;
-                                self.matmul_iq_vram(loc.down_ty, loc.down_ptr, self.gpu_moe_q8_mid.as_device_ptr(), true, false, self.gpu_moe_down.as_device_ptr(), 1, d, ff_exp)?;
+                                self.matmul_iq_vram(loc.down_ty, loc.down_ptr, self.gpu_moe_q8_mid.as_device_ptr(), true, false, self.gpu_moe_down.as_device_ptr(), 1, d, ff_exp, self.opt_gpu_soa)?;
                                 self.dev_row_idxs.upload_at_async(0, &[0i32], &self.stream)?;
                                 self.dev_row_weights.upload_at_async(0, &[w], &self.stream)?;
                                 let mut dst_p = self.dev_moe_out.as_device_ptr();
@@ -7944,6 +8342,7 @@ impl Dsv41Runtime {
                             d,
                             self.cfg.swiglu_clamp_exp[il],
                             self.dev_moe_out.as_device_ptr(),
+                            self.opt_gpu_soa,
                         )?;
                     }
                 }
@@ -8011,6 +8410,7 @@ impl Dsv41Runtime {
                                 d,
                                 self.cfg.swiglu_clamp_exp[il],
                                 self.dev_moe_out.as_device_ptr(),
+                                self.opt_gpu_soa,
                             )?;
                         }
                         for b in 0..batch.len() {
@@ -8252,16 +8652,10 @@ impl Dsv41Runtime {
                 ebuf[..elen].copy_from_slice(&self.access_eids);
                 pending_promote = Some((il, ebuf, elen));
             } else {
-                self.vcache.record_and_maybe_promote(
-                    il,
-                    &self.access_eids,
-                    &self.moe,
-                    &self.stream,
-                    self.pool,
-                    nt <= 64,
-                    0.999,
-                    1.25,
-                )?;
+                let eids = core::mem::take(&mut self.access_eids);
+                let res = self.record_and_promote_vcache(il, &eids, nt <= 64, 0.999, 1.25);
+                self.access_eids = eids;
+                res?;
             }
             if self.profile_phases {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
@@ -8306,12 +8700,9 @@ impl Dsv41Runtime {
 
         if !return_logits {
             if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
-                self.vcache.record_and_maybe_promote(
+                self.record_and_promote_vcache(
                     prev_il,
                     &eids_buf[..eids_len],
-                    &self.moe,
-                    &self.stream,
-                    self.pool,
                     true,
                     0.999,
                     1.25,
@@ -8367,24 +8758,26 @@ impl Dsv41Runtime {
         let out_vocab = self.output_weight.n_out;
         let n_logit_rows = if all_logits { nt } else { 1 };
         let out_vec = {
-            let log_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
-            self.dev_logits.download_at_async(0, log_sl, &self.stream)?;
+            {
+                let log_sl =
+                    unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
+                self.dev_logits.download_at_async(0, log_sl, &self.stream)?;
+            }
             if do_head_prof {
                 self.gpu_breakdown.as_ref().unwrap().ev_head_end.record(&self.stream)?;
             }
             if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
-                self.vcache.record_and_maybe_promote(
+                self.record_and_promote_vcache(
                     prev_il,
                     &eids_buf[..eids_len],
-                    &self.moe,
-                    &self.stream,
-                    self.pool,
                     true,
                     0.999,
                     1.25,
                 )?;
             }
             self.stream.synchronize()?;
+            let log_sl =
+                unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
             log_sl.to_vec()
         };
         if do_head_prof {
@@ -8431,6 +8824,7 @@ impl Drop for Dsv41Runtime {
         let _ = self.stream.synchronize();
         let _ = self.stream_d2h.synchronize();
         let _ = self.stream_pcie.synchronize();
+        let _ = self.stream_soa_repack.synchronize();
         let _ = self.vcache.sync_copy_stream();
         self.moe.wait_cpu_jobs_bg(self.pool);
     }

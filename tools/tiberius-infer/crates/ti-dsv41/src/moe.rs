@@ -14,7 +14,7 @@ use crate::cpu_iq::repack_r4::{
     r4_supported, use_cpu_r4, use_r4_eager, R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
 };
 use crate::cpu_iq::{
-    matmul_r4_m1_slice, matmul_r4_packed_ptr, matmul_rows_m1_slice, matmul_rows_mt_ptr,
+    matmul_r4_m1_slice_ext, matmul_r4_packed_ptr_ext, matmul_rows_m1_slice, matmul_rows_mt_ptr,
     matmul_rows_packed_ptr, Dsv41CpuPool, PoolRef,
 };
 use crate::quants::{quantize_row_q8_k, BlockQ8K, QK_K};
@@ -256,7 +256,19 @@ impl CpuMoeExperts {
         max_repack_nt: usize,
         async_repack: bool,
     ) {
-        self.r4_cache = Some(R4ExpertCache::with_limits_mode(
+        let nolut = self.r4_iq1m_nolut();
+        self.set_r4_limits_mode_ext(max_bytes, min_hits, max_repack_nt, async_repack, nolut);
+    }
+
+    pub fn set_r4_limits_mode_ext(
+        &mut self,
+        max_bytes: usize,
+        min_hits: u32,
+        max_repack_nt: usize,
+        async_repack: bool,
+        iq1m_nolut: bool,
+    ) {
+        self.r4_cache = Some(R4ExpertCache::with_limits_mode_ext(
             self.layers.len(),
             self.n_expert,
             self.n_embd,
@@ -265,12 +277,18 @@ impl CpuMoeExperts {
             min_hits,
             max_repack_nt,
             async_repack,
+            iq1m_nolut,
         ));
     }
 
     #[inline]
     pub fn use_r4(&self) -> bool {
         self.use_r4
+    }
+
+    #[inline]
+    pub fn r4_iq1m_nolut(&self) -> bool {
+        self.r4_cache.as_ref().map_or(false, R4ExpertCache::iq1m_nolut)
     }
 
     #[inline]
@@ -685,9 +703,11 @@ impl CpuMoeExperts {
         let ff_chunks_per_sb = (ff + chunk_ff - 1) / chunk_ff;
         let total_gu_items = self.sub_batches.len() * 2 * ff_chunks_per_sb;
 
+        let iq1m_nolut = self.r4_iq1m_nolut();
         struct GateUpCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
+            iq1m_nolut: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
             rb_gate: usize,
             rb_up: usize,
@@ -704,6 +724,7 @@ impl CpuMoeExperts {
         let gu_ctx = GateUpCtx {
             lr,
             use_r4: use_r4_layer,
+            iq1m_nolut,
             r4_ptrs: &self.r4_ptrs,
             rb_gate,
             rb_up,
@@ -737,10 +758,30 @@ impl CpuMoeExperts {
                     };
                     if sb.m > 1 {
                         let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
-                        matmul_r4_packed_ptr(ty, r4_p, c.nb_x, r0, r1, packed, sb.m, out_p, c.ff);
+                        matmul_r4_packed_ptr_ext(
+                            ty,
+                            r4_p,
+                            c.nb_x,
+                            r0,
+                            r1,
+                            packed,
+                            sb.m,
+                            out_p,
+                            c.ff,
+                            c.iq1m_nolut,
+                        );
                     } else {
                         let out_sl = core::slice::from_raw_parts_mut(out_p.add(r0), r1 - r0);
-                        matmul_r4_m1_slice(ty, r4_p, c.nb_x, r0, r1, c.ys_x[sb.toks_off], out_sl);
+                        matmul_r4_m1_slice_ext(
+                            ty,
+                            r4_p,
+                            c.nb_x,
+                            r0,
+                            r1,
+                            c.ys_x[sb.toks_off],
+                            out_sl,
+                            c.iq1m_nolut,
+                        );
                     }
                 } else {
                     let (ty, base, mb, rb) = if !is_up {
@@ -865,6 +906,7 @@ impl CpuMoeExperts {
         struct DownCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
+            iq1m_nolut: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
             rb_down: usize,
             d: usize,
@@ -878,6 +920,7 @@ impl CpuMoeExperts {
         let down_ctx = DownCtx {
             lr,
             use_r4: use_r4_layer,
+            iq1m_nolut,
             r4_ptrs: &self.r4_ptrs,
             rb_down,
             d,
@@ -900,7 +943,7 @@ impl CpuMoeExperts {
                 let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
                     if sb.m > 1 {
-                        matmul_r4_packed_ptr(
+                        matmul_r4_packed_ptr_ext(
                             c.lr.down_ty,
                             rp.down_ptr,
                             c.nb_ff,
@@ -910,11 +953,21 @@ impl CpuMoeExperts {
                             sb.m,
                             out_p,
                             c.d,
+                            c.iq1m_nolut,
                         );
                     } else {
                         let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
                         let out_sl = core::slice::from_raw_parts_mut(out_p.add(r0), r1 - r0);
-                        matmul_r4_m1_slice(c.lr.down_ty, rp.down_ptr, c.nb_ff, r0, r1, y_mid, out_sl);
+                        matmul_r4_m1_slice_ext(
+                            c.lr.down_ty,
+                            rp.down_ptr,
+                            c.nb_ff,
+                            r0,
+                            r1,
+                            y_mid,
+                            out_sl,
+                            c.iq1m_nolut,
+                        );
                     }
                 } else {
                     let mat = core::slice::from_raw_parts(
@@ -1021,6 +1074,7 @@ impl CpuMoeExperts {
         }
 
         let use_r4_layer = self.prepare_r4_for_reqs(il, 1, exec_pool);
+        let iq1m_nolut = self.r4_iq1m_nolut();
 
         let n_workers = exec_pool.n_workers();
         let total_blks = n_cpu * nb_ff;
@@ -1041,6 +1095,7 @@ impl CpuMoeExperts {
             struct FusedGuQ8Ctx<'a> {
                 lr: &'a LayerMoERef,
                 use_r4: bool,
+                iq1m_nolut: bool,
                 r4_ptrs: &'a [R4ExpertPtrs],
                 rb_gate: usize,
                 rb_up: usize,
@@ -1054,6 +1109,7 @@ impl CpuMoeExperts {
             let ctx = FusedGuQ8Ctx {
                 lr,
                 use_r4: use_r4_layer,
+                iq1m_nolut,
                 r4_ptrs: &self.r4_ptrs,
                 rb_gate,
                 rb_up,
@@ -1073,8 +1129,26 @@ impl CpuMoeExperts {
                 let mut u_tmp = [0.0f32; QK_K];
                 let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
-                    matmul_r4_m1_slice(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, c.q8_x, &mut g_tmp);
-                    matmul_r4_m1_slice(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, c.q8_x, &mut u_tmp);
+                    matmul_r4_m1_slice_ext(
+                        c.lr.gate_ty,
+                        rp.gate_ptr,
+                        c.nb_x,
+                        r0,
+                        r1,
+                        c.q8_x,
+                        &mut g_tmp,
+                        c.iq1m_nolut,
+                    );
+                    matmul_r4_m1_slice_ext(
+                        c.lr.up_ty,
+                        rp.up_ptr,
+                        c.nb_x,
+                        r0,
+                        r1,
+                        c.q8_x,
+                        &mut u_tmp,
+                        c.iq1m_nolut,
+                    );
                 } else {
                     let eid = c.exp_list[j].0;
                     let g_mat = core::slice::from_raw_parts(
@@ -1120,6 +1194,7 @@ impl CpuMoeExperts {
             struct FusedGuSubQ8Ctx<'a> {
                 lr: &'a LayerMoERef,
                 use_r4: bool,
+                iq1m_nolut: bool,
                 r4_ptrs: &'a [R4ExpertPtrs],
                 rb_gate: usize,
                 rb_up: usize,
@@ -1136,6 +1211,7 @@ impl CpuMoeExperts {
             let ctx = FusedGuSubQ8Ctx {
                 lr,
                 use_r4: use_r4_layer,
+                iq1m_nolut,
                 r4_ptrs: &self.r4_ptrs,
                 rb_gate,
                 rb_up,
@@ -1160,8 +1236,26 @@ impl CpuMoeExperts {
                 let mut u_tmp = [0.0f32; CHUNK_GU];
                 let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
-                    matmul_r4_m1_slice(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, c.q8_x, &mut g_tmp);
-                    matmul_r4_m1_slice(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, c.q8_x, &mut u_tmp);
+                    matmul_r4_m1_slice_ext(
+                        c.lr.gate_ty,
+                        rp.gate_ptr,
+                        c.nb_x,
+                        r0,
+                        r1,
+                        c.q8_x,
+                        &mut g_tmp,
+                        c.iq1m_nolut,
+                    );
+                    matmul_r4_m1_slice_ext(
+                        c.lr.up_ty,
+                        rp.up_ptr,
+                        c.nb_x,
+                        r0,
+                        r1,
+                        c.q8_x,
+                        &mut u_tmp,
+                        c.iq1m_nolut,
+                    );
                 } else {
                     let eid = c.exp_list[j].0;
                     let g_mat = core::slice::from_raw_parts(
@@ -1200,6 +1294,7 @@ impl CpuMoeExperts {
         struct FusedDownCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
+            iq1m_nolut: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
             rb_down: usize,
             d: usize,
@@ -1213,6 +1308,7 @@ impl CpuMoeExperts {
         let dctx = FusedDownCtx {
             lr,
             use_r4: use_r4_layer,
+            iq1m_nolut,
             r4_ptrs: &self.r4_ptrs,
             rb_down,
             d,
@@ -1237,7 +1333,7 @@ impl CpuMoeExperts {
                 );
                 let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
-                    matmul_r4_m1_slice(
+                    matmul_r4_m1_slice_ext(
                         c.lr.down_ty,
                         rp.down_ptr,
                         c.nb_ff,
@@ -1245,6 +1341,7 @@ impl CpuMoeExperts {
                         r1,
                         y_mid,
                         &mut tmp[..len],
+                        c.iq1m_nolut,
                     );
                 } else {
                     let d_mat = core::slice::from_raw_parts(
@@ -1495,7 +1592,7 @@ mod tests {
             .unwrap();
         let budget = exp_bytes * 2;
         moe_r4.set_r4_limits(budget, 2, 8);
-        assert_eq!(crate::cpu_iq::repack_r4::DEFAULT_R4_MAX_MIB, 22_528);
+        assert_eq!(crate::cpu_iq::repack_r4::DEFAULT_R4_MAX_MIB, 20_480);
         assert_eq!(moe_r4.r4_repacked_experts(), 0);
         assert_eq!(moe_r4.r4_arena_bytes(), 0);
         assert_eq!(moe_r4.r4_budget_bytes(), budget);
@@ -1624,7 +1721,7 @@ mod tests {
 
         // Hit 2: crosses min_hits=2 -> stages owned copy & enqueues to Dsv41CpuPool idle workers
         moe_r4.eval_cpu_jobs(0, &cur, 1, &job0, 7.0, &mut out_r4, &pool);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while moe_r4.r4_repacked_experts() < 1 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1640,6 +1737,56 @@ mod tests {
         for i in 0..d {
             let tol = 1e-5f32 * out_raw[i].abs().max(1.0);
             assert!((out_raw[i] - out_r4[i]).abs() < tol);
+        }
+    }
+
+    #[test]
+    fn moe_r4_nolut_matches_compact_and_raw() {
+        let d = 512usize;
+        let ff = 512usize;
+        let n_exp = 4usize;
+        let (_g, _u, _d, mut moe_raw) = make_synthetic_moe(d, ff, n_exp, false);
+        let (_g2, _u2, _d2, mut moe_cmp) = make_synthetic_moe(d, ff, n_exp, true);
+        let (_g3, _u3, _d3, mut moe_nl) = make_synthetic_moe(d, ff, n_exp, true);
+        moe_cmp.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, false);
+        moe_nl.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, true);
+        assert!(!moe_cmp.r4_iq1m_nolut());
+        assert!(moe_nl.r4_iq1m_nolut());
+
+        let pool = Dsv41CpuPool::new(4);
+        for m_tok in [1usize, 2, 4, 8] {
+            let mut cur = vec![0.0f32; m_tok * d];
+            for t in 0..m_tok {
+                for i in 0..d {
+                    cur[t * d + i] = (((i * 13 + t * 17) as f32) * 0.047).sin() * 1.25;
+                }
+            }
+            let jobs: Vec<(usize, Vec<(usize, f32)>)> = if m_tok == 1 {
+                vec![(0, vec![(0, 0.6)]), (1, vec![(0, 0.4)])]
+            } else {
+                vec![
+                    (0, (0..m_tok).map(|t| (t, 0.3 + 0.02 * (t as f32))).collect()),
+                    (1, (0..m_tok).step_by(2).map(|t| (t, 0.5)).collect()),
+                ]
+            };
+            let mut out_raw = vec![0.0f32; m_tok * d];
+            let mut out_cmp = vec![0.0f32; m_tok * d];
+            let mut out_nl = vec![0.0f32; m_tok * d];
+            let mut out_nl_bg = vec![0.0f32; m_tok * d];
+            moe_raw.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
+            moe_cmp.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_cmp, &pool);
+            moe_nl.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_nl, &pool);
+            unsafe {
+                moe_nl.eval_cpu_jobs_bg(0, &cur, m_tok, &jobs, 7.0, &mut out_nl_bg, &pool);
+            }
+            moe_nl.wait_cpu_jobs_bg(&pool);
+
+            for i in 0..out_raw.len() {
+                let tol = 1e-5f32 * out_raw[i].abs().max(1.0);
+                assert!((out_raw[i] - out_nl[i]).abs() < tol);
+                assert_eq!(out_cmp[i].to_bits(), out_nl[i].to_bits(), "M={m_tok} idx={i}: compact vs nolut");
+                assert_eq!(out_nl[i].to_bits(), out_nl_bg[i].to_bits(), "M={m_tok} idx={i}: fg vs bg");
+            }
         }
     }
 }

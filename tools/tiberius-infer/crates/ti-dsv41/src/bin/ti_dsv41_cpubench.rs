@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_dsv41::config::Dsv41Config;
+#[cfg(target_os = "linux")]
+use ti_dsv41::cpu_iq::repack_r4::mbind_prefer_node0;
 use ti_dsv41::cpu_iq::repack_r4::{
-    r4_matrix_bytes, r4_n_groups, repack_matrix_r4_range, AlignedR4Buf,
+    r4_matrix_bytes, r4_matrix_bytes_ext, r4_n_groups, repack_matrix_r4_range,
+    repack_matrix_r4_range_ext, AlignedR4Buf,
 };
 use ti_dsv41::cpu_iq::{
-    active_isa_label, matmul_r4_packed_ptr, matmul_rows_mt, matmul_rows_mt_ptr,
-    matmul_rows_packed_ptr, Dsv41CpuPool,
+    active_isa_label, matmul_r4_packed_ptr, matmul_r4_packed_ptr_ext, matmul_rows_mt,
+    matmul_rows_mt_ptr, matmul_rows_packed_ptr, Dsv41CpuPool,
 };
 use ti_dsv41::engram::{engram_hash_sequence, gather_engram_rows_f32};
 use ti_dsv41::moe::CpuMoeExperts;
@@ -106,6 +109,7 @@ impl ZoneABuf {
             let aligned = (((p as usize) + THP - 1) & !(THP - 1)) as *mut u8;
             unsafe {
                 let _ = madvise(aligned as *mut c_void, aligned_len, MADV_HUGEPAGE);
+                let _ = mbind_prefer_node0(aligned, aligned_len);
                 core::ptr::write_bytes(aligned, 0x35, aligned_len);
             }
             let pct = pct_gt128(aligned, aligned_len);
@@ -620,6 +624,216 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 r4_us * 3.16
             );
         }
+
+        // 3) For IQ1_M, also run Cold DDR4 Zone-A A/B of `IQ1_M_R4_NOLUT (312B)` vs COMPACT (232B)
+        if ty == GgmlType::IQ1_M {
+            let nolut_mat_len = r4_matrix_bytes_ext(ty, n_ff, nb, true).unwrap();
+            let r4_nolut_e17 = AlignedR4Buf::from_raw_ext(ty, src_e17, n_ff, nb, true);
+            let mut worst_nolut_err = 0.0f32;
+            for m_tok in [1usize, 2, 3, 4, 6, 8] {
+                let mut packed = vec![BlockQ8K::default(); nb * m_tok];
+                for i in 0..nb {
+                    for t in 0..m_tok {
+                        packed[i * m_tok + t] = q_toks[t][i];
+                    }
+                }
+                let mut out_nolut = vec![0.0f32; m_tok * n_ff];
+                unsafe {
+                    matmul_r4_packed_ptr_ext(
+                        ty,
+                        r4_nolut_e17.as_ptr(),
+                        nb,
+                        0,
+                        29,
+                        packed.as_ptr(),
+                        m_tok,
+                        out_nolut.as_mut_ptr(),
+                        n_ff,
+                        true,
+                    );
+                }
+                for t in 0..m_tok {
+                    for r in 0..29 {
+                        let sc = dot_iq1_m_q8_k_scalar(&src_e17[r * rb..(r + 1) * rb], &q_toks[t]);
+                        let err = (out_nolut[t * n_ff + r] - sc).abs();
+                        worst_nolut_err = worst_nolut_err.max(err);
+                        assert!(
+                            err < 1e-4,
+                            "real-shard IQ1_M_R4_NOLUT parity mismatch M={m_tok} t={t} r={r}: got {} vs {sc}",
+                            out_nolut[t * n_ff + r]
+                        );
+                    }
+                }
+            }
+            let nolut_bloat = 100.0 * ((nolut_mat_len as f64) / (raw_mat_len as f64) - 1.0);
+            let mut nolut_za = ZoneABuf::alloc(n_exps * nolut_mat_len);
+            let t_rp_nl = Instant::now();
+            {
+                struct RpNlCtx {
+                    raw_ptr: usize,
+                    raw_len: usize,
+                    r4_ptr: usize,
+                    n_ff: usize,
+                    nb: usize,
+                    ng: usize,
+                }
+                let rctx = RpNlCtx {
+                    raw_ptr: raw_za.as_ptr() as usize,
+                    raw_len: raw_mat_len,
+                    r4_ptr: nolut_za.as_mut_ptr() as usize,
+                    n_ff,
+                    nb,
+                    ng: ng_ff,
+                };
+                const RG_STEP: usize = 16;
+                let n_rg_chunks = (ng_ff + RG_STEP - 1) / RG_STEP;
+                pool.parallel_for(n_rg_chunks, &rctx, |c, ci| unsafe {
+                    let rg0 = ci * RG_STEP;
+                    let rg1 = (rg0 + RG_STEP).min(c.ng);
+                    let raw = core::slice::from_raw_parts(c.raw_ptr as *const u8, c.raw_len);
+                    repack_matrix_r4_range_ext(
+                        GgmlType::IQ1_M,
+                        raw,
+                        c.n_ff,
+                        c.nb,
+                        c.r4_ptr as *mut u8,
+                        rg0,
+                        rg1,
+                        true,
+                    );
+                });
+            }
+            let rp_nl_one_us = t_rp_nl.elapsed().as_secs_f64() * 1e6;
+            {
+                struct RpAllNlCtx {
+                    raw_base: usize,
+                    r4_base: usize,
+                    raw_len: usize,
+                    r4_len: usize,
+                    n_ff: usize,
+                    nb: usize,
+                    ng: usize,
+                }
+                let actx = RpAllNlCtx {
+                    raw_base: raw_za.as_ptr() as usize,
+                    r4_base: nolut_za.as_mut_ptr() as usize,
+                    raw_len: raw_mat_len,
+                    r4_len: nolut_mat_len,
+                    n_ff,
+                    nb,
+                    ng: ng_ff,
+                };
+                pool.parallel_for(n_exps - 1, &actx, |c, idx| unsafe {
+                    let e = idx + 1;
+                    let raw = core::slice::from_raw_parts(
+                        (c.raw_base as *const u8).add(e * c.raw_len),
+                        c.raw_len,
+                    );
+                    let dst = (c.r4_base as *mut u8).add(e * c.r4_len);
+                    repack_matrix_r4_range_ext(
+                        GgmlType::IQ1_M,
+                        raw,
+                        c.n_ff,
+                        c.nb,
+                        dst,
+                        0,
+                        c.ng,
+                        true,
+                    );
+                });
+            }
+            println!(
+                "\n[IQ1_M_R4_NOLUT] {found} parity PASS (max_err={worst_nolut_err:.2e})  size={raw_mat_len} -> {nolut_mat_len} B ({nolut_bloat:+.2}%)  slab={} MiB (zoneB={:.1}%)  12C repack_1mat={rp_nl_one_us:.0} us",
+                (n_exps * nolut_mat_len) >> 20,
+                nolut_za.zone_b_pct
+            );
+
+            for m_tok in [1usize, 2, 3, 4, 6, 8] {
+                let mut packed = vec![BlockQ8K::default(); nb * m_tok];
+                for i in 0..nb {
+                    for t in 0..m_tok {
+                        packed[i * m_tok + t] = q_toks[t][i];
+                    }
+                }
+                let mut out = vec![0.0f32; m_tok * n_ff];
+                let reps = if m_tok <= 2 { 3usize } else { 2usize };
+
+                struct NlColdCtx {
+                    slab_ptr: usize,
+                    mat_len: usize,
+                    n_exps: usize,
+                    nb: usize,
+                    n_ff: usize,
+                    n_threads: usize,
+                    packed_ptr: usize,
+                    m_tok: usize,
+                    out_ptr: usize,
+                    nolut: bool,
+                }
+                let mut run_sweep = |slab_ptr: usize, mat_len: usize, nolut: bool| -> f64 {
+                    let ctx = NlColdCtx {
+                        slab_ptr,
+                        mat_len,
+                        n_exps,
+                        nb,
+                        n_ff,
+                        n_threads,
+                        packed_ptr: packed.as_ptr() as usize,
+                        m_tok,
+                        out_ptr: out.as_mut_ptr() as usize,
+                        nolut,
+                    };
+                    let pass = || {
+                        pool.parallel_for(n_threads, &ctx, |c, tid| {
+                            let r0 = ((tid * c.n_ff) / c.n_threads) & !3;
+                            let r1 = if tid + 1 == c.n_threads {
+                                c.n_ff
+                            } else {
+                                (((tid + 1) * c.n_ff) / c.n_threads) & !3
+                            };
+                            unsafe {
+                                let base = c.slab_ptr as *const u8;
+                                for e in 0..c.n_exps {
+                                    matmul_r4_packed_ptr_ext(
+                                        GgmlType::IQ1_M,
+                                        base.add(e * c.mat_len),
+                                        c.nb,
+                                        r0,
+                                        r1,
+                                        c.packed_ptr as *const BlockQ8K,
+                                        c.m_tok,
+                                        c.out_ptr as *mut f32,
+                                        c.n_ff,
+                                        c.nolut,
+                                    );
+                                }
+                            }
+                        });
+                    };
+                    pass();
+                    let mut best = f64::MAX;
+                    for _ in 0..reps {
+                        let st = Instant::now();
+                        pass();
+                        best = best.min(st.elapsed().as_secs_f64());
+                    }
+                    best
+                };
+
+                let best_cmp = run_sweep(r4_za.as_ptr() as usize, r4_mat_len, false);
+                let best_nl = run_sweep(nolut_za.as_ptr() as usize, nolut_mat_len, true);
+                let cmp_us = (best_cmp * 1e6) / (n_exps as f64);
+                let nl_us = (best_nl * 1e6) / (n_exps as f64);
+                let nl_phys_gbps = ((nolut_mat_len * n_exps) as f64) / best_nl / 1e9;
+                let nl_equiv_gbps = ((raw_mat_len * n_exps) as f64) / best_nl / 1e9;
+                let vs_cmp = cmp_us / nl_us;
+                println!(
+                    "  IQ1_M M={m_tok}: COMPACT={cmp_us:5.1} us -> NOLUT={nl_us:5.1} us (full={:5.1} us, phys={nl_phys_gbps:5.2}, equiv={nl_equiv_gbps:5.2} GB/s)  vs_COMPACT={vs_cmp:.3}x ({:+.1}%)",
+                    nl_us * 3.16,
+                    100.0 * (nl_us / cmp_us - 1.0)
+                );
+            }
+        }
     }
 
     // End-to-end CpuMoeExperts A/B parity & latency check (lazy repack + inline Q8_K for n_cpu=1,2,4 and M=4)
@@ -707,6 +921,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  M=4 n_cpu=4: raw={us_raw:6.1} us -> r4={us_r4:5.1} us ({:.2}x)  max_err={max_err:.2e}  arena={:.1} MiB (default_cap={default_budget_mib} MiB)",
             us_raw / us_r4,
+            (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0)
+        );
+
+        // NOLUT vs COMPACT end-to-end CpuMoeExperts check on Layer 0 (IQ1_M)
+        moe.set_r4_limits_mode_ext(moe.r4_budget_bytes().max(64 * 1024 * 1024), 1, 8, false, true);
+        let mut out_nl_m1 = vec![0.0f32; n_embd];
+        let jobs_m1_2: Vec<(usize, Vec<(usize, f32)>)> = (0..2usize)
+            .map(|j| (10 + j, vec![(0usize, 0.25 + 0.05 * (j as f32))]))
+            .collect();
+        moe.eval_cpu_jobs(0, &cur_m4[..n_embd], 1, &jobs_m1_2, clamp, &mut out_nl_m1, pool);
+        let st_nl1 = Instant::now();
+        for _ in 0..20 {
+            moe.eval_cpu_jobs(0, &cur_m4[..n_embd], 1, &jobs_m1_2, clamp, &mut out_nl_m1, pool);
+        }
+        let us_nl1 = st_nl1.elapsed().as_secs_f64() * 1e6 / 20.0;
+
+        let mut out_nl_m4 = vec![0.0f32; 4 * n_embd];
+        moe.eval_cpu_jobs(0, &cur_m4, 4, &jobs_m4, clamp, &mut out_nl_m4, pool);
+        let st_nl4 = Instant::now();
+        for _ in 0..10 {
+            moe.eval_cpu_jobs(0, &cur_m4, 4, &jobs_m4, clamp, &mut out_nl_m4, pool);
+        }
+        let us_nl4 = st_nl4.elapsed().as_secs_f64() * 1e6 / 10.0;
+        let max_err_nl4 = out_raw_m4
+            .iter()
+            .zip(out_nl_m4.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_nl4 < 1e-3, "CpuMoeExperts NOLUT M=4 mismatch: {max_err_nl4}");
+        println!(
+            "  NOLUT Layer 0 (IQ1_M): M=1 n_cpu=2={us_nl1:5.1} us, M=4 n_cpu=4={us_nl4:5.1} us (vs COMPACT={us_r4:5.1} us, {:.3}x)  max_err={max_err_nl4:.2e}  arena={:.1} MiB",
+            us_r4 / us_nl4,
             (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0)
         );
     }

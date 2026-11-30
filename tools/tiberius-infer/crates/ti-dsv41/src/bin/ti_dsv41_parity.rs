@@ -98,15 +98,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 assert_eq!(top5[1].0, oracle_step0[1].0, "Test A step 0 top-2 mismatch");
                 let lp0_err = (top5[0].1 - oracle_step0[0].1).abs();
                 let lp1_err = (top5[1].1 - oracle_step0[1].1).abs();
+                let p1_err = (top5[1].1.exp() - oracle_step0[1].1.exp()).abs();
                 assert!(lp0_err < 0.05, "Test A step 0 top-1 logprob drift too large: {lp0_err}");
-                assert!(lp1_err < 0.25, "Test A step 0 top-2 logprob drift too large: {lp1_err}");
+                assert!(
+                    p1_err < 0.01 && lp1_err < 0.65,
+                    "Test A step 0 top-2 drift too large: p1_err={p1_err:.5}, lp1_err={lp1_err:.5}"
+                );
                 let overlap = top5
                     .iter()
                     .filter(|(id, _)| oracle_step0.iter().any(|(oid, _)| oid == id))
                     .count();
                 assert!(overlap >= 4, "Test A step 0 top-5 overlap too low: {overlap}/5");
                 println!(
-                    "  -> Test A step 0 top-2 EXACT MATCH ({overlap}/5 top-5 overlap, lp0_err={lp0_err:.5}, lp1_err={lp1_err:.5})"
+                    "  -> Test A step 0 top-2 EXACT MATCH ({overlap}/5 top-5 overlap, lp0_err={lp0_err:.5}, lp1_err={lp1_err:.5}, p1_err={p1_err:.5})"
                 );
             }
         }

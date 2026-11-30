@@ -186,9 +186,11 @@ let
   '';
 
   # Headless NVML clock offsets for the RTX 2080 Ti 22G in the infer-tuned
-  # specialisation (+1000 MHz real GDDR6 -> 7800 MHz P2 / 8000 MHz P0;
-  # +120 MHz core V/F offset under the 280 W power limit). Uses ctypes against
-  # libnvidia-ml.so.1 so no X11 session or extra Python packages are needed.
+  # specialisation (+1200 MHz real GDDR6 -> 8000 MHz P2 / 8200 MHz P0, with
+  # >=200 MHz verified EDC-free headroom up to 8200 MHz P2 / 706.9 GB/s;
+  # +150 MHz core V/F offset under the 280 W power limit, >=15 MHz below
+  # verified clean +165 MHz). Uses ctypes against libnvidia-ml.so.1 so no X11
+  # session or extra Python packages are needed.
   nvmlTune = pkgs.writeText "tiberius-nvml-tune.py" ''
     import ctypes
     import sys
@@ -211,14 +213,133 @@ let
             handle = ctypes.c_void_p()
             if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == 0:
                 ver = (1 << 24) | ctypes.sizeof(NvmlClockOffsetV1)
-                # type 0 = GRAPHICS (+120 MHz), type 2 = MEM (+2000 transfer-rate units = +1000 MHz real)
-                for clk_type, offset in ((0, 120), (2, 2000)):
+                # type 0 = GRAPHICS (+150 MHz), type 2 = MEM (+2400 transfer-rate units = +1200 MHz real)
+                for clk_type, offset in ((0, 150), (2, 2400)):
                     for pstate in (0, 2):
                         st = NvmlClockOffsetV1(ver, clk_type, pstate, offset, 0, 0)
                         lib.nvmlDeviceSetClockOffsets(handle, ctypes.byref(st))
         finally:
             lib.nvmlShutdown()
   '';
+
+  # Extend Linux 6.18 mm/numa_emulation.c so `numa=fake=<s0>,<s1>[:dist]` splits
+  # physical address space at exact channel-interleave boundaries without merging
+  # asymmetric remainders (< s0). On tiberius's 5-channel DDR4 map,
+  # `numa=fake=129G,32G:10,21,21,10` places 100% of 4-channel Zone-A
+  # ([0x1000..0x203fffffff], 127.65 GiB usable RAM, all CPUs 0-23 local) on
+  # node 0 and 100% of 1-channel Zone-B ([0x2040000000..0x283fffffff], 32 GiB)
+  # on node 1 while preserving Optane SRAT memoryless PXMs 1..5.
+  numaEmuExplicitSizesPatch = pkgs.writeText "numa-emu-explicit-sizes.patch" (
+    lib.concatStringsSep "\n" [
+      "--- a/mm/numa_emulation.c"
+      "+++ b/mm/numa_emulation.c"
+      "@@ -328,6 +328,72 @@"
+      " \t\t\t0, NULL, 0);"
+      " }"
+      " "
+      "+/*"
+      "+ * Split physical memory blocks into emulated nodes using explicit"
+      "+ * comma-separated physical address spans (e.g. numa=fake=129G,32G:10,21,21,10)."
+      "+ * Each span advances a physical-address cursor from 0 so node boundaries land"
+      "+ * on exact hardware channel-interleave addresses regardless of low-RAM PCI"
+      "+ * holes. Any leftover physical memory is appended to the last created node."
+      "+ */"
+      "+static int __init split_nodes_explicit_sizes(struct numa_meminfo *ei,"
+      "+\t\t\t\t\t     struct numa_meminfo *pi,"
+      "+\t\t\t\t\t     u64 first_size,"
+      "+\t\t\t\t\t     char **cmdline_p)"
+      "+{"
+      "+\tchar *p = *cmdline_p;"
+      "+\tu64 size = ALIGN_DOWN(first_size, PAGE_SIZE);"
+      "+\tu64 cursor = 0;"
+      "+\tint nid = 0;"
+      "+\tint ret;"
+      "+"
+      "+\tif (!size)"
+      "+\t\treturn -EINVAL;"
+      "+"
+      "+\twhile (pi->nr_blks > 0 && nid < MAX_NUMNODES) {"
+      "+\t\tu64 target_end = (size > U64_MAX - cursor) ? U64_MAX : cursor + size;"
+      "+\t\tbool assigned = false;"
+      "+"
+      "+\t\twhile (pi->nr_blks > 0 && pi->blk[0].start < target_end) {"
+      "+\t\t\tu64 chunk = min(target_end, pi->blk[0].end) - pi->blk[0].start;"
+      "+"
+      "+\t\t\tret = emu_setup_memblk(ei, pi, nid, 0, chunk);"
+      "+\t\t\tif (ret < 0)"
+      "+\t\t\t\treturn ret;"
+      "+\t\t\tassigned = true;"
+      "+\t\t}"
+      "+"
+      "+\t\tcursor = target_end;"
+      "+\t\tif (assigned)"
+      "+\t\t\tnid++;"
+      "+"
+      "+\t\tif (*p != ',')"
+      "+\t\t\tbreak;"
+      "+\t\tp++;"
+      "+\t\tsize = ALIGN_DOWN(memparse(p, &p), PAGE_SIZE);"
+      "+\t\tif (!size)"
+      "+\t\t\treturn -EINVAL;"
+      "+\t}"
+      "+"
+      "+\tif (!nid)"
+      "+\t\treturn -EINVAL;"
+      "+"
+      "+\twhile (pi->nr_blks > 0) {"
+      "+\t\tu64 chunk = pi->blk[0].end - pi->blk[0].start;"
+      "+"
+      "+\t\tret = emu_setup_memblk(ei, pi, nid - 1, 0, chunk);"
+      "+\t\tif (ret < 0)"
+      "+\t\t\treturn ret;"
+      "+\t}"
+      "+"
+      "+\twhile (*p == ',') {"
+      "+\t\tp++;"
+      "+\t\tmemparse(p, &p);"
+      "+\t}"
+      "+"
+      "+\t*cmdline_p = p;"
+      "+\treturn 0;"
+      "+}"
+      "+"
+      " static int __init setup_emu2phys_nid(int *dfl_phys_nid)"
+      " {"
+      " \tint i, max_emu_nid = 0;"
+      "@@ -437,7 +503,10 @@"
+      " \t\tu64 size;"
+      " "
+      " \t\tsize = memparse(emu_cmdline, &emu_cmdline);"
+      "-\t\tret = split_nodes_size_interleave(&ei, &pi, 0, max_addr, size);"
+      "+\t\tif (*emu_cmdline == ',')"
+      "+\t\t\tret = split_nodes_explicit_sizes(&ei, &pi, size, &emu_cmdline);"
+      "+\t\telse"
+      "+\t\t\tret = split_nodes_size_interleave(&ei, &pi, 0, max_addr, size);"
+      " \t} else {"
+      " \t\tunsigned long n;"
+      " "
+      ""
+    ]
+  );
+
+  # Reproducible Cascade Lake codegen (-march/-mtune=cascadelake) safe on both
+  # local builds and heterogeneous remote builders (unlike CONFIG_X86_NATIVE_CPU).
+  x86CascadelakeMarchPatch = pkgs.writeText "x86-cascadelake-march.patch" (
+    lib.concatStringsSep "\n" [
+      "--- a/arch/x86/Makefile"
+      "+++ b/arch/x86/Makefile"
+      "@@ -175,7 +175,7 @@"
+      "         # generate_rust_target.rs handles Rust APX gating."
+      "         KBUILD_RUSTFLAGS += -Ctarget-cpu=native"
+      " else"
+      "-        KBUILD_CFLAGS += -march=x86-64 -mtune=generic"
+      "+        KBUILD_CFLAGS += -march=cascadelake -mtune=cascadelake"
+      "         KBUILD_RUSTFLAGS += -Ctarget-cpu=x86-64 -Ztune-cpu=generic"
+      " endif"
+      " "
+      ""
+    ]
+  );
 
 in
 {
@@ -396,7 +517,7 @@ in
               prev=$now
               if [ "$delta" -gt 100 ]; then
                 ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm: +$delta lines; stopping inference engines"
-                ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-qwen38.service tiberius-qwen38-uncensored.service tiberius-ninfer.service 2>/dev/null || true
+                ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-infer.service tiberius-qwen38.service tiberius-qwen38-uncensored.service tiberius-ninfer.service 2>/dev/null || true
                 sleep 60
                 after=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
                 if [ "$after" -gt "$((now + 100))" ]; then
@@ -576,132 +697,206 @@ in
   hardware.turingUnlock.enable = true;
 
   # Boot-time low-latency inference specialisation (default boot entry remains
-  # untouched; test via one-shot `systemctl reboot --boot-loader-entry=...`).
-  # Combines the factor-isolated runtime winners (perf gov + EPP=performance +
-  # EPB=0, Energy Efficient Turbo disabled in MSR 0x1FC bit 19 while keeping
-  # C6 enabled, 2.4 GHz uncore floor, 2 GiB ZFS ARC cap to keep hot weights
-  # below the 129 GiB 4-channel DDR4 boundary, THP defrag=defer to prevent
-  # synchronous compaction stalls, RTX 2080 Ti SM boost floor + headless NVML
-  # GDDR6/core V/F offsets + ClockPM cleared, GPU IRQ->cpu0) with boot-only
-  # levers: `mitigations=off` (unthrottles Cascade Lake AVX-512 vpgatherqq /
-  # removes VERW/eIBRS overhead), `preempt=none` (eliminates kernel preemption
-  # overhead), `pci=pcie_bus_perf` + `pcie_aspm=off` (unlocks 256 B MPS +
-  # 4096 B MRRS on the RTX 2080 Ti + root port), and scheduler-domain +
-  # tickless isolation on physical worker cores 1-11 while keeping C6 enabled
-  # for idle DIMM/Optane thermal headroom.
-  specialisation.infer-tuned.configuration = {
-    system.nixos.tags = [ "infer-tuned" ];
-
-    powerManagement.cpuFreqGovernor = lib.mkForce "performance";
-
-    boot = {
-      kernelModules = [ "msr" ];
-      kernelParams = [
-        "mitigations=off"
-        "preempt=none"
-        "pci=pcie_bus_perf"
-        "pcie_aspm=off"
-        "isolcpus=domain,managed_irq,1-11"
-        "nohz_full=1-11"
-        "rcu_nocbs=1-11"
-        "irqaffinity=0,12"
-        "kthread_cpus=0,12"
-        "nowatchdog"
-        "clocksource=tsc"
-        "tsc=reliable"
-        "zfs.zfs_arc_max=2147483648"
-      ];
-      kernel.sysctl = {
-        "vm.stat_interval" = 120;
-        "kernel.timer_migration" = 0;
-        "kernel.sched_autogroup_enabled" = 0;
+  # untouched on the stock 6.18.54 + fsdax kernel as a 1-click fallback; test
+  # via one-shot `systemctl reboot --boot-loader-entry=...`).
+  # Combines a trimmed Cascade Lake (`-march=cascadelake`, `CONFIG_PREEMPT_NONE`,
+  # `CONFIG_HZ_100`, `CONFIG_NUMA_EMU`, `CONFIG_NUMA_BALANCING=n`, `NR_CPUS=64`)
+  # kernel splitting 4-channel Zone-A (`[0x1000..0x203fffffff]`, 127.65 GiB, all
+  # CPUs local) = node 0 from 1-channel Zone-B (`[0x2040000000..0x283fffffff]`,
+  # 32 GiB) = node 1 via `numa=fake=129G,32G:10,21,21,10`, with factor-isolated
+  # runtime and boot-only levers: perf gov + EPP=performance + EPB=0, Energy
+  # Efficient Turbo disabled in MSR 0x1FC bit 19 while keeping C6 enabled,
+  # 2.4 GHz uncore floor, 2 GiB ZFS ARC cap, THP defrag=defer, RTX 2080 Ti SM
+  # boost floor + headless NVML 8000/+150 MHz V/F offsets + ClockPM cleared,
+  # GPU IRQ->cpu0, `mitigations=off`, `pci=pcie_bus_perf` + `pcie_aspm=off`,
+  # and scheduler-domain + tickless isolation on physical worker cores 1-11.
+  specialisation.infer-tuned.configuration =
+    { config, ... }:
+    let
+      # Rebuild turing_unlock.ko against the specialisation's custom kernel so
+      # its vermagic (non-preemptible 6.18.54) matches at stage-1 initrd load.
+      inferTuringUnlock = pkgs.callPackage ../pkgs/turing-unlock {
+        pkgs = pkgs // {
+          linuxPackages = config.boot.kernelPackages;
+        };
       };
-    };
+    in
+    {
+      system.nixos.tags = [ "infer-tuned" ];
 
-    environment.systemPackages = [
-      pkgs.msr-tools
-      pkgs.pciutils
-    ];
+      powerManagement.cpuFreqGovernor = lib.mkForce "performance";
 
-    systemd = {
-      tmpfiles.rules = [
-        # Keep unbound kernel workqueues on core 0 + SMT sibling 12 (0x001001).
-        "w /sys/devices/virtual/workqueue/cpumask - - - - 001001"
+      # Replace the stock-kernel turing-unlock module with the one compiled
+      # against this specialisation's custom kernel (default boot entry stays
+      # on hardware.turingUnlock.enable = true with stock vermagic).
+      hardware = {
+        turingUnlock.enable = lib.mkForce false;
+        firmware = [ inferTuringUnlock.firmware ];
+      };
+
+      boot = {
+        extraModulePackages = [ inferTuringUnlock.module ];
+        initrd = {
+          kernelModules = [ "turing_unlock" ];
+          extraFirmwarePaths = map (
+            f: "turing-unlock/${inferTuringUnlock.nvVersion}/${f}"
+          ) inferTuringUnlock.firmwareFiles;
+        };
+        kernelModules = [ "msr" ];
+        kernelPatches = [
+          {
+            name = "numa-emu-explicit-sizes";
+            patch = numaEmuExplicitSizesPatch;
+          }
+          {
+            name = "x86-cascadelake-march";
+            patch = x86CascadelakeMarchPatch;
+          }
+          {
+            name = "infer-tuned-kconfig";
+            patch = null;
+            structuredExtraConfig = with lib.kernel; {
+              NUMA_EMU = lib.mkForce yes;
+              NUMA_BALANCING = lib.mkForce no;
+              PREEMPT_NONE = lib.mkForce yes;
+              PREEMPT_DYNAMIC = lib.mkForce no;
+              PREEMPT_LAZY = lib.mkForce no;
+              PREEMPT = lib.mkForce no;
+              HZ_100 = lib.mkForce yes;
+              HZ_1000 = lib.mkForce no;
+              NR_CPUS = lib.mkForce (freeform "64");
+              MITIGATION_SLS = lib.mkForce no;
+              SCHEDSTATS = lib.mkForce no;
+              DEBUG_LIST = lib.mkForce no;
+              HARDENED_USERCOPY = lib.mkForce no;
+              INIT_ON_ALLOC_DEFAULT_ON = lib.mkForce no;
+              RANDOMIZE_KSTACK_OFFSET_DEFAULT = lib.mkForce no;
+            };
+          }
+        ];
+        kernelParams = [
+          "turing_unlock.targets=0000:17:00.0"
+          "numa=fake=129G,32G:10,21,21,10"
+          "mitigations=off"
+          "pci=pcie_bus_perf"
+          "pcie_aspm=off"
+          "isolcpus=domain,managed_irq,1-11"
+          "nohz_full=1-11"
+          "rcu_nocbs=1-11"
+          "irqaffinity=0,12"
+          "kthread_cpus=0,12"
+          "nowatchdog"
+          "clocksource=tsc"
+          "tsc=reliable"
+          "zfs.zfs_arc_max=2147483648"
+        ];
+        kernel.sysctl = {
+          "vm.stat_interval" = 120;
+          "kernel.timer_migration" = 0;
+          "kernel.sched_autogroup_enabled" = 0;
+        };
+      };
+
+      environment.systemPackages = [
+        pkgs.msr-tools
+        pkgs.numactl
+        pkgs.pciutils
       ];
 
-      services = {
-        # Ban all non-CPU0 threads (including SMT sibling 12) so irqbalance
-        # cannot migrate the NVIDIA GPU IRQ off CPU 0.
-        irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-23";
+      systemd = {
+        tmpfiles.rules = [
+          # Keep unbound kernel workqueues on core 0 + SMT sibling 12 (0x001001).
+          "w /sys/devices/virtual/workqueue/cpumask - - - - 001001"
+        ];
 
-        tiberius-infer-tune = {
-          description = "Apply runtime CPU/uncore/PCIe/GPU inference tuning";
-          wantedBy = [ "multi-user.target" ];
-          after = [
-            "irqbalance.service"
-            "nvidia-persistenced.service"
-            "tiberius-gpu-power-limit.service"
-            "systemd-modules-load.service"
-          ];
-          requires = [ "nvidia-persistenced.service" ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = pkgs.writeShellScript "tiberius-infer-tune" ''
-              set -u
-              for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
-                [ -w "$f" ] && echo performance > "$f" || true
-              done
-              # Set IA32_ENERGY_PERF_BIAS (MSR 0x1B0) to 0 (maximum performance) across all CPUs.
-              epb_set=0
-              for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do
-                if [ -w "$f" ]; then
-                  echo 0 > "$f" && epb_set=1 || true
+        services = {
+          # Ban all non-CPU0 threads (including SMT sibling 12) so irqbalance
+          # cannot migrate the NVIDIA GPU IRQ off CPU 0.
+          irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-23";
+
+          # Prefer 4-channel Zone-A (node 0) for inference services while letting
+          # page cache overflow cleanly to node 1; ti-dsv41 additionally pins its
+          # bounded _R4/DSpark arenas to node 0 with MPOL_BIND.
+          tiberius-strata.serviceConfig = {
+            NUMAPolicy = "preferred";
+            NUMAMask = "0";
+          };
+
+          tiberius-infer = lib.mkIf config.services.tiberius-infer.enable {
+            serviceConfig = {
+              NUMAPolicy = "preferred";
+              NUMAMask = "0";
+            };
+          };
+
+          tiberius-infer-tune = {
+            description = "Apply runtime CPU/uncore/PCIe/GPU inference tuning";
+            wantedBy = [ "multi-user.target" ];
+            after = [
+              "irqbalance.service"
+              "nvidia-persistenced.service"
+              "tiberius-gpu-power-limit.service"
+              "systemd-modules-load.service"
+            ];
+            requires = [ "nvidia-persistenced.service" ];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = pkgs.writeShellScript "tiberius-infer-tune" ''
+                set -u
+                for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+                  [ -w "$f" ] && echo performance > "$f" || true
+                done
+                # Set IA32_ENERGY_PERF_BIAS (MSR 0x1B0) to 0 (maximum performance) across all CPUs.
+                epb_set=0
+                for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do
+                  if [ -w "$f" ]; then
+                    echo 0 > "$f" && epb_set=1 || true
+                  fi
+                done
+                if [ "$epb_set" -eq 0 ]; then
+                  ${pkgs.msr-tools}/bin/wrmsr -a 0x1b0 0 >/dev/null 2>&1 || true
                 fi
-              done
-              if [ "$epb_set" -eq 0 ]; then
-                ${pkgs.msr-tools}/bin/wrmsr -a 0x1b0 0 >/dev/null 2>&1 || true
-              fi
-              # Disable Energy Efficient Turbo (MSR 0x1FC bit 19 = 1) while keeping C6 intact.
-              pctl=$(${pkgs.msr-tools}/bin/rdmsr -p 0 -u 0x1fc 2>/dev/null || true)
-              if [ -n "$pctl" ]; then
-                new_pctl=$(( pctl | 0x80000 ))
-                if [ "$new_pctl" != "$pctl" ]; then
-                  ${pkgs.msr-tools}/bin/wrmsr -a 0x1fc "$(printf '0x%x' "$new_pctl")" || true
+                # Disable Energy Efficient Turbo (MSR 0x1FC bit 19 = 1) while keeping C6 intact.
+                pctl=$(${pkgs.msr-tools}/bin/rdmsr -p 0 -u 0x1fc 2>/dev/null || true)
+                if [ -n "$pctl" ]; then
+                  new_pctl=$(( pctl | 0x80000 ))
+                  if [ "$new_pctl" != "$pctl" ]; then
+                    ${pkgs.msr-tools}/bin/wrmsr -a 0x1fc "$(printf '0x%x' "$new_pctl")" || true
+                  fi
                 fi
-              fi
-              unc_min=/sys/devices/system/cpu/intel_uncore_frequency/package_00_die_00/min_freq_khz
-              [ -w "$unc_min" ] && echo 2400000 > "$unc_min" || true
-              # Cap ZFS ARC at 2 GiB to reclaim 6 GiB of fast <129 GiB 4-channel DDR4.
-              [ -w /sys/module/zfs/parameters/zfs_arc_max ] && echo 2147483648 > /sys/module/zfs/parameters/zfs_arc_max || true
-              # Avoid synchronous THP compaction stalls while keeping madvise hugepages async via khugepaged.
-              [ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo defer > /sys/kernel/mm/transparent_hugepage/defrag || true
-              ${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi -i 0 -lgc 1500,2100 >/dev/null 2>&1 || true
-              ${pkgs.python3}/bin/python3 ${nvmlTune} "${config.hardware.nvidia.package}/lib/libnvidia-ml.so.1" || true
-              for irq in $(${pkgs.gawk}/bin/awk '/nvidia/ { gsub(":", "", $1); print $1 }' /proc/interrupts); do
-                [ -w "/proc/irq/$irq/smp_affinity_list" ] && echo 0 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
-              done
-              devctl=$(${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w 2>/dev/null || true)
-              if [ -n "$devctl" ]; then
-                new_devctl=$(printf '%04x' $(( (0x$devctl & ~0x7000) | 0x5000 )))
-                if [ "$new_devctl" != "$devctl" ]; then
-                  ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w="$new_devctl" || true
+                unc_min=/sys/devices/system/cpu/intel_uncore_frequency/package_00_die_00/min_freq_khz
+                [ -w "$unc_min" ] && echo 2400000 > "$unc_min" || true
+                # Cap ZFS ARC at 2 GiB to reclaim 6 GiB of fast <129 GiB 4-channel DDR4.
+                [ -w /sys/module/zfs/parameters/zfs_arc_max ] && echo 2147483648 > /sys/module/zfs/parameters/zfs_arc_max || true
+                # Avoid synchronous THP compaction stalls while keeping madvise hugepages async via khugepaged.
+                [ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo defer > /sys/kernel/mm/transparent_hugepage/defrag || true
+                ${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi -i 0 -lgc 1500,2100 >/dev/null 2>&1 || true
+                ${pkgs.python3}/bin/python3 ${nvmlTune} "${config.hardware.nvidia.package}/lib/libnvidia-ml.so.1" || true
+                for irq in $(${pkgs.gawk}/bin/awk '/nvidia/ { gsub(":", "", $1); print $1 }' /proc/interrupts); do
+                  [ -w "/proc/irq/$irq/smp_affinity_list" ] && echo 0 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+                done
+                devctl=$(${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w 2>/dev/null || true)
+                if [ -n "$devctl" ]; then
+                  new_devctl=$(printf '%04x' $(( (0x$devctl & ~0x7000) | 0x5000 )))
+                  if [ "$new_devctl" != "$devctl" ]; then
+                    ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+08.w="$new_devctl" || true
+                  fi
                 fi
-              fi
-              # Clear PCIe ClockPM (LnkCtl bit 8) on the RTX 2080 Ti to avoid clock-gating wake latency.
-              lnkctl=$(${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+10.w 2>/dev/null || true)
-              if [ -n "$lnkctl" ]; then
-                new_lnkctl=$(printf '%04x' $(( 0x$lnkctl & ~0x0100 )))
-                if [ "$new_lnkctl" != "$lnkctl" ]; then
-                  ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+10.w="$new_lnkctl" || true
+                # Clear PCIe ClockPM (LnkCtl bit 8) on the RTX 2080 Ti to avoid clock-gating wake latency.
+                lnkctl=$(${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+10.w 2>/dev/null || true)
+                if [ -n "$lnkctl" ]; then
+                  new_lnkctl=$(printf '%04x' $(( 0x$lnkctl & ~0x0100 )))
+                  if [ "$new_lnkctl" != "$lnkctl" ]; then
+                    ${pkgs.pciutils}/bin/setpci -s 0000:17:00.0 CAP_EXP+10.w="$new_lnkctl" || true
+                  fi
                 fi
-              fi
-            '';
+              '';
+            };
           };
         };
       };
     };
-  };
 
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
 

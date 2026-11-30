@@ -22,13 +22,13 @@ use ti_format::gguf::GgmlType;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 
-/// Default hard cap for anonymous `_R4` THP arena (`22 GiB`).
+/// Default hard cap for anonymous `_R4` THP arena (`20 GiB`).
 /// On `tiberius` (`156 GiB` usable Linux RAM, `~112–114 GiB` full raw GGUF page cache during 4K
-/// prefill + `~16–17 GiB` OS/ZFS ARC), capping `_R4` at `22 GiB` holds `~2,620` hot CPU experts
-/// (`~65.5/layer` on top of `~43/layer` VRAM = top ~28% of all 384 experts) while keeping
-/// post-4K-prefill `Final SysRSS <= 131 GiB` cleanly inside Zone-A headroom with zero reclaim
-/// pressure or ZFS disk faults.
-pub const DEFAULT_R4_MAX_MIB: usize = 22_528;
+/// prefill / multi-workload suites + `~16–17 GiB` OS/ZFS ARC), capping `_R4` at `20 GiB` keeps
+/// even full multi-workload Suffix/Hybrid `Final SysRSS <= 135 GiB` cleanly inside Zone-A
+/// headroom with zero reclaim pressure or ZFS disk faults while still holding all hot decode
+/// experts (`c1` uses `~14.2 GiB` compact / `~16.9 GiB` NOLUT).
+pub const DEFAULT_R4_MAX_MIB: usize = 20_480;
 
 /// Default minimum decode token-routings before lazily repacking a CPU-missed expert.
 /// With `hits += m_tok` (only counted when `nt <= max_repack_nt`):
@@ -131,6 +131,161 @@ pub fn use_r4_async() -> bool {
     })
 }
 
+/// Enable zero-LUT `IQ1_M_R4_NOLUT` (`312 B/4r` vs `232 B/4r` compact; eliminates all 32
+/// `IQ1S_GRID` LUT gathers per 256 weights). Gated by `TI_DSV41_R4_IQ1M_NOLUT=1|0`.
+#[inline]
+pub fn use_r4_iq1m_nolut() -> bool {
+    static NOLUT: OnceLock<bool> = OnceLock::new();
+    *NOLUT.get_or_init(|| {
+        matches!(
+            std::env::var("TI_DSV41_R4_IQ1M_NOLUT").ok().as_deref(),
+            Some("1") | Some("true") | Some("on")
+        )
+    })
+}
+
+/// Detect whether Linux NUMA emulation / multi-node topology exposes NUMA Node 1 (e.g., `tiberius`
+/// `CONFIG_NUMA_EMU=y` splitting 4-ch Zone-A `<129 GiB` PA as Node 0 and 1-ch Zone-B as Node 1).
+/// Automatically `false` on 1-node Linux systems, non-Linux hosts, or when `TI_DSV41_NUMA_NODE0=0`.
+#[inline]
+pub fn numa_zone_a_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| {
+            if matches!(
+                std::env::var("TI_DSV41_NUMA_NODE0").ok().as_deref(),
+                Some("0") | Some("false") | Some("off")
+            ) {
+                return false;
+            }
+            std::path::Path::new("/sys/devices/system/node/node1").exists()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Bind anonymous memory `[ptr, ptr + len)` to NUMA Node 0 (4-channel Zone-A `<129 GiB` PA)
+/// via direct `SYS_mbind` when `/sys/devices/system/node/node1` exists.
+///
+/// Uses `MPOL_BIND` (`mode = 2`, default) rather than `MPOL_PREFERRED` (`mode = 1`) for bounded
+/// `ThpArena` slabs (`<= 25 GiB << 127.65 GiB` Node 0): with `vm.zone_reclaim_mode=0` and a warm
+/// `127 GiB` GGUF page cache filling Node 0, `MPOL_PREFERRED` spills fresh slabs into Node 1
+/// (1-channel Zone-B) instead of reclaiming clean page cache from Node 0, whereas `MPOL_BIND`
+/// forces 100.0% Zone-A placement while letting the GGUF mmap (default policy) overflow cleanly
+/// into Node 1 (`32 GiB`). Override with `TI_DSV41_NUMA_NODE0=preferred|bind|0`.
+///
+/// Zero external crate dependencies; graceful no-op on 1-node Linux, non-Linux, or if `mbind`
+/// returns an error. Call immediately after `mmap` and BEFORE first touch.
+#[inline]
+pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        if !numa_zone_a_available() || ptr.is_null() || len == 0 {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        const SYS_MBIND: isize = 237;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_MBIND: isize = 235;
+        const MPOL_PREFERRED: i32 = 1;
+        const MPOL_BIND: i32 = 2;
+        const PAGE_SIZE: usize = 4096;
+
+        static MODE: OnceLock<i32> = OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            match std::env::var("TI_DSV41_NUMA_NODE0")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+            {
+                Some("preferred") | Some("prefer") => MPOL_PREFERRED,
+                _ => MPOL_BIND,
+            }
+        });
+
+        extern "C" {
+            fn syscall(num: isize, ...) -> isize;
+        }
+
+        let start = (ptr as usize) & !(PAGE_SIZE - 1);
+        let Some(raw_end) = (ptr as usize).checked_add(len) else {
+            return false;
+        };
+        let end = align_up(raw_end, PAGE_SIZE);
+        if end <= start {
+            return false;
+        }
+        let nodemask: usize = 1usize; // bit 0 = NUMA Node 0 (4-channel DDR4 Zone-A)
+        let maxnode: usize = 64;
+        let flags: u32 = 0;
+        let rc = unsafe {
+            syscall(
+                SYS_MBIND,
+                start as *mut std::ffi::c_void,
+                end - start,
+                mode,
+                &nodemask as *const usize,
+                maxnode,
+                flags,
+            )
+        };
+        if rc == 0 {
+            true
+        } else if mode == MPOL_BIND {
+            // Graceful fallback to MPOL_PREFERRED if MPOL_BIND is disallowed by container policy.
+            let rc2 = unsafe {
+                syscall(
+                    SYS_MBIND,
+                    start as *mut std::ffi::c_void,
+                    end - start,
+                    MPOL_PREFERRED,
+                    &nodemask as *const usize,
+                    maxnode,
+                    flags,
+                )
+            };
+            rc2 == 0
+        } else {
+            false
+        }
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (ptr, len);
+        false
+    }
+}
+
+/// Issue `madvise(MADV_WILLNEED)` on page-aligned `[ptr, ptr + len)` (no-op on non-Linux).
+#[inline]
+pub fn madvise_willneed(ptr: *const u8, len: usize) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const PAGE: usize = 4096;
+        const MADV_WILLNEED: i32 = 3;
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+        }
+        if ptr.is_null() || len == 0 {
+            return;
+        }
+        let start = (ptr as usize) & !(PAGE - 1);
+        let Some(raw_end) = (ptr as usize).checked_add(len) else {
+            return;
+        };
+        let end = align_up(raw_end, PAGE);
+        if end > start {
+            let _ = madvise(start as *mut std::ffi::c_void, end - start, MADV_WILLNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ptr, len);
+}
+
 #[inline]
 pub const fn r4_supported(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
@@ -142,6 +297,26 @@ pub const fn r4_supported(ty: GgmlType) -> bool {
 pub struct BlockIq1MR4 {
     pub qs: [[u8; 32]; 4],
     pub qh: [[u8; 16]; 4],
+    /// 16 × 4-bit odd scales `2*s + 1` in `1..=15`, packed 2 per byte (`lo = l[2j]`, `hi = l[2j+1]`).
+    pub sc4: [[u8; 8]; 4],
+    /// Pre-extracted IEEE-754 f16 super-scales for the 4 rows.
+    pub d: [u16; 4],
+}
+
+/// Zero-LUT 4-row interleaved `IQ1_M` superblock (`312 B` = `+39.29%` vs `4 × 56 = 224 B`).
+///
+/// Pre-expands `IQ1S_GRID` values `gv in {-1, 0, +1}` into 2-bit `(gv + 1) in {0, 1, 2}` packed
+/// across 4 × 64-weight quarters so 1 single 64B ZMM load + 12 shift/mask/or instructions decode
+/// all 256 weights with **0 LUT loads, 0 gathers, 0 VBMI, 0 `vpmulld`, 0 ZMM FP32**.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockIq1MR4Nolut {
+    /// Quarter-striped 2-bit `(gv + 1) in {0, 1, 2}`: byte `j in 0..64` holds
+    /// `0*64+j` (bits 1..0), `1*64+j` (bits 3..2), `2*64+j` (bits 5..4), `3*64+j` (bits 7..6).
+    pub q2: [[u8; 64]; 4],
+    /// 32 positive-delta bits per row (`pos_delta[k][p]` bit `g` is 1 iff 8-weight sub-group
+    /// `p*8 + g` has `delta == +1`, i.e., raw `qh` delta bit == 0).
+    pub pos_delta: [[u8; 4]; 4],
     /// 16 × 4-bit odd scales `2*s + 1` in `1..=15`, packed 2 per byte (`lo = l[2j]`, `hi = l[2j+1]`).
     pub sc4: [[u8; 8]; 4],
     /// Pre-extracted IEEE-754 f16 super-scales for the 4 rows.
@@ -179,6 +354,7 @@ pub struct BlockIq2XsR4 {
 }
 
 const _: () = assert!(core::mem::size_of::<BlockIq1MR4>() == 232);
+const _: () = assert!(core::mem::size_of::<BlockIq1MR4Nolut>() == 312);
 const _: () = assert!(core::mem::size_of::<BlockIq2XxsR4>() == 280);
 const _: () = assert!(core::mem::size_of::<BlockIq2XsR4>() == 312);
 
@@ -187,6 +363,17 @@ impl Default for BlockIq1MR4 {
         Self {
             qs: [[0; 32]; 4],
             qh: [[0; 16]; 4],
+            sc4: [[0; 8]; 4],
+            d: [0; 4],
+        }
+    }
+}
+
+impl Default for BlockIq1MR4Nolut {
+    fn default() -> Self {
+        Self {
+            q2: [[0; 64]; 4],
+            pos_delta: [[0; 4]; 4],
             sc4: [[0; 8]; 4],
             d: [0; 4],
         }
@@ -217,13 +404,24 @@ impl Default for BlockIq2XsR4 {
 }
 
 #[inline]
-pub const fn r4_block_bytes(ty: GgmlType) -> Option<usize> {
+pub const fn r4_block_bytes_ext(ty: GgmlType, iq1m_nolut: bool) -> Option<usize> {
     match ty {
-        GgmlType::IQ1_M => Some(core::mem::size_of::<BlockIq1MR4>()),
+        GgmlType::IQ1_M => {
+            if iq1m_nolut {
+                Some(core::mem::size_of::<BlockIq1MR4Nolut>())
+            } else {
+                Some(core::mem::size_of::<BlockIq1MR4>())
+            }
+        }
         GgmlType::IQ2_XXS => Some(core::mem::size_of::<BlockIq2XxsR4>()),
         GgmlType::IQ2_XS => Some(core::mem::size_of::<BlockIq2XsR4>()),
         _ => None,
     }
+}
+
+#[inline]
+pub const fn r4_block_bytes(ty: GgmlType) -> Option<usize> {
+    r4_block_bytes_ext(ty, false)
 }
 
 #[inline]
@@ -232,11 +430,21 @@ pub const fn r4_n_groups(nrows: usize) -> usize {
 }
 
 #[inline]
-pub const fn r4_matrix_bytes(ty: GgmlType, nrows: usize, nb: usize) -> Option<usize> {
-    let Some(bsz) = r4_block_bytes(ty) else {
+pub const fn r4_matrix_bytes_ext(
+    ty: GgmlType,
+    nrows: usize,
+    nb: usize,
+    iq1m_nolut: bool,
+) -> Option<usize> {
+    let Some(bsz) = r4_block_bytes_ext(ty, iq1m_nolut) else {
         return None;
     };
     Some(r4_n_groups(nrows) * nb * bsz)
+}
+
+#[inline]
+pub const fn r4_matrix_bytes(ty: GgmlType, nrows: usize, nb: usize) -> Option<usize> {
+    r4_matrix_bytes_ext(ty, nrows, nb, false)
 }
 
 /// Repack 4-row groups `rg_start..rg_end` of a raw `IQ1_M` matrix (`nrows × (nb * 56)` bytes)
@@ -284,6 +492,77 @@ pub unsafe fn repack_iq1_m_r4_range(
                     let l3 = (2 * ((s >> 9) & 7) + 1) as u8;
                     b.sc4[k][p_idx * 2] = (l0 & 0x0f) | ((l1 & 0x0f) << 4);
                     b.sc4[k][p_idx * 2 + 1] = (l2 & 0x0f) | ((l3 & 0x0f) << 4);
+                }
+            }
+            group_dst.add(i).write(b);
+        }
+    }
+}
+
+/// Repack 4-row groups `rg_start..rg_end` of a raw `IQ1_M` matrix (`nrows × (nb * 56)` bytes)
+/// into zero-LUT `BlockIq1MR4Nolut` (`312 B/4r`) slots. Tail lanes `r >= nrows` are zero-padded.
+///
+/// # Safety
+/// `dst` must point to at least `rg_end * nb` valid writable `BlockIq1MR4Nolut` slots, unaliased
+/// for `rg_start * nb .. rg_end * nb`.
+pub unsafe fn repack_iq1_m_r4_nolut_range(
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockIq1MR4Nolut,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    let row_bytes = nb * 56;
+    debug_assert!(raw.len() >= nrows * row_bytes);
+    let raw_ptr = raw.as_ptr();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        let group_dst = dst.add(rg * nb);
+        for i in 0..nb {
+            let mut b = BlockIq1MR4Nolut::default();
+            for k in 0..valid_k {
+                let p = raw_ptr.add((r_base + k) * row_bytes + i * 56);
+                let sc0 = (p.add(48) as *const u16).read_unaligned();
+                let sc1 = (p.add(50) as *const u16).read_unaligned();
+                let sc2 = (p.add(52) as *const u16).read_unaligned();
+                let sc3 = (p.add(54) as *const u16).read_unaligned();
+                b.d[k] = (sc0 >> 12)
+                    | ((sc1 >> 8) & 0x00f0)
+                    | ((sc2 >> 4) & 0x0f00)
+                    | (sc3 & 0xf000);
+                let scs = [sc0, sc1, sc2, sc3];
+                for p_idx in 0..4 {
+                    let s = scs[p_idx];
+                    let l0 = (2 * (s & 7) + 1) as u8;
+                    let l1 = (2 * ((s >> 3) & 7) + 1) as u8;
+                    let l2 = (2 * ((s >> 6) & 7) + 1) as u8;
+                    let l3 = (2 * ((s >> 9) & 7) + 1) as u8;
+                    b.sc4[k][p_idx * 2] = (l0 & 0x0f) | ((l1 & 0x0f) << 4);
+                    b.sc4[k][p_idx * 2 + 1] = (l2 & 0x0f) | ((l3 & 0x0f) << 4);
+                }
+                for quarter in 0..4 {
+                    let qh32 = (p.add(32 + quarter * 4) as *const u32).read_unaligned();
+                    let shift = (quarter * 2) as u32;
+                    let mut pd = 0u8;
+                    for gg in 0..8 {
+                        let q = *p.add(quarter * 8 + gg) as usize;
+                        let h = ((qh32 >> ((gg >> 1) * 8)) & 0xff) as usize;
+                        let odd = (gg & 1) != 0;
+                        let idx = q | ((if odd { h << 4 } else { h << 8 }) & 0x700);
+                        if (h & (if odd { 0x80 } else { 0x08 })) == 0 {
+                            pd |= 1u8 << gg;
+                        }
+                        let gv = (*IQ1S_GRID.get_unchecked(idx)).to_le_bytes();
+                        let dst_q2 = &mut b.q2[k][gg * 8..gg * 8 + 8];
+                        for j in 0..8 {
+                            let v2 = ((gv[j] as i8) + 1) as u8;
+                            dst_q2[j] |= v2 << shift;
+                        }
+                    }
+                    b.pos_delta[k][quarter] = pd;
                 }
             }
             group_dst.add(i).write(b);
@@ -384,6 +663,68 @@ pub unsafe fn repack_iq2_xs_r4_range(
 /// Dispatch `_R4` repacking for row groups `rg_start..rg_end` into raw byte destination `dst_bytes`.
 ///
 /// # Safety
+/// `dst_bytes` must be properly aligned (>= 4 B) and large enough for
+/// `r4_matrix_bytes_ext(ty, nrows, nb, iq1m_nolut)`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn repack_matrix_r4_range_ext(
+    ty: GgmlType,
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst_bytes: *mut u8,
+    rg_start: usize,
+    rg_end: usize,
+    iq1m_nolut: bool,
+) {
+    match ty {
+        GgmlType::IQ1_M => {
+            if iq1m_nolut {
+                repack_iq1_m_r4_nolut_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockIq1MR4Nolut,
+                    rg_start,
+                    rg_end,
+                );
+            } else {
+                repack_iq1_m_r4_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockIq1MR4,
+                    rg_start,
+                    rg_end,
+                );
+            }
+        }
+        GgmlType::IQ2_XXS => {
+            repack_iq2_xxs_r4_range(
+                raw,
+                nrows,
+                nb,
+                dst_bytes as *mut BlockIq2XxsR4,
+                rg_start,
+                rg_end,
+            );
+        }
+        GgmlType::IQ2_XS => {
+            repack_iq2_xs_r4_range(
+                raw,
+                nrows,
+                nb,
+                dst_bytes as *mut BlockIq2XsR4,
+                rg_start,
+                rg_end,
+            );
+        }
+        _ => panic!("repack_matrix_r4_range_ext: unsupported type {ty:?}"),
+    }
+}
+
+/// Dispatch compact `_R4` repacking for row groups `rg_start..rg_end` into raw byte destination `dst_bytes`.
+///
+/// # Safety
 /// `dst_bytes` must be properly aligned (>= 4 B) and large enough for `r4_matrix_bytes(ty, nrows, nb)`.
 pub unsafe fn repack_matrix_r4_range(
     ty: GgmlType,
@@ -394,18 +735,7 @@ pub unsafe fn repack_matrix_r4_range(
     rg_start: usize,
     rg_end: usize,
 ) {
-    match ty {
-        GgmlType::IQ1_M => {
-            repack_iq1_m_r4_range(raw, nrows, nb, dst_bytes as *mut BlockIq1MR4, rg_start, rg_end);
-        }
-        GgmlType::IQ2_XXS => {
-            repack_iq2_xxs_r4_range(raw, nrows, nb, dst_bytes as *mut BlockIq2XxsR4, rg_start, rg_end);
-        }
-        GgmlType::IQ2_XS => {
-            repack_iq2_xs_r4_range(raw, nrows, nb, dst_bytes as *mut BlockIq2XsR4, rg_start, rg_end);
-        }
-        _ => panic!("repack_matrix_r4_range: unsupported type {ty:?}"),
-    }
+    repack_matrix_r4_range_ext(ty, raw, nrows, nb, dst_bytes, rg_start, rg_end, false);
 }
 
 /// Safe convenience helper returning a freshly repacked 64-byte-aligned `_R4` buffer.
@@ -420,13 +750,23 @@ unsafe impl Sync for AlignedR4Buf {}
 
 impl AlignedR4Buf {
     pub fn from_raw(ty: GgmlType, raw: &[u8], nrows: usize, nb: usize) -> Self {
-        let len = r4_matrix_bytes(ty, nrows, nb).expect("unsupported _R4 quant type");
+        Self::from_raw_ext(ty, raw, nrows, nb, false)
+    }
+
+    pub fn from_raw_ext(
+        ty: GgmlType,
+        raw: &[u8],
+        nrows: usize,
+        nb: usize,
+        iq1m_nolut: bool,
+    ) -> Self {
+        let len = r4_matrix_bytes_ext(ty, nrows, nb, iq1m_nolut).expect("unsupported _R4 quant type");
         let alloc_len = len.max(64);
         let layout = std::alloc::Layout::from_size_align(alloc_len, 64).unwrap();
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "AlignedR4Buf allocation failed ({alloc_len} bytes)");
         unsafe {
-            repack_matrix_r4_range(ty, raw, nrows, nb, ptr, 0, r4_n_groups(nrows));
+            repack_matrix_r4_range_ext(ty, raw, nrows, nb, ptr, 0, r4_n_groups(nrows), iq1m_nolut);
         }
         Self { ptr, len, layout }
     }
@@ -527,6 +867,10 @@ mod os_slab {
                 "ThpArena mmap failed for {raw_len} bytes"
             );
             let base = align_up(raw_ptr as usize, THP_SIZE) as *mut u8;
+            // Pin fresh anonymous slabs to NUMA Node 0 (4-channel Zone-A <129 GiB PA) BEFORE
+            // first write whenever Linux exposes Node 1 (`CONFIG_NUMA_EMU=y`), eliminating the
+            // 4.0x Zone-B bandwidth cliff with zero page-migration overhead (no-op on 1-node).
+            let _ = super::mbind_prefer_node0(base, cap);
             // NOTE: Defer `MADV_HUGEPAGE` until after the slab is filled (`advise_hugepage`).
             // Under Linux `transparent_hugepage/defrag=defer+madvise`, setting `MADV_HUGEPAGE`
             // *before* first write triggers synchronous direct compaction (`compact_stall`) across
@@ -679,6 +1023,14 @@ impl ThpArena {
     pub fn slab_count(&self) -> usize {
         self.slabs.lock().unwrap().len()
     }
+
+    /// Advise `MADV_HUGEPAGE` on all slabs (including the active tail slab) after bulk filling.
+    pub fn finalize_hugepages(&self) {
+        let slabs = self.slabs.lock().unwrap();
+        for slab in slabs.iter() {
+            slab.advise_hugepage();
+        }
+    }
 }
 
 impl Default for ThpArena {
@@ -782,6 +1134,7 @@ struct ClaimedExpert {
 #[derive(Clone, Copy)]
 struct RepackChunk {
     ty: GgmlType,
+    iq1m_nolut: bool,
     raw_ptr: usize,
     raw_len: usize,
     nrows: usize,
@@ -812,7 +1165,7 @@ impl<'a> R4RepackBatch<'a> {
     pub unsafe fn run_item(&self, item_idx: usize) {
         let ch = self.chunks[item_idx];
         let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
-        repack_matrix_r4_range(
+        repack_matrix_r4_range_ext(
             ch.ty,
             raw,
             ch.nrows,
@@ -820,6 +1173,7 @@ impl<'a> R4RepackBatch<'a> {
             ch.dst_ptr as *mut u8,
             ch.rg_start,
             ch.rg_end,
+            ch.iq1m_nolut,
         );
     }
 
@@ -891,6 +1245,7 @@ const MAX_ASYNC_IN_FLIGHT: usize = 4;
 #[derive(Clone, Copy)]
 struct AsyncRepackChunk {
     ty: GgmlType,
+    iq1m_nolut: bool,
     raw_off: usize,
     raw_len: usize,
     nrows: usize,
@@ -923,7 +1278,7 @@ impl AsyncRepackJob {
         let ch = self.chunks[idx];
         let buf = &*self.raw_buf.get();
         let raw = core::slice::from_raw_parts(buf.as_ptr().add(ch.raw_off), ch.raw_len);
-        repack_matrix_r4_range(
+        repack_matrix_r4_range_ext(
             ch.ty,
             raw,
             ch.nrows,
@@ -931,6 +1286,7 @@ impl AsyncRepackJob {
             ch.dst_ptr as *mut u8,
             ch.rg_start,
             ch.rg_end,
+            ch.iq1m_nolut,
         );
     }
 
@@ -1101,6 +1457,7 @@ pub struct R4ExpertCache {
     min_hits: u32,
     max_repack_nt: usize,
     async_repack: bool,
+    iq1m_nolut: bool,
     table: Arc<R4SlotTable>,
     arena: Arc<ThpArena>,
     staging_pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -1124,11 +1481,13 @@ impl Drop for R4ExpertCache {
             let used_mib = (self.arena.allocated_bytes() as f64) / (1024.0 * 1024.0);
             let cap_mib = (self.arena.max_bytes() as f64) / (1024.0 * 1024.0);
             eprintln!(
-                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (min_hits={} max_nt={} async={}) | hits={hits} ({pct:.1}%) cold_raw={cold} budget_raw={bud}",
+                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (min_hits={} max_nt={} async={} iq1m_nolut={} numa0={}) | hits={hits} ({pct:.1}%) cold_raw={cold} budget_raw={bud}",
                 self.repacked_experts(),
                 self.min_hits,
                 self.max_repack_nt,
                 self.async_repack as u8,
+                self.iq1m_nolut as u8,
+                numa_zone_a_available() as u8,
             );
         }
     }
@@ -1136,7 +1495,7 @@ impl Drop for R4ExpertCache {
 
 impl R4ExpertCache {
     pub fn new(n_layers: usize, n_expert: usize, n_embd: usize, n_ff_exp: usize) -> Self {
-        Self::with_limits_mode(
+        Self::with_limits_mode_ext(
             n_layers,
             n_expert,
             n_embd,
@@ -1145,6 +1504,7 @@ impl R4ExpertCache {
             r4_min_hits(),
             r4_max_repack_nt(),
             use_r4_async(),
+            use_r4_iq1m_nolut(),
         )
     }
 
@@ -1157,7 +1517,7 @@ impl R4ExpertCache {
         min_hits: u32,
         max_repack_nt: usize,
     ) -> Self {
-        Self::with_limits_mode(
+        Self::with_limits_mode_ext(
             n_layers,
             n_expert,
             n_embd,
@@ -1165,6 +1525,7 @@ impl R4ExpertCache {
             max_bytes,
             min_hits,
             max_repack_nt,
+            false,
             false,
         )
     }
@@ -1180,12 +1541,38 @@ impl R4ExpertCache {
         max_repack_nt: usize,
         async_repack: bool,
     ) -> Self {
+        Self::with_limits_mode_ext(
+            n_layers,
+            n_expert,
+            n_embd,
+            n_ff_exp,
+            max_bytes,
+            min_hits,
+            max_repack_nt,
+            async_repack,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_limits_mode_ext(
+        n_layers: usize,
+        n_expert: usize,
+        n_embd: usize,
+        n_ff_exp: usize,
+        max_bytes: usize,
+        min_hits: u32,
+        max_repack_nt: usize,
+        async_repack: bool,
+        iq1m_nolut: bool,
+    ) -> Self {
         Self {
             n_embd,
             n_ff_exp,
             min_hits: min_hits.max(1),
             max_repack_nt,
             async_repack,
+            iq1m_nolut,
             table: Arc::new(R4SlotTable::new(n_layers, n_expert)),
             arena: Arc::new(ThpArena::with_max_bytes(max_bytes)),
             staging_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_ASYNC_IN_FLIGHT))),
@@ -1194,6 +1581,11 @@ impl R4ExpertCache {
             raw_fallbacks_cold: AtomicUsize::new(0),
             raw_fallbacks_budget: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    pub fn iq1m_nolut(&self) -> bool {
+        self.iq1m_nolut
     }
 
     #[inline]
@@ -1386,6 +1778,7 @@ impl R4ExpertCache {
                 let rg_end = (rg + ASYNC_RG_CHUNK).min(ng);
                 chunks.push(AsyncRepackChunk {
                     ty,
+                    iq1m_nolut: self.iq1m_nolut,
                     raw_off,
                     raw_len,
                     nrows,
@@ -1432,9 +1825,9 @@ impl R4ExpertCache {
     pub fn expert_r4_bytes(&self, lr: &RawLayerDesc) -> Option<usize> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
-        let gate_bytes = r4_matrix_bytes(lr.gate_ty, self.n_ff_exp, nb_x)?;
-        let up_bytes = r4_matrix_bytes(lr.up_ty, self.n_ff_exp, nb_x)?;
-        let down_bytes = r4_matrix_bytes(lr.down_ty, self.n_embd, nb_ff)?;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
         let gate_stride = align_up(gate_bytes, 64);
         let up_stride = align_up(up_bytes, 64);
         Some(gate_stride + up_stride + align_up(down_bytes, 64))
@@ -1443,9 +1836,9 @@ impl R4ExpertCache {
     fn try_alloc_expert(&self, lr: &RawLayerDesc) -> Option<R4ExpertPtrs> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
-        let gate_bytes = r4_matrix_bytes(lr.gate_ty, self.n_ff_exp, nb_x)?;
-        let up_bytes = r4_matrix_bytes(lr.up_ty, self.n_ff_exp, nb_x)?;
-        let down_bytes = r4_matrix_bytes(lr.down_ty, self.n_embd, nb_ff)?;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
 
         // Pack gate + up + down contiguously (each 64-byte aligned) inside one arena allocation
         // for optimal THP spatial locality per expert.
@@ -1484,6 +1877,7 @@ impl R4ExpertCache {
                 let rg_end = (rg + RG_CHUNK).min(ng);
                 out.push(RepackChunk {
                     ty,
+                    iq1m_nolut: self.iq1m_nolut,
                     raw_ptr: raw_p as usize,
                     raw_len,
                     nrows,
@@ -1806,6 +2200,77 @@ pub unsafe fn matmul_iq1_m_r4_scalar(
                             for j in 0..8 {
                                 let w = 8 * (gv[j] as i8 as i32) + delta;
                                 lsum += w * (yb.qs[p * 64 + gg * 8 + j] as i32);
+                            }
+                            acc += scale * lsum;
+                        }
+                    }
+                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                }
+            }
+        }
+        for t in 0..m_tok {
+            for k in k0..k1 {
+                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+            }
+        }
+    }
+}
+
+/// Portable scalar evaluator for zero-LUT `IQ1_M_R4_NOLUT` (`BlockIq1MR4Nolut`, bit-exact vs `IQ1_M_R4`).
+///
+/// # Safety
+/// Same invariants as [`matmul_iq1_m_r4_scalar`].
+pub unsafe fn matmul_iq1_m_r4_nolut_scalar(
+    mat: *const BlockIq1MR4Nolut,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if row_start >= row_end {
+        return;
+    }
+    let rg_start = row_start / 4;
+    let rg_end = (row_end + 3) / 4;
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let k0 = row_start.saturating_sub(r_base);
+        let k1 = (row_end - r_base).min(4);
+        let g = mat.add(rg * nb);
+        let mut sums = [[0.0f32; 4]; 32];
+
+        for i in 0..nb {
+            let b = &*g.add(i);
+            let yb_base = packed.add(i * m_tok);
+            let mut wd = [0.0f32; 4];
+            let mut ls = [[0i32; 16]; 4];
+            for k in k0..k1 {
+                wd[k] = f16_to_f32(b.d[k]) * IQ1M_DELTA;
+                for j in 0..8 {
+                    ls[k][2 * j] = (b.sc4[k][j] & 0x0f) as i32;
+                    ls[k][2 * j + 1] = (b.sc4[k][j] >> 4) as i32;
+                }
+            }
+            for t in 0..m_tok {
+                let yb = &*yb_base.add(t);
+                for k in k0..k1 {
+                    let mut acc = 0i32;
+                    for quarter in 0..4 {
+                        let shift = (quarter * 2) as u32;
+                        let pd = b.pos_delta[k][quarter];
+                        for gg in 0..8 {
+                            let delta = if ((pd >> gg) & 1) != 0 { 1i32 } else { -1i32 };
+                            let scale = ls[k][quarter * 4 + gg / 2];
+                            let mut lsum = 0i32;
+                            for j in 0..8 {
+                                let v2 = ((b.q2[k][gg * 8 + j] >> shift) & 3) as i32;
+                                let gv = v2 - 1;
+                                let w = 8 * gv + delta;
+                                lsum += w * (yb.qs[quarter * 64 + gg * 8 + j] as i32);
                             }
                             acc += scale * lsum;
                         }

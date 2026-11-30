@@ -361,15 +361,49 @@ struct VpromSlot {
     pending: Option<PromoteCmd>,
 }
 
+/// Tracks exact `(layer, expert)` pairs that transitioned to resident in `poll_completions()`
+/// and have not yet been drained (e.g. for on-upload GPU `SoA16` repack).
+///
+/// Deduplicates on push and drops evicted entries so size stays bounded by `<= resident_experts`
+/// even when a caller never drains (e.g. `TI_DSV41_OPT_GPU_SOA=0`).
+#[derive(Default, Debug)]
+struct NewlyResidentQueue {
+    entries: Vec<(usize, usize)>,
+}
+
+impl NewlyResidentQueue {
+    #[inline]
+    fn push(&mut self, il: usize, eid: usize) {
+        if !self.entries.contains(&(il, eid)) {
+            self.entries.push((il, eid));
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, il: usize, eid: usize) {
+        if let Some(pos) = self.entries.iter().position(|&x| x == (il, eid)) {
+            self.entries.swap_remove(pos);
+        }
+    }
+
+    #[inline]
+    fn drain_all(&mut self) -> Vec<(usize, usize)> {
+        core::mem::take(&mut self.entries)
+    }
+}
+
 pub struct Dsv41Vcache {
     pools: Vec<SizeClassPool>,
     layers: Vec<LayerVcacheMeta>,
     copy_stream: CudaStream,
     vprom_ring: Vec<VpromSlot>,
     vprom_cursor: usize,
+    newly_resident: NewlyResidentQueue,
     pinned_dma: PinnedHostDmaRegistry,
     tick: u64,
     max_swaps_per_layer: usize,
+    admit_min_score: f32,
+    ema_decay_override: Option<f32>,
     pub mode: VcacheMode,
     pub enabled: bool,
     pub resident_experts: usize,
@@ -403,6 +437,21 @@ impl Dsv41Vcache {
                 VcacheMode::Uniform => 1,
             })
             .clamp(1, 6);
+        let admit_min_score = std::env::var("TI_DSV41_VCACHE_ADMIT_MIN")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(match mode {
+                // 2-hit W-TinyLFU admission filter: rejects 1-hit wonders (score = 1.25) so preloaded
+                // profile hot experts never get thrashed, while immediately admitting 2nd-hit working-set
+                // experts (score ~2.0-2.5). Proven +39.6% c1 post-load (43.37 t/s, 91.3% hit), +9.4% c1 warm!
+                VcacheMode::Global => 1.5,
+                VcacheMode::Uniform => 0.0,
+            });
+        let ema_decay_override = std::env::var("TI_DSV41_VCACHE_EMA_DECAY")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.5 && *v <= 0.9999);
         let copy_stream = ctx.new_stream()?;
         let (free_b, total_b) = ctx.mem_info()?;
         let used_b = total_b.saturating_sub(free_b);
@@ -448,9 +497,12 @@ impl Dsv41Vcache {
                 copy_stream,
                 vprom_ring: Vec::new(),
                 vprom_cursor: 0,
+                newly_resident: NewlyResidentQueue::default(),
                 pinned_dma: PinnedHostDmaRegistry::new(),
                 tick: 0,
                 max_swaps_per_layer,
+                admit_min_score,
+                ema_decay_override,
                 mode,
                 enabled: false,
                 resident_experts: 0,
@@ -631,9 +683,12 @@ impl Dsv41Vcache {
             copy_stream,
             vprom_ring,
             vprom_cursor: 0,
+            newly_resident: NewlyResidentQueue::default(),
             pinned_dma,
             tick: 0,
             max_swaps_per_layer,
+            admit_min_score,
+            ema_decay_override,
             mode,
             enabled: true,
             resident_experts,
@@ -786,9 +841,16 @@ impl Dsv41Vcache {
                 let lm = &mut self.layers[cmd.new_il];
                 lm.exp_to_slot[cmd.new_eid] = cmd.slot as i32;
                 lm.promoting_exp[cmd.new_eid] = false;
+                self.newly_resident.push(cmd.new_il, cmd.new_eid);
             }
         }
         Ok(())
+    }
+
+    /// Drain exact `(layer_idx, expert_id)` pairs that completed H2D upload and became resident
+    /// inside `poll_completions()` since the last drain (deduplicated, excluding evicted entries).
+    pub fn drain_newly_resident(&mut self) -> Vec<(usize, usize)> {
+        self.newly_resident.drain_all()
     }
 
     /// Return up to `k` currently resident expert IDs in layer `il` (for profiling/diagnostics).
@@ -875,14 +937,14 @@ impl Dsv41Vcache {
         self.tick = self.tick.wrapping_add(1);
         let cur_tick = self.tick;
         let mode = self.mode;
-        let ema_decay = match mode {
+        let ema_decay = self.ema_decay_override.unwrap_or(match mode {
             VcacheMode::Uniform => decay,
             VcacheMode::Global => decay.min(0.995),
-        };
+        });
         let pidx = self.layers[il].pool_idx;
 
         let mut active_mask = [0u64; 8];
-        // Up to `max_swaps_per_layer` hottest non-resident misses on stack (zero heap allocs).
+        // Up to `max_swaps_per_layer` hottest distinct non-resident misses on stack (zero heap allocs).
         let mut misses: [(usize, f32); 8] = [(0, 0.0); 8];
         let mut n_misses = 0usize;
         {
@@ -895,6 +957,8 @@ impl Dsv41Vcache {
                     *fr *= 0.999;
                 }
             }
+            // Pass 1: apply ALL batch score updates first so shared misses in M > 1 / prefill
+            // batches are ranked by their true final post-batch score rather than first-hit score.
             for &eid in eids {
                 self.accesses += 1;
                 lm.ema_score[eid] += 1.0;
@@ -907,12 +971,47 @@ impl Dsv41Vcache {
                 }
                 if lm.exp_to_slot[eid] >= 0 {
                     self.hits += 1;
-                } else if !lm.promoting_exp[eid] && n_misses < misses.len() {
+                }
+            }
+            // Pass 2: collect true top-K hottest distinct misses across the entire batch (no
+            // early truncation after the first 8 misses!).
+            let cap = self.max_swaps_per_layer.min(misses.len());
+            if cap > 0 {
+                let mut seen_miss_mask = [0u64; 8];
+                for &eid in eids {
+                    if lm.exp_to_slot[eid] >= 0 || lm.promoting_exp[eid] {
+                        continue;
+                    }
+                    if eid < 512 {
+                        let word = eid >> 6;
+                        let bit = 1u64 << (eid & 63);
+                        if (seen_miss_mask[word] & bit) != 0 {
+                            continue;
+                        }
+                        seen_miss_mask[word] |= bit;
+                    } else if misses[..n_misses].iter().any(|&(me, _)| me == eid) {
+                        continue;
+                    }
                     let s = Self::effective_score(mode, lm.ema_score[eid], lm.freq_score[eid]);
-                    // Deduplicate within `eids`
-                    if !misses[..n_misses].iter().any(|&(me, _)| me == eid) {
+                    if s < self.admit_min_score {
+                        continue;
+                    }
+                    if n_misses < cap {
                         misses[n_misses] = (eid, s);
                         n_misses += 1;
+                    } else {
+                        // Replace the weakest entry in `misses[..cap]` if `s` is strictly hotter.
+                        let mut min_i = 0usize;
+                        let mut min_s = misses[0].1;
+                        for j in 1..cap {
+                            if misses[j].1 < min_s {
+                                min_s = misses[j].1;
+                                min_i = j;
+                            }
+                        }
+                        if s > min_s {
+                            misses[min_i] = (eid, s);
+                        }
                     }
                 }
             }
@@ -997,6 +1096,7 @@ impl Dsv41Vcache {
 
             if miss_score > min_score * eff_hyst && self.pools[pidx].n_slots > 0 {
                 self.layers[victim_il].exp_to_slot[old_e] = -1;
+                self.newly_resident.remove(victim_il, old_e);
                 if victim_il != il {
                     self.layers[victim_il].resident_count =
                         self.layers[victim_il].resident_count.saturating_sub(1);
@@ -1364,5 +1464,25 @@ mod tests {
         assert!(cross_swaps >= 4, "expected cross-layer donation from L1 -> L0, got {cross_swaps}");
         assert_eq!(resident_count[0], 12, "L0 should capture all 12 hot experts");
         assert_eq!(resident_count[1], floor, "L1 must stop exactly at safety floor={floor}");
+    }
+
+    #[test]
+    fn newly_resident_queue_dedups_removes_evicted_and_drains_cleanly() {
+        let mut q = NewlyResidentQueue::default();
+        assert!(q.drain_all().is_empty());
+
+        q.push(3, 42);
+        q.push(7, 19);
+        q.push(3, 42); // duplicate ignored
+        q.push(12, 99);
+        q.remove(7, 19); // evicted before drain
+        q.remove(0, 0); // absent no-op
+
+        let drained = q.drain_all();
+        assert_eq!(drained.len(), 2);
+        assert!(drained.contains(&(3, 42)));
+        assert!(drained.contains(&(12, 99)));
+        assert!(!drained.contains(&(7, 19)));
+        assert!(q.drain_all().is_empty());
     }
 }
