@@ -182,13 +182,15 @@ in
 
       # cache.garnix.io was dropped 2026-10: garnix retired the cache, the
       # hostname no longer resolves, and every nix invocation paid its retries.
+      # attic.xuyh0120.win/lantian migrated to cache.lantian.pub/lantian with a
+      # rotated key (xddxdd/nix-cachyos-kernel#110).
       substituters = [
-        "https://attic.xuyh0120.win/lantian"
+        "https://cache.lantian.pub/lantian"
         "https://cache.numtide.com"
         "https://lanzaboote.cachix.org"
       ];
       trusted-public-keys = [
-        "lantian:EeAUQ+W+6r7EtwnmYjeVwx5kOGEBpjlBfPlzGlTNvHc="
+        "lantian:WVGO7vsRMSEN+h7Lp7kv6SAmrkEXgUGbbXm7jMDjBuQ="
         "niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g="
         "lanzaboote.cachix.org-1:Nt9//zGmqkg1k5iu+B3bkj3OmHPC30CL3ENQBOH9aVM="
       ];
