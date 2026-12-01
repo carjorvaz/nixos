@@ -11,7 +11,7 @@ use crate::config::NumaNode0Policy;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 
-pub const DEFAULT_R4_MAX_MIB: usize = 16_384;
+pub const DEFAULT_R4_MAX_MIB: usize = 12_288;
 
 pub const DEFAULT_R4_MIN_HITS: u32 = 2;
 

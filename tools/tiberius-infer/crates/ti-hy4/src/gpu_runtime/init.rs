@@ -26,9 +26,9 @@ use crate::weights::{weight_fmt_to_sk, Hy4Weights};
 use super::ptx::Kernels;
 use super::telemetry::Hy4PhaseTelemetry;
 use super::{
-    EngramDevHandles, EngramGpuConsts, GpuRuntimeOptions, HcTriple, HeadDevHandles, Hy4GpuRuntime,
-    LayerDevHandles, PrefillAttnLayout, TrunkDevTensor, VpromSlot, ATTN_SUBCHUNK, MAX_LOGIT_ROWS,
-    MAX_PREFILL_CHUNK, VRAM_HARD_CAP_BYTES,
+    EngramDevHandles, EngramGpuConsts, GpuMoeTask, GpuRuntimeOptions, HcTriple, HeadDevHandles,
+    Hy4GpuRuntime, LayerDevHandles, PrefillAttnLayout, TrunkDevTensor, VpromSlot, ATTN_SUBCHUNK,
+    HC_PRE_SPLITS, MAX_GPU_MOE_TASKS, MAX_LOGIT_ROWS, MAX_PREFILL_CHUNK, VRAM_HARD_CAP_BYTES,
 };
 
 fn validate_options(opts: &GpuRuntimeOptions) -> Result<(), String> {
@@ -508,7 +508,7 @@ fn init_dfly_state(
     let d_swa_snap_slots = ctx.alloc_bytes(DFLY_KMAX * 4)?;
     let d_cand = ctx.alloc_bytes(DFLY_KMAX * DFLY_TOPN_CANDS * 4)?;
     let d_cscore = ctx.alloc_bytes(DFLY_TOPN_CANDS * 4)?;
-    let h_cand = ctx.alloc_pinned_bytes(DFLY_TOPN_CANDS * 4)?;
+    let h_cand = ctx.alloc_pinned_bytes(DFLY_KMAX * DFLY_TOPN_CANDS * 4)?;
     let h_cscore = ctx.alloc_pinned_bytes(DFLY_TOPN_CANDS * 4)?;
     let h_conf = ctx.alloc_pinned_bytes(4)?;
     stream.synchronize()?;
@@ -691,6 +691,8 @@ impl Hy4GpuRuntime {
         let stream_pcie = ctx.new_stream()?;
         let ev_router_ready = ctx.new_event()?;
         let ev_d2h_done = ctx.new_event()?;
+        let ev_zcpu_ready = ctx.new_event()?;
+        let ev_tasks_ready = ctx.new_event()?;
         let cublas = CublasHandle::new().ok();
         let has_cublas = cublas.is_some();
 
@@ -781,12 +783,8 @@ impl Hy4GpuRuntime {
         let d_o_proj = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.hidden * 4)?;
 
         let q8_elems = (8 * max_k).max(ATTN_SUBCHUNK * HY4_D);
-        let d_qs1 = ctx.alloc_bytes(q8_elems)?;
-        let d_d1 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
-        let d_s1 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
-        let d_qs2 = ctx.alloc_bytes(q8_elems)?;
-        let d_d2 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
-        let d_s2 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
+        let d_q12 = ctx.alloc_bytes(q8_elems * 2)?;
+        let d_ds4 = ctx.alloc_bytes((q8_elems / 64) * 16)?;
 
         let d_eng_raw = ctx.alloc_bytes(ATTN_SUBCHUNK * ENGRAM_COLS * ENGRAM_ROW_BYTES)?;
         let d_eng_valid = ctx.alloc_bytes(ATTN_SUBCHUNK * ENGRAM_COLS)?;
@@ -807,8 +805,12 @@ impl Hy4GpuRuntime {
         let d_f3m = ctx.alloc_bytes(max_chunk * cfg.hidden * 4)?;
         let d_logits = ctx.alloc_bytes(MAX_LOGIT_ROWS * cfg.vocab * 4)?;
         let d_argmax = ctx.alloc_bytes(MAX_LOGIT_ROWS * 4)?;
+        assert_eq!(std::mem::size_of::<GpuMoeTask>(), 48);
         let d_gpu_tok_idx = ctx.alloc_bytes(max_chunk * HY4_TOPK * 4)?;
         let d_gpu_tok_w = ctx.alloc_bytes(max_chunk * HY4_TOPK * 4)?;
+        let d_hc_partials = ctx.alloc_bytes(MAX_LOGIT_ROWS * HC_PRE_SPLITS * 9 * 4)?;
+        let d_moe_tasks = ctx.alloc_bytes(MAX_GPU_MOE_TASKS * std::mem::size_of::<GpuMoeTask>())?;
+        let d_moe_pair_task = ctx.alloc_bytes(ATTN_SUBCHUNK * 4)?;
 
         let h_ids = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let h_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
@@ -826,6 +828,9 @@ impl Hy4GpuRuntime {
         let h_pos_of = ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * HY4_TOPK * 4)?;
         let h_gpu_tok_idx = ctx.alloc_pinned_bytes(max_chunk * HY4_TOPK * 4)?;
         let h_gpu_tok_w = ctx.alloc_pinned_bytes(max_chunk * HY4_TOPK * 4)?;
+        let h_moe_tasks =
+            ctx.alloc_pinned_bytes(MAX_GPU_MOE_TASKS * std::mem::size_of::<GpuMoeTask>())?;
+        let h_moe_pair_task = ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * 4)?;
         let h_logits = ctx.alloc_pinned_bytes(MAX_LOGIT_ROWS * cfg.vocab * 4)?;
 
         let scratch_bytes = d_w_f16.bytes()
@@ -1213,6 +1218,8 @@ impl Hy4GpuRuntime {
             stream_pcie,
             ev_router_ready,
             ev_d2h_done,
+            ev_zcpu_ready,
+            ev_tasks_ready,
             kernels,
             _d_trunk: d_trunk,
             layers,
@@ -1262,12 +1269,8 @@ impl Hy4GpuRuntime {
             d_qa,
             d_ctx,
             d_o_proj,
-            d_qs1,
-            d_d1,
-            d_s1,
-            d_qs2,
-            d_d2,
-            d_s2,
+            d_q12,
+            d_ds4,
             d_eng_raw,
             d_eng_valid,
             d_eng_er,
@@ -1288,6 +1291,9 @@ impl Hy4GpuRuntime {
             d_argmax,
             d_gpu_tok_idx,
             d_gpu_tok_w,
+            d_hc_partials,
+            d_moe_tasks,
+            d_moe_pair_task,
             h_ids,
             h_pos,
             h_phys_dsa,
@@ -1304,6 +1310,8 @@ impl Hy4GpuRuntime {
             h_pos_of,
             h_gpu_tok_idx,
             h_gpu_tok_w,
+            h_moe_tasks,
+            h_moe_pair_task,
             h_logits,
             scratch_cpu_eids: vec![-1; max_chunk * HY4_TOPK],
             scratch_pos_of: vec![-1; ATTN_SUBCHUNK * HY4_TOPK],

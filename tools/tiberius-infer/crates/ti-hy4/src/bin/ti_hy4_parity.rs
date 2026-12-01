@@ -1,14 +1,18 @@
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_cpu::{
-    expert_forward_f64_oracle, fp16_to_fp32, fp32_to_fp16_bits, Hy4ExpertArena, MoePool, SkCode,
-    HY4_D, HY4_TOPK,
+    dot_sk_f64_oracle, expert_forward_f64_oracle, fp16_to_fp32, fp32_to_fp16_bits,
+    Hy4ExpertArena, MoePool, SkCode, HY4_D, HY4_E, HY4_TOPK,
 };
+use ti_cuda::CudaContext;
 use ti_hy4::attn::AttnPrecision;
 use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::fast_moe::{has_fast_avx512, FastMoePool};
-use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
+use ti_hy4::gpu_runtime::{
+    load_or_compile_ptx, GpuMoeTask, GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK,
+};
 use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, BatchTokenStep, Hy4GpuRuntime, Hy4Runtime};
 use ti_kv::KvDtype;
 use ti_sched::SamplingParams;
@@ -94,6 +98,7 @@ fn run() -> Result<(), String> {
     let mut threads = 12usize;
     let mut swa_wrap_check = false;
     let mut self_test_fast_moe = false;
+    let mut self_test_gpu_kernels = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -170,6 +175,7 @@ fn run() -> Result<(), String> {
             }
             "--swa-wrap-check" => swa_wrap_check = true,
             "--self-test-fast-moe" => self_test_fast_moe = true,
+            "--self-test-gpu-kernels" => self_test_gpu_kernels = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--prefill-cpu-frac 0.70] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
@@ -185,6 +191,9 @@ fn run() -> Result<(), String> {
 
     if self_test_fast_moe {
         return run_fast_moe_self_test(threads);
+    }
+    if self_test_gpu_kernels {
+        return run_gpu_kernels_self_test();
     }
 
     let strata_path = strata.ok_or_else(|| "--strata is required".to_string())?;
@@ -822,5 +831,724 @@ fn run_fast_moe_self_test(threads: usize) -> Result<(), String> {
         }
     }
     println!("FAST_MOE_SELF_TEST_OK");
+    Ok(())
+}
+
+fn run_gpu_kernels_self_test() -> Result<(), String> {
+    let ctx = CudaContext::new(0)?;
+    let info = ctx.device_info(0)?;
+    let stream = ctx.new_stream()?;
+    let ptx_sk = load_or_compile_ptx("sm75_sk_gemv")?;
+    let ptx_ops = load_or_compile_ptx("sm75_hy4_ops")?;
+    let mod_sk = ctx.load_ptx(&ptx_sk)?;
+    let mod_ops = ctx.load_ptx(&ptx_ops)?;
+    println!(
+        "GPU kernels self-test on {} (sm_{}{}, {} SMs)",
+        info.name, info.cc_major, info.cc_minor, info.sms
+    );
+
+    struct LocalRng(u64);
+    impl LocalRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            let u = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+    }
+    let mut rng = LocalRng(0x1234_5678_9ABC_DEF0);
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = (x as f64) - (y as f64);
+            num += d * d;
+            den += (y as f64) * (y as f64);
+        }
+        (num / den.max(1e-30)).sqrt()
+    };
+
+    let k_quant = mod_sk.function("k_quantize_q8_1_g64_p")?;
+    let sk_cases: [(SkCode, &str, &str); 5] = [
+        (SkCode::S3K, "k_gemv_s3k_p_dp4a", "k_gemv_s3k_p_4w_dp4a"),
+        (SkCode::S4K, "k_gemv_s4k_p_dp4a", "k_gemv_s4k_p_4w_dp4a"),
+        (SkCode::S5K, "k_gemv_s5k_p_dp4a", "k_gemv_s5k_p_4w_dp4a"),
+        (SkCode::S6K, "k_gemv_s6k_p_dp4a", "k_gemv_s6k_p_4w_dp4a"),
+        (SkCode::S8K, "k_gemv_s8k_p_dp4a", "k_gemv_s8k_p_4w_dp4a"),
+    ];
+    let n_gemv = 256usize;
+    let k_gemv = 2048usize;
+    let n_sb = k_gemv / 256;
+    let m_max = 8usize;
+    let mut x_host = vec![0.0f32; m_max * k_gemv];
+    for v in &mut x_host {
+        *v = rng.next_f32(1.5);
+    }
+    let d_x = ctx.alloc_bytes(x_host.len() * 4)?;
+    d_x.upload_async(&x_host, &stream)?;
+    let d_q12 = ctx.alloc_bytes(m_max * k_gemv * 2)?;
+    let d_ds4 = ctx.alloc_bytes(m_max * (k_gemv / 64) * 16)?;
+    let d_y1 = ctx.alloc_bytes(m_max * n_gemv * 4)?;
+    let d_y4 = ctx.alloc_bytes(m_max * n_gemv * 4)?;
+
+    for &(code, fn_1w, fn_4w) in &sk_cases {
+        let sb_bytes = code.superblock_bytes();
+        let row_bytes = n_sb * sb_bytes;
+        let mut w_host = vec![0u8; n_gemv * row_bytes];
+        for r in 0..n_gemv {
+            for s in 0..n_sb {
+                let off = r * row_bytes + s * sb_bytes;
+                let dh = fp32_to_fp16_bits(0.10 + (rng.next_u64() % 100) as f32 * 0.005);
+                w_host[off..off + 2].copy_from_slice(&dh.to_le_bytes());
+                for g in 0..4 {
+                    w_host[off + 2 + g] = 64 + (rng.next_u64() % 180) as u8;
+                }
+                for b in 6..sb_bytes {
+                    w_host[off + b] = (rng.next_u64() & 0xFF) as u8;
+                }
+            }
+        }
+        let d_w = ctx.alloc_bytes(w_host.len())?;
+        d_w.upload_async(&w_host, &stream)?;
+        let f1 = mod_sk.function(fn_1w)?;
+        let f4 = mod_sk.function(fn_4w)?;
+
+        let mut oracle = vec![0.0f32; m_max * n_gemv];
+        for m in 0..m_max {
+            let xm = &x_host[m * k_gemv..(m + 1) * k_gemv];
+            for r in 0..n_gemv {
+                let wr = &w_host[r * row_bytes..(r + 1) * row_bytes];
+                oracle[m * n_gemv + r] = dot_sk_f64_oracle(wr, code, xm) as f32;
+            }
+        }
+
+        for &hi in &[0i32, 1i32] {
+            for &mc in &[1usize, 2, 3, 4, 5, 8] {
+                let mut px = d_x.as_device_ptr();
+                let mut pq12 = d_q12.as_device_ptr();
+                let mut pds4 = d_ds4.as_device_ptr();
+                let (mut k_i, mut m_i, mut hi_i) = (k_gemv as i32, mc as i32, hi);
+                // SAFETY: d_x, d_q12, and d_ds4 hold mc rows of k_gemv elements.
+                unsafe {
+                    let mut qa: [*mut c_void; 6] = [
+                        &mut px as *mut _ as *mut c_void,
+                        &mut pq12 as *mut _ as *mut c_void,
+                        &mut pds4 as *mut _ as *mut c_void,
+                        &mut k_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut hi_i as *mut _ as *mut c_void,
+                    ];
+                    k_quant.launch(
+                        ((((k_gemv / 64) + 3) / 4) as u32, mc as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &stream,
+                        &mut qa,
+                    )?;
+                }
+                let mut pw = d_w.as_device_ptr();
+                let mut py1 = d_y1.as_device_ptr();
+                let mut py4 = d_y4.as_device_ptr();
+                let mut n_i = n_gemv as i32;
+                // SAFETY: d_w, d_q12, d_ds4, d_y1, and d_y4 cover mc x n_gemv GEMV outputs.
+                unsafe {
+                    let mut a1: [*mut c_void; 8] = [
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut pq12 as *mut _ as *mut c_void,
+                        &mut pds4 as *mut _ as *mut c_void,
+                        &mut py1 as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                        &mut k_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut hi_i as *mut _ as *mut c_void,
+                    ];
+                    f1.launch((((n_gemv + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut a1)?;
+                    let mut a4: [*mut c_void; 8] = [
+                        &mut pw as *mut _ as *mut c_void,
+                        &mut pq12 as *mut _ as *mut c_void,
+                        &mut pds4 as *mut _ as *mut c_void,
+                        &mut py4 as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                        &mut k_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut hi_i as *mut _ as *mut c_void,
+                    ];
+                    f4.launch((n_gemv as u32, 1, 1), (128, 1, 1), 0, &stream, &mut a4)?;
+                }
+                let mut y1 = vec![0.0f32; mc * n_gemv];
+                let mut y4 = vec![0.0f32; mc * n_gemv];
+                d_y1.download_async(&mut y1, &stream)?;
+                d_y4.download_async(&mut y4, &stream)?;
+                stream.synchronize()?;
+
+                let ref_sl = &oracle[..mc * n_gemv];
+                let e1 = rel_l2(&y1, ref_sl);
+                let e4 = rel_l2(&y4, ref_sl);
+                let e14 = rel_l2(&y1, &y4);
+                let tol = if hi == 1 { 2.0e-4 } else { 3.0e-2 };
+                if e1 > tol || e4 > tol || e14 > 1.0e-5 {
+                    return Err(format!(
+                        "packed GEMV {code:?} hi={hi} M={mc} failed: e1={e1:.3e} e4={e4:.3e} e14={e14:.3e}"
+                    ));
+                }
+            }
+        }
+        println!("  PASS packed GEMV {code:?} (1w + 4w, hi=0/1, M=1,2,3,4,5,8)");
+    }
+
+    {
+        let n_q = 128usize;
+        let k_q = HY4_D;
+        let mut w_q8 = vec![0u8; n_q * 4 + n_q * k_q];
+        let mut scales = vec![0.0f32; n_q];
+        for r in 0..n_q {
+            scales[r] = 0.01 + (rng.next_u64() % 50) as f32 * 0.002;
+            w_q8[r * 4..(r + 1) * 4].copy_from_slice(&scales[r].to_le_bytes());
+        }
+        for b in &mut w_q8[n_q * 4..] {
+            *b = ((rng.next_u64() % 251) as i32 - 125) as i8 as u8;
+        }
+        let d_wq = ctx.alloc_bytes(w_q8.len())?;
+        d_wq.upload_async(&w_q8, &stream)?;
+        let f_q8 = mod_sk.function("k_gemv_q8row_p_dp4a")?;
+        let x_q: Vec<f32> = x_host[..m_max * k_q].to_vec();
+        let d_xq = ctx.alloc_bytes(x_q.len() * 4)?;
+        d_xq.upload_async(&x_q, &stream)?;
+        let mut oracle_q = vec![0.0f32; m_max * n_q];
+        for m in 0..m_max {
+            for r in 0..n_q {
+                let mut acc = 0.0f64;
+                for c in 0..k_q {
+                    let wi = w_q8[n_q * 4 + r * k_q + c] as i8 as f64;
+                    acc += wi * (x_q[m * k_q + c] as f64);
+                }
+                oracle_q[m * n_q + r] = (acc * scales[r] as f64) as f32;
+            }
+        }
+        for &mc in &[1usize, 4, 8] {
+            let mut px = d_xq.as_device_ptr();
+            let mut pq12 = d_q12.as_device_ptr();
+            let mut pds4 = d_ds4.as_device_ptr();
+            let (mut k_i, mut m_i, mut hi_i) = (k_q as i32, mc as i32, 1i32);
+            // SAFETY: d_xq, d_q12, and d_ds4 cover mc rows of k_q elements.
+            unsafe {
+                let mut qa: [*mut c_void; 6] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pq12 as *mut _ as *mut c_void,
+                    &mut pds4 as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut hi_i as *mut _ as *mut c_void,
+                ];
+                k_quant.launch(
+                    ((((k_q / 64) + 3) / 4) as u32, mc as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    &mut qa,
+                )?;
+            }
+            let mut pw = d_wq.as_device_ptr();
+            let mut py = d_y1.as_device_ptr();
+            let mut n_i = n_q as i32;
+            // SAFETY: d_wq, d_q12, d_ds4, and d_y1 cover mc x n_q output.
+            unsafe {
+                let mut a: [*mut c_void; 8] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pq12 as *mut _ as *mut c_void,
+                    &mut pds4 as *mut _ as *mut c_void,
+                    &mut py as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut hi_i as *mut _ as *mut c_void,
+                ];
+                f_q8.launch((((n_q + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut a)?;
+            }
+            let mut y = vec![0.0f32; mc * n_q];
+            d_y1.download_async(&mut y, &stream)?;
+            stream.synchronize()?;
+            let err = rel_l2(&y, &oracle_q[..mc * n_q]);
+            if err > 2.0e-4 {
+                return Err(format!("k_gemv_q8row_p_dp4a M={mc} failed: rel_l2={err:.3e}"));
+            }
+        }
+        println!("  PASS k_gemv_q8row_p_dp4a (hi=1, M=1,4,8)");
+    }
+
+    {
+        let n_f = 128usize;
+        let k_f = HY4_D;
+        let mut w_f = vec![0.0f32; n_f * k_f];
+        for v in &mut w_f {
+            *v = rng.next_f32(0.5);
+        }
+        let x_f: Vec<f32> = x_host[..m_max * k_f].to_vec();
+        let d_wf = ctx.alloc_bytes(w_f.len() * 4)?;
+        let d_xf = ctx.alloc_bytes(x_f.len() * 4)?;
+        d_wf.upload_async(&w_f, &stream)?;
+        d_xf.upload_async(&x_f, &stream)?;
+        let f_1 = mod_sk.function("k_gemv_f32_row")?;
+        let f_4 = mod_sk.function("k_gemv_f32_row_4w")?;
+        let mut oracle_f = vec![0.0f32; m_max * n_f];
+        for m in 0..m_max {
+            for r in 0..n_f {
+                let mut acc = 0.0f64;
+                for c in 0..k_f {
+                    acc += (w_f[r * k_f + c] as f64) * (x_f[m * k_f + c] as f64);
+                }
+                oracle_f[m * n_f + r] = acc as f32;
+            }
+        }
+        for &mc in &[1usize, 4, 5, 8] {
+            let mut pw = d_wf.as_device_ptr();
+            let mut px = d_xf.as_device_ptr();
+            let mut py1 = d_y1.as_device_ptr();
+            let mut py4 = d_y4.as_device_ptr();
+            let (mut n_i, mut k_i, mut m_i) = (n_f as i32, k_f as i32, mc as i32);
+            // SAFETY: d_wf, d_xf, d_y1, and d_y4 cover mc x n_f F32 GEMV output.
+            unsafe {
+                let mut a1: [*mut c_void; 6] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut py1 as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                ];
+                f_1.launch((((n_f + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut a1)?;
+                let mut a4: [*mut c_void; 6] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut py4 as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                ];
+                f_4.launch((n_f as u32, 1, 1), (128, 1, 1), 0, &stream, &mut a4)?;
+            }
+            let mut y1 = vec![0.0f32; mc * n_f];
+            let mut y4 = vec![0.0f32; mc * n_f];
+            d_y1.download_async(&mut y1, &stream)?;
+            d_y4.download_async(&mut y4, &stream)?;
+            stream.synchronize()?;
+            let e1 = rel_l2(&y1, &oracle_f[..mc * n_f]);
+            let e4 = rel_l2(&y4, &oracle_f[..mc * n_f]);
+            let e14 = rel_l2(&y1, &y4);
+            if e1 > 1.0e-5 || e4 > 1.0e-5 || e14 > 1.0e-5 {
+                return Err(format!("F32 4w GEMV M={mc} failed: e1={e1:.3e} e4={e4:.3e} e14={e14:.3e}"));
+            }
+        }
+        println!("  PASS k_gemv_f32_row + k_gemv_f32_row_4w (M=1,4,5,8)");
+    }
+
+    {
+        let code_pairs: [(SkCode, SkCode, i32, i32, usize); 6] = [
+            (SkCode::S4K, SkCode::S5K, 4, 5, 8),
+            (SkCode::S5K, SkCode::S6K, 5, 6, 5),
+            (SkCode::S3K, SkCode::S4K, 3, 4, 4),
+            (SkCode::S6K, SkCode::S8K, 6, 8, 3),
+            (SkCode::S8K, SkCode::S8K, 8, 8, 2),
+            (SkCode::S4K, SkCode::S4K, 4, 4, 1),
+        ];
+        let mut z_in = vec![0.0f32; 8 * HY4_D];
+        for v in &mut z_in {
+            *v = rng.next_f32(1.0);
+        }
+        let mut exp_buf = Vec::<u8>::new();
+        let mut tasks = Vec::<GpuMoeTask>::new();
+        let mut pt_host = Vec::<i32>::new();
+        let mut expected = Vec::<f32>::new();
+        let mut p_off = 0usize;
+        for (ti, &(gc, dc, gid, did, mg)) in code_pairs.iter().enumerate() {
+            let arena = Hy4ExpertArena::from_synthetic_limit(1, 1, gc, dc, 0xCAFE + ti as u64)?;
+            let (meta, body) = arena.expert(0, 0).unwrap();
+            let dev_off = (exp_buf.len() + 255) & !255;
+            exp_buf.resize(dev_off, 0);
+            exp_buf.extend_from_slice(body);
+            let mut tok_lo = 0u32;
+            let mut tok_hi = 0u32;
+            for j in 0..mg {
+                let tok = ((ti * 3 + j * 5) % 8) as u32;
+                if j < 4 {
+                    tok_lo |= tok << (j * 8);
+                } else {
+                    tok_hi |= tok << ((j - 4) * 8);
+                }
+                pt_host.push(ti as i32);
+                let xm = &z_in[(tok as usize) * HY4_D..(tok as usize + 1) * HY4_D];
+                let y_ref = expert_forward_f64_oracle(body, meta, xm);
+                expected.extend_from_slice(&y_ref);
+            }
+            tasks.push(GpuMoeTask {
+                w_gu: (dev_off + 3072) as u64,
+                w_dn: (dev_off + meta.dn_off) as u64,
+                sq_fp16: dev_off as u64,
+                gu_code: gid,
+                dn_code: did,
+                mg: mg as i32,
+                p_off: p_off as i32,
+                tok_lo,
+                tok_hi,
+            });
+            p_off += mg;
+        }
+        let total_pairs = p_off;
+        let d_exp = ctx.alloc_bytes(exp_buf.len())?;
+        d_exp.upload_async(&exp_buf, &stream)?;
+        let base = d_exp.as_device_ptr();
+        for t in &mut tasks {
+            t.w_gu += base;
+            t.w_dn += base;
+            t.sq_fp16 += base;
+        }
+        let d_tasks = ctx.alloc_bytes(tasks.len() * core::mem::size_of::<GpuMoeTask>())?;
+        let d_pt = ctx.alloc_bytes(pt_host.len() * 4)?;
+        let d_zin = ctx.alloc_bytes(z_in.len() * 4)?;
+        let d_mq12 = ctx.alloc_bytes(total_pairs.max(8) * HY4_D * 2)?;
+        let d_mds4 = ctx.alloc_bytes(total_pairs.max(8) * (HY4_D / 64) * 16)?;
+        let d_ygu = ctx.alloc_bytes(total_pairs * 2 * HY4_D * 4)?;
+        let d_yp = ctx.alloc_bytes(total_pairs * HY4_D * 4)?;
+        d_tasks.upload_async(&tasks, &stream)?;
+        d_pt.upload_async(&pt_host, &stream)?;
+        d_zin.upload_async(&z_in, &stream)?;
+
+        let f_gu = mod_sk.function("k_moe_batched_gu_p")?;
+        let f_sw = mod_sk.function("k_moe_batched_swiglu_q8_p")?;
+        let f_dn = mod_sk.function("k_moe_batched_dn_p")?;
+
+        let mut pzin = d_zin.as_device_ptr();
+        let mut pq12 = d_mq12.as_device_ptr();
+        let mut pds4 = d_mds4.as_device_ptr();
+        let mut ptasks = d_tasks.as_device_ptr();
+        let mut ppt = d_pt.as_device_ptr();
+        let mut pygu = d_ygu.as_device_ptr();
+        let mut pyp = d_yp.as_device_ptr();
+        let (mut d_i, mut m8_i, mut nt_i, mut tp_i, mut hi_i, mut lim) = (
+            HY4_D as i32,
+            8i32,
+            tasks.len() as i32,
+            total_pairs as i32,
+            1i32,
+            10.0f32,
+        );
+        // SAFETY: all MoE test device buffers cover 8 input rows, tasks.len() tasks, and total_pairs pairs.
+        unsafe {
+            let mut qa: [*mut c_void; 6] = [
+                &mut pzin as *mut _ as *mut c_void,
+                &mut pq12 as *mut _ as *mut c_void,
+                &mut pds4 as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+                &mut m8_i as *mut _ as *mut c_void,
+                &mut hi_i as *mut _ as *mut c_void,
+            ];
+            k_quant.launch(((((HY4_D / 64) + 3) / 4) as u32, 8, 1), (128, 1, 1), 0, &stream, &mut qa)?;
+            let mut agu: [*mut c_void; 7] = [
+                &mut ptasks as *mut _ as *mut c_void,
+                &mut pq12 as *mut _ as *mut c_void,
+                &mut pds4 as *mut _ as *mut c_void,
+                &mut pygu as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+                &mut nt_i as *mut _ as *mut c_void,
+                &mut hi_i as *mut _ as *mut c_void,
+            ];
+            f_gu.launch(
+                (((2 * HY4_D + 3) / 4) as u32, tasks.len() as u32, 1),
+                (128, 1, 1),
+                0,
+                &stream,
+                &mut agu,
+            )?;
+            let mut asw: [*mut c_void; 9] = [
+                &mut pygu as *mut _ as *mut c_void,
+                &mut ppt as *mut _ as *mut c_void,
+                &mut ptasks as *mut _ as *mut c_void,
+                &mut pq12 as *mut _ as *mut c_void,
+                &mut pds4 as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+                &mut tp_i as *mut _ as *mut c_void,
+                &mut lim as *mut _ as *mut c_void,
+                &mut hi_i as *mut _ as *mut c_void,
+            ];
+            f_sw.launch(
+                ((((HY4_D / 64) + 3) / 4) as u32, total_pairs as u32, 1),
+                (128, 1, 1),
+                0,
+                &stream,
+                &mut asw,
+            )?;
+            let mut adn: [*mut c_void; 7] = [
+                &mut ptasks as *mut _ as *mut c_void,
+                &mut pq12 as *mut _ as *mut c_void,
+                &mut pds4 as *mut _ as *mut c_void,
+                &mut pyp as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+                &mut nt_i as *mut _ as *mut c_void,
+                &mut hi_i as *mut _ as *mut c_void,
+            ];
+            f_dn.launch(
+                (((HY4_D + 3) / 4) as u32, tasks.len() as u32, 1),
+                (128, 1, 1),
+                0,
+                &stream,
+                &mut adn,
+            )?;
+        }
+        let mut got = vec![0.0f32; total_pairs * HY4_D];
+        d_yp.download_async(&mut got, &stream)?;
+        stream.synchronize()?;
+        let mut max_err = 0.0f64;
+        for p in 0..total_pairs {
+            let e = rel_l2(
+                &got[p * HY4_D..(p + 1) * HY4_D],
+                &expected[p * HY4_D..(p + 1) * HY4_D],
+            );
+            if e > max_err {
+                max_err = e;
+            }
+            if e > 6.0e-4 {
+                return Err(format!("packed GPU MoE pair {p} failed vs f64 oracle: rel_l2={e:.3e}"));
+            }
+        }
+        println!("  PASS packed GPU MoE pipeline (S3K..S8K, mg=1,2,3,4,5,8, max_rel_l2={max_err:.3e})");
+    }
+
+    {
+        let n_el = 4096usize;
+        let mut src = vec![0.0f32; n_el];
+        for v in &mut src {
+            *v = rng.next_f32(50.0);
+        }
+        src[0] = 0.0;
+        src[1] = -0.0;
+        src[2] = 65504.0;
+        src[3] = -1e-4;
+        let d_src = ctx.alloc_bytes(n_el * 4)?;
+        let d_dst = ctx.alloc_bytes(n_el * 2)?;
+        d_src.upload_async(&src, &stream)?;
+        let f_v4 = mod_ops.function("k_f32_to_f16_v4")?;
+        let mut ps = d_src.as_device_ptr();
+        let mut pd = d_dst.as_device_ptr();
+        let mut n4 = (n_el / 4) as i32;
+        // SAFETY: d_src and d_dst are 256-byte aligned and hold n_el elements.
+        unsafe {
+            let mut a: [*mut c_void; 3] = [
+                &mut ps as *mut _ as *mut c_void,
+                &mut pd as *mut _ as *mut c_void,
+                &mut n4 as *mut _ as *mut c_void,
+            ];
+            f_v4.launch((((n_el / 4 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &stream, &mut a)?;
+        }
+        let mut dst = vec![0u16; n_el];
+        d_dst.download_async(&mut dst, &stream)?;
+        stream.synchronize()?;
+        for i in 0..n_el {
+            let ref_bits = fp32_to_fp16_bits(src[i]);
+            if dst[i] != ref_bits {
+                return Err(format!("k_f32_to_f16_v4 mismatch at {i}: got={:#x} ref={:#x}", dst[i], ref_bits));
+            }
+        }
+        println!("  PASS k_f32_to_f16_v4 (4096 elements bit-exact)");
+    }
+
+    {
+        let m_r = 4usize;
+        let e_r = HY4_E;
+        let k_r = HY4_TOPK;
+        let scale = 2.5f32;
+        let mut logits = vec![0.0f32; m_r * e_r];
+        let mut bias = vec![0.0f32; e_r];
+        for v in &mut logits {
+            *v = rng.next_f32(3.0);
+        }
+        for v in &mut bias {
+            *v = rng.next_f32(0.5);
+        }
+        for e in [10usize, 42, 128, 300] {
+            logits[e] = 2.0;
+            bias[e] = 0.25;
+        }
+        let d_lg = ctx.alloc_bytes(logits.len() * 4)?;
+        let d_b = ctx.alloc_bytes(bias.len() * 4)?;
+        let d_idx = ctx.alloc_bytes(m_r * k_r * 4)?;
+        let d_w = ctx.alloc_bytes(m_r * k_r * 4)?;
+        d_lg.upload_async(&logits, &stream)?;
+        d_b.upload_async(&bias, &stream)?;
+        let f_rt = mod_ops.function("k_router_topk16_f32")?;
+        let (mut plg, mut pb, mut pidx, mut pw) = (
+            d_lg.as_device_ptr(),
+            d_b.as_device_ptr(),
+            d_idx.as_device_ptr(),
+            d_w.as_device_ptr(),
+        );
+        let (mut e_i, mut k_i, mut sc, mut m_i) = (e_r as i32, k_r as i32, scale, m_r as i32);
+        // SAFETY: router buffers hold m_r x e_r logits and m_r x k_r outputs.
+        unsafe {
+            let mut a: [*mut c_void; 8] = [
+                &mut plg as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut pidx as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut e_i as *mut _ as *mut c_void,
+                &mut k_i as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut m_i as *mut _ as *mut c_void,
+            ];
+            f_rt.launch((m_r as u32, 1, 1), (256, 1, 1), 0, &stream, &mut a)?;
+        }
+        let mut idx_got = vec![0i32; m_r * k_r];
+        let mut w_got = vec![0.0f32; m_r * k_r];
+        d_idx.download_async(&mut idx_got, &stream)?;
+        d_w.download_async(&mut w_got, &stream)?;
+        stream.synchronize()?;
+        for m in 0..m_r {
+            let mut chosen = [false; HY4_E];
+            let mut sum_s = 0.0f64;
+            let mut ref_idx = [0i32; HY4_TOPK];
+            let mut ref_sig = [0.0f64; HY4_TOPK];
+            for s in 0..k_r {
+                let mut best_v = f32::NEG_INFINITY;
+                let mut best_i = 0usize;
+                for e in 0..e_r {
+                    if chosen[e] {
+                        continue;
+                    }
+                    let sig = 1.0f32 / (1.0f32 + (-logits[m * e_r + e]).exp());
+                    let sc_e = sig + bias[e];
+                    if sc_e > best_v {
+                        best_v = sc_e;
+                        best_i = e;
+                    }
+                }
+                chosen[best_i] = true;
+                ref_idx[s] = best_i as i32;
+                let sig = 1.0f64 / (1.0f64 + (-(logits[m * e_r + best_i] as f64)).exp());
+                ref_sig[s] = sig;
+                sum_s += sig;
+            }
+            for s in 0..k_r {
+                let rw = ((ref_sig[s] / sum_s.max(1e-20)) * scale as f64) as f32;
+                if idx_got[m * k_r + s] != ref_idx[s] || (w_got[m * k_r + s] - rw).abs() > 1e-5 {
+                    return Err(format!(
+                        "k_router_topk16_f32 mismatch m={m} s={s}: got=({}, {}) ref=({}, {})",
+                        idx_got[m * k_r + s],
+                        w_got[m * k_r + s],
+                        ref_idx[s],
+                        rw
+                    ));
+                }
+            }
+        }
+        println!("  PASS k_router_topk16_f32 (M=4, E=512, K=16 incl. exact tie-break)");
+    }
+
+    {
+        let m_e = 2usize;
+        let hid = 3072usize;
+        let mut x_e = vec![0.0f32; m_e * 4 * hid];
+        let mut kv_e = vec![0.0f32; 5 * m_e * hid];
+        let mut kvb_e = vec![0.0f32; 5 * hid];
+        let mut eg_e = vec![0.0f32; 4 * hid];
+        let mut pg_e = vec![0.0f32; hid];
+        let mut hcs_e = vec![0.0f32; 4 * hid];
+        for v in &mut x_e { *v = rng.next_f32(1.0); }
+        for v in &mut kv_e { *v = rng.next_f32(0.8); }
+        for v in &mut kvb_e { *v = rng.next_f32(0.2); }
+        for v in &mut eg_e { *v = rng.next_f32(0.5); }
+        for v in &mut pg_e { *v = rng.next_f32(1.0); }
+        for v in &mut hcs_e { *v = rng.next_f32(0.3); }
+        let mut valid = vec![0u8; m_e * 16];
+        valid[16 + 3] = 1;
+        let x_orig = x_e.clone();
+
+        let d_xe = ctx.alloc_bytes(x_e.len() * 4)?;
+        let d_kve = ctx.alloc_bytes(kv_e.len() * 4)?;
+        let d_kvbe = ctx.alloc_bytes(kvb_e.len() * 4)?;
+        let d_ege = ctx.alloc_bytes(eg_e.len() * 4)?;
+        let d_pge = ctx.alloc_bytes(pg_e.len() * 4)?;
+        let d_hcse = ctx.alloc_bytes(hcs_e.len() * 4)?;
+        let d_val = ctx.alloc_bytes(valid.len())?;
+        d_xe.upload_async(&x_e, &stream)?;
+        d_kve.upload_async(&kv_e, &stream)?;
+        d_kvbe.upload_async(&kvb_e, &stream)?;
+        d_ege.upload_async(&eg_e, &stream)?;
+        d_pge.upload_async(&pg_e, &stream)?;
+        d_hcse.upload_async(&hcs_e, &stream)?;
+        d_val.upload_async(&valid, &stream)?;
+
+        let f_eng = mod_ops.function("k_engram_apply_f32")?;
+        let (mut px, mut pkv, mut pkvb, mut peg, mut ppg, mut phc, mut pval) = (
+            d_xe.as_device_ptr(),
+            d_kve.as_device_ptr(),
+            d_kvbe.as_device_ptr(),
+            d_ege.as_device_ptr(),
+            d_pge.as_device_ptr(),
+            d_hcse.as_device_ptr(),
+            d_val.as_device_ptr(),
+        );
+        let (mut m_i, mut hid_i) = (m_e as i32, hid as i32);
+        // SAFETY: engram test device buffers match M=2, HID=3072 layout.
+        unsafe {
+            let mut a: [*mut c_void; 9] = [
+                &mut px as *mut _ as *mut c_void,
+                &mut pkv as *mut _ as *mut c_void,
+                &mut pkvb as *mut _ as *mut c_void,
+                &mut peg as *mut _ as *mut c_void,
+                &mut ppg as *mut _ as *mut c_void,
+                &mut phc as *mut _ as *mut c_void,
+                &mut pval as *mut _ as *mut c_void,
+                &mut m_i as *mut _ as *mut c_void,
+                &mut hid_i as *mut _ as *mut c_void,
+            ];
+            f_eng.launch((m_e as u32, 4, 1), (256, 1, 1), 0, &stream, &mut a)?;
+        }
+        d_xe.download_async(&mut x_e, &stream)?;
+        stream.synchronize()?;
+
+        if x_e[..4 * hid] != x_orig[..4 * hid] {
+            return Err("k_engram_apply_f32 modified invalid row m=0".to_string());
+        }
+        let mut x_ref = x_orig.clone();
+        let eps = 1.1920929e-7f64;
+        for j in 0..4 {
+            let mut sx = 0.0f64;
+            let mut sk = 0.0f64;
+            let mut sv = 0.0f64;
+            let mut rdot = 0.0f64;
+            for d in 0..hid {
+                let a = x_orig[(4 + j) * hid + d] as f64;
+                let k = kv_e[(j * m_e + 1) * hid + d] as f64 + kvb_e[j * hid + d] as f64;
+                let v = kv_e[(4 * m_e + 1) * hid + d] as f64 + kvb_e[4 * hid + d] as f64;
+                let eg = eg_e[j * hid + d] as f64;
+                sx += a * a;
+                sk += k * k;
+                sv += v * v;
+                rdot += a * k * eg;
+            }
+            let xi = 1.0 / (sx / hid as f64 + eps).sqrt();
+            let ki = 1.0 / (sk / hid as f64 + eps).sqrt();
+            let vi = 1.0 / (sv / hid as f64 + eps).sqrt();
+            let dot = (rdot * xi * ki) / (hid as f64).sqrt();
+            let mag = dot.abs().max(1e-6).sqrt();
+            let sd = if dot < 0.0 { -mag } else { mag };
+            let gate = 1.0 / (1.0 + (-sd).exp());
+            for d in 0..hid {
+                let v = kv_e[(4 * m_e + 1) * hid + d] as f64 + kvb_e[4 * hid + d] as f64;
+                let add = (v * vi * pg_e[d] as f64) * (gate + hcs_e[j * hid + d] as f64);
+                x_ref[(4 + j) * hid + d] = (x_orig[(4 + j) * hid + d] as f64 + add) as f32;
+            }
+        }
+        let err = rel_l2(&x_e[4 * hid..], &x_ref[4 * hid..]);
+        if err > 2.0e-5 {
+            return Err(format!("k_engram_apply_f32 m=1 failed: rel_l2={err:.3e}"));
+        }
+        println!("  PASS k_engram_apply_f32 (m=0 early-exit bit-exact, m=1 HID=3072 rel_l2={err:.3e})");
+    }
+
+    println!("GPU_KERNELS_SELF_TEST_OK");
     Ok(())
 }

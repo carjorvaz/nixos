@@ -6,7 +6,7 @@ use ti_dsv41::cpu_iq::repack_r4::{AlignedR4Buf, BlockIq1MR4Nolut};
 use ti_dsv41::cpu_iq::{
     avx512_parity_signs_u64, avx512_r4_gather_vs_scalar, avx512_raw_gather_vs_scalar, dot_row_mt,
     matmul_r4_m1, matmul_r4_m1_ext, matmul_r4_packed, matmul_r4_packed_ext, matmul_r4_scalar,
-    matmul_r4_scalar_ext, matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool,
+    matmul_r4_scalar_ext, matmul_rows_m1_slice, matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool,
 };
 use ti_dsv41::dspark::{
     argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k,
@@ -14,8 +14,10 @@ use ti_dsv41::dspark::{
     eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16,
     matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection,
     pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into,
-    repack_q8_0_to_soa_into, BlockQ2KR4, DsparkConfidenceScheduler, TargetEntropyGate,
-    BLOCK_Q2_K_BYTES, DSPARK_BLOCK_SIZE, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID,
+    repack_q8_0_to_soa_into, sample_compact_draft_candidates, BlockQ2KR4,
+    DsparkConfidenceScheduler, LiveVerifyCostTracker, PrunedDraftVocab, TargetEntropyGate,
+    BLOCK_Q2_K_BYTES, DSPARK_BLOCK_SIZE, DSPARK_KV_RING_BYTES, DSPARK_LOGIT_COMPACT_CAP,
+    DSPARK_NOISE_TOKEN_ID,
 };
 use ti_dsv41::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
@@ -2022,7 +2024,7 @@ fn run_dspark_q2k_r4_and_q8_soa_diff(seed: u64, exhaustive: bool, is_heavy: bool
         }
 
         let nrows_list: &[usize] = if exhaustive { &[1, 3, 5, 13, 16] } else { &[3, 13] };
-        let ms_list: &[usize] = if exhaustive { &[1, 2, 3, 4, 5, 6, 7, 8] } else { &[1, 3, 5, 8] };
+        let ms_list: &[usize] = if exhaustive { &[1, 2, 3, 4, 5, 6, 7, 8] } else { &[1, 2, 3, 4, 5, 8] };
         for &nrows in nrows_list {
             let row_bytes = nb * BLOCK_Q2_K_BYTES;
             let raw = make_random_q2_k_bytes(nrows, nb, &mut rng);
@@ -2950,6 +2952,1808 @@ fn run_dsv41_w3_fused_2row_and_q2k_r4_diff(
     Ok(checks)
 }
 
+fn oracle_sample_draft_logits_slice(
+    logits: &[f32],
+    pruned: Option<&PrunedDraftVocab>,
+    temperature: f32,
+    top_k: usize,
+    top_n_qdist: usize,
+    rng_u01: f64,
+) -> (i32, Vec<(i32, f32)>) {
+    let map_id = |idx: usize| -> i32 {
+        match pruned {
+            Some(pv) => pv.to_full_id(idx),
+            None => idx as i32,
+        }
+    };
+    let is_greedy = temperature <= 0.0 || top_k == 1;
+    if is_greedy {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return (map_id(best_i), Vec::new());
+    }
+    let inv_t = 1.0f32 / temperature.max(1e-5);
+    let k_keep = if top_k > 0 {
+        top_k.min(top_n_qdist.max(1)).min(logits.len())
+    } else {
+        top_n_qdist.max(1).min(logits.len())
+    };
+    let mut pairs: Vec<(usize, f32)> = if logits.len() >= 1024 && k_keep < logits.len() {
+        let mut max_l = f32::NEG_INFINITY;
+        for &v in logits {
+            if v > max_l {
+                max_l = v;
+            }
+        }
+        if max_l.is_finite() {
+            let cutoff = max_l - 20.0 / inv_t;
+            let filtered: Vec<(usize, f32)> = logits
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, v)| v >= cutoff)
+                .collect();
+            if !filtered.is_empty() && (top_k == 0 || filtered.len() >= k_keep) {
+                filtered
+            } else {
+                logits.iter().copied().enumerate().collect()
+            }
+        } else {
+            logits.iter().copied().enumerate().collect()
+        }
+    } else {
+        logits.iter().copied().enumerate().collect()
+    };
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(k_keep);
+    let max_l = pairs[0].1;
+    let mut probs = Vec::with_capacity(pairs.len());
+    let mut psum = 0.0f64;
+    for &(idx, lg) in &pairs {
+        let p = (((lg - max_l) * inv_t) as f64).exp();
+        probs.push((map_id(idx), p));
+        psum += p;
+    }
+    if psum <= 0.0 {
+        let tid = probs[0].0;
+        return (tid, vec![(tid, 1.0)]);
+    }
+    let target_u = rng_u01.clamp(0.0, 1.0 - 1e-12) * psum;
+    let mut acc = 0.0f64;
+    let mut chosen = probs[probs.len() - 1].0;
+    let mut picked = false;
+    let mut q_dist = Vec::with_capacity(probs.len());
+    for &(fid, p) in &probs {
+        acc += p;
+        if !picked && acc >= target_u {
+            chosen = fid;
+            picked = true;
+        }
+        q_dist.push((fid, (p / psum) as f32));
+    }
+    (chosen, q_dist)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_compact_sample_bounds(
+    scenario: &'static str,
+    seed: u64,
+    tick: u64,
+    chosen: i32,
+    q_dist: &[(i32, f32)],
+    is_greedy: bool,
+    k_keep: usize,
+    compact_len: usize,
+    full_vocab: usize,
+) -> Result<(), SimFailure> {
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        tick,
+        chosen >= 0 && (chosen as usize) < full_vocab,
+        "sample_compact_draft_candidates chosen token stays in 0..full_vocab",
+        || format!("chosen={chosen} full_vocab={full_vocab}"),
+    )?;
+    if is_greedy {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            q_dist.is_empty(),
+            "sample_compact_draft_candidates greedy mode emits empty q_dist",
+            || format!("q_dist_len={}", q_dist.len()),
+        )?;
+        return Ok(());
+    }
+    let max_len = k_keep.min(compact_len);
+    let mut seen = BTreeSet::new();
+    let mut sum_p = 0.0f64;
+    let mut chosen_in_dist = false;
+    let mut prev_p = f32::INFINITY;
+    let mut ok = !q_dist.is_empty() && q_dist.len() <= max_len;
+    for &(fid, p) in q_dist {
+        if fid < 0 || (fid as usize) >= full_vocab || !p.is_finite() || p < 0.0 || p > 1.0 + 1e-6 {
+            ok = false;
+        }
+        if p > prev_p + 1e-7 {
+            ok = false;
+        }
+        prev_p = p;
+        if !seen.insert(fid) {
+            ok = false;
+        }
+        if fid == chosen {
+            chosen_in_dist = true;
+        }
+        sum_p += p as f64;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        tick,
+        ok && chosen_in_dist && (sum_p - 1.0).abs() <= 1e-5,
+        "sample_compact_draft_candidates q_dist probabilities are normalized, sorted, distinct, and contain chosen",
+        || {
+            format!(
+                "len={}/{} sum_p={sum_p:.8} chosen={chosen} in_dist={chosen_in_dist} ok={ok}",
+                q_dist.len(),
+                max_len
+            )
+        },
+    )
+}
+
+fn oracle_select_live_post_draft_k_f64(
+    sched: &DsparkConfidenceScheduler,
+    raw_confs: &[f32],
+    live_costs: &LiveVerifyCostTracker,
+) -> (usize, f64, f64) {
+    let n = raw_confs.len().min(DSPARK_BLOCK_SIZE);
+    if n == 0 {
+        return (0, 1.0, 1.0);
+    }
+    let mut cal = [0.0f64; DSPARK_BLOCK_SIZE];
+    for i in 0..n {
+        cal[i] = ((raw_confs[i] as f64) * (sched.conf_calib as f64)).clamp(0.0, 1.0);
+    }
+    let t1 = live_costs.cost_ms(1) as f64;
+    let draft_ms = (sched.draft_ms.max(0.0)) as f64;
+    let mut best_k = 0usize;
+    let mut best_amort_tps = 0.0f64;
+    let mut best_sunk_sp = 1.0f64;
+    let mut runner_up_tps = 0.0f64;
+    let mut min_thresh_dist = f64::INFINITY;
+    let mut expected = 1.0f64;
+    let mut survival = 1.0f64;
+    for k in 1..=n {
+        survival *= cal[k - 1];
+        expected += survival;
+        let v_ms = live_costs.cost_ms(k + 1) as f64;
+        let sunk_sp = (expected / v_ms) * t1;
+        min_thresh_dist = min_thresh_dist.min((sunk_sp - 1.02).abs());
+        if sunk_sp >= 1.02 {
+            let amort_tps = expected / (draft_ms + v_ms);
+            if amort_tps > best_amort_tps {
+                runner_up_tps = best_amort_tps;
+                best_amort_tps = amort_tps;
+                best_k = k;
+                best_sunk_sp = sunk_sp;
+            } else if amort_tps > runner_up_tps {
+                runner_up_tps = amort_tps;
+            }
+        }
+    }
+    let tps_margin = if best_k > 0 && runner_up_tps > 0.0 {
+        (best_amort_tps - runner_up_tps) / best_amort_tps.max(1e-12)
+    } else {
+        1.0
+    };
+    let margin = min_thresh_dist.min(tps_margin);
+    if best_k > 0 {
+        (best_k, best_sunk_sp, margin)
+    } else {
+        (0, 1.0, margin)
+    }
+}
+
+fn run_dsv41_w4_compact_sampler_and_live_roi_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w4_compact_sampler_and_live_roi_diff";
+    let mut rng = SimRng::new(seed ^ 0xD544_000C);
+    let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        DSPARK_LOGIT_COMPACT_CAP == 1024,
+        "DSPARK_LOGIT_COMPACT_CAP equals 1024",
+        || format!("got={DSPARK_LOGIT_COMPACT_CAP}"),
+    )?;
+    checks += 1;
+
+    let full_vocab_small = 256usize;
+    let pruned_small = 96usize;
+    let scores_small: Vec<f32> = (0..full_vocab_small).map(|_| rng.next_f32()).collect();
+    let pv_small = PrunedDraftVocab::build(
+        full_vocab_small,
+        pruned_small,
+        &[0, 1, 7, 42, 128],
+        Some(&scores_small),
+    );
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        sample_compact_draft_candidates(&[0], &[1.0], 0, None, 0.7, 8, 32, 0.5).is_none()
+            && sample_compact_draft_candidates(&[], &[], pruned_small, None, 0.7, 8, 32, 0.5)
+                .is_none()
+            && sample_compact_draft_candidates(&[], &[], pruned_small, Some(&pv_small), 0.0, 0, 32, 0.5)
+                .is_none()
+            && sample_compact_draft_candidates(&[0, 1], &[1.0], pruned_small, None, 0.7, 0, 32, 0.5)
+                .is_none()
+            && sample_compact_draft_candidates(
+                &[0, pruned_small as u32],
+                &[1.0, 2.0],
+                pruned_small,
+                None,
+                0.0,
+                0,
+                32,
+                0.5,
+            )
+            .is_none()
+            && sample_compact_draft_candidates(
+                &[0, pruned_small as u32],
+                &[1.0, 2.0],
+                pruned_small,
+                Some(&pv_small),
+                0.8,
+                0,
+                32,
+                0.5,
+            )
+            .is_none()
+            && sample_compact_draft_candidates(
+                &[0, 1, 2, 3],
+                &[4.0, 3.0, 2.0, 1.0],
+                pruned_small,
+                None,
+                0.8,
+                8,
+                32,
+                0.5,
+            )
+            .is_none()
+            && sample_compact_draft_candidates(
+                &[0, 1],
+                &[f32::NAN, 1.0],
+                pruned_small,
+                None,
+                0.8,
+                0,
+                32,
+                0.5,
+            )
+            .is_none()
+            && sample_compact_draft_candidates(
+                &[0, 1],
+                &[f32::INFINITY, 1.0],
+                pruned_small,
+                None,
+                0.8,
+                0,
+                32,
+                0.5,
+            )
+            .is_none()
+            && sample_compact_draft_candidates(
+                &[0, 1],
+                &[f32::NEG_INFINITY, f32::NEG_INFINITY],
+                pruned_small,
+                None,
+                0.8,
+                0,
+                32,
+                0.5,
+            )
+            .is_none()
+            && sample_compact_draft_candidates(
+                &[0, 1],
+                &[f32::NAN, f32::NAN],
+                pruned_small,
+                None,
+                0.0,
+                0,
+                32,
+                0.5,
+            )
+            .is_none(),
+        "sample_compact_draft_candidates returns None on empty, mismatch, OOB id, strict top_k shortage, and non-finite max",
+        || "expected None fallback on malformed compact candidate input".to_string(),
+    )?;
+    let no_topk_short = sample_compact_draft_candidates(
+        &[3, 1, 5],
+        &[2.0, 2.5, 1.0],
+        pruned_small,
+        Some(&pv_small),
+        0.8,
+        0,
+        32,
+        0.25,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        no_topk_short.as_ref().is_some_and(|(_, qd)| qd.len() == 3),
+        "sample_compact_draft_candidates with top_k=0 accepts compact subsets smaller than top_n_qdist",
+        || format!("res={no_topk_short:?}"),
+    )?;
+    let overflow_cnt = DSPARK_LOGIT_COMPACT_CAP + 1;
+    let compact_fast_allowed = |cnt: usize, max_l: f32| -> bool {
+        max_l.is_finite() && cnt > 0 && cnt <= DSPARK_LOGIT_COMPACT_CAP
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        !compact_fast_allowed(0, 1.0)
+            && compact_fast_allowed(1, 1.0)
+            && compact_fast_allowed(DSPARK_LOGIT_COMPACT_CAP, 1.0)
+            && !compact_fast_allowed(overflow_cnt, 1.0)
+            && !compact_fast_allowed(16, f32::NAN),
+        "compact buffer overflow (> DSPARK_LOGIT_COMPACT_CAP), empty (0), or non-finite max triggers full-D2H fallback",
+        || format!("cap={DSPARK_LOGIT_COMPACT_CAP} overflow_cnt={overflow_cnt}"),
+    )?;
+    checks += 3;
+
+    let greedy_cases: [(f32, usize); 3] = [(0.0, 0), (-0.5, 16), (0.85, 1)];
+    for (gi, &(temp, top_k)) in greedy_cases.iter().enumerate() {
+        let mut full = vec![-25.0f32; pruned_small];
+        for v in &mut full {
+            *v = rng.signed_f32(4.0);
+        }
+        let t0 = rng.range_usize(1, 20);
+        let t1 = rng.range_usize(25, 55);
+        let t2 = rng.range_usize(60, pruned_small - 1);
+        full[t0] = 9.25;
+        full[t1] = 9.25;
+        full[t2] = 9.25;
+
+        let mut subset_idx: Vec<usize> = vec![t2, t1, t0];
+        let mut used = BTreeSet::from([t0, t1, t2]);
+        let extra_n = rng.range_usize(4, 24);
+        for _ in 0..extra_n {
+            let idx = rng.next_usize(pruned_small);
+            if used.insert(idx) {
+                subset_idx.push(idx);
+            }
+        }
+        rng.shuffle(&mut subset_idx);
+        let c_ids: Vec<u32> = subset_idx.iter().map(|&i| i as u32).collect();
+        let c_vals: Vec<f32> = subset_idx.iter().map(|&i| full[i]).collect();
+
+        let got_unpruned = sample_compact_draft_candidates(
+            &c_ids,
+            &c_vals,
+            pruned_small,
+            None,
+            temp,
+            top_k,
+            32,
+            0.42,
+        );
+        let ref_unpruned = oracle_sample_draft_logits_slice(&full, None, temp, top_k, 32, 0.42);
+        let argmax_fast = argmax_f32_fast(&full) as i32;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + gi as u64,
+            got_unpruned.as_ref() == Some(&ref_unpruned)
+                && ref_unpruned.0 == t0 as i32
+                && argmax_fast == t0 as i32
+                && ref_unpruned.1.is_empty(),
+            "greedy compact sampler matches argmax_f32_fast and breaks ties to lowest id regardless of shuffle order",
+            || {
+                format!(
+                    "temp={temp} top_k={top_k} got={got_unpruned:?} ref={ref_unpruned:?} t0={t0}"
+                )
+            },
+        )?;
+
+        let got_pruned = sample_compact_draft_candidates(
+            &c_ids,
+            &c_vals,
+            pruned_small,
+            Some(&pv_small),
+            temp,
+            top_k,
+            32,
+            0.42,
+        );
+        let ref_pruned = pv_small.sample_pruned_draft(&full, temp, top_k, 32, 0.42);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            15 + gi as u64,
+            got_pruned.as_ref() == Some(&ref_pruned) && ref_pruned.0 == pv_small.to_full_id(t0),
+            "greedy compact sampler with PrunedDraftVocab matches sample_pruned_draft bit-exact",
+            || format!("got={got_pruned:?} ref={ref_pruned:?}"),
+        )?;
+    }
+    checks += 2;
+
+    let full_vocab_big = 2048usize;
+    let eff_vocab_big = 1536usize;
+    let scores_big: Vec<f32> = (0..full_vocab_big).map(|_| rng.next_f32()).collect();
+    let pv_big = PrunedDraftVocab::build(
+        full_vocab_big,
+        eff_vocab_big,
+        &[0, 1, 2, 17, 1024],
+        Some(&scores_big),
+    );
+
+    let stoch_configs: [(f32, usize, usize, usize); 8] = [
+        (0.7, 0, 32, 12),
+        (0.7, 16, 32, 24),
+        (0.85, 24, 16, 8),
+        (1.2, 8, 64, 48),
+        (0.25, 0, 16, 5),
+        (0.6, 5, 5, 10),
+        (1.0, 0, 1, 9),
+        (0.9, 32, 64, 64),
+    ];
+    for (ci, &(temp, top_k, top_n, peak_cnt)) in stoch_configs.iter().enumerate() {
+        let mut full = vec![-120.0f32; eff_vocab_big];
+        let mut peak_ids: Vec<usize> = Vec::with_capacity(peak_cnt);
+        let mut chosen_set = BTreeSet::new();
+        while peak_ids.len() < peak_cnt {
+            let idx = rng.next_usize(eff_vocab_big);
+            if chosen_set.insert(idx) {
+                peak_ids.push(idx);
+            }
+        }
+        let tie_val = 11.5f32;
+        for (pi, &idx) in peak_ids.iter().enumerate() {
+            full[idx] = if pi < 3 {
+                tie_val
+            } else {
+                tie_val - 0.15 * (pi as f32) - rng.next_f32() * 0.25
+            };
+        }
+        let inv_t = 1.0f32 / temp.max(1e-5);
+        let max_l = full.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let cutoff = max_l - 20.0 / inv_t;
+        let mut comp: Vec<(u32, f32)> = full
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, v)| v >= cutoff)
+            .map(|(i, v)| (i as u32, v))
+            .collect();
+        rng.shuffle(&mut comp);
+        let c_ids: Vec<u32> = comp.iter().map(|&(i, _)| i).collect();
+        let c_vals: Vec<f32> = comp.iter().map(|&(_, v)| v).collect();
+
+        let k_keep = if top_k > 0 {
+            top_k.min(top_n.max(1)).min(eff_vocab_big)
+        } else {
+            top_n.max(1).min(eff_vocab_big)
+        };
+        let u_draw = match ci % 4 {
+            0 => 0.0,
+            1 => 1.0 - 1e-12,
+            2 => -0.5,
+            _ => rng.next_f64(),
+        };
+
+        let got_un = sample_compact_draft_candidates(
+            &c_ids,
+            &c_vals,
+            eff_vocab_big,
+            None,
+            temp,
+            top_k,
+            top_n,
+            u_draw,
+        );
+        let got_pr = sample_compact_draft_candidates(
+            &c_ids,
+            &c_vals,
+            eff_vocab_big,
+            Some(&pv_big),
+            temp,
+            top_k,
+            top_n,
+            u_draw,
+        );
+
+        if top_k > 0 && c_ids.len() < k_keep {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                30 + ci as u64,
+                got_un.is_none() && got_pr.is_none(),
+                "strict top_k compact subset smaller than k_keep returns None for fallback",
+                || format!("ci={ci} len={} k_keep={k_keep}", c_ids.len()),
+            )?;
+        } else {
+            let ref_un = oracle_sample_draft_logits_slice(&full, None, temp, top_k, top_n, u_draw);
+            let ref_pr = pv_big.sample_pruned_draft(&full, temp, top_k, top_n, u_draw);
+            let ref_pr_oracle = oracle_sample_draft_logits_slice(
+                &full,
+                Some(&pv_big),
+                temp,
+                top_k,
+                top_n,
+                u_draw,
+            );
+
+            let (u_tok, u_qd) = got_un.ok_or_else(|| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    30 + ci as u64,
+                    "unpruned compact sampler returned Some",
+                    format!("ci={ci} unexpected None"),
+                )
+            })?;
+            let (p_tok, p_qd) = got_pr.ok_or_else(|| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    30 + ci as u64,
+                    "pruned compact sampler returned Some",
+                    format!("ci={ci} unexpected None"),
+                )
+            })?;
+
+            check_compact_sample_bounds(
+                scenario,
+                seed,
+                30 + ci as u64,
+                u_tok,
+                &u_qd,
+                false,
+                k_keep,
+                c_ids.len(),
+                eff_vocab_big,
+            )?;
+            check_compact_sample_bounds(
+                scenario,
+                seed,
+                30 + ci as u64,
+                p_tok,
+                &p_qd,
+                false,
+                k_keep,
+                c_ids.len(),
+                full_vocab_big,
+            )?;
+
+            let un_exact = u_tok == ref_un.0
+                && u_qd.len() == ref_un.1.len()
+                && u_qd
+                    .iter()
+                    .zip(&ref_un.1)
+                    .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits());
+            let pr_exact = p_tok == ref_pr.0
+                && p_qd.len() == ref_pr.1.len()
+                && p_qd
+                    .iter()
+                    .zip(&ref_pr.1)
+                    .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
+                && ref_pr.0 == ref_pr_oracle.0
+                && ref_pr.1.len() == ref_pr_oracle.1.len()
+                && ref_pr
+                    .1
+                    .iter()
+                    .zip(&ref_pr_oracle.1)
+                    .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits());
+
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                30 + ci as u64,
+                un_exact && pr_exact,
+                "sample_compact_draft_candidates matches sample_draft_logits_slice and PrunedDraftVocab::sample_pruned_draft bit-exact",
+                || format!("ci={ci} temp={temp} top_k={top_k} top_n={top_n} un_exact={un_exact} pr_exact={pr_exact}"),
+            )?;
+
+            let mut perm_ids = comp.clone();
+            rng.shuffle(&mut perm_ids);
+            let p2_ids: Vec<u32> = perm_ids.iter().map(|&(i, _)| i).collect();
+            let p2_vals: Vec<f32> = perm_ids.iter().map(|&(_, v)| v).collect();
+            let got_perm = sample_compact_draft_candidates(
+                &p2_ids,
+                &p2_vals,
+                eff_vocab_big,
+                Some(&pv_big),
+                temp,
+                top_k,
+                top_n,
+                u_draw,
+            );
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                40 + ci as u64,
+                got_perm.as_ref().is_some_and(|(t2, q2)| {
+                    *t2 == p_tok
+                        && q2.len() == p_qd.len()
+                        && q2
+                            .iter()
+                            .zip(&p_qd)
+                            .all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits())
+                }),
+                "sample_compact_draft_candidates is bit-identical across arbitrary candidate permutations",
+                || format!("ci={ci} permutation changed result"),
+            )?;
+        }
+    }
+    checks += 4;
+
+    let eq_ids: Vec<u32> = vec![15, 3, 27, 9, 0, 21];
+    let eq_vals: Vec<f32> = vec![4.25; 6];
+    let (eq_tok0, eq_qd) = sample_compact_draft_candidates(
+        &eq_ids,
+        &eq_vals,
+        pruned_small,
+        None,
+        0.75,
+        4,
+        16,
+        0.0,
+    )
+    .ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 50, "all-equal logits returned Some", "None")
+    })?;
+    let (eq_tok1, _) = sample_compact_draft_candidates(
+        &eq_ids,
+        &eq_vals,
+        pruned_small,
+        None,
+        0.75,
+        4,
+        16,
+        1.5,
+    )
+    .ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 50, "all-equal logits clamped rng returned Some", "None")
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        50,
+        eq_qd.len() == 4
+            && eq_qd.iter().map(|&(id, _)| id).collect::<Vec<_>>() == vec![0, 3, 9, 15]
+            && eq_qd.iter().all(|&(_, p)| (p - 0.25).abs() < 1e-6)
+            && eq_tok0 == 0
+            && eq_tok1 == 15,
+        "all-equal compact logits break ties ascending by id with exact uniform 1/k probabilities and clamped CDF bounds",
+        || format!("eq_tok0={eq_tok0} eq_tok1={eq_tok1} eq_qd={eq_qd:?}"),
+    )?;
+
+    let extreme_ids = [2u32, 9, 4];
+    let extreme_vals = [-5000.0f32, 5000.0, -4999.0];
+    let (ext_tok, ext_qd) = sample_compact_draft_candidates(
+        &extreme_ids,
+        &extreme_vals,
+        pruned_small,
+        None,
+        1e-6,
+        0,
+        16,
+        0.5,
+    )
+    .ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 51, "tiny temperature extreme spread returned Some", "None")
+    })?;
+    check_compact_sample_bounds(
+        scenario,
+        seed,
+        51,
+        ext_tok,
+        &ext_qd,
+        false,
+        16,
+        extreme_ids.len(),
+        pruned_small,
+    )?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        51,
+        ext_tok == 9 && ext_qd[0].0 == 9 && (ext_qd[0].1 - 1.0).abs() < 1e-6,
+        "tiny temperature with extreme logit spread stays finite and concentrates mass on max",
+        || format!("ext_tok={ext_tok} ext_qd={ext_qd:?}"),
+    )?;
+    checks += 2;
+
+    let mut lc_init_zero = LiveVerifyCostTracker::new(0.0);
+    let lc_init_neg = LiveVerifyCostTracker::new(-12.0);
+    let lc_init_nan = LiveVerifyCostTracker::new(f32::NAN);
+    for (ti, lc_i) in [&lc_init_zero, &lc_init_neg, &lc_init_nan].iter().enumerate() {
+        for m in 1..=DSV41_MAX_SPEC_M {
+            let exp = 1.0 + 0.50 * ((m - 1) as f32);
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                60 + ti as u64,
+                "LiveVerifyCostTracker::new clamps non-positive/NaN base to 1.0",
+                lc_i.cost_ms(m) as f64,
+                exp as f64,
+                1e-5,
+                1e-5,
+            )?;
+        }
+    }
+    lc_init_zero.observe_ms(3, 120.0);
+    lc_init_zero.observe_ms(1, 40.0);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        63,
+        (lc_init_zero.cost_ms(1) - 40.0).abs() < 1e-4
+            && (lc_init_zero.cost_ms(2) - 60.0).abs() < 1e-4
+            && (lc_init_zero.cost_ms(3) - 120.0).abs() < 1e-4
+            && (lc_init_zero.cost_ms(4) - 100.0).abs() < 1e-4
+            && lc_init_zero.samples[1] == 1
+            && lc_init_zero.samples[2] == 0
+            && lc_init_zero.samples[3] == 1,
+        "first m=1 observation rescales unobserved M>=2 without clobbering already-observed M",
+        || format!("ema={:?} samples={:?}", lc_init_zero.ema_ms, lc_init_zero.samples),
+    )?;
+    checks += 2;
+
+    let t1_base = 30.0 + rng.next_f32() * 15.0;
+    let mut lc = LiveVerifyCostTracker::new(t1_base);
+    let mut oracle_ema = [0.0f64; DSV41_MAX_SPEC_M + 1];
+    let mut oracle_samples = [0u32; DSV41_MAX_SPEC_M + 1];
+    for m in 1..=DSV41_MAX_SPEC_M {
+        oracle_ema[m] = (t1_base.max(1.0) as f64) * (1.0 + 0.50 * ((m - 1) as f64));
+    }
+    for step in 0..48u64 {
+        let (m, val) = match step % 12 {
+            0 => (0usize, 50.0f32),
+            1 => (DSV41_MAX_SPEC_M + 1, 50.0f32),
+            2 => (2, f32::NAN),
+            3 => (3, f32::INFINITY),
+            4 => (4, f32::NEG_INFINITY),
+            5 => (2, 0.05),
+            6 => (2, -10.0),
+            _ => {
+                let m = rng.range_usize(1, DSV41_MAX_SPEC_M);
+                let v = if m == 1 {
+                    32.0 + rng.next_f32() * 12.0
+                } else {
+                    20.0 + rng.next_f32() * 220.0
+                };
+                (m, v)
+            }
+        };
+        lc.observe_ms(m, val);
+        if m >= 1 && m <= DSV41_MAX_SPEC_M && val.is_finite() && val > 0.1 {
+            let n = oracle_samples[m];
+            if n == 0 {
+                oracle_ema[m] = val as f64;
+                if m == 1 {
+                    for k in 2..=DSV41_MAX_SPEC_M {
+                        if oracle_samples[k] == 0 {
+                            oracle_ema[k] = (val as f64) * (1.0 + 0.50 * ((k - 1) as f64));
+                        }
+                    }
+                }
+            } else {
+                let alpha = if n < 4 { 0.35 } else { 0.15 };
+                oracle_ema[m] = (1.0 - alpha) * oracle_ema[m] + alpha * (val as f64);
+            }
+            oracle_samples[m] = n.saturating_add(1);
+        }
+        for k in 1..=DSV41_MAX_SPEC_M {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                70 + step,
+                lc.samples[k] == oracle_samples[k] && lc.cost_ms(k).is_finite(),
+                "LiveVerifyCostTracker samples match oracle and cost_ms stays finite",
+                || format!("step={step} k={k} samples={}/{}", lc.samples[k], oracle_samples[k]),
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                70 + step,
+                "LiveVerifyCostTracker unclamped EMA vs f64 oracle",
+                lc.cost_ms(k) as f64,
+                oracle_ema[k].max(1.0),
+                1e-3,
+                1e-4,
+            )?;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        125,
+        lc.cost_ms(0).to_bits() == lc.cost_ms(1).to_bits()
+            && lc.cost_ms(DSV41_MAX_SPEC_M + 9).to_bits()
+                == lc.cost_ms(DSV41_MAX_SPEC_M).to_bits(),
+        "LiveVerifyCostTracker::cost_ms clamps out-of-range m to [1..=DSV41_MAX_SPEC_M]",
+        || format!("c0={} c1={}", lc.cost_ms(0), lc.cost_ms(1)),
+    )?;
+    checks += 2;
+
+    let mut unclamped_steep = LiveVerifyCostTracker::new(40.0);
+    unclamped_steep.observe_ms(1, 40.0);
+    unclamped_steep.observe_ms(2, 84.0);
+    unclamped_steep.observe_ms(3, 136.0);
+    unclamped_steep.observe_ms(4, 192.0);
+    unclamped_steep.observe_ms(5, 250.0);
+    unclamped_steep.observe_ms(6, 310.0);
+    let mut old_clamped_cm = VerifyCostModel::tiberius_regime_b();
+    old_clamped_cm.observe_ms(1, 40.0);
+    for _ in 0..24 {
+        old_clamped_cm.observe_ms(2, 84.0);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        130,
+        (unclamped_steep.cost_ms(2) - 84.0).abs() < 1e-4
+            && unclamped_steep.cost_ms(2) > 2.0 * unclamped_steep.cost_ms(1)
+            && old_clamped_cm.cost_ms(2) <= 1.65 * old_clamped_cm.cost_ms(1) + 0.05,
+        "LiveVerifyCostTracker tracks unclamped >2x M=2 cost without 1.65x ceiling distortion",
+        || {
+            format!(
+                "live_t1={} live_t2={} old_t1={} old_t2={}",
+                unclamped_steep.cost_ms(1),
+                unclamped_steep.cost_ms(2),
+                old_clamped_cm.cost_ms(1),
+                old_clamped_cm.cost_ms(2)
+            )
+        },
+    )?;
+
+    let mut unclamped_flat = LiveVerifyCostTracker::new(40.0);
+    unclamped_flat.observe_ms(1, 40.0);
+    unclamped_flat.observe_ms(2, 42.0);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        131,
+        (unclamped_flat.cost_ms(2) - 42.0).abs() < 1e-4
+            && unclamped_flat.cost_ms(2) < 1.15 * unclamped_flat.cost_ms(1),
+        "LiveVerifyCostTracker tracks sub-1.15x M=2 cost without floor distortion",
+        || format!("flat_t1={} flat_t2={}", unclamped_flat.cost_ms(1), unclamped_flat.cost_ms(2)),
+    )?;
+
+    let sched_roi = DsparkConfidenceScheduler::regime_b();
+    let (k_neg_perfect, sp_neg_perfect) =
+        sched_roi.select_live_post_draft_k(&[1.0], &unclamped_steep);
+    let (k_neg_hi, sp_neg_hi) =
+        sched_roi.select_live_post_draft_k(&[0.98, 0.90, 0.85, 0.80, 0.75], &unclamped_steep);
+    let (k_old_forced, _) = sched_roi.select_post_draft_k(&[0.98, 0.0, 0.0, 0.0, 0.0]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        132,
+        k_neg_perfect == 0
+            && (sp_neg_perfect - 1.0).abs() < 1e-6
+            && k_neg_hi == 0
+            && (sp_neg_hi - 1.0).abs() < 1e-6
+            && !sched_roi.can_reach_live_roi_from_step0(1.0, 5, &unclamped_steep)
+            && k_old_forced >= 1,
+        "select_live_post_draft_k strictly skips net-negative k=1 when M=2 is slower per token than M=1",
+        || {
+            format!(
+                "k_neg_perfect=({k_neg_perfect},{sp_neg_perfect}) k_neg_hi=({k_neg_hi},{sp_neg_hi}) k_old={k_old_forced}"
+            )
+        },
+    )?;
+
+    let mut skip_k1_pick_k3 = LiveVerifyCostTracker::new(40.0);
+    skip_k1_pick_k3.observe_ms(1, 40.0);
+    skip_k1_pick_k3.observe_ms(2, 82.0);
+    skip_k1_pick_k3.observe_ms(3, 98.0);
+    skip_k1_pick_k3.observe_ms(4, 110.0);
+    skip_k1_pick_k3.observe_ms(5, 130.0);
+    let (k_skip1, sp_skip1) =
+        sched_roi.select_live_post_draft_k(&[0.95, 0.93, 0.91, 0.10], &skip_k1_pick_k3);
+    let (k_only1, _) = sched_roi.select_live_post_draft_k(&[0.95], &skip_k1_pick_k3);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        133,
+        k_only1 == 0
+            && !sched_roi.can_reach_live_roi_from_step0(0.95, 1, &skip_k1_pick_k3)
+            && sched_roi.can_reach_live_roi_from_step0(0.95, 4, &skip_k1_pick_k3)
+            && k_skip1 >= 2
+            && sp_skip1 >= 1.02,
+        "select_live_post_draft_k skips net-negative k=1 while selecting positive-ROI k>=2",
+        || format!("k_only1={k_only1} k_skip1={k_skip1} sp_skip1={sp_skip1}"),
+    )?;
+    checks += 4;
+
+    let live_curves = [
+        unclamped_steep.clone(),
+        unclamped_flat.clone(),
+        skip_k1_pick_k3.clone(),
+        LiveVerifyCostTracker::new(34.0),
+        lc.clone(),
+    ];
+    let extreme_live_confs: [&[f32]; 7] = [
+        &[],
+        &[0.0, 0.0, 0.0, 0.0, 0.0],
+        &[f32::NAN, 0.99, 0.99, 0.99, 0.99],
+        &[0.95, f32::NAN, 0.95, 0.95],
+        &[f32::INFINITY, f32::NEG_INFINITY, 0.9, 0.9],
+        &[-2.0, 5.0, 0.8, 0.7],
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    ];
+    let extreme_live_drafts: [f32; 5] = [0.0, -5.0, 8.5, f32::NAN, f32::INFINITY];
+    for (ci, curve) in live_curves.iter().enumerate() {
+        for &d_ms in &extreme_live_drafts {
+            let s = DsparkConfidenceScheduler {
+                cost_model: VerifyCostModel::tiberius_regime_b(),
+                draft_ms: d_ms,
+                min_speedup: 1.02,
+                p_min_early_stop: 0.30,
+                conf_calib: 1.0,
+            };
+            for (ei, &confs) in extreme_live_confs.iter().enumerate() {
+                let (kl, spl) = s.select_live_post_draft_k(confs, curve);
+                let lim = confs.len().min(DSPARK_BLOCK_SIZE);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    140 + (ci * 16 + ei) as u64,
+                    kl <= lim && spl.is_finite() && spl >= 1.0 && (kl == 0 || spl >= 1.02 - 1e-6),
+                    "select_live_post_draft_k stays finite, in-bounds, and >= 1.02 when k > 0 under extreme inputs",
+                    || format!("ci={ci} d_ms={d_ms} ei={ei} kl={kl}/{lim} spl={spl}"),
+                )?;
+                if !confs.is_empty() {
+                    let can0 = s.can_reach_live_roi_from_step0(confs[0], lim, curve);
+                    if confs[0].is_nan() {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            140 + (ci * 16 + ei) as u64,
+                            !can0 && kl == 0,
+                            "NaN conf0 always prunes step 0 and emits k=0",
+                            || format!("can0={can0} kl={kl}"),
+                        )?;
+                    } else if !can0 {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            140 + (ci * 16 + ei) as u64,
+                            kl == 0 || spl < 1.02 + 1e-5,
+                            "can_reach_live_roi_from_step0 == false precludes positive-ROI k",
+                            || format!("ci={ci} ei={ei} kl={kl} spl={spl}"),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    checks += 2;
+
+    for case_idx in 0..32u64 {
+        let curve = &live_curves[rng.next_usize(live_curves.len())];
+        let n_confs = rng.range_usize(1, 7);
+        let confs: Vec<f32> = (0..n_confs).map(|_| rng.next_f32()).collect();
+        let conf_calib = 0.60 + rng.next_f32() * 0.55;
+        let draft_ms = [0.0f32, 3.5, 8.5, 18.0, 80.0][rng.next_usize(5)];
+        let s = DsparkConfidenceScheduler {
+            cost_model: VerifyCostModel::tiberius_regime_b(),
+            draft_ms,
+            min_speedup: 1.02,
+            p_min_early_stop: 0.30,
+            conf_calib,
+        };
+        let (kl, spl) = s.select_live_post_draft_k(&confs, curve);
+        let (rk, rsp, margin) = oracle_select_live_post_draft_k_f64(&s, &confs, curve);
+        let lim = n_confs.min(DSPARK_BLOCK_SIZE);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            240 + case_idx,
+            kl <= lim && spl.is_finite() && spl >= 1.0 && (kl == 0 || spl >= 1.02 - 1e-6),
+            "select_live_post_draft_k randomized contract",
+            || format!("kl={kl}/{lim} spl={spl}"),
+        )?;
+        if margin > 1e-4 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                240 + case_idx,
+                kl == rk && ((spl as f64) - rsp).abs() <= 1e-4,
+                "select_live_post_draft_k matches independent f64 oracle",
+                || format!("got=({kl},{spl}) ref=({rk},{rsp}) margin={margin}"),
+            )?;
+        }
+
+        let can0 = s.can_reach_live_roi_from_step0(confs[0], lim, curve);
+        let can_zero = s.can_reach_live_roi_from_step0(confs[0], 0, curve);
+        let can_big = s.can_reach_live_roi_from_step0(confs[0], DSPARK_BLOCK_SIZE + 5, curve);
+        let can_cap = s.can_reach_live_roi_from_step0(confs[0], DSPARK_BLOCK_SIZE, curve);
+        let can_hi = s.can_reach_live_roi_from_step0((confs[0] + 0.25).min(1.0), lim, curve);
+        let c0_f64 = ((confs[0] as f64) * (conf_calib as f64)).clamp(0.0, 1.0);
+        let t1_f64 = curve.cost_ms(1) as f64;
+        let mut max_opt_sp = 0.0f64;
+        for k in 1..=lim {
+            let opt_sp = ((1.0 + c0_f64 * (k as f64)) / (curve.cost_ms(k + 1) as f64)) * t1_f64;
+            max_opt_sp = max_opt_sp.max(opt_sp);
+        }
+        let mut optimistic_confs = vec![2.0f32; lim];
+        optimistic_confs[0] = confs[0];
+        let (k_opt_tail, _) = s.select_live_post_draft_k(&optimistic_confs, curve);
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            280 + case_idx,
+            !can_zero
+                && can_big == can_cap
+                && (!can0 || can_hi)
+                && (can0 || kl == 0 || spl < 1.02 + 1e-5)
+                && ((max_opt_sp - 1.02).abs() <= 1e-4 || (can0 == (k_opt_tail > 0))),
+            "can_reach_live_roi_from_step0 satisfies zero-bound, cap, monotonicity, soundness, and tightness",
+            || {
+                format!(
+                    "can0={can0} can_hi={can_hi} kl={kl} spl={spl} k_opt_tail={k_opt_tail} max_opt_sp={max_opt_sp}"
+                )
+            },
+        )?;
+    }
+    checks += 2;
+
+    let mut lc_r = LiveVerifyCostTracker::new(80.0);
+    lc_r.observe_ms(1, 80.0);
+    lc_r.observe_ms(2, 120.0);
+    lc_r.observe_ms(3, 176.0);
+    lc_r.observe_ms(5, 240.0);
+    let snap_ema = lc_r.ema_ms;
+    let snap_samples = lc_r.samples;
+    for (bi, bad_prev) in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        0.1,
+        -10.0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lc_r.rescale_ratios_after_t1_update(bad_prev);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            320 + bi as u64,
+            lc_r.samples == snap_samples
+                && lc_r
+                    .ema_ms
+                    .iter()
+                    .zip(&snap_ema)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "rescale_ratios_after_t1_update is a bit-exact no-op on non-finite or <=0.1 prev_t1",
+            || format!("bad_prev={bad_prev} ema={:?}", lc_r.ema_ms),
+        )?;
+    }
+
+    let prev_t1_drop = lc_r.ema_ms[1];
+    lc_r.ema_ms[1] = 20.0;
+    lc_r.rescale_ratios_after_t1_update(prev_t1_drop);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        330,
+        lc_r.samples == snap_samples
+            && (lc_r.ema_ms[2] - 60.0).abs() < 1e-4
+            && (lc_r.ema_ms[3] - 88.0).abs() < 1e-4
+            && (lc_r.ema_ms[4] - 50.0).abs() < 1e-4
+            && (lc_r.ema_ms[5] - 120.0).abs() < 1e-4
+            && (lc_r.ema_ms[6] - 70.0).abs() < 1e-4,
+        "rescale_ratios_after_t1_update clamps extreme downward ratio at 0.5 and refreshes unobserved M",
+        || format!("ema={:?}", lc_r.ema_ms),
+    )?;
+
+    let prev_t1_jump = lc_r.ema_ms[1];
+    lc_r.ema_ms[1] = 150.0;
+    lc_r.rescale_ratios_after_t1_update(prev_t1_jump);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        331,
+        lc_r.samples == snap_samples
+            && (lc_r.ema_ms[2] - 150.0).abs() < 1e-4
+            && (lc_r.ema_ms[3] - 176.0).abs() < 1e-4
+            && (lc_r.ema_ms[4] - 375.0).abs() < 1e-4
+            && (lc_r.ema_ms[5] - 240.0).abs() < 1e-4,
+        "rescale_ratios_after_t1_update clamps extreme upward ratio at 2.0 and enforces >= new_t1 floor",
+        || format!("ema={:?}", lc_r.ema_ms),
+    )?;
+
+    for rcase in 0..16u64 {
+        let init_t1 = 25.0 + rng.next_f32() * 90.0;
+        let mut lc_rand = LiveVerifyCostTracker::new(init_t1);
+        lc_rand.observe_ms(1, init_t1);
+        for k in 2..=DSV41_MAX_SPEC_M {
+            if rng.chance(2, 3) {
+                lc_rand.observe_ms(k, init_t1 * (0.9 + rng.next_f32() * 3.0));
+            }
+        }
+        let before_ema = lc_rand.ema_ms;
+        let before_samples = lc_rand.samples;
+        let prev_t1 = before_ema[1];
+        let new_t1 = 10.0 + rng.next_f32() * 140.0;
+        lc_rand.ema_ms[1] = new_t1;
+        lc_rand.rescale_ratios_after_t1_update(prev_t1);
+        let scale_f64 = ((new_t1 as f64) / (prev_t1 as f64)).clamp(0.5, 2.0);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            340 + rcase,
+            lc_rand.samples == before_samples,
+            "rescale_ratios_after_t1_update never mutates sample counts",
+            || format!("got={:?} exp={:?}", lc_rand.samples, before_samples),
+        )?;
+        for k in 2..=DSV41_MAX_SPEC_M {
+            let exp_k = if before_samples[k] > 0 {
+                ((before_ema[k] as f64) * scale_f64).max(new_t1 as f64)
+            } else {
+                (new_t1 as f64) * (1.0 + 0.50 * ((k - 1) as f64))
+            };
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                340 + rcase,
+                "rescale_ratios_after_t1_update vs independent f64 oracle",
+                lc_rand.ema_ms[k] as f64,
+                exp_k,
+                1e-3,
+                1e-4,
+            )?;
+        }
+    }
+    checks += 3;
+
+    Ok(checks)
+}
+
+fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff";
+    let mut rng = SimRng::new(seed ^ 0xD544_000D);
+    let mut checks = 0u64;
+
+    const IQ_ALL: [GgmlType; 3] = [GgmlType::IQ1_M, GgmlType::IQ2_XXS, GgmlType::IQ2_XS];
+    let iq_types: &[GgmlType] = if is_heavy {
+        &IQ_ALL
+    } else {
+        let idx = (seed as usize) % IQ_ALL.len();
+        &IQ_ALL[idx..idx + 1]
+    };
+    let nb = if is_heavy { 3usize } else { 1usize };
+    let n = nb * QK_K;
+    let nrows = if is_heavy { 13usize } else { 5usize };
+    let m_list: &[usize] = if is_heavy {
+        &[1, 2, 3, 4, 8]
+    } else {
+        &[1, 2]
+    };
+    let max_m = *m_list.iter().max().unwrap();
+
+    let mut y_vecs = Vec::with_capacity(max_m);
+    for _ in 0..max_m {
+        let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.4)).collect();
+        let mut q = vec![BlockQ8K::default(); nb];
+        quantize_row_q8_k(&x, &mut q);
+        y_vecs.push(q);
+    }
+
+    let ranges: &[(usize, usize)] = if is_heavy {
+        &[
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (0, 6),
+            (0, 7),
+            (0, 8),
+            (1, 9),
+            (2, 13),
+            (0, 13),
+        ]
+    } else {
+        &[(0, 4), (0, 5)]
+    };
+
+    for &ty in iq_types {
+        let (mat, rb) = make_random_iq_mat(ty, nrows, nb, &mut rng);
+        let mut f64_oracle = vec![0.0f64; max_m * nrows];
+        let mut scalar_ref = vec![0.0f32; max_m * nrows];
+        for r in 0..nrows {
+            let row = &mat[r * rb..(r + 1) * rb];
+            let w_f64 = match ty {
+                GgmlType::IQ1_M => independent_dequant_iq1_m_f64(row, nb),
+                GgmlType::IQ2_XXS => independent_dequant_iq2_xxs_f64(row, nb),
+                GgmlType::IQ2_XS => independent_dequant_iq2_xs_f64(row, nb),
+                _ => unreachable!(),
+            };
+            for t in 0..max_m {
+                f64_oracle[t * nrows + r] = dot_f64_with_q8k(&w_f64, &y_vecs[t]);
+                scalar_ref[t * nrows + r] = match ty {
+                    GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
+                    _ => unreachable!(),
+                };
+            }
+        }
+
+        for &(r0, r1) in ranges {
+            let mut out_m1 = vec![-555.0f32; r1 - r0];
+            matmul_rows_m1_slice(ty, &mat, rb, r0, r1, &y_vecs[0], &mut out_m1);
+            for r in r0..r1 {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((r0 << 8) | (r1 << 4) | r) as u64,
+                    &format!("{ty:?} 4-row matmul_rows_m1_slice vs independent f64 oracle"),
+                    out_m1[r - r0] as f64,
+                    f64_oracle[r],
+                    1e-3,
+                    1e-4,
+                )?;
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((r0 << 8) | (r1 << 4) | r) as u64,
+                    &format!("{ty:?} 4-row matmul_rows_m1_slice vs scalar Q8K"),
+                    out_m1[r - r0] as f64,
+                    scalar_ref[r] as f64,
+                    1e-4,
+                    1e-4,
+                )?;
+            }
+        }
+
+        for &m in m_list {
+            let mut packed = vec![BlockQ8K::default(); nb * m];
+            for i in 0..nb {
+                for t in 0..m {
+                    packed[i * m + t] = y_vecs[t][i];
+                }
+            }
+            let y_refs: Vec<&[BlockQ8K]> = y_vecs[..m].iter().map(|v| v.as_slice()).collect();
+            let mut out_mt = vec![0.0f32; m * nrows];
+            let mut out_pk = vec![0.0f32; m * nrows];
+            matmul_rows_mt(ty, &mat, rb, 0, nrows, &y_refs, &mut out_mt, nrows);
+            matmul_rows_packed(ty, &mat, rb, 0, nrows, &packed, nb, m, &mut out_pk, nrows);
+            for t in 0..m {
+                for r in 0..nrows {
+                    let idx = t * nrows + r;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 10) | idx) as u64,
+                        &format!("{ty:?} 4-row matmul_rows_mt vs independent f64 oracle"),
+                        out_mt[idx] as f64,
+                        f64_oracle[idx],
+                        1e-3,
+                        1e-4,
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 10) | idx) as u64,
+                        &format!("{ty:?} 4-row matmul_rows_packed vs independent f64 oracle"),
+                        out_pk[idx] as f64,
+                        f64_oracle[idx],
+                        1e-3,
+                        1e-4,
+                    )?;
+                }
+            }
+
+            if let Some((out_g1, out_s1, out_gp)) =
+                avx512_raw_gather_vs_scalar(ty, &mat, rb, nrows, &y_vecs[0], &packed, nb, m)
+            {
+                for r in 0..nrows {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 8) | r) as u64,
+                        out_g1[r].to_bits() == out_s1[r].to_bits(),
+                        "4-row zero-vpmulld AVX-512 raw gather vs scalar-LUT m1 bit-exact",
+                        || format!("{ty:?} nrows={nrows} r={r} g={} s={}", out_g1[r], out_s1[r]),
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 8) | r) as u64,
+                        &format!("{ty:?} 4-row raw gather m1 vs f64 oracle"),
+                        out_g1[r] as f64,
+                        f64_oracle[r],
+                        1e-3,
+                        1e-4,
+                    )?;
+                }
+                for t in 0..m {
+                    for r in 0..nrows {
+                        let idx = t * nrows + r;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | idx) as u64,
+                            &format!("{ty:?} raw gather packed vs f64 oracle"),
+                            out_gp[idx] as f64,
+                            f64_oracle[idx],
+                            1e-3,
+                            1e-4,
+                        )?;
+                    }
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    let q2_nrows: &[usize] = if is_heavy && exhaustive {
+        &[1, 2, 3, 4, 5, 7, 13]
+    } else if is_heavy {
+        &[2, 5, 13]
+    } else {
+        &[5]
+    };
+    let q2_ms: &[usize] = if is_heavy {
+        &[1, 2, 3, 4, 8]
+    } else {
+        &[2, 3]
+    };
+    let q2_nb = if is_heavy { 3usize } else { 1usize };
+    let q2_k = q2_nb * QK_K;
+    let q2_max_m = *q2_ms.iter().max().unwrap();
+    let mut q2_ys = Vec::with_capacity(q2_max_m);
+    for _ in 0..q2_max_m {
+        let x: Vec<f32> = (0..q2_k).map(|_| rng.signed_f32(2.0)).collect();
+        let mut q = vec![BlockQ8K::default(); q2_nb];
+        quantize_row_q8_k(&x, &mut q);
+        q2_ys.push(q);
+    }
+
+    for &nr in q2_nrows {
+        let row_bytes = q2_nb * BLOCK_Q2_K_BYTES;
+        let raw = make_random_q2_k_bytes(nr, q2_nb, &mut rng);
+        let r4 = repack_q2_k_r4_safe(&raw, nr, q2_nb);
+        let mut f64_ref = vec![0.0f64; q2_max_m * nr];
+        for r in 0..nr {
+            let w_f64 =
+                independent_dequant_q2_k_f64(&raw[r * row_bytes..(r + 1) * row_bytes], q2_nb);
+            for t in 0..q2_max_m {
+                f64_ref[t * nr + r] = dot_f64_with_q8k(&w_f64, &q2_ys[t]);
+            }
+        }
+        for &m in q2_ms {
+            let mut y_packed = vec![BlockQ8K::default(); q2_nb * m];
+            for i in 0..q2_nb {
+                for t in 0..m {
+                    y_packed[i * m + t] = q2_ys[t][i];
+                }
+            }
+            let mut out_r4 = vec![0.0f32; m * nr];
+            let mut out_sc = vec![0.0f32; m * nr];
+            matmul_q2_k_r4_packed_safe(&r4, q2_nb, 0, nr, &y_packed, m, &mut out_r4, nr);
+            matmul_q2_k_r4_scalar_safe(&r4, q2_nb, 0, nr, &y_packed, m, &mut out_sc, nr);
+            for t in 0..m {
+                for r in 0..nr {
+                    let idx = t * nr + r;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((nr << 10) | (m << 6) | idx) as u64,
+                        "dspark matmul_q2_k_r4 packed vs independent f64 oracle",
+                        out_r4[idx] as f64,
+                        f64_ref[idx],
+                        1e-3,
+                        1e-4,
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((nr << 10) | (m << 6) | idx) as u64,
+                        "dspark matmul_q2_k_r4 packed vs r4 scalar",
+                        out_r4[idx] as f64,
+                        out_sc[idx] as f64,
+                        1e-4,
+                        1e-4,
+                    )?;
+                }
+            }
+        }
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn oracle_eval_moe_jobs_scalar(
+    weights: &MoeRawWeights<'_>,
+    cur: &[f32],
+    nt: usize,
+    jobs: &[(usize, Vec<(usize, f32)>)],
+) -> Vec<f32> {
+    let d = weights.d;
+    let ff = weights.ff;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+    let g_rb = weights.gate_ty.nbytes(d).unwrap();
+    let u_rb = weights.up_ty.nbytes(d).unwrap();
+    let d_rb = weights.down_ty.nbytes(ff).unwrap();
+    let mut x_q8_all = vec![vec![BlockQ8K::default(); nb_x]; nt];
+    for t in 0..nt {
+        quantize_row_q8_k(&cur[t * d..(t + 1) * d], &mut x_q8_all[t]);
+    }
+    let mut out = vec![0.0f32; nt * d];
+    let mut mid_f32 = vec![0.0f32; ff];
+    let mut mid_q8 = vec![BlockQ8K::default(); nb_ff];
+    for (eid, pairs) in jobs {
+        for &(t, wt) in pairs {
+            for k in 0..ff {
+                let g_off = (*eid * ff + k) * g_rb;
+                let u_off = (*eid * ff + k) * u_rb;
+                let g = dot_moe_row_scalar(
+                    weights.gate_ty,
+                    &weights.gate_all[g_off..g_off + g_rb],
+                    &x_q8_all[t],
+                );
+                let u = dot_moe_row_scalar(
+                    weights.up_ty,
+                    &weights.up_all[u_off..u_off + u_rb],
+                    &x_q8_all[t],
+                )
+                .clamp(-weights.clamp, weights.clamp);
+                let silu_g = (g / (1.0f32 + (-g).exp())).min(weights.clamp);
+                mid_f32[k] = silu_g * u;
+            }
+            quantize_row_q8_k(&mid_f32, &mut mid_q8);
+            for r in 0..d {
+                let dn_off = (*eid * d + r) * d_rb;
+                let dv = dot_moe_row_scalar(
+                    weights.down_ty,
+                    &weights.down_all[dn_off..dn_off + d_rb],
+                    &mid_q8,
+                );
+                out[t * d + r] += wt * dv;
+            }
+        }
+    }
+    out
+}
+
+fn run_dsv41_w4_moe_lpt_scatter_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w4_moe_lpt_sort_and_scatter_nt_gt8_diff";
+    let mut rng = SimRng::new(seed ^ 0xD544_1690);
+    let d = 256usize;
+    let ff = 256usize;
+    let n_exp = 8usize;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+
+    let g0_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let u0_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let d0_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+    let g1_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let u1_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+    let d1_rb = GgmlType::IQ2_XS.nbytes(ff).unwrap();
+
+    let mut g0_all = Vec::with_capacity(n_exp * ff * g0_rb);
+    let mut u0_all = Vec::with_capacity(n_exp * ff * u0_rb);
+    let mut d0_all = Vec::with_capacity(n_exp * d * d0_rb);
+    let mut g1_all = Vec::with_capacity(n_exp * ff * g1_rb);
+    let mut u1_all = Vec::with_capacity(n_exp * ff * u1_rb);
+    let mut d1_all = Vec::with_capacity(n_exp * d * d1_rb);
+    for _ in 0..n_exp * ff {
+        g0_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
+        u0_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
+        g1_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
+        u1_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_x, &mut rng));
+    }
+    for _ in 0..n_exp * d {
+        d0_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ff, &mut rng));
+        d1_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_ff, &mut rng));
+    }
+
+    let guard = TempFileGuard::new("dsv41_lpt_scatter", seed, "gguf");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&6u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 6] = [
+        (
+            "blk.0.ffn_gate_exps.weight",
+            [d as u64, ff as u64, n_exp as u64],
+            GgmlType::IQ2_XXS as u32,
+            &g0_all,
+        ),
+        (
+            "blk.0.ffn_up_exps.weight",
+            [d as u64, ff as u64, n_exp as u64],
+            GgmlType::IQ2_XXS as u32,
+            &u0_all,
+        ),
+        (
+            "blk.0.ffn_down_exps.weight",
+            [ff as u64, d as u64, n_exp as u64],
+            GgmlType::IQ1_M as u32,
+            &d0_all,
+        ),
+        (
+            "blk.1.ffn_gate_exps.weight",
+            [d as u64, ff as u64, n_exp as u64],
+            GgmlType::IQ2_XXS as u32,
+            &g1_all,
+        ),
+        (
+            "blk.1.ffn_up_exps.weight",
+            [d as u64, ff as u64, n_exp as u64],
+            GgmlType::IQ2_XS as u32,
+            &u1_all,
+        ),
+        (
+            "blk.1.ffn_down_exps.weight",
+            [ff as u64, d as u64, n_exp as u64],
+            GgmlType::IQ2_XS as u32,
+            &d1_all,
+        ),
+    ];
+    let mut offsets = [0usize; 6];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+    std::fs::write(guard.path(), &buf).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "write lpt scatter gguf", e.to_string())
+    })?;
+
+    let mut cfg = dummy_dsv41_engram_cfg(&mut rng);
+    cfg.block_count = 2;
+    cfg.n_embd = d;
+    cfg.n_ff_exp = ff;
+    cfg.n_expert = n_exp;
+    cfg.n_expert_used = 4;
+    cfg.swiglu_clamp_exp = vec![7.0, 7.0];
+    cfg.swiglu_clamp_shexp = vec![7.0, 7.0];
+
+    let gm = GgufModel::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "open lpt scatter gguf", e.to_string())
+    })?;
+    let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "from_gguf raw", e.to_string())
+    })?;
+    moe_raw.set_use_r4(false);
+    let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "from_gguf r4", e.to_string())
+    })?;
+    moe_r4.set_use_r4(true);
+    moe_r4.set_r4_limits(usize::MAX, 1, 16);
+
+    let pool = Dsv41CpuPool::new(4);
+    let layer_weights = [
+        MoeRawWeights {
+            d,
+            ff,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &g0_all,
+            up_ty: GgmlType::IQ2_XXS,
+            up_all: &u0_all,
+            down_ty: GgmlType::IQ1_M,
+            down_all: &d0_all,
+            clamp: 7.0,
+        },
+        MoeRawWeights {
+            d,
+            ff,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &g1_all,
+            up_ty: GgmlType::IQ2_XS,
+            up_all: &u1_all,
+            down_ty: GgmlType::IQ2_XS,
+            down_all: &d1_all,
+            clamp: 7.0,
+        },
+    ];
+
+    let nt_list: &[usize] = if exhaustive {
+        &[5, 8, 11, 13, 20]
+    } else {
+        &[8, 11, 13, 20]
+    };
+    let mut checks = 0u64;
+
+    for (il, weights) in layer_weights.iter().enumerate() {
+        for &nt in nt_list {
+            let cur: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(1.3)).collect();
+            let counts: [usize; 8] = if nt >= 20 {
+                [1, 2, 1, 3, 2, 4, 1, 10]
+            } else if nt >= 11 {
+                [1, 2, 1, 3, 2, 4, 1, 3]
+            } else {
+                [1, 2, 1, 3, 2, 4, 1, 2]
+            };
+            let mut jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
+            for eid in 0..n_exp {
+                let m = counts[eid].min(nt);
+                let mut pairs = Vec::with_capacity(m);
+                let mut used_t = BTreeSet::new();
+                for j in 0..m {
+                    let mut tok = (eid * 3 + j * 5 + (seed as usize)) % nt;
+                    while !used_t.insert(tok) {
+                        tok = (tok + 1) % nt;
+                    }
+                    let wt = 0.15 + 0.07 * ((eid + j) % 5) as f32;
+                    pairs.push((tok, wt));
+                }
+                jobs.push((eid, pairs));
+            }
+            let oracle_out = oracle_eval_moe_jobs_scalar(weights, &cur, nt, &jobs);
+            let mut out_raw = vec![0.0f32; nt * d];
+            let mut out_r4 = vec![0.0f32; nt * d];
+            let mut out_r4_bg = vec![0.0f32; nt * d];
+            moe_raw.eval_cpu_jobs(il, &cur, nt, &jobs, 7.0, &mut out_raw, &pool);
+            moe_r4.eval_cpu_jobs(il, &cur, nt, &jobs, 7.0, &mut out_r4, &pool);
+            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, nt, &jobs, 7.0, &mut out_r4_bg, &pool);
+
+            check_moe_r4_vs_raw_with_tie_slack(
+                SUITE,
+                scenario,
+                seed,
+                ((il << 8) | nt) as u64,
+                &format!("layer={il} nt={nt} raw heterogeneous-m LPT scatter vs independent scalar oracle"),
+                weights,
+                &cur,
+                nt,
+                &jobs,
+                &out_raw,
+                &oracle_out,
+                5e-4,
+                5e-4,
+            )?;
+            check_moe_r4_vs_raw_with_tie_slack(
+                SUITE,
+                scenario,
+                seed,
+                ((il << 8) | nt) as u64,
+                &format!("layer={il} nt={nt} R4 heterogeneous-m LPT scatter vs independent scalar oracle"),
+                weights,
+                &cur,
+                nt,
+                &jobs,
+                &out_r4,
+                &oracle_out,
+                5e-4,
+                5e-4,
+            )?;
+            for i in 0..out_r4.len() {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((il << 8) | nt) as u64,
+                    out_r4[i].to_bits() == out_r4_bg[i].to_bits(),
+                    "heterogeneous-m LPT R4 bg_sync matches fg bit-exact",
+                    || format!("layer={il} nt={nt} i={i} fg={} bg={}", out_r4[i], out_r4_bg[i]),
+                )?;
+            }
+
+            let mut jobs_rev = jobs.clone();
+            jobs_rev.reverse();
+            let mut out_rev = vec![0.0f32; nt * d];
+            moe_raw.eval_cpu_jobs(il, &cur, nt, &jobs_rev, 7.0, &mut out_rev, &pool);
+            check_moe_r4_vs_raw_with_tie_slack(
+                SUITE,
+                scenario,
+                seed,
+                ((il << 8) | nt | 0x80) as u64,
+                &format!("layer={il} nt={nt} reversed-job-order LPT scatter vs independent scalar oracle"),
+                weights,
+                &cur,
+                nt,
+                &jobs_rev,
+                &out_rev,
+                &oracle_out,
+                5e-4,
+                5e-4,
+            )?;
+            checks += 3;
+        }
+    }
+
+    drop(moe_raw);
+    drop(moe_r4);
+    drop(gm);
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
@@ -2964,9 +4768,12 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_dsv41_engram_diff(seed, is_heavy)?;
         checks += run_dsv41_spec_k_selection_and_page_align_diff(seed)?;
         checks += run_dsv41_w3_fused_2row_and_q2k_r4_diff(seed, exhaustive, is_heavy)?;
+        checks += run_dsv41_w4_compact_sampler_and_live_roi_diff(seed)?;
+        checks += run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(seed, exhaustive, is_heavy)?;
         if is_heavy {
             checks += run_moe_r4_batch_and_f64_oracle_diff(seed)?;
             checks += run_moe_fused_m1_and_nolut_diff(seed)?;
+            checks += run_dsv41_w4_moe_lpt_scatter_diff(seed, exhaustive)?;
         }
         report.seeds_run += 1;
         report.ticks_total += 32;

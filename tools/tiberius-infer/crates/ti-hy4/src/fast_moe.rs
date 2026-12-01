@@ -102,32 +102,32 @@ unsafe fn store_block_scalar_hi_ptr(
 ) {
     let sb = b >> 2;
     let l = b & 3;
-    let xj_sb = core::ptr::addr_of_mut!((*act).xj[sb]) as *mut [[i8; 64]; 4];
-    let xd_sb = core::ptr::addr_of_mut!((*act).xd[sb]) as *mut [f32; 16];
-    let xs4_sb = core::ptr::addr_of_mut!((*act).xs4[sb]) as *mut [f32; 16];
+    let xj_base = core::ptr::addr_of_mut!((*act).xj[sb]) as *mut i8;
+    let xd_base = core::ptr::addr_of_mut!((*act).xd[sb]) as *mut f32;
+    let xs4_base = core::ptr::addr_of_mut!((*act).xs4[sb]) as *mut f32;
     for k in 0..16 {
         for j in 0..4 {
-            (*xj_sb)[j][l * 16 + k] = b1.qs[4 * k + j];
+            *xj_base.add(j * 64 + l * 16 + k) = b1.qs[4 * k + j];
         }
     }
     for o in 0..4 {
-        (*xd_sb)[l * 4 + o] = b1.d;
+        *xd_base.add(l * 4 + o) = b1.d;
     }
     if let Some(q2) = b2 {
-        let xjb_sb = core::ptr::addr_of_mut!((*act).xjb[sb]) as *mut [[i8; 64]; 4];
-        let xdb_sb = core::ptr::addr_of_mut!((*act).xdb[sb]) as *mut [f32; 16];
+        let xjb_base = core::ptr::addr_of_mut!((*act).xjb[sb]) as *mut i8;
+        let xdb_base = core::ptr::addr_of_mut!((*act).xdb[sb]) as *mut f32;
         for k in 0..16 {
             for j in 0..4 {
-                (*xjb_sb)[j][l * 16 + k] = q2.qs[4 * k + j];
+                *xjb_base.add(j * 64 + l * 16 + k) = q2.qs[4 * k + j];
             }
         }
         for o in 0..4 {
-            (*xdb_sb)[l * 4 + o] = q2.d;
-            (*xs4_sb)[l * 4 + o] = 0.25 * (b1.s + q2.s);
+            *xdb_base.add(l * 4 + o) = q2.d;
+            *xs4_base.add(l * 4 + o) = 0.25 * (b1.s + q2.s);
         }
     } else {
         for o in 0..4 {
-            (*xs4_sb)[l * 4 + o] = 0.25 * b1.s;
+            *xs4_base.add(l * 4 + o) = 0.25 * b1.s;
         }
     }
 }
@@ -357,26 +357,26 @@ mod avx512 {
 
         let sb = b >> 2;
         let l = b & 3;
-        let xj_sb = core::ptr::addr_of_mut!((*act).xj[sb]) as *mut [[i8; 64]; 4];
-        let xd_sb = core::ptr::addr_of_mut!((*act).xd[sb]) as *mut [f32; 16];
-        let xs4_sb = core::ptr::addr_of_mut!((*act).xs4[sb]) as *mut [f32; 16];
+        let xj_base = core::ptr::addr_of_mut!((*act).xj[sb]) as *mut i8;
+        let xd_base = core::ptr::addr_of_mut!((*act).xd[sb]) as *mut f32;
+        let xs4_base = core::ptr::addr_of_mut!((*act).xs4[sb]) as *mut f32;
         _mm_store_si128(
-            (*xj_sb)[0].as_mut_ptr().add(l * 16) as *mut __m128i,
+            xj_base.add(l * 16) as *mut __m128i,
             _mm512_castsi512_si128(r),
         );
         _mm_store_si128(
-            (*xj_sb)[1].as_mut_ptr().add(l * 16) as *mut __m128i,
+            xj_base.add(64 + l * 16) as *mut __m128i,
             _mm512_extracti32x4_epi32::<1>(r),
         );
         _mm_store_si128(
-            (*xj_sb)[2].as_mut_ptr().add(l * 16) as *mut __m128i,
+            xj_base.add(128 + l * 16) as *mut __m128i,
             _mm512_extracti32x4_epi32::<2>(r),
         );
         _mm_store_si128(
-            (*xj_sb)[3].as_mut_ptr().add(l * 16) as *mut __m128i,
+            xj_base.add(192 + l * 16) as *mut __m128i,
             _mm512_extracti32x4_epi32::<3>(r),
         );
-        _mm_store_ps((*xd_sb).as_mut_ptr().add(l * 4), _mm_set1_ps(d1));
+        _mm_store_ps(xd_base.add(l * 4), _mm_set1_ps(d1));
 
         if hi {
             let vd1 = _mm512_set1_ps(d1);
@@ -426,31 +426,28 @@ mod avx512 {
             p2 = _mm512_inserti32x4::<3>(p2, _mm512_cvtepi32_epi8(qb3));
             let rb = transpose4x16_c(p2, tr_lane, tr_perm);
 
-            let xjb_sb = core::ptr::addr_of_mut!((*act).xjb[sb]) as *mut [[i8; 64]; 4];
-            let xdb_sb = core::ptr::addr_of_mut!((*act).xdb[sb]) as *mut [f32; 16];
+            let xjb_base = core::ptr::addr_of_mut!((*act).xjb[sb]) as *mut i8;
+            let xdb_base = core::ptr::addr_of_mut!((*act).xdb[sb]) as *mut f32;
             _mm_store_si128(
-                (*xjb_sb)[0].as_mut_ptr().add(l * 16) as *mut __m128i,
+                xjb_base.add(l * 16) as *mut __m128i,
                 _mm512_castsi512_si128(rb),
             );
             _mm_store_si128(
-                (*xjb_sb)[1].as_mut_ptr().add(l * 16) as *mut __m128i,
+                xjb_base.add(64 + l * 16) as *mut __m128i,
                 _mm512_extracti32x4_epi32::<1>(rb),
             );
             _mm_store_si128(
-                (*xjb_sb)[2].as_mut_ptr().add(l * 16) as *mut __m128i,
+                xjb_base.add(128 + l * 16) as *mut __m128i,
                 _mm512_extracti32x4_epi32::<2>(rb),
             );
             _mm_store_si128(
-                (*xjb_sb)[3].as_mut_ptr().add(l * 16) as *mut __m128i,
+                xjb_base.add(192 + l * 16) as *mut __m128i,
                 _mm512_extracti32x4_epi32::<3>(rb),
             );
-            _mm_store_ps((*xdb_sb).as_mut_ptr().add(l * 4), _mm_set1_ps(d2));
-            _mm_store_ps(
-                (*xs4_sb).as_mut_ptr().add(l * 4),
-                _mm_set1_ps(0.25 * (s1 + s2)),
-            );
+            _mm_store_ps(xdb_base.add(l * 4), _mm_set1_ps(d2));
+            _mm_store_ps(xs4_base.add(l * 4), _mm_set1_ps(0.25 * (s1 + s2)));
         } else {
-            _mm_store_ps((*xs4_sb).as_mut_ptr().add(l * 4), _mm_set1_ps(0.25 * s1));
+            _mm_store_ps(xs4_base.add(l * 4), _mm_set1_ps(0.25 * s1));
         }
     }
 
@@ -659,35 +656,43 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
-    pub(super) unsafe fn swiglu_quant_store_exact_batch_hi(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn swiglu_quant_store_exact_batch_hi_strided(
         g_base: *const f32,
         u_base: *const f32,
+        row_stride: usize,
         sq_f16: *const u16,
         h2_base: *mut ActRow,
         mg: usize,
-        b: usize,
+        b_start: usize,
+        n_blocks: usize,
         hi: bool,
     ) {
-        let sq = load_sq_64_f16(sq_f16);
         let tr_lane = _mm512_loadu_si512(TR_LANE_MASK.as_ptr() as *const __m512i);
         let tr_perm = _mm512_loadu_si512(TR_DWORD_PERM.as_ptr() as *const __m512i);
-        for i in 0..mg {
-            let g = g_base.add(i * 64);
-            let u = u_base.add(i * 64);
-            let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
-            let h1 = _mm512_div_ps(
-                swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
-                sq[1],
-            );
-            let h2 = _mm512_div_ps(
-                swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
-                sq[2],
-            );
-            let h3 = _mm512_div_ps(
-                swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
-                sq[3],
-            );
-            quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, h2_base.add(i), b, hi, tr_lane, tr_perm);
+        for sub in 0..n_blocks {
+            let b = b_start + sub;
+            let col_off = sub * 64;
+            let sq = load_sq_64_f16(sq_f16.add(b * 64));
+            for i in 0..mg {
+                let g = g_base.add(i * row_stride + col_off);
+                let u = u_base.add(i * row_stride + col_off);
+                let h0 =
+                    _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
+                let h1 = _mm512_div_ps(
+                    swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
+                    sq[1],
+                );
+                let h2 = _mm512_div_ps(
+                    swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
+                    sq[2],
+                );
+                let h3 = _mm512_div_ps(
+                    swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
+                    sq[3],
+                );
+                quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, h2_base.add(i), b, hi, tr_lane, tr_perm);
+            }
         }
     }
 
@@ -802,18 +807,21 @@ mod avx512 {
                     unpack_high_bits_avx512(pl.add(128), 16, c, &mut planes);
                 } else if CODE == CODE_S6K {
                     let w6 = _mm512_loadu_si512(pl.add(128) as *const __m512i);
-                    planes[0] = _mm512_or_si512(
+                    planes[0] = _mm512_ternarylogic_epi32::<0xF8>(
                         planes[0],
-                        _mm512_and_si512(_mm512_slli_epi16::<4>(w6), c.m30),
+                        _mm512_slli_epi16::<4>(w6),
+                        c.m30,
                     );
-                    planes[1] = _mm512_or_si512(
+                    planes[1] = _mm512_ternarylogic_epi32::<0xF8>(
                         planes[1],
-                        _mm512_and_si512(_mm512_slli_epi16::<2>(w6), c.m30),
+                        _mm512_slli_epi16::<2>(w6),
+                        c.m30,
                     );
-                    planes[2] = _mm512_or_si512(planes[2], _mm512_and_si512(w6, c.m30));
-                    planes[3] = _mm512_or_si512(
+                    planes[2] = _mm512_ternarylogic_epi32::<0xF8>(planes[2], w6, c.m30);
+                    planes[3] = _mm512_ternarylogic_epi32::<0xF8>(
                         planes[3],
-                        _mm512_and_si512(_mm512_srli_epi16::<2>(w6), c.m30),
+                        _mm512_srli_epi16::<2>(w6),
+                        c.m30,
                     );
                 }
                 planes
@@ -1340,33 +1348,46 @@ fn quantize_row_f16_lo_dispatch(x: *const u16, out: &mut FastActRowLo) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeScheduleMode {
+    WholeExpert,
+    SuperblockAligned,
+}
+
+#[inline]
+pub fn decode_schedule_mode(nact: usize, n_threads: usize) -> DecodeScheduleMode {
+    if nact >= n_threads.max(1).saturating_mul(3) {
+        DecodeScheduleMode::WholeExpert
+    } else {
+        DecodeScheduleMode::SuperblockAligned
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn rows_gemm_decode_dispatch(
+unsafe fn rows_gemm_decode_strided_ptr_dispatch(
     code: SkCode,
     w: &[u8],
     nrows: usize,
+    out_stride: usize,
     xs: &[ActPtrs],
-    out: &mut [f32],
+    out: *mut f32,
     hi: bool,
     pf_rows: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_fast_avx512() {
-            // SAFETY: has_fast_avx512 verified, w covers nrows*HY4_NSB*sb, and out covers xs.len()*nrows.
-            unsafe {
-                ti_cpu::avx512_sk::rows_gemm_ptrs_avx512(
-                    code,
-                    HY4_NSB,
-                    w,
-                    nrows,
-                    nrows,
-                    xs,
-                    out,
-                    hi,
-                    pf_rows,
-                );
-            }
+            ti_cpu::avx512_sk::rows_gemm_ptrs_raw_avx512(
+                code,
+                HY4_NSB,
+                w,
+                nrows,
+                out_stride,
+                xs,
+                out,
+                hi,
+                pf_rows,
+            );
             return;
         }
     }
@@ -1378,9 +1399,34 @@ fn rows_gemm_decode_dispatch(
         unpack_ptrs_to_blocks(ap, hi, &mut q1, &mut q2);
         for r in 0..nrows {
             let row = &w[r * rbytes..(r + 1) * rbytes];
-            out[ti * nrows + r] =
+            *out.add(ti * out_stride + r) =
                 dot_sk_q8_1_row_scalar(row, code, &q1, if hi { Some(&q2) } else { None });
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rows_gemm_decode_dispatch(
+    code: SkCode,
+    w: &[u8],
+    nrows: usize,
+    xs: &[ActPtrs],
+    out: &mut [f32],
+    hi: bool,
+    pf_rows: usize,
+) {
+    // SAFETY: out holds at least xs.len() * nrows elements exclusively.
+    unsafe {
+        rows_gemm_decode_strided_ptr_dispatch(
+            code,
+            w,
+            nrows,
+            nrows,
+            xs,
+            out.as_mut_ptr(),
+            hi,
+            pf_rows,
+        );
     }
 }
 
@@ -2205,9 +2251,13 @@ fn build_plan_on_worker0(sh: &FastPoolShared, early_quant: bool) {
                 }
             }
         } else {
-            ps.touched.sort_unstable();
-            for (a, &eu) in ps.touched.iter().enumerate() {
-                let c = ps.cnt[eu];
+            ps.order.clear();
+            for &eu in &ps.touched {
+                ps.order.push((eu, ps.cnt[eu]));
+            }
+            ps.order
+                .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (a, &(eu, c)) in ps.order.iter().enumerate() {
                 ps.fill[eu] = off;
                 ps.act_e[a] = eu;
                 ps.act_o[a] = off;
@@ -2344,7 +2394,198 @@ fn run_decode_deterministic(
         sh.bar.wait(sense);
     }
 
-    let g_units = nact * HY4_NUNIT;
+    if decode_schedule_mode(nact, sh.n_threads) == DecodeScheduleMode::WholeExpert {
+        if ws.h2_hi.len() < 8 {
+            ws.h2_hi.resize(8, ActRow::default());
+        }
+        let tg = &mut ws.dec_tg[..];
+        let tu = &mut ws.dec_tu[..];
+        let xptrs = &mut ws.dec_xptrs;
+
+        loop {
+            let a = sh.flow_ctr.0.fetch_add(1, Ordering::Relaxed);
+            if a >= nact {
+                break;
+            }
+            // SAFETY: a < nact bounds act_e/act_o/act_n slices.
+            let (eid, p0, m) = unsafe {
+                (
+                    *ptrs.act_e.add(a),
+                    *ptrs.act_o.add(a),
+                    *ptrs.act_n.add(a),
+                )
+            };
+            let (meta, body) = arena.expert(layer, eid).unwrap();
+            let row_b_gu = HY4_NSB * meta.gu_code.superblock_bytes();
+            let row_b_dn = HY4_NSB * meta.dn_code.superblock_bytes();
+            let wgu = &body[3072..];
+            let wd = &body[meta.dn_off..meta.dn_off + HY4_D * row_b_dn];
+
+            let mut g0 = 0usize;
+            while g0 < m {
+                let mg = (m - g0).min(8);
+                for (i, xp) in xptrs[..mg].iter_mut().enumerate() {
+                    // SAFETY: p0 + g0 + i < total_pairs and pair_tok points to valid token index < tokens.
+                    let pt = unsafe { *ptrs.pair_tok.add(p0 + g0 + i) };
+                    // SAFETY: tok_act_hi[pt] was quantized before the barrier.
+                    *xp = unsafe { (*ptrs.tok_act_hi.add(pt)).as_ptrs() };
+                }
+                let sb_rows = 4 * HY4_RB;
+                for sb in 0..HY4_NSB {
+                    let b_base = sb * 4;
+                    let wg = &wgu[sb * sb_rows * row_b_gu..(sb + 1) * sb_rows * row_b_gu];
+                    let wu = &wgu[(HY4_D + sb * sb_rows) * row_b_gu
+                        ..(HY4_D + (sb + 1) * sb_rows) * row_b_gu];
+                    rows_gemm_decode_dispatch(
+                        meta.gu_code,
+                        wg,
+                        sb_rows,
+                        &xptrs[..mg],
+                        &mut tg[..mg * sb_rows],
+                        hi,
+                        pf_rows,
+                    );
+                    rows_gemm_decode_dispatch(
+                        meta.gu_code,
+                        wu,
+                        sb_rows,
+                        &xptrs[..mg],
+                        &mut tu[..mg * sb_rows],
+                        hi,
+                        pf_rows,
+                    );
+
+                    #[cfg(target_arch = "x86_64")]
+                    if has_fast_avx512() {
+                        // SAFETY: body starts with HY4_D fp16 scales and ws.h2_hi[..mg] is thread-local.
+                        unsafe {
+                            avx512::swiglu_quant_store_exact_batch_hi_strided(
+                                tg.as_ptr(),
+                                tu.as_ptr(),
+                                sb_rows,
+                                body.as_ptr() as *const u16,
+                                ws.h2_hi.as_mut_ptr(),
+                                mg,
+                                b_base,
+                                4,
+                                hi,
+                            );
+                        }
+                        continue;
+                    }
+
+                    for sub in 0..4 {
+                        let b = b_base + sub;
+                        let col_off = sub * HY4_RB;
+                        let mut sq = [0.0f32; HY4_RB];
+                        for i in 0..HY4_RB {
+                            let off = (b * HY4_RB + i) * 2;
+                            sq[i] = fp16_to_fp32(u16::from_le_bytes([body[off], body[off + 1]]));
+                        }
+                        for i in 0..mg {
+                            let mut h = [0.0f32; HY4_RB];
+                            let g_sl = &tg[i * sb_rows + col_off..i * sb_rows + col_off + HY4_RB];
+                            let u_sl = &tu[i * sb_rows + col_off..i * sb_rows + col_off + HY4_RB];
+                            for d in 0..HY4_RB {
+                                h[d] = swiglu_scalar(g_sl[d], u_sl[d], sq[d]);
+                            }
+                            let mut blk = BlockQ8_1G64::default();
+                            quantize_q8_1_g64_scalar(&h, core::slice::from_mut(&mut blk));
+                            // SAFETY: ws.h2_hi[i] is thread-local.
+                            unsafe {
+                                let h2 = ws.h2_hi.as_mut_ptr().add(i);
+                                if hi {
+                                    let mut blk2 = BlockQ8_1G64::default();
+                                    residual_blocks_q8_1(
+                                        &h,
+                                        core::slice::from_ref(&blk),
+                                        core::slice::from_mut(&mut blk2),
+                                    );
+                                    store_block_scalar_hi_ptr(h2, b, &blk, Some(&blk2));
+                                } else {
+                                    store_block_scalar_hi_ptr(h2, b, &blk, None);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (i, xp) in xptrs[..mg].iter_mut().enumerate() {
+                    *xp = ws.h2_hi[i].as_ptrs();
+                }
+                // SAFETY: y_buf[(p0+g0)*HY4_D .. (p0+g0+mg)*HY4_D] is exclusively owned by expert a.
+                unsafe {
+                    rows_gemm_decode_strided_ptr_dispatch(
+                        meta.dn_code,
+                        wd,
+                        HY4_D,
+                        HY4_D,
+                        &xptrs[..mg],
+                        ptrs.y_buf.add((p0 + g0) * HY4_D),
+                        hi,
+                        pf_rows,
+                    );
+                }
+                g0 += mg;
+            }
+        }
+        sh.bar.wait(sense);
+
+        for c in (tid..HY4_NUNIT).step_by(sh.n_threads) {
+            let c_off = c * HY4_RB;
+            for tl in 0..tokens {
+                #[cfg(target_arch = "x86_64")]
+                if has_fast_avx512() {
+                    // SAFETY: bar.wait ensures all y_buf entries are written; z_out[tl*HY4_D + c_off .. +64] is exclusive to c.
+                    unsafe {
+                        avx512::reduce_topk_64_avx512(
+                            ptrs.pos_of.add(tl * HY4_TOPK),
+                            job.w.add(tl * HY4_TOPK),
+                            ptrs.y_buf,
+                            c_off,
+                            job.z_out.add(tl * HY4_D + c_off),
+                            HY4_TOPK,
+                        );
+                    }
+                    continue;
+                }
+                let mut acc = [0.0f32; HY4_RB];
+                for s in 0..HY4_TOPK {
+                    // SAFETY: tl < tokens and s < HY4_TOPK stay within pos_of and w buffers.
+                    let p = unsafe { *ptrs.pos_of.add(tl * HY4_TOPK + s) };
+                    if p < 0 {
+                        continue;
+                    }
+                    // SAFETY: w and y_buf indices are valid by construction.
+                    unsafe {
+                        let wt = *job.w.add(tl * HY4_TOPK + s);
+                        let yp = ptrs.y_buf.add((p as usize) * HY4_D + c_off);
+                        for i in 0..HY4_RB {
+                            acc[i] += wt * *yp.add(i);
+                        }
+                    }
+                }
+                // SAFETY: z_out[tl*HY4_D + c_off .. +64] is exclusive to c.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        acc.as_ptr(),
+                        job.z_out.add(tl * HY4_D + c_off),
+                        HY4_RB,
+                    );
+                }
+            }
+        }
+        sh.bar.wait(sense);
+        return;
+    }
+
+    let (units_per_exp, blocks_per_unit) = if nact <= 5 && sh.n_threads >= 8 {
+        (12usize, 2usize)
+    } else {
+        (HY4_NSB, 4usize)
+    };
+    let unit_rows = blocks_per_unit * HY4_RB;
+    let g_units = nact * units_per_exp;
     let total_units = 2 * g_units;
     let tg = &mut ws.dec_tg[..];
     let tu = &mut ws.dec_tu[..];
@@ -2356,8 +2597,9 @@ fn run_decode_deterministic(
             break;
         }
         if u < g_units {
-            let a = u / HY4_NUNIT;
-            let b = u % HY4_NUNIT;
+            let a = u / units_per_exp;
+            let su = u % units_per_exp;
+            let b_base = su * blocks_per_unit;
             // SAFETY: a < nact bounds act_e/act_o/act_n slices.
             let (eid, p0, m) = unsafe {
                 (
@@ -2369,12 +2611,13 @@ fn run_decode_deterministic(
             let (meta, body) = arena.expert(layer, eid).unwrap();
             let row_b = HY4_NSB * meta.gu_code.superblock_bytes();
             let wgu = &body[3072..];
-            let wg = &wgu[b * HY4_RB * row_b..(b + 1) * HY4_RB * row_b];
-            let wu = &wgu[(HY4_D + b * HY4_RB) * row_b..(HY4_D + (b + 1) * HY4_RB) * row_b];
+            let wg = &wgu[su * unit_rows * row_b..(su + 1) * unit_rows * row_b];
+            let wu =
+                &wgu[(HY4_D + su * unit_rows) * row_b..(HY4_D + (su + 1) * unit_rows) * row_b];
 
             let mut g0 = 0usize;
             while g0 < m {
-                let mg = (m - g0).min(32);
+                let mg = (m - g0).min(8);
                 for (i, xp) in xptrs[..mg].iter_mut().enumerate() {
                     // SAFETY: p0 + g0 + i < total_pairs and pair_tok points to valid token index < tokens.
                     let pt = unsafe { *ptrs.pair_tok.add(p0 + g0 + i) };
@@ -2384,33 +2627,35 @@ fn run_decode_deterministic(
                 rows_gemm_decode_dispatch(
                     meta.gu_code,
                     wg,
-                    HY4_RB,
+                    unit_rows,
                     &xptrs[..mg],
-                    &mut tg[..mg * HY4_RB],
+                    &mut tg[..mg * unit_rows],
                     hi,
                     pf_rows,
                 );
                 rows_gemm_decode_dispatch(
                     meta.gu_code,
                     wu,
-                    HY4_RB,
+                    unit_rows,
                     &xptrs[..mg],
-                    &mut tu[..mg * HY4_RB],
+                    &mut tu[..mg * unit_rows],
                     hi,
                     pf_rows,
                 );
 
                 #[cfg(target_arch = "x86_64")]
                 if has_fast_avx512() {
-                    // SAFETY: body starts with HY4_D fp16 scales and h2_act[p0+g0..+mg] block b is exclusively owned by (a, b).
+                    // SAFETY: body starts with HY4_D fp16 scales and each (a, su) owns disjoint block ranges in h2_act[p0+g0..+mg].
                     unsafe {
-                        avx512::swiglu_quant_store_exact_batch_hi(
+                        avx512::swiglu_quant_store_exact_batch_hi_strided(
                             tg.as_ptr(),
                             tu.as_ptr(),
-                            (body.as_ptr() as *const u16).add(b * HY4_RB),
+                            unit_rows,
+                            body.as_ptr() as *const u16,
                             ptrs.h2_act.add(p0 + g0),
                             mg,
-                            b,
+                            b_base,
+                            blocks_per_unit,
                             hi,
                         );
                     }
@@ -2418,33 +2663,37 @@ fn run_decode_deterministic(
                     continue;
                 }
 
-                let mut sq = [0.0f32; HY4_RB];
-                for i in 0..HY4_RB {
-                    let off = (b * HY4_RB + i) * 2;
-                    sq[i] = fp16_to_fp32(u16::from_le_bytes([body[off], body[off + 1]]));
-                }
-                for i in 0..mg {
-                    let mut h = [0.0f32; HY4_RB];
-                    let g_sl = &tg[i * HY4_RB..(i + 1) * HY4_RB];
-                    let u_sl = &tu[i * HY4_RB..(i + 1) * HY4_RB];
-                    for d in 0..HY4_RB {
-                        h[d] = swiglu_scalar(g_sl[d], u_sl[d], sq[d]);
+                for sub in 0..blocks_per_unit {
+                    let b = b_base + sub;
+                    let col_off = sub * HY4_RB;
+                    let mut sq = [0.0f32; HY4_RB];
+                    for i in 0..HY4_RB {
+                        let off = (b * HY4_RB + i) * 2;
+                        sq[i] = fp16_to_fp32(u16::from_le_bytes([body[off], body[off + 1]]));
                     }
-                    let mut blk = BlockQ8_1G64::default();
-                    quantize_q8_1_g64_scalar(&h, core::slice::from_mut(&mut blk));
-                    // SAFETY: h2_act[p0 + g0 + i] block b is disjoint across all (a, b) units.
-                    unsafe {
-                        let h2 = ptrs.h2_act.add(p0 + g0 + i);
-                        if hi {
-                            let mut blk2 = BlockQ8_1G64::default();
-                            residual_blocks_q8_1(
-                                &h,
-                                core::slice::from_ref(&blk),
-                                core::slice::from_mut(&mut blk2),
-                            );
-                            store_block_scalar_hi_ptr(h2, b, &blk, Some(&blk2));
-                        } else {
-                            store_block_scalar_hi_ptr(h2, b, &blk, None);
+                    for i in 0..mg {
+                        let mut h = [0.0f32; HY4_RB];
+                        let g_sl = &tg[i * unit_rows + col_off..i * unit_rows + col_off + HY4_RB];
+                        let u_sl = &tu[i * unit_rows + col_off..i * unit_rows + col_off + HY4_RB];
+                        for d in 0..HY4_RB {
+                            h[d] = swiglu_scalar(g_sl[d], u_sl[d], sq[d]);
+                        }
+                        let mut blk = BlockQ8_1G64::default();
+                        quantize_q8_1_g64_scalar(&h, core::slice::from_mut(&mut blk));
+                        // SAFETY: h2_act[p0 + g0 + i] blocks [b_base..b_base+blocks_per_unit) are disjoint across all (a, su) units.
+                        unsafe {
+                            let h2 = ptrs.h2_act.add(p0 + g0 + i);
+                            if hi {
+                                let mut blk2 = BlockQ8_1G64::default();
+                                residual_blocks_q8_1(
+                                    &h,
+                                    core::slice::from_ref(&blk),
+                                    core::slice::from_mut(&mut blk2),
+                                );
+                                store_block_scalar_hi_ptr(h2, b, &blk, Some(&blk2));
+                            } else {
+                                store_block_scalar_hi_ptr(h2, b, &blk, None);
+                            }
                         }
                     }
                 }
@@ -2453,10 +2702,11 @@ fn run_decode_deterministic(
             sh.gdone[a].0.fetch_add(1, Ordering::Release);
         } else {
             let v = u - g_units;
-            let a = v / HY4_NUNIT;
-            let c = v % HY4_NUNIT;
+            let a = v / units_per_exp;
+            let su = v % units_per_exp;
+            let c_base = su * blocks_per_unit;
             let mut spins = 0u32;
-            while sh.gdone[a].0.load(Ordering::Acquire) < HY4_NUNIT {
+            while sh.gdone[a].0.load(Ordering::Acquire) < units_per_exp {
                 core::hint::spin_loop();
                 spins = spins.wrapping_add(1);
                 if (spins & 0xFFFF) == 0 {
@@ -2473,7 +2723,8 @@ fn run_decode_deterministic(
             };
             let (meta, body) = arena.expert(layer, eid).unwrap();
             let row_b = HY4_NSB * meta.dn_code.superblock_bytes();
-            let wd = &body[meta.dn_off + c * HY4_RB * row_b..meta.dn_off + (c + 1) * HY4_RB * row_b];
+            let wd = &body
+                [meta.dn_off + su * unit_rows * row_b..meta.dn_off + (su + 1) * unit_rows * row_b];
 
             let mut g0 = 0usize;
             while g0 < m {
@@ -2482,69 +2733,65 @@ fn run_decode_deterministic(
                     // SAFETY: gdone[a] Acquire ensures h2_act[p0+g0+i] is fully written.
                     *xp = unsafe { (*ptrs.h2_act.add(p0 + g0 + i)).as_ptrs() };
                 }
-                rows_gemm_decode_dispatch(
-                    meta.dn_code,
-                    wd,
-                    HY4_RB,
-                    &xptrs[..mg],
-                    &mut tg[..mg * HY4_RB],
-                    hi,
-                    pf_rows,
-                );
-                for i in 0..mg {
-                    // SAFETY: y_buf[(p0+g0+i)*HY4_D + c*HY4_RB ..] is exclusively owned by (a, c).
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            tg.as_ptr().add(i * HY4_RB),
-                            ptrs.y_buf.add((p0 + g0 + i) * HY4_D + c * HY4_RB),
-                            HY4_RB,
-                        );
-                    }
+                // SAFETY: y_buf columns [su*unit_rows .. (su+1)*unit_rows) for pairs [p0+g0 .. +mg) are exclusively owned by (a, su).
+                unsafe {
+                    rows_gemm_decode_strided_ptr_dispatch(
+                        meta.dn_code,
+                        wd,
+                        unit_rows,
+                        HY4_D,
+                        &xptrs[..mg],
+                        ptrs.y_buf.add((p0 + g0) * HY4_D + su * unit_rows),
+                        hi,
+                        pf_rows,
+                    );
                 }
                 g0 += mg;
             }
 
-            if sh.dn_cc[c].0.fetch_add(1, Ordering::AcqRel) == nact - 1 {
-                let c_off = c * HY4_RB;
-                for tl in 0..tokens {
-                    #[cfg(target_arch = "x86_64")]
-                    if has_fast_avx512() {
-                        // SAFETY: dn_cc[c] AcqRel ensures all y_buf[*][c_off..c_off+64] are written; z_out slice is exclusive to c.
-                        unsafe {
-                            avx512::reduce_topk_64_avx512(
-                                ptrs.pos_of.add(tl * HY4_TOPK),
-                                job.w.add(tl * HY4_TOPK),
-                                ptrs.y_buf,
-                                c_off,
-                                job.z_out.add(tl * HY4_D + c_off),
-                                HY4_TOPK,
-                            );
-                        }
-                        continue;
-                    }
-                    let mut acc = [0.0f32; HY4_RB];
-                    for s in 0..HY4_TOPK {
-                        // SAFETY: tl < tokens and s < HY4_TOPK stay within pos_of and w buffers.
-                        let p = unsafe { *ptrs.pos_of.add(tl * HY4_TOPK + s) };
-                        if p < 0 {
+            if sh.dn_cc[su].0.fetch_add(1, Ordering::AcqRel) == nact - 1 {
+                for c in c_base..(c_base + blocks_per_unit) {
+                    let c_off = c * HY4_RB;
+                    for tl in 0..tokens {
+                        #[cfg(target_arch = "x86_64")]
+                        if has_fast_avx512() {
+                            // SAFETY: dn_cc[su] AcqRel ensures all y_buf[*][c_off..c_off+64] are written; z_out slice is exclusive to su.
+                            unsafe {
+                                avx512::reduce_topk_64_avx512(
+                                    ptrs.pos_of.add(tl * HY4_TOPK),
+                                    job.w.add(tl * HY4_TOPK),
+                                    ptrs.y_buf,
+                                    c_off,
+                                    job.z_out.add(tl * HY4_D + c_off),
+                                    HY4_TOPK,
+                                );
+                            }
                             continue;
                         }
-                        // SAFETY: w and y_buf indices are valid by construction.
-                        unsafe {
-                            let wt = *job.w.add(tl * HY4_TOPK + s);
-                            let yp = ptrs.y_buf.add((p as usize) * HY4_D + c_off);
-                            for i in 0..HY4_RB {
-                                acc[i] += wt * *yp.add(i);
+                        let mut acc = [0.0f32; HY4_RB];
+                        for s in 0..HY4_TOPK {
+                            // SAFETY: tl < tokens and s < HY4_TOPK stay within pos_of and w buffers.
+                            let p = unsafe { *ptrs.pos_of.add(tl * HY4_TOPK + s) };
+                            if p < 0 {
+                                continue;
+                            }
+                            // SAFETY: w and y_buf indices are valid by construction.
+                            unsafe {
+                                let wt = *job.w.add(tl * HY4_TOPK + s);
+                                let yp = ptrs.y_buf.add((p as usize) * HY4_D + c_off);
+                                for i in 0..HY4_RB {
+                                    acc[i] += wt * *yp.add(i);
+                                }
                             }
                         }
-                    }
-                    // SAFETY: z_out[tl*HY4_D + c_off .. +64] is exclusively written by the thread completing dn_cc[c].
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            acc.as_ptr(),
-                            job.z_out.add(tl * HY4_D + c_off),
-                            HY4_RB,
-                        );
+                        // SAFETY: z_out[tl*HY4_D + c_off .. +64] is exclusively written by the thread completing dn_cc[su].
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                acc.as_ptr(),
+                                job.z_out.add(tl * HY4_D + c_off),
+                                HY4_RB,
+                            );
+                        }
                     }
                 }
             }

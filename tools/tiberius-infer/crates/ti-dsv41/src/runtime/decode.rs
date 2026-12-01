@@ -3831,7 +3831,11 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
             let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
-                || (nt >= 2 && nt <= 8 && self.opt_mt && self.decode_mt_pcie_frac > 0.0))
+                || (nt >= 2
+                    && nt <= 8
+                    && self.opt_mt
+                    && self.decode_mt_pcie_frac > 0.0
+                    && self.pcie_misses.len() >= 3))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
                 let exp_pairs = &self.exp_pairs;
@@ -4558,7 +4562,11 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
             let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
-                || (nt >= 2 && nt <= 8 && self.opt_mt && self.decode_mt_pcie_frac > 0.0))
+                || (nt >= 2
+                    && nt <= 8
+                    && self.opt_mt
+                    && self.decode_mt_pcie_frac > 0.0
+                    && self.pcie_misses.len() >= 3))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
                 let exp_pairs = &self.exp_pairs;

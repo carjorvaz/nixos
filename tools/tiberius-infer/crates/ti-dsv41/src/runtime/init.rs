@@ -220,6 +220,23 @@ impl Dsv41Runtime {
         }
         let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
+        let dspark_r4_preload = if rt_cfg.dspark_q2k_r4 {
+            let spec_wants_dspark = match std::env::var("TI_DSV41_SPEC_MODE") {
+                Ok(m) => matches!(m.trim().to_ascii_lowercase().as_str(), "dspark" | "hybrid"),
+                Err(_) => true,
+            };
+            if spec_wants_dspark {
+                rt_cfg
+                    .dspark_gguf
+                    .as_ref()
+                    .filter(|p| !p.as_os_str().is_empty() && p.is_file())
+                    .map(|p| crate::dspark::spawn_dspark_r4_preload(p.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let model = GgufModel::open(model_path)
             .map_err(|e| format!("failed opening GGUF {}: {e}", model_path.display()))?;
@@ -720,6 +737,7 @@ impl Dsv41Runtime {
             decode_graphs: [None, None, None, None, None, None, None, None, None],
             gpu_breakdown,
             dspark_main_hidden: None,
+            dspark_r4_preload,
             _cublas: cublas,
             stream,
             stream_d2h,

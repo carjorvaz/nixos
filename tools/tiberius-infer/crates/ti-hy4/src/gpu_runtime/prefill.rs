@@ -9,8 +9,8 @@ use crate::dfly2::DevTensorDesc;
 use crate::weights::weight_fmt_to_sk;
 
 use super::{
-    BatchTokenStep, HcTriple, Hy4GpuRuntime, PreparedLinearInput, TrunkDevTensor, ATTN_SUBCHUNK,
-    PREFILL_K_BLK,
+    use_4w_f32_gemv, use_4w_sk_gemv, BatchTokenStep, HcTriple, Hy4GpuRuntime, PreparedLinearInput,
+    TrunkDevTensor, ATTN_SUBCHUNK, HC_PRE_SPLITS, MAX_LOGIT_ROWS, PREFILL_K_BLK,
 };
 
 impl Hy4GpuRuntime {
@@ -21,6 +21,26 @@ impl Hy4GpuRuntime {
         n_elems: usize,
     ) -> Result<(), String> {
         let (mut ps, mut pd) = (src_dptr, dst_dptr);
+        if (n_elems & 3) == 0 && (src_dptr & 15) == 0 && (dst_dptr & 7) == 0 {
+            let n4 = n_elems >> 2;
+            let mut n4_i = n4 as i32;
+            let grid = (((n4 + 255) / 256) as u32).max(1);
+            // SAFETY: src_dptr is 16-byte aligned, dst_dptr is 8-byte aligned, and both hold n4*4 elements.
+            unsafe {
+                let mut a: [*mut c_void; 3] = [
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut pd as *mut _ as *mut c_void,
+                    &mut n4_i as *mut _ as *mut c_void,
+                ];
+                return self.kernels.k_f32_to_f16_v4.launch(
+                    (grid, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                );
+            }
+        }
         let mut tot_i = n_elems as i32;
         let grid = (((n_elems + 255) / 256) as u32).max(1);
         // SAFETY: src_dptr and dst_dptr hold at least n_elems elements within allocated device buffers.
@@ -118,37 +138,30 @@ impl Hy4GpuRuntime {
         hi: bool,
     ) -> Result<(), String> {
         assert!(
-            mc.saturating_mul(k) <= self.d_qs1.bytes(),
+            mc.saturating_mul(k).saturating_mul(2) <= self.d_q12.bytes(),
             "q8 quant scratch overflow: mc={mc} k={k} cap={}",
-            self.d_qs1.bytes()
+            self.d_q12.bytes()
         );
-        let (mut px, mut pq1, mut pd1, mut ps1, mut pq2, mut pd2, mut ps2) = (
+        let (mut px, mut pq12, mut pds4) = (
             x_dptr,
-            self.d_qs1.as_device_ptr(),
-            self.d_d1.as_device_ptr(),
-            self.d_s1.as_device_ptr(),
-            self.d_qs2.as_device_ptr(),
-            self.d_d2.as_device_ptr(),
-            self.d_s2.as_device_ptr(),
+            self.d_q12.as_device_ptr(),
+            self.d_ds4.as_device_ptr(),
         );
         let (mut k_i, mut m_i, mut hi_arg) = (k as i32, mc as i32, if hi { 1i32 } else { 0i32 });
-        // SAFETY: x_dptr and Q8 scratch buffers cover mc rows of k elements (k divisible by 64).
+        let grid_x = ((((k / 64) + 3) / 4) as u32).max(1);
+        // SAFETY: x_dptr, d_q12, and d_ds4 cover mc rows of k elements (k divisible by 64).
         unsafe {
-            let mut qp: [*mut c_void; 10] = [
+            let mut qp: [*mut c_void; 6] = [
                 &mut px as *mut _ as *mut c_void,
-                &mut pq1 as *mut _ as *mut c_void,
-                &mut pd1 as *mut _ as *mut c_void,
-                &mut ps1 as *mut _ as *mut c_void,
-                &mut pq2 as *mut _ as *mut c_void,
-                &mut pd2 as *mut _ as *mut c_void,
-                &mut ps2 as *mut _ as *mut c_void,
+                &mut pq12 as *mut _ as *mut c_void,
+                &mut pds4 as *mut _ as *mut c_void,
                 &mut k_i as *mut _ as *mut c_void,
                 &mut m_i as *mut _ as *mut c_void,
                 &mut hi_arg as *mut _ as *mut c_void,
             ];
             self.kernels.k_quant.launch(
-                ((k / 64) as u32, mc as u32, 1),
-                (32, 1, 1),
+                (grid_x, mc as u32, 1),
+                (128, 1, 1),
                 0,
                 &self.stream,
                 &mut qp,
@@ -183,16 +196,12 @@ impl Hy4GpuRuntime {
         hi: bool,
         row_off: usize,
     ) -> Result<(), String> {
-        let qs_byte_off = (row_off * (k / 4) * 4) as u64;
-        let ds_byte_off = (row_off * (k / 64) * 4) as u64;
-        let (mut pw, mut pq1, mut pd1, mut ps1, mut pq2, mut pd2, mut ps2, mut py) = (
+        let q12_byte_off = (row_off * k * 2) as u64;
+        let ds4_byte_off = (row_off * (k / 64) * 16) as u64;
+        let (mut pw, mut pq12, mut pds4, mut py) = (
             w_dptr,
-            self.d_qs1.as_device_ptr() + qs_byte_off,
-            self.d_d1.as_device_ptr() + ds_byte_off,
-            self.d_s1.as_device_ptr() + ds_byte_off,
-            self.d_qs2.as_device_ptr() + qs_byte_off,
-            self.d_d2.as_device_ptr() + ds_byte_off,
-            self.d_s2.as_device_ptr() + ds_byte_off,
+            self.d_q12.as_device_ptr() + q12_byte_off,
+            self.d_ds4.as_device_ptr() + ds4_byte_off,
             y_dptr,
         );
         let (mut n_i, mut k_i, mut m_i, mut hi_arg) = (
@@ -202,14 +211,12 @@ impl Hy4GpuRuntime {
             if hi { 1i32 } else { 0i32 },
         );
         if format == WeightFormat::Q8Row {
-            // SAFETY: weight, prepared Q8 scratch, and y_dptr cover mc x n output for Q8Row GEMV.
+            // SAFETY: weight, packed Q8 scratch, and y_dptr cover mc x n output for Q8Row GEMV.
             unsafe {
-                let mut gp: [*mut c_void; 10] = [
+                let mut gp: [*mut c_void; 8] = [
                     &mut pw as *mut _ as *mut c_void,
-                    &mut pq1 as *mut _ as *mut c_void,
-                    &mut pd1 as *mut _ as *mut c_void,
-                    &mut pq2 as *mut _ as *mut c_void,
-                    &mut pd2 as *mut _ as *mut c_void,
+                    &mut pq12 as *mut _ as *mut c_void,
+                    &mut pds4 as *mut _ as *mut c_void,
                     &mut py as *mut _ as *mut c_void,
                     &mut n_i as *mut _ as *mut c_void,
                     &mut k_i as *mut _ as *mut c_void,
@@ -225,24 +232,33 @@ impl Hy4GpuRuntime {
                 )?;
             }
         } else {
-            let func = match format {
-                WeightFormat::S3K => &self.kernels.k_s3k,
-                WeightFormat::S4K => &self.kernels.k_s4k,
-                WeightFormat::S5K => &self.kernels.k_s5k,
-                WeightFormat::S6K => &self.kernels.k_s6k,
-                WeightFormat::S8K => &self.kernels.k_s8k,
-                other => return Err(format!("unsupported GPU linear format {:?}", other)),
+            let use_4w = use_4w_sk_gemv(n, k);
+            let func = if use_4w {
+                match format {
+                    WeightFormat::S3K => &self.kernels.k_s3k_4w,
+                    WeightFormat::S4K => &self.kernels.k_s4k_4w,
+                    WeightFormat::S5K => &self.kernels.k_s5k_4w,
+                    WeightFormat::S6K => &self.kernels.k_s6k_4w,
+                    WeightFormat::S8K => &self.kernels.k_s8k_4w,
+                    other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                }
+            } else {
+                match format {
+                    WeightFormat::S3K => &self.kernels.k_s3k,
+                    WeightFormat::S4K => &self.kernels.k_s4k,
+                    WeightFormat::S5K => &self.kernels.k_s5k,
+                    WeightFormat::S6K => &self.kernels.k_s6k,
+                    WeightFormat::S8K => &self.kernels.k_s8k,
+                    other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                }
             };
-            // SAFETY: weight, prepared Q8 scratch, and y_dptr cover mc x n output for S_K GEMV.
+            let grid_x = if use_4w { n as u32 } else { ((n + 3) / 4) as u32 };
+            // SAFETY: weight, packed Q8 scratch, and y_dptr cover mc x n output for S_K GEMV.
             unsafe {
-                let mut gp: [*mut c_void; 12] = [
+                let mut gp: [*mut c_void; 8] = [
                     &mut pw as *mut _ as *mut c_void,
-                    &mut pq1 as *mut _ as *mut c_void,
-                    &mut pd1 as *mut _ as *mut c_void,
-                    &mut ps1 as *mut _ as *mut c_void,
-                    &mut pq2 as *mut _ as *mut c_void,
-                    &mut pd2 as *mut _ as *mut c_void,
-                    &mut ps2 as *mut _ as *mut c_void,
+                    &mut pq12 as *mut _ as *mut c_void,
+                    &mut pds4 as *mut _ as *mut c_void,
                     &mut py as *mut _ as *mut c_void,
                     &mut n_i as *mut _ as *mut c_void,
                     &mut k_i as *mut _ as *mut c_void,
@@ -250,7 +266,7 @@ impl Hy4GpuRuntime {
                     &mut hi_arg as *mut _ as *mut c_void,
                 ];
                 func.launch(
-                    (((n + 3) / 4) as u32, 1, 1),
+                    (grid_x, 1, 1),
                     (128, 1, 1),
                     0,
                     &self.stream,
@@ -269,24 +285,7 @@ impl Hy4GpuRuntime {
         hi: bool,
     ) -> Result<PreparedLinearInput, String> {
         if m >= 16 && self.cublas.is_some() {
-            let (mut px, mut pd) = (x_dptr, self.d_x_f16.as_device_ptr());
-            let mut tot_i = (m * k) as i32;
-            let grid = (((m * k + 255) / 256) as u32).max(1);
-            // SAFETY: x_dptr and d_x_f16 hold at least m*k elements within pre-allocated buffers.
-            unsafe {
-                let mut a: [*mut c_void; 3] = [
-                    &mut px as *mut _ as *mut c_void,
-                    &mut pd as *mut _ as *mut c_void,
-                    &mut tot_i as *mut _ as *mut c_void,
-                ];
-                self.kernels.k_f32_to_f16.launch(
-                    (grid, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut a,
-                )?;
-            }
+            self.f32_to_f16_range(x_dptr, self.d_x_f16.as_device_ptr(), m * k)?;
             return Ok(PreparedLinearInput::CublasF16);
         }
         if m <= 8 {
@@ -371,24 +370,7 @@ impl Hy4GpuRuntime {
         if m >= 16 && n * k <= self.max_w_f16_elems {
             if let Some(ref cb) = self.cublas {
                 self.dequant_weight_to_f16(w_dptr, format, n, k)?;
-                let (mut px, mut pd) = (x_dptr, self.d_x_f16.as_device_ptr());
-                let mut tot_i = (m * k) as i32;
-                let grid = (((m * k + 255) / 256) as u32).max(1);
-                // SAFETY: x_dptr and d_x_f16 hold at least m*k elements within pre-allocated buffers.
-                unsafe {
-                    let mut a: [*mut c_void; 3] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pd as *mut _ as *mut c_void,
-                        &mut tot_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_f32_to_f16.launch(
-                        (grid, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
+                self.f32_to_f16_range(x_dptr, self.d_x_f16.as_device_ptr(), m * k)?;
                 return cb.gemm_f16_tn_f32(
                     self.d_w_f16.as_device_ptr(),
                     self.d_x_f16.as_device_ptr(),
@@ -402,6 +384,13 @@ impl Hy4GpuRuntime {
         }
 
         if format == WeightFormat::F32 {
+            let use_4w = use_4w_f32_gemv(n, k);
+            let f32_fn = if use_4w {
+                &self.kernels.k_f32_row_4w
+            } else {
+                &self.kernels.k_f32_row
+            };
+            let grid_x = if use_4w { n as u32 } else { ((n + 3) / 4) as u32 };
             let mut m0 = 0usize;
             while m0 < m {
                 let mc = (m - m0).min(8);
@@ -419,8 +408,8 @@ impl Hy4GpuRuntime {
                         &mut k_i as *mut _ as *mut c_void,
                         &mut m_i as *mut _ as *mut c_void,
                     ];
-                    self.kernels.k_f32_row.launch(
-                        (((n + 3) / 4) as u32, 1, 1),
+                    f32_fn.launch(
+                        (grid_x, 1, 1),
                         (128, 1, 1),
                         0,
                         &self.stream,
@@ -501,6 +490,51 @@ impl Hy4GpuRuntime {
         );
         let (mut hid_i, mut nout_i) = (cfg.hidden as i32, nout as i32);
         let (mut re, mut he, mut hm) = (cfg.rms_eps, cfg.hc_eps, cfg.hc_mag);
+        if sub_m <= MAX_LOGIT_ROWS && cfg.hidden == 3072 && (nout == 4 || nout == 8) {
+            let mut ppart = self.d_hc_partials.as_device_ptr();
+            let mut splits_i = HC_PRE_SPLITS as i32;
+            // SAFETY: HC weight pointers, d_hc_partials, and sub0..sub0+sub_m slices stay within allocated device buffers.
+            unsafe {
+                let mut a_dot: [*mut c_void; 6] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pfn as *mut _ as *mut c_void,
+                    &mut ppart as *mut _ as *mut c_void,
+                    &mut hid_i as *mut _ as *mut c_void,
+                    &mut nout_i as *mut _ as *mut c_void,
+                    &mut splits_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_hc_pre_dot_split.launch(
+                    (HC_PRE_SPLITS as u32, sub_m as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a_dot,
+                )?;
+                let mut a_fin: [*mut c_void; 13] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut ppart as *mut _ as *mut c_void,
+                    &mut psc as *mut _ as *mut c_void,
+                    &mut pbs as *mut _ as *mut c_void,
+                    &mut pnw as *mut _ as *mut c_void,
+                    &mut pcur as *mut _ as *mut c_void,
+                    &mut ppost as *mut _ as *mut c_void,
+                    &mut hid_i as *mut _ as *mut c_void,
+                    &mut nout_i as *mut _ as *mut c_void,
+                    &mut splits_i as *mut _ as *mut c_void,
+                    &mut re as *mut _ as *mut c_void,
+                    &mut he as *mut _ as *mut c_void,
+                    &mut hm as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_hc_pre_finish.launch(
+                    (sub_m as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a_fin,
+                )?;
+            }
+            return Ok(());
+        }
         // SAFETY: HC weight pointers and sub0..sub0+sub_m slices stay within allocated device buffers.
         unsafe {
             let mut args: [*mut c_void; 12] = [
@@ -864,7 +898,7 @@ impl Hy4GpuRuntime {
                         &mut cid as *mut _ as *mut c_void,
                     ];
                     self.kernels.k_mla_prep_q_sk.launch(
-                        (l.nh as u32, 1, 1),
+                        (l.nh as u32, 8, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -948,7 +982,7 @@ impl Hy4GpuRuntime {
                     self.kernels.k_mla_vup_gate_sk.launch(
                         (64, l.nh as u32, 1),
                         (128, 1, 1),
-                        0,
+                        (sub_m * 512 * 4) as u32,
                         &self.stream,
                         &mut a,
                     )?;
@@ -962,26 +996,7 @@ impl Hy4GpuRuntime {
             let kv_b_f16_ptr = self.d_w_f16.as_device_ptr();
 
             if l.kv_b_code == 0 {
-                let (mut pi, mut po, mut n_el) = (
-                    l.kv_b.dev_ptr,
-                    kv_b_f16_ptr,
-                    (l.kv_b.n * l.kv_b.k) as i32,
-                );
-                // SAFETY: kv_b and d_w_f16 hold l.kv_b.n * l.kv_b.k elements.
-                unsafe {
-                    let mut a: [*mut c_void; 3] = [
-                        &mut pi as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut n_el as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_f32_to_f16.launch(
-                        (((n_el as usize + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
+                self.f32_to_f16_range(l.kv_b.dev_ptr, kv_b_f16_ptr, l.kv_b.n * l.kv_b.k)?;
             } else {
                 let (mut pw, mut po) = (l.kv_b.dev_ptr, kv_b_f16_ptr);
                 let (mut n_i, mut k_i, mut cid) =
@@ -1005,25 +1020,7 @@ impl Hy4GpuRuntime {
                 }
             }
 
-            {
-                let mut n_qb = (sub_m * l.nh * 256) as i32;
-                let (mut pi, mut po) = (self.d_q_b.as_device_ptr(), qb_f16_ptr);
-                // SAFETY: d_q_b and qb_f16_ptr hold sub_m * l.nh * 256 elements within workspace.
-                unsafe {
-                    let mut a: [*mut c_void; 3] = [
-                        &mut pi as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut n_qb as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_f32_to_f16.launch(
-                        (((n_qb as usize + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
+            self.f32_to_f16_range(self.d_q_b.as_device_ptr(), qb_f16_ptr, sub_m * l.nh * 256)?;
 
             cb.gemm_strided_batched_f16_in(
                 CUBLAS_OP_N,
@@ -1436,23 +1433,7 @@ impl Hy4GpuRuntime {
                         )?;
                     }
                 }
-                let mut n_ctx = (sub_m * l.nh * 512) as i32;
-                let (mut pi, mut po) = (self.d_ctx.as_device_ptr(), ctx_f16_ptr);
-                // SAFETY: d_ctx and ctx_f16_ptr hold sub_m * l.nh * 512 elements within workspace.
-                unsafe {
-                    let mut a: [*mut c_void; 3] = [
-                        &mut pi as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut n_ctx as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_f32_to_f16.launch(
-                        (((n_ctx as usize + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
+                self.f32_to_f16_range(self.d_ctx.as_device_ptr(), ctx_f16_ptr, sub_m * l.nh * 512)?;
             }
 
             let wv_ptr = kv_b_f16_ptr + (192 * 512 * 2) as u64;
@@ -1857,7 +1838,11 @@ impl Hy4GpuRuntime {
             self.d_f3m.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64,
             sub_m,
             hi,
-        )
+        )?;
+        if sub0 == 0 && sub_m <= 8 {
+            self.quantize_q8_chunk(self.d_z_in.as_device_ptr(), HY4_D, sub_m, self.moe_hi)?;
+        }
+        Ok(())
     }
 
     pub(super) fn launch_layer_part_c(

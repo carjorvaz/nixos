@@ -22,14 +22,14 @@
     "--preload-experts",
     "--threads", "12",
     "--vram-experts-mib", "12800",
-    "--vcache-frac", "0.45",
+    "--vcache-frac", "0.40",
     "--vcache-max-swaps", "1",
     "--moe-act", "hi",
     "--max-kv-tokens", "36864",
     "--prefill-chunk", "2048",
     "--prefill-cpu-frac", "0.75",
     "--draft", "dfly2",
-    "--dfly-max-k", "4",
+    "--dfly-max-k", "3",
     "--dfly-conf", "0.40",
     "--port", "8080"
   ]

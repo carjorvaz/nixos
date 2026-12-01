@@ -12,8 +12,9 @@ use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{
     build_dspark_block_inputs, estimate_dspark_vram_reserve_mib, plan_dspark_kv_injection,
     plan_dspark_prefill_chunks, CascadeDecision, Dspark1017Config, DsparkConfidenceScheduler,
-    DsparkGgufManifest, HybridDraftCascade, PrunedDraftVocab, TargetEntropyGate,
-    DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_NOISE_TOKEN_ID,
+    DsparkGgufManifest, HybridDraftCascade, LiveVerifyCostTracker, PrunedDraftVocab,
+    TargetEntropyGate, DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS,
+    DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP, DSPARK_NOISE_TOKEN_ID,
     DSPARK_SLIDING_WINDOW,
 };
 use ti_dsv41::kv::{
@@ -1969,12 +1970,12 @@ fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
         scenario,
         seed,
         0,
-        DEFAULT_R4_MAX_MIB >= 16_384
+        DEFAULT_R4_MAX_MIB >= 12_288
             && DEFAULT_R4_MAX_MIB <= 32_768
             && DEFAULT_R4_MAX_MIB % 1024 == 0
             && moe_r4.r4_repacked_experts() == 0
             && moe_r4.r4_arena_bytes() == 0,
-        "DEFAULT_R4_MAX_MIB in 16..32 GiB GiB-aligned and lazy zero-startup allocation",
+        "DEFAULT_R4_MAX_MIB in 12..32 GiB GiB-aligned and lazy zero-startup allocation",
         || {
             format!(
                 "default_mib={DEFAULT_R4_MAX_MIB} repacked={} arena={}",
@@ -3290,8 +3291,6 @@ fn run_dsv41_multislot_kv_and_dspark_rewind_dst(
     Ok((checks, trace_hash))
 }
 
-const DSPARK_HYBRID_TARGET_R4_MAX_MIB: usize = 10_240;
-
 fn effective_hybrid_r4_max_mib(cfg: &Dsv41RuntimeConfig) -> usize {
     if cfg.cpu_r4 && !cfg.r4_eager && cfg.r4_max_mib == DEFAULT_R4_MAX_MIB {
         DSPARK_HYBRID_TARGET_R4_MAX_MIB
@@ -3484,7 +3483,7 @@ fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Resul
     })
     .map_err(|e| SimFailure::new(SUITE, scenario, seed, 301, "parse_from deterministic", e))?;
     let custom_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
-        "TI_DSV41_R4_MAX_MIB" => Some("8192".to_string()),
+        "TI_DSV41_R4_MAX_MIB" => Some("6144".to_string()),
         _ => None,
     })
     .map_err(|e| SimFailure::new(SUITE, scenario, seed, 302, "parse_from custom r4", e))?;
@@ -3504,8 +3503,8 @@ fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Resul
         scenario,
         seed,
         305,
-        DEFAULT_R4_MAX_MIB == 16_384
-            && def_cfg.r4_max_mib == 16_384
+        DEFAULT_R4_MAX_MIB == 12_288
+            && def_cfg.r4_max_mib == 12_288
             && def_cfg.r4_prewarm_mib == 0
             && def_cfg.r4_bg_prewarm_mib == 0
             && def_cfg.cpu_r4
@@ -3515,7 +3514,7 @@ fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Resul
             && !det_parsed.r4_async
             && det_parsed.r4_prewarm_mib == 0
             && det_parsed.r4_bg_prewarm_mib == 0,
-        "DEFAULT_R4_MAX_MIB=16384 and r4_prewarm_mib==0 default RAM-safety invariants",
+        "DEFAULT_R4_MAX_MIB=12288 and r4_prewarm_mib==0 default RAM-safety invariants",
         || {
             format!(
                 "default_mib={DEFAULT_R4_MAX_MIB} cfg_mib={} prewarm={} bg_prewarm={}",
@@ -3535,20 +3534,104 @@ fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Resul
         scenario,
         seed,
         306,
-        eff_default_hybrid == 10_240
+        DSPARK_HYBRID_TARGET_R4_MAX_MIB == 8_192
+            && eff_default_hybrid == 8_192
             && eff_default_hybrid < DEFAULT_R4_MAX_MIB
-            && eff_custom_hybrid == 8192
+            && eff_custom_hybrid == 6_144
             && eff_eager_hybrid == DEFAULT_R4_MAX_MIB
             && eff_nor4_hybrid == DEFAULT_R4_MAX_MIB
-            && hybrid_host_ram_mib < host_ram_watchdog_mib,
-        "hybrid 10 GiB (10240 MiB) R4 arena cap applies on default config, preserves explicit overrides, and fits 145 GiB watchdog",
+            && hybrid_host_ram_mib < host_ram_watchdog_mib
+            && (host_ram_watchdog_mib - hybrid_host_ram_mib) >= 16_384,
+        "hybrid 8 GiB (8192 MiB) R4 arena cap applies on default config, preserves explicit overrides, and fits 145 GiB watchdog with page-cache headroom",
         || {
             format!(
-                "eff_def={eff_default_hybrid} eff_custom={eff_custom_hybrid} eff_eager={eff_eager_hybrid} ram_mib={hybrid_host_ram_mib}/{host_ram_watchdog_mib}"
+                "const_mib={DSPARK_HYBRID_TARGET_R4_MAX_MIB} eff_def={eff_default_hybrid} eff_custom={eff_custom_hybrid} eff_eager={eff_eager_hybrid} ram_mib={hybrid_host_ram_mib}/{host_ram_watchdog_mib}"
             )
         },
     )?;
-    checks += 2;
+
+    let pcie_optin = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("0.30".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 307, "parse_from pcie_frac=0.30", e))?;
+    let pcie_half = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("0.5".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 307, "parse_from pcie_frac=0.5", e))?;
+    let pcie_one = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("1.0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 307, "parse_from pcie_frac=1.0", e))?;
+    let pcie_neg = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("-0.05".to_string()),
+        _ => None,
+    });
+    let pcie_over = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("1.05".to_string()),
+        _ => None,
+    });
+    let pcie_nan = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("NaN".to_string()),
+        _ => None,
+    });
+    let mut bad_cfg = def_cfg.clone();
+    bad_cfg.decode_mt_pcie_frac = f32::INFINITY;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        307,
+        def_cfg.decode_mt_pcie_frac == 0.0
+            && def_cfg.decode_pcie_min == usize::MAX
+            && DSPARK_LOGIT_COMPACT_CAP == 1024
+            && (pcie_optin.decode_mt_pcie_frac - 0.30).abs() < 1e-6
+            && (pcie_half.decode_mt_pcie_frac - 0.5).abs() < 1e-6
+            && (pcie_one.decode_mt_pcie_frac - 1.0).abs() < 1e-6
+            && pcie_neg.is_err()
+            && pcie_over.is_err()
+            && pcie_nan.is_err()
+            && bad_cfg.validate().is_err(),
+        "decode_mt_pcie_frac defaults to 0.0 with decode_pcie_min=usize::MAX and validates [0.0, 1.0] finite bounds",
+        || {
+            format!(
+                "def_frac={} pcie_min={} neg={pcie_neg:?} over={pcie_over:?}",
+                def_cfg.decode_mt_pcie_frac, def_cfg.decode_pcie_min
+            )
+        },
+    )?;
+
+    let plan_decode_mt_pcie_take = |nt: usize, opt_mt: bool, frac: f32, n_misses: usize| -> usize {
+        if nt >= 2 && nt <= 8 && opt_mt && frac > 0.0 && n_misses >= 3 {
+            (((n_misses as f32) * frac).round() as usize).min(8).min(n_misses)
+        } else {
+            0
+        }
+    };
+    for nt in 1..=10usize {
+        for n_misses in 0..=40usize {
+            let take_def = plan_decode_mt_pcie_take(nt, true, def_cfg.decode_mt_pcie_frac, n_misses);
+            let take_optin = plan_decode_mt_pcie_take(nt, true, pcie_optin.decode_mt_pcie_frac, n_misses);
+            let take_off = plan_decode_mt_pcie_take(nt, false, pcie_optin.decode_mt_pcie_frac, n_misses);
+            let gate_ok = if (2..=8).contains(&nt) && n_misses >= 3 {
+                take_optin <= 8 && take_optin <= n_misses && take_optin >= 1
+            } else {
+                take_optin == 0
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                308,
+                take_def == 0 && gate_ok && take_off == 0,
+                "decode M=2..8 PCIe split defaults disabled (0.0) and when opted-in activates iff nt in 2..=8, opt_mt, misses>=3 capped at 8",
+                || format!("nt={nt} n_misses={n_misses} take_def={take_def} take_optin={take_optin}"),
+            )?;
+        }
+    }
+    checks += 4;
 
     if run_io {
         let d = 512usize;
@@ -5225,12 +5308,328 @@ fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
     Ok(checks)
 }
 
+fn run_dsv41_w4_live_verify_roi_and_cooldown_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_w4_live_verify_roi_and_cooldown_dst";
+    let mut rng = SimRng::new(seed ^ 0xD544_CAFE);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x4C49_5645_524F_4904;
+
+    let mut lc = LiveVerifyCostTracker::new(34.5 + rng.next_f32() * 3.0);
+    let mut sched = DsparkConfidenceScheduler::regime_b();
+    let mut gate = TargetEntropyGate::default();
+    gate.high_entropy_nats = 1.90;
+    gate.wake_entropy_nats = 0.85;
+    gate.wake_streak_required = 3;
+    gate.base_cooldown_steps = 4;
+    gate.max_cooldown_steps = 24;
+
+    let warm_t1 = 33.5 + rng.next_f32() * 2.5;
+    lc.observe_ms(1, warm_t1);
+    for m in 2..=DSV41_MAX_SPEC_M {
+        let warm_m = warm_t1 * (1.0 + 0.26 * ((m - 1) as f32));
+        lc.observe_ms(m, warm_m);
+        lc.observe_ms(m, warm_m);
+    }
+    let hi_confs = [0.94f32, 0.91, 0.89, 0.86, 0.83];
+    let can_warm = sched.can_reach_live_roi_from_step0(hi_confs[0], DSPARK_BLOCK_SIZE, &lc);
+    let (k_warm, sp_warm) = sched.select_live_post_draft_k(&hi_confs, &lc);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        can_warm && k_warm >= 3 && sp_warm >= 1.25,
+        "warm LiveVerifyCostTracker enables step-0 ROI and selects K>=3",
+        || format!("can_warm={can_warm} k_warm={k_warm} sp_warm={sp_warm}"),
+    )?;
+    trace_hash = trace_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (k_warm as u64);
+    checks += 1;
+
+    for spike_i in 0..24u64 {
+        let prev_ema = lc.ema_ms;
+        let prev_samples = lc.samples;
+        let bad_val = match spike_i % 6 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => 0.0,
+            4 => 0.1,
+            _ => -42.0,
+        };
+        let target_m = if spike_i % 5 == 0 {
+            0
+        } else if spike_i % 5 == 1 {
+            DSV41_MAX_SPEC_M + 1
+        } else {
+            1 + (spike_i as usize % DSV41_MAX_SPEC_M)
+        };
+        lc.observe_ms(target_m, bad_val);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + spike_i,
+            lc.samples == prev_samples
+                && lc
+                    .ema_ms
+                    .iter()
+                    .zip(&prev_ema)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "LiveVerifyCostTracker ignores NaN/Inf/<=0.1/out-of-range-M injections without mutating EMA",
+            || format!("spike_i={spike_i} m={target_m} bad={bad_val}"),
+        )?;
+
+        let vm = 2 + (spike_i as usize % (DSV41_MAX_SPEC_M - 1));
+        let spike_ms = if spike_i % 2 == 0 {
+            521.0 + rng.next_f32() * 60.0
+        } else {
+            1250.0 + rng.next_f32() * 120.0
+        };
+        lc.observe_ms(vm, spike_ms);
+        sched.observe_step(
+            if spike_i % 3 == 0 { f32::NAN } else { 8.5 },
+            vm,
+            spike_ms,
+            &[0.85, 0.80, 0.75],
+            0,
+        );
+        let c0 = 0.25 + rng.next_f32() * 0.70;
+        let trial_confs = [
+            c0,
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
+        let can0 = sched.can_reach_live_roi_from_step0(c0, DSPARK_BLOCK_SIZE, &lc);
+        let (ks, sps) = sched.select_live_post_draft_k(&trial_confs, &lc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + spike_i,
+            lc.cost_ms(vm).is_finite()
+                && lc.cost_ms(vm) > 1.65 * lc.cost_ms(1)
+                && ks <= DSPARK_BLOCK_SIZE
+                && sps.is_finite()
+                && sps >= 1.0
+                && (can0 || ks == 0 || sps < 1.02 + 1e-5),
+            "extreme verify spikes remain unclamped (>1.65x), finite, and preserve step-0 prune soundness",
+            || format!("spike_i={spike_i} vm={vm} cost={} t1={} can0={can0} ks={ks} sps={sps}", lc.cost_ms(vm), lc.cost_ms(1)),
+        )?;
+        trace_hash = trace_hash
+            .wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ ((ks as u64) << 8)
+            ^ (lc.cost_ms(vm).to_bits() as u64);
+    }
+    checks += 2;
+
+    let mut lc_neg = LiveVerifyCostTracker::new(40.0);
+    let t1_neg = 38.0 + rng.next_f32() * 4.0;
+    let mut neg_ticks_checked = 0u64;
+    let neg_steps = ticks.clamp(24, 48);
+    for st in 0..neg_steps {
+        lc_neg.observe_ms(1, t1_neg);
+        for m in 2..=DSV41_MAX_SPEC_M {
+            let slow_m = t1_neg * (1.0 + 1.15 * ((m - 1) as f32));
+            lc_neg.observe_ms(m, slow_m);
+        }
+        let c0 = 0.60 + rng.next_f32() * 0.40;
+        let confs = [
+            c0,
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
+        let can0 = sched.can_reach_live_roi_from_step0(c0, DSPARK_BLOCK_SIZE, &lc_neg);
+        let (kn, spn) = sched.select_live_post_draft_k(&confs, &lc_neg);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + st,
+            lc_neg.cost_ms(2) > 2.0 * lc_neg.cost_ms(1)
+                && !can0
+                && kn == 0
+                && (spn - 1.0).abs() < 1e-6,
+            "net-negative M=2 (>2x T1) regime prunes step 0 and strictly skips k=1 without fallback",
+            || {
+                format!(
+                    "st={st} t1={} t2={} can0={can0} kn={kn} spn={spn}",
+                    lc_neg.cost_ms(1),
+                    lc_neg.cost_ms(2)
+                )
+            },
+        )?;
+        neg_ticks_checked += 1;
+        trace_hash = trace_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (st + kn as u64);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        150,
+        neg_ticks_checked >= 24,
+        "guaranteed net-negative M=2 workload ticks executed",
+        || format!("neg_ticks_checked={neg_ticks_checked}"),
+    )?;
+    checks += 2;
+
+    for trig in 0..6u64 {
+        gate.trigger_low_roi_cooldown();
+        let exp_cd = (4usize << (trig as usize).min(3)).min(24);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + trig,
+            gate.cooldown_remaining == exp_cd && !gate.allow_dspark(),
+            "Wave-4 TargetEntropyGate low-ROI cooldown backs off 4..24 steps",
+            || format!("trig={trig} cd={} exp={exp_cd}", gate.cooldown_remaining),
+        )?;
+    }
+    gate.observe_target_entropy(2.35);
+    let mut woke_at: Option<usize> = None;
+    for s in 1..=gate.max_cooldown_steps + 4 {
+        gate.observe_target_entropy(0.30);
+        if gate.allow_dspark() {
+            woke_at = Some(s);
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        220,
+        woke_at.is_some_and(|s| s <= gate.max_cooldown_steps)
+            && gate.cooldown_remaining == 0
+            && gate.consecutive_triggers == 0
+            && gate.allow_dspark(),
+        "Wave-4 TargetEntropyGate wakes cleanly within max_cooldown_steps=24 without deadlock",
+        || format!("woke_at={woke_at:?} cd={} trig={}", gate.cooldown_remaining, gate.consecutive_triggers),
+    )?;
+    trace_hash = trace_hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (woke_at.unwrap_or(0) as u64);
+    checks += 2;
+
+    let recover_steps = ticks.clamp(48, 96);
+    for rs in 0..recover_steps {
+        lc.observe_ms(1, warm_t1);
+        for m in 2..=DSV41_MAX_SPEC_M {
+            let warm_m = warm_t1 * (1.0 + 0.25 * ((m - 1) as f32));
+            lc.observe_ms(m, warm_m);
+        }
+        sched.observe_step(7.5, 4, warm_t1 * 1.75, &[0.92, 0.90, 0.88, 0.85], 4);
+        trace_hash = trace_hash
+            .wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (lc.cost_ms(2).to_bits() as u64)
+            ^ rs;
+    }
+    let can_rec = sched.can_reach_live_roi_from_step0(hi_confs[0], DSPARK_BLOCK_SIZE, &lc);
+    let (k_rec, sp_rec) = sched.select_live_post_draft_k(&hi_confs, &lc);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        300,
+        lc.cost_ms(2) < 1.55 * lc.cost_ms(1)
+            && can_rec
+            && k_rec >= 3
+            && sp_rec >= 1.20
+            && gate.allow_dspark(),
+        "LiveVerifyCostTracker + DsparkConfidenceScheduler + TargetEntropyGate recover cleanly from 1250ms spikes to K>=3 without permanent 0-verify deadlock",
+        || {
+            format!(
+                "t1={} t2={} can_rec={can_rec} k_rec={k_rec} sp_rec={sp_rec} calib={}",
+                lc.cost_ms(1),
+                lc.cost_ms(2),
+                sched.conf_calib
+            )
+        },
+    )?;
+    trace_hash = trace_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((k_rec as u64) << 16);
+    checks += 2;
+
+    let cold_t1 = 85.0 + rng.next_f32() * 15.0;
+    let mut lc_stale = LiveVerifyCostTracker::new(cold_t1);
+    let mut lc_rescaled = LiveVerifyCostTracker::new(cold_t1);
+    for m in 1..=5usize {
+        let cold_m = cold_t1 * (1.0 + 0.42 * ((m - 1) as f32));
+        lc_stale.observe_ms(m, cold_m);
+        lc_rescaled.observe_ms(m, cold_m);
+    }
+    let warm_target = 29.0 + rng.next_f32() * 3.0;
+    for step in 0..16u64 {
+        let prev_t1 = lc_rescaled.cost_ms(1);
+        lc_stale.observe_ms(1, warm_target);
+        lc_rescaled.observe_ms(1, warm_target);
+        lc_rescaled.rescale_ratios_after_t1_update(prev_t1);
+        for m in 2..=DSV41_MAX_SPEC_M {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                320 + step,
+                lc_rescaled.cost_ms(m).is_finite()
+                    && lc_rescaled.cost_ms(m) + 1e-4 >= lc_rescaled.cost_ms(1),
+                "rescale_ratios_after_t1_update keeps M>=2 finite and >= T(1)",
+                || {
+                    format!(
+                        "step={step} m={m} t1={} tm={}",
+                        lc_rescaled.cost_ms(1),
+                        lc_rescaled.cost_ms(m)
+                    )
+                },
+            )?;
+        }
+        trace_hash = trace_hash
+            .wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ (lc_rescaled.cost_ms(2).to_bits() as u64);
+    }
+    let sched_cold = DsparkConfidenceScheduler::regime_b();
+    let can_stale = sched_cold.can_reach_live_roi_from_step0(hi_confs[0], DSPARK_BLOCK_SIZE, &lc_stale);
+    let (k_stale, _) = sched_cold.select_live_post_draft_k(&hi_confs, &lc_stale);
+    let can_rescaled =
+        sched_cold.can_reach_live_roi_from_step0(hi_confs[0], DSPARK_BLOCK_SIZE, &lc_rescaled);
+    let (k_rescaled, sp_rescaled) = sched_cold.select_live_post_draft_k(&hi_confs, &lc_rescaled);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        350,
+        !can_stale
+            && k_stale == 0
+            && can_rescaled
+            && k_rescaled >= 2
+            && sp_rescaled >= 1.20
+            && (lc_rescaled.cost_ms(6) - lc_rescaled.cost_ms(1) * 3.5).abs() < 1e-2,
+        "rescale_ratios_after_t1_update prevents cold->warm T(1) lockout and refreshes unobserved M ratios",
+        || {
+            format!(
+                "stale=({can_stale},{k_stale}) rescaled=({can_rescaled},{k_rescaled},{sp_rescaled}) t1={} t2={} t6={}",
+                lc_rescaled.cost_ms(1),
+                lc_rescaled.cost_ms(2),
+                lc_rescaled.cost_ms(6)
+            )
+        },
+    )?;
+    trace_hash = trace_hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (k_rescaled as u64);
+    checks += 2;
+
+    Ok((checks, trace_hash))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vcache_hash: Option<(u64, u64)> = None;
     let mut first_suffix_hash: Option<(u64, u64)> = None;
     let mut first_multislot_hash: Option<(u64, u64)> = None;
     let mut first_radix_cold_hash: Option<(u64, u64)> = None;
+    let mut first_live_roi_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -5256,6 +5655,11 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_prefill_pcie_cost_model_dst(seed)?;
         checks += run_dsv41_cold_verify_and_r4_ram_safety_dst(seed, is_heavy)?;
         checks += run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(seed, is_heavy)?;
+        let (lr_checks, lr_hash) = run_dsv41_w4_live_verify_roi_and_cooldown_dst(seed, cfg.ticks)?;
+        checks += lr_checks;
+        if first_live_roi_hash.is_none() {
+            first_live_roi_hash = Some((seed, lr_hash));
+        }
         let (ms_checks, ms_hash) = run_dsv41_multislot_kv_and_dspark_rewind_dst(seed, cfg.ticks)?;
         checks += ms_checks;
         if first_multislot_hash.is_none() {
@@ -5274,7 +5678,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         }
 
         report.seeds_run += 1;
-        report.ticks_total += cfg.ticks + 100 + cfg.ticks.min(96) * 2;
+        report.ticks_total += cfg.ticks + 100 + cfg.ticks.min(96) * 2 + cfg.ticks.clamp(48, 96);
         report.checks_passed += checks;
     }
 
@@ -5327,6 +5731,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             cfg.ticks.min(96),
             replay_hash == exp_hash,
             "identical seed produces bit-identical radix + cold-verify + Off gating trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_live_roi_hash {
+        let (_, replay_hash) = run_dsv41_w4_live_verify_roi_and_cooldown_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "w4_live_verify_roi_cooldown_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(48, 96),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave-4 LiveVerifyCostTracker + cooldown trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

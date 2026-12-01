@@ -44,6 +44,16 @@ pub const PREFILL_S_TILE_ELEMS: usize = 32 * MAX_BATCH * 512;
 pub const PREFILL_D2D_MAX_SWAPS_PER_LAYER: usize = 20;
 pub const VRAM_HARD_CAP_BYTES: usize = 21_018usize * 1024 * 1024;
 
+#[inline]
+pub fn use_4w_sk_gemv(n: usize, k: usize) -> bool {
+    n > 0 && n <= 3072 && k >= 2048 && (k & 255) == 0 && ((k >> 8) & 3) == 0
+}
+
+#[inline]
+pub fn use_4w_f32_gemv(n: usize, k: usize) -> bool {
+    n > 0 && n <= 3072 && k >= 1024 && (k & 3) == 0
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PrefillAttnLayout {
     pub(super) hc: usize,
@@ -297,15 +307,25 @@ pub(super) struct DecodeGraphSet {
     pub(super) head: Option<CudaGraphExec>,
 }
 
-pub(super) struct DflyLayerGraphs {
-    pub(super) pre_attn: CudaGraphExec,
-    pub(super) post_attn_mlp: CudaGraphExec,
+pub const HC_PRE_SPLITS: usize = 12;
+pub const MAX_GPU_MOE_TASKS: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GpuMoeTask {
+    pub w_gu: u64,
+    pub w_dn: u64,
+    pub sq_fp16: u64,
+    pub gu_code: i32,
+    pub dn_code: i32,
+    pub mg: i32,
+    pub p_off: i32,
+    pub tok_lo: u32,
+    pub tok_hi: u32,
 }
 
 pub(super) struct DflyGraphSet {
-    pub(super) mtp_fuse: CudaGraphExec,
-    pub(super) layers: Vec<DflyLayerGraphs>,
-    pub(super) final_lm_topn: CudaGraphExec,
+    pub(super) body: CudaGraphExec,
     pub(super) hc_conf_enabled: bool,
     pub(super) hc_steps: Vec<Option<CudaGraphExec>>,
 }
@@ -344,6 +364,8 @@ pub struct Hy4GpuRuntime {
     pub(super) stream_pcie: CudaStream,
     pub(super) ev_router_ready: CudaEvent,
     pub(super) ev_d2h_done: CudaEvent,
+    pub(super) ev_zcpu_ready: CudaEvent,
+    pub(super) ev_tasks_ready: CudaEvent,
     kernels: Kernels,
 
     pub(super) _d_trunk: CudaBuffer,
@@ -400,12 +422,8 @@ pub struct Hy4GpuRuntime {
     pub(super) d_ctx: CudaBuffer,
     pub(super) d_o_proj: CudaBuffer,
 
-    pub(super) d_qs1: CudaBuffer,
-    pub(super) d_d1: CudaBuffer,
-    pub(super) d_s1: CudaBuffer,
-    pub(super) d_qs2: CudaBuffer,
-    pub(super) d_d2: CudaBuffer,
-    pub(super) d_s2: CudaBuffer,
+    pub(super) d_q12: CudaBuffer,
+    pub(super) d_ds4: CudaBuffer,
 
     pub(super) d_eng_raw: CudaBuffer,
     pub(super) d_eng_valid: CudaBuffer,
@@ -428,6 +446,9 @@ pub struct Hy4GpuRuntime {
     pub(super) d_argmax: CudaBuffer,
     pub(super) d_gpu_tok_idx: CudaBuffer,
     pub(super) d_gpu_tok_w: CudaBuffer,
+    pub(super) d_hc_partials: CudaBuffer,
+    pub(super) d_moe_tasks: CudaBuffer,
+    pub(super) d_moe_pair_task: CudaBuffer,
 
     pub(super) h_ids: CudaPinnedBuffer,
     pub(super) h_pos: CudaPinnedBuffer,
@@ -445,6 +466,8 @@ pub struct Hy4GpuRuntime {
     pub(super) h_pos_of: CudaPinnedBuffer,
     pub(super) h_gpu_tok_idx: CudaPinnedBuffer,
     pub(super) h_gpu_tok_w: CudaPinnedBuffer,
+    pub(super) h_moe_tasks: CudaPinnedBuffer,
+    pub(super) h_moe_pair_task: CudaPinnedBuffer,
     pub(super) h_logits: CudaPinnedBuffer,
 
     pub(super) scratch_cpu_eids: Vec<i32>,

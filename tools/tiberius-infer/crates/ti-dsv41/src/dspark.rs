@@ -6,14 +6,16 @@ use std::time::Instant;
 
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{
-    CudaBuffer, CudaContext, CudaFunction, CudaGraphExec, CudaModule, CudaPinnedBuffer, CudaStream,
-    CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F,
+    CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaGraphExec, CudaModule, CudaPinnedBuffer,
+    CudaStream, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F,
 };
 use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
 
 use crate::config::Dsv41RuntimeConfig;
 use crate::cpu_iq::repack_r4::{madvise_willneed, r4_n_groups, ThpArena, DEFAULT_R4_MAX_MIB};
-use crate::cpu_iq::{eval_routed_expert_mt, Dsv41CpuPool};
+use crate::cpu_iq::{
+    eval_routed_expert_mt, fmadd_scaled_f32, swiglu_clamp_inplace, Dsv41CpuPool,
+};
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::moe::LayerMoERef;
 use crate::ptx::load_or_compile_dsv41_ptx;
@@ -37,6 +39,9 @@ pub const DSPARK_VOCAB_SIZE: usize = 129_280;
 pub const DSPARK_PRUNED_VOCAB_SIZE: usize = 32_768;
 pub const DSPARK_CAPTURE_MAX_M: usize = 256;
 pub const DSPARK_HISTORY_RING_SLOTS: usize = 512;
+pub const DSPARK_LOGIT_COMPACT_CAP: usize = 1024;
+pub const DSPARK_HYBRID_TARGET_R4_MAX_MIB: usize = 8_192;
+const DSPARK_LOGIT_REDUCE_BLOCKS: usize = 256;
 pub const DSPARK_KV_RING_BYTES: usize =
     DSPARK_NUM_LAYERS * DSPARK_SLIDING_WINDOW * DSV41_HEAD_DIM * 2;
 
@@ -841,6 +846,7 @@ pub struct Dspark1017Model {
     pub conf_proj_dev: DsparkDevTensor,
     pub conf_proj_host: Vec<f32>,
     pub markov_w1_ty: GgmlType,
+    markov_w1_owned: Option<Vec<u8>>,
     pub layers: Vec<DsparkDeviceLayer>,
     pub mtp_kv_rings: [CudaBuffer; DSPARK_NUM_LAYERS],
     pub main_hidden_scratch: CudaBuffer,
@@ -863,12 +869,25 @@ impl Dspark1017Model {
         gguf_path: &Path,
         pruned_vocab: Option<&PrunedDraftVocab>,
     ) -> Result<Self, String> {
+        Self::load_with_pruned_vocab_preloaded(ctx, stream, gguf_path, pruned_vocab, None, false)
+    }
+
+    pub(crate) fn load_with_pruned_vocab_preloaded(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        gguf_path: &Path,
+        pruned_vocab: Option<&PrunedDraftVocab>,
+        mut preloaded_non_moe: Option<std::collections::BTreeMap<String, Vec<u8>>>,
+        markov_w1_warm: bool,
+    ) -> Result<Self, String> {
         let gguf = GgufModel::open(gguf_path).map_err(|e| e.to_string())?;
         let cfg = Dspark1017Config::from_gguf(&gguf).map_err(|e| e.to_string())?;
         let manifest = DsparkGgufManifest::from_gguf(&gguf, &cfg).map_err(|e| e.to_string())?;
-        if let Some((f, _, _)) = gguf.tensor_file_loc(&manifest.fc.name) {
-            if let Ok(meta) = f.metadata() {
-                fadvise_sequential_file(f, 0, meta.len() as usize);
+        if preloaded_non_moe.is_none() {
+            if let Some((f, _, _)) = gguf.tensor_file_loc(&manifest.fc.name) {
+                if let Ok(meta) = f.metadata() {
+                    fadvise_sequential_file(f, 0, meta.len() as usize);
+                }
             }
         }
 
@@ -881,13 +900,15 @@ impl Dspark1017Model {
         let mut weight_bufs = Vec::new();
         let mut total_vram_bytes = 0usize;
         let mut upload_raw = |bytes: &[u8],
+                              owned_src: Option<Vec<u8>>,
                               ty: GgmlType,
                               soa_groups: usize,
                               promote_f16: bool|
          -> Result<DsparkDevTensor, String> {
-            if promote_f16 && ty == GgmlType::Q8_0 && bytes.len() % 34 == 0 {
+            let slice: &[u8] = owned_src.as_deref().unwrap_or(bytes);
+            if promote_f16 && ty == GgmlType::Q8_0 && slice.len() % 34 == 0 {
                 let mut staged = Vec::new();
-                repack_q8_0_to_f16_into_par(bytes, &mut staged, load_pool);
+                repack_q8_0_to_f16_into_par(slice, &mut staged, load_pool);
                 let buf = ctx.alloc_bytes(staged.len())?;
                 buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
                 pending_staging.push(staged);
@@ -902,27 +923,31 @@ impl Dspark1017Model {
                     is_q8_0_soa: false,
                 });
             }
-            let can_soa = use_q8_soa && ty == GgmlType::Q8_0 && bytes.len() % 34 == 0 && {
+            let can_soa = use_q8_soa && ty == GgmlType::Q8_0 && slice.len() % 34 == 0 && {
                 if soa_groups <= 1 {
                     true
                 } else {
-                    bytes.len() % soa_groups == 0
-                        && (bytes.len() / soa_groups) % 34 == 0
-                        && (bytes.len() / soa_groups) % 16 == 0
+                    slice.len() % soa_groups == 0
+                        && (slice.len() / soa_groups) % 34 == 0
+                        && (slice.len() / soa_groups) % 16 == 0
                 }
             };
-            let buf = ctx.alloc_bytes(bytes.len())?;
+            let buf = ctx.alloc_bytes(slice.len())?;
+            let nbytes = slice.len();
             if can_soa {
                 let mut staged = Vec::new();
                 if soa_groups <= 1 {
-                    repack_q8_0_to_soa_into_par(bytes, &mut staged, load_pool);
+                    repack_q8_0_to_soa_into_par(slice, &mut staged, load_pool);
                 } else {
-                    repack_q8_0_grouped_to_soa_into_par(bytes, soa_groups, &mut staged, load_pool);
+                    repack_q8_0_grouped_to_soa_into_par(slice, soa_groups, &mut staged, load_pool);
                 }
                 buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
                 pending_staging.push(staged);
+            } else if let Some(vec_src) = owned_src {
+                buf.upload_at_async_raw(0, vec_src.as_ptr(), vec_src.len(), stream)?;
+                pending_staging.push(vec_src);
             } else {
-                buf.upload_at_async_raw(0, bytes.as_ptr(), bytes.len(), stream)?;
+                buf.upload_at_async_raw(0, slice.as_ptr(), slice.len(), stream)?;
             }
             let idx = weight_bufs.len();
             total_vram_bytes += buf.bytes();
@@ -930,40 +955,46 @@ impl Dspark1017Model {
             Ok(DsparkDevTensor {
                 buf_idx: idx,
                 ty,
-                nbytes: bytes.len(),
+                nbytes,
                 is_q8_0_soa: can_soa,
             })
         };
+
+        let conf_proj_host: Vec<f32> = if let Some(raw) = preloaded_non_moe
+            .as_ref()
+            .and_then(|m| m.get(&manifest.conf_proj.name))
+        {
+            raw.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        } else {
+            let conf_raw = gguf
+                .tensor_bytes(&manifest.conf_proj.name)
+                .ok_or("missing conf_proj bytes")?;
+            conf_raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
         let mut upload = |spec: &DsparkTensorSpec,
                           soa_groups: usize,
                           promote_f16: bool|
          -> Result<DsparkDevTensor, String> {
+            if let Some(owned) = preloaded_non_moe.as_mut().and_then(|m| m.remove(&spec.name)) {
+                return upload_raw(&[], Some(owned), spec.ggml_type, soa_groups, promote_f16);
+            }
             let bytes = gguf
                 .tensor_bytes(&spec.name)
                 .ok_or_else(|| format!("tensor '{}' not mmap'd in DSpark GGUF", spec.name))?;
             uploaded_mmap_ranges.push((bytes.as_ptr(), bytes.len(), spec.name.clone()));
-            upload_raw(bytes, spec.ggml_type, soa_groups, promote_f16)
+            upload_raw(bytes, None, spec.ggml_type, soa_groups, promote_f16)
         };
 
         let fc = upload(&manifest.fc, 1, false)?;
         let enc_output_norm = upload(&manifest.enc_output_norm, 1, false)?;
         let output_norm = upload(&manifest.output_norm, 1, false)?;
         let conf_proj_dev = upload(&manifest.conf_proj, 1, false)?;
-
-        let conf_raw = gguf
-            .tensor_bytes(&manifest.conf_proj.name)
-            .ok_or("missing conf_proj bytes")?;
-        let conf_proj_host: Vec<f32> = conf_raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-
-        let mw1_bytes = gguf
-            .tensor_bytes(&manifest.markov_w1.name)
-            .ok_or("missing markov_w1 bytes in host RAM")?;
-        if dspark_prefault_mmap() {
-            let _ = prefault_slice_pages_par(mw1_bytes, load_pool);
-        }
         let markov_w1_ty = manifest.markov_w1.ggml_type;
 
         let mut layers = Vec::with_capacity(cfg.block_count);
@@ -1018,25 +1049,43 @@ impl Dspark1017Model {
 
         let ring_bytes = cfg.sliding_window * DSV41_HEAD_DIM * 2;
         drop(upload);
+        let markov_w1_owned = preloaded_non_moe
+            .as_mut()
+            .and_then(|m| m.remove(&manifest.markov_w1.name));
+        if markov_w1_owned.is_none() {
+            let mw1_bytes = gguf
+                .tensor_bytes(&manifest.markov_w1.name)
+                .ok_or("missing markov_w1 bytes in host RAM")?;
+            if dspark_prefault_mmap() && !markov_w1_warm {
+                let _ = prefault_slice_pages_par(mw1_bytes, load_pool);
+            }
+        }
+        let markov_w2_pre = preloaded_non_moe
+            .as_mut()
+            .and_then(|m| m.remove(&manifest.markov_w2.name));
         let markov_w2 = if let Some(pv) = pruned_vocab {
-            let raw = gguf
-                .tensor_bytes(&manifest.markov_w2.name)
-                .ok_or_else(|| {
-                    format!(
-                        "tensor '{}' not mmap'd in DSpark GGUF",
-                        manifest.markov_w2.name
-                    )
-                })?;
-            uploaded_mmap_ranges.push((raw.as_ptr(), raw.len(), manifest.markov_w2.name.clone()));
             let row_bytes = manifest
                 .markov_w2
                 .ggml_type
                 .nbytes(cfg.markov_rank)
                 .map_err(|e| e.to_string())?;
-            let pruned_bytes = pv.extract_pruned_rows(raw, row_bytes)?;
-            let dt = upload_raw(&pruned_bytes, manifest.markov_w2.ggml_type, 1, false)?;
-            stream.synchronize()?;
-            dt
+            let pruned_bytes = if let Some(ref pre) = markov_w2_pre {
+                pv.extract_pruned_rows(pre, row_bytes)?
+            } else {
+                let raw = gguf
+                    .tensor_bytes(&manifest.markov_w2.name)
+                    .ok_or_else(|| {
+                        format!(
+                            "tensor '{}' not mmap'd in DSpark GGUF",
+                            manifest.markov_w2.name
+                        )
+                    })?;
+                uploaded_mmap_ranges.push((raw.as_ptr(), raw.len(), manifest.markov_w2.name.clone()));
+                pv.extract_pruned_rows(raw, row_bytes)?
+            };
+            upload_raw(&[], Some(pruned_bytes), manifest.markov_w2.ggml_type, 1, false)?
+        } else if let Some(pre) = markov_w2_pre {
+            upload_raw(&[], Some(pre), manifest.markov_w2.ggml_type, 1, false)?
         } else {
             let raw = gguf
                 .tensor_bytes(&manifest.markov_w2.name)
@@ -1047,9 +1096,10 @@ impl Dspark1017Model {
                     )
                 })?;
             uploaded_mmap_ranges.push((raw.as_ptr(), raw.len(), manifest.markov_w2.name.clone()));
-            upload_raw(raw, manifest.markov_w2.ggml_type, 1, false)?
+            upload_raw(raw, None, manifest.markov_w2.ggml_type, 1, false)?
         };
         drop(upload_raw);
+        drop(preloaded_non_moe);
         let mtp_kv_rings = [
             ctx.alloc_bytes(ring_bytes)?,
             ctx.alloc_bytes(ring_bytes)?,
@@ -1080,6 +1130,7 @@ impl Dspark1017Model {
             conf_proj_dev,
             conf_proj_host,
             markov_w1_ty,
+            markov_w1_owned,
             layers,
             mtp_kv_rings,
             main_hidden_scratch,
@@ -1097,10 +1148,13 @@ impl Dspark1017Model {
     }
 
     pub fn lookup_markov_embed_f32(&self, token_id: i32, out: &mut [f32]) -> Result<(), String> {
-        let raw = self
-            .gguf
-            .tensor_bytes(&self.manifest.markov_w1.name)
-            .ok_or("missing markov_w1 bytes")?;
+        let raw = match self.markov_w1_owned.as_deref() {
+            Some(v) => v,
+            None => self
+                .gguf
+                .tensor_bytes(&self.manifest.markov_w1.name)
+                .ok_or("missing markov_w1 bytes")?,
+        };
         decode_markov_row_f32(
             raw,
             self.manifest.markov_w1.ggml_type,
@@ -1288,6 +1342,77 @@ pub fn eval_confidence_head(
 }
 
 #[derive(Clone, Debug)]
+pub struct LiveVerifyCostTracker {
+    pub ema_ms: [f32; DSV41_MAX_SPEC_M + 1],
+    pub samples: [u32; DSV41_MAX_SPEC_M + 1],
+}
+
+impl LiveVerifyCostTracker {
+    pub fn new(t1_ms: f32) -> Self {
+        let base = t1_ms.max(1.0);
+        let mut ema_ms = [0.0f32; DSV41_MAX_SPEC_M + 1];
+        let mut m = 1usize;
+        while m <= DSV41_MAX_SPEC_M {
+            ema_ms[m] = base * (1.0 + 0.50 * ((m - 1) as f32));
+            m += 1;
+        }
+        Self {
+            ema_ms,
+            samples: [0; DSV41_MAX_SPEC_M + 1],
+        }
+    }
+
+    pub fn observe_ms(&mut self, m: usize, elapsed_ms: f32) {
+        if m == 0 || m > DSV41_MAX_SPEC_M || !elapsed_ms.is_finite() || elapsed_ms <= 0.1 {
+            return;
+        }
+        let n = self.samples[m];
+        if n == 0 {
+            self.ema_ms[m] = elapsed_ms;
+            if m == 1 {
+                let mut k = 2usize;
+                while k <= DSV41_MAX_SPEC_M {
+                    if self.samples[k] == 0 {
+                        self.ema_ms[k] = elapsed_ms * (1.0 + 0.50 * ((k - 1) as f32));
+                    }
+                    k += 1;
+                }
+            }
+        } else {
+            let alpha = if n < 4 { 0.35 } else { 0.15 };
+            self.ema_ms[m] = (1.0 - alpha) * self.ema_ms[m] + alpha * elapsed_ms;
+        }
+        self.samples[m] = n.saturating_add(1);
+    }
+
+    pub fn rescale_ratios_after_t1_update(&mut self, prev_t1: f32) {
+        let new_t1 = self.ema_ms[1];
+        if !prev_t1.is_finite() || prev_t1 <= 0.1 || !new_t1.is_finite() || new_t1 <= 0.1 {
+            return;
+        }
+        let scale = (new_t1 / prev_t1).clamp(0.5, 2.0);
+        let mut k = 2usize;
+        while k <= DSV41_MAX_SPEC_M {
+            if self.samples[k] > 0 {
+                let scaled = self.ema_ms[k] * scale;
+                if scaled.is_finite() {
+                    self.ema_ms[k] = scaled.max(new_t1);
+                }
+            } else {
+                self.ema_ms[k] = new_t1 * (1.0 + 0.50 * ((k - 1) as f32));
+            }
+            k += 1;
+        }
+    }
+
+    #[inline]
+    pub fn cost_ms(&self, m: usize) -> f32 {
+        let idx = m.clamp(1, DSV41_MAX_SPEC_M);
+        self.ema_ms[idx].max(1.0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct DsparkConfidenceScheduler {
     pub cost_model: VerifyCostModel,
     pub draft_ms: f32,
@@ -1310,7 +1435,7 @@ impl DsparkConfidenceScheduler {
     pub fn regime_b() -> Self {
         Self {
             cost_model: VerifyCostModel::tiberius_regime_b(),
-            draft_ms: 8.5,
+            draft_ms: 5.5,
             min_speedup: 1.02,
             p_min_early_stop: 0.30,
             conf_calib: 1.0,
@@ -1389,6 +1514,66 @@ impl DsparkConfidenceScheduler {
         } else {
             (0, 1.0)
         }
+    }
+
+    pub fn select_live_post_draft_k(
+        &self,
+        raw_confs: &[f32],
+        live_costs: &LiveVerifyCostTracker,
+    ) -> (usize, f32) {
+        let n = raw_confs.len().min(DSPARK_BLOCK_SIZE);
+        if n == 0 {
+            return (0, 1.0);
+        }
+        let mut cal = [0.0f32; DSPARK_BLOCK_SIZE];
+        for i in 0..n {
+            cal[i] = (raw_confs[i] * self.conf_calib).clamp(0.0, 1.0);
+        }
+        let t1 = live_costs.cost_ms(1);
+        let draft_ms = self.draft_ms.max(0.0);
+        let mut best_k = 0usize;
+        let mut best_amort_tps = 0.0f32;
+        let mut best_sunk_sp = 1.0f32;
+        let mut expected = 1.0f32;
+        let mut survival = 1.0f32;
+        for k in 1..=n {
+            survival *= cal[k - 1];
+            expected += survival;
+            let v_ms = live_costs.cost_ms(k + 1);
+            let sunk_sp = (expected / v_ms) * t1;
+            if sunk_sp >= 1.02 {
+                let amort_tps = expected / (draft_ms + v_ms);
+                if amort_tps > best_amort_tps {
+                    best_amort_tps = amort_tps;
+                    best_k = k;
+                    best_sunk_sp = sunk_sp;
+                }
+            }
+        }
+        if best_k > 0 {
+            (best_k, best_sunk_sp)
+        } else {
+            (0, 1.0)
+        }
+    }
+
+    pub fn can_reach_live_roi_from_step0(
+        &self,
+        raw_conf0: f32,
+        max_k: usize,
+        live_costs: &LiveVerifyCostTracker,
+    ) -> bool {
+        let c0 = (raw_conf0 * self.conf_calib).clamp(0.0, 1.0);
+        let t1 = live_costs.cost_ms(1);
+        let lim = max_k.min(DSPARK_BLOCK_SIZE);
+        for k in 1..=lim {
+            let opt_expected = 1.0 + c0 * (k as f32);
+            let v_ms = live_costs.cost_ms(k + 1);
+            if (opt_expected / v_ms) * t1 >= 1.02 {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn observe_step(
@@ -1724,7 +1909,9 @@ fn select_top_k_logits(
         logits.iter().copied().enumerate().collect()
     };
     if k_keep < pairs.len() {
-        pairs.select_nth_unstable_by(k_keep - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.select_nth_unstable_by(k_keep - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
         pairs.truncate(k_keep);
     }
     pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2557,6 +2744,29 @@ mod q2k_r4_avx512 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn prefetch_q2k_r4_next(
+        r4_ptr: *const BlockQ2KR4,
+        nb: usize,
+        rg: usize,
+        rg_end: usize,
+        i: usize,
+    ) {
+        let pf = if i + 2 < nb {
+            r4_ptr.add(rg * nb + i + 2) as *const i8
+        } else if rg + 1 < rg_end {
+            r4_ptr.add((rg + 1) * nb + (i + 2 - nb)) as *const i8
+        } else {
+            return;
+        };
+        _mm_prefetch(pf, _MM_HINT_T0);
+        _mm_prefetch(pf.add(64), _MM_HINT_T0);
+        _mm_prefetch(pf.add(128), _MM_HINT_T0);
+        _mm_prefetch(pf.add(192), _MM_HINT_T0);
+        _mm_prefetch(pf.add(256), _MM_HINT_T0);
+        _mm_prefetch(pf.add(320), _MM_HINT_T0);
+    }
+
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
     pub unsafe fn matmul_q2_k_r4_m1(
@@ -2580,15 +2790,7 @@ mod q2k_r4_avx512 {
             let mut acc = _mm_setzero_ps();
             for i in 0..nb {
                 let blk = &*grp.add(i);
-                if i + 2 < nb {
-                    let pf = grp.add(i + 2) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(320), _MM_HINT_T0);
-                }
+                prefetch_q2k_r4_next(r4_ptr, nb, rg, rg_end, i);
                 let yb = &*y.add(i);
                 let yptr = yb.qs.as_ptr();
                 let y0 = _mm512_loadu_si512(yptr as *const _);
@@ -2644,6 +2846,271 @@ mod q2k_r4_avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+    pub unsafe fn matmul_q2_k_r4_m2(
+        r4_ptr: *const BlockQ2KR4,
+        nb: usize,
+        r0: usize,
+        r1: usize,
+        y_packed: *const BlockQ8K,
+        out_local: *mut f32,
+        out_stride: usize,
+    ) {
+        let m03 = _mm512_set1_epi8(3);
+        let mask_lo4 = _mm_set1_epi8(0x0F);
+        let shuf_sc01 = _mm512_loadu_si512(Q2K_SHUF_SC01.as_ptr() as *const _);
+        let shuf_sc23 = _mm512_loadu_si512(Q2K_SHUF_SC23.as_ptr() as *const _);
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+
+        let rg_start = r0 >> 2;
+        let rg_end = (r1 + 3) >> 2;
+        for rg in rg_start..rg_end {
+            let grp = r4_ptr.add(rg * nb);
+            let mut acc0 = _mm_setzero_ps();
+            let mut acc1 = _mm_setzero_ps();
+            for i in 0..nb {
+                let blk = &*grp.add(i);
+                prefetch_q2k_r4_next(r4_ptr, nb, rg, rg_end, i);
+                let yb0 = &*y_packed.add(i * 2);
+                let yb1 = &*y_packed.add(i * 2 + 1);
+                let yp0 = yb0.qs.as_ptr();
+                let yp1 = yb1.qs.as_ptr();
+                let y0_0 = _mm512_loadu_si512(yp0 as *const _);
+                let y0_1 = _mm512_loadu_si512(yp0.add(64) as *const _);
+                let y0_2 = _mm512_loadu_si512(yp0.add(128) as *const _);
+                let y0_3 = _mm512_loadu_si512(yp0.add(192) as *const _);
+                let y1_0 = _mm512_loadu_si512(yp1 as *const _);
+                let y1_1 = _mm512_loadu_si512(yp1.add(64) as *const _);
+                let y1_2 = _mm512_loadu_si512(yp1.add(128) as *const _);
+                let y1_3 = _mm512_loadu_si512(yp1.add(192) as *const _);
+
+                let mut sv0 = [zero256; 4];
+                let mut sv1 = [zero256; 4];
+                for k in 0..4 {
+                    let q_all = _mm512_loadu_si512(blk.q2[k].as_ptr() as *const _);
+                    let sc_raw = _mm_loadu_si128(blk.scales[k].as_ptr() as *const __m128i);
+                    let sc_lo = _mm_and_si128(sc_raw, mask_lo4);
+                    let sc_bcast = _mm512_broadcast_i32x4(sc_lo);
+                    let sc01 = _mm512_shuffle_epi8(sc_bcast, shuf_sc01);
+                    let sc23 = _mm512_shuffle_epi8(sc_bcast, shuf_sc23);
+
+                    let w0 = _mm512_and_si512(q_all, m03);
+                    let w1 = _mm512_and_si512(_mm512_srli_epi16(q_all, 2), m03);
+                    let p0_01 = _mm512_packs_epi32(
+                        _mm512_dpbusd_epi32(zero, w0, y0_0),
+                        _mm512_dpbusd_epi32(zero, w1, y0_1),
+                    );
+                    let p1_01 = _mm512_packs_epi32(
+                        _mm512_dpbusd_epi32(zero, w0, y1_0),
+                        _mm512_dpbusd_epi32(zero, w1, y1_1),
+                    );
+                    let s0_01 = _mm512_madd_epi16(p0_01, sc01);
+                    let s1_01 = _mm512_madd_epi16(p1_01, sc01);
+
+                    let w2 = _mm512_and_si512(_mm512_srli_epi16(q_all, 4), m03);
+                    let w3 = _mm512_and_si512(_mm512_srli_epi16(q_all, 6), m03);
+                    let p0_23 = _mm512_packs_epi32(
+                        _mm512_dpbusd_epi32(zero, w2, y0_2),
+                        _mm512_dpbusd_epi32(zero, w3, y0_3),
+                    );
+                    let p1_23 = _mm512_packs_epi32(
+                        _mm512_dpbusd_epi32(zero, w2, y1_2),
+                        _mm512_dpbusd_epi32(zero, w3, y1_3),
+                    );
+                    sv0[k] = fold512_to_256(_mm512_add_epi32(s0_01, _mm512_madd_epi16(p0_23, sc23)));
+                    sv1[k] = fold512_to_256(_mm512_add_epi32(s1_01, _mm512_madd_epi16(p1_23, sc23)));
+                }
+
+                let isum0 = hsum4_ymm_i32(sv0[0], sv0[1], sv0[2], sv0[3]);
+                let isum1 = hsum4_ymm_i32(sv1[0], sv1[1], sv1[2], sv1[3]);
+
+                let bs0 = _mm256_loadu_si256(yb0.bsums.as_ptr() as *const __m256i);
+                let bs1 = _mm256_loadu_si256(yb1.bsums.as_ptr() as *const __m256i);
+                let mut mv0 = [zero256; 4];
+                let mut mv1 = [zero256; 4];
+                for k in 0..4 {
+                    let sc_raw = _mm_loadu_si128(blk.scales[k].as_ptr() as *const __m128i);
+                    let sc_hi = _mm_and_si128(_mm_srli_epi16(sc_raw, 4), mask_lo4);
+                    let mins_i16 = _mm256_cvtepu8_epi16(sc_hi);
+                    mv0[k] = _mm256_madd_epi16(mins_i16, bs0);
+                    mv1[k] = _mm256_madd_epi16(mins_i16, bs1);
+                }
+                let summs0 = hsum4_ymm_i32(mv0[0], mv0[1], mv0[2], mv0[3]);
+                let summs1 = hsum4_ymm_i32(mv1[0], mv1[1], mv1[2], mv1[3]);
+
+                let vd = _mm_cvtph_ps(_mm_loadl_epi64(blk.d.as_ptr() as *const __m128i));
+                let vdmin = _mm_cvtph_ps(_mm_loadl_epi64(blk.dmin.as_ptr() as *const __m128i));
+                let term0 = _mm_fnmadd_ps(
+                    vdmin,
+                    _mm_cvtepi32_ps(summs0),
+                    _mm_mul_ps(vd, _mm_cvtepi32_ps(isum0)),
+                );
+                let term1 = _mm_fnmadd_ps(
+                    vdmin,
+                    _mm_cvtepi32_ps(summs1),
+                    _mm_mul_ps(vd, _mm_cvtepi32_ps(isum1)),
+                );
+                acc0 = _mm_fmadd_ps(_mm_set1_ps(yb0.d), term0, acc0);
+                acc1 = _mm_fmadd_ps(_mm_set1_ps(yb1.d), term1, acc1);
+            }
+            let r_base = rg << 2;
+            store_group4(acc0, r_base, r0, r1, out_local);
+            store_group4(acc1, r_base, r0, r1, out_local.add(out_stride));
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+    pub unsafe fn matmul_q2_k_r4_m3(
+        r4_ptr: *const BlockQ2KR4,
+        nb: usize,
+        r0: usize,
+        r1: usize,
+        y_packed: *const BlockQ8K,
+        out_local: *mut f32,
+        out_stride: usize,
+    ) {
+        let m03 = _mm512_set1_epi8(3);
+        let mask_lo4 = _mm_set1_epi8(0x0F);
+        let shuf_sc01 = _mm512_loadu_si512(Q2K_SHUF_SC01.as_ptr() as *const _);
+        let shuf_sc23 = _mm512_loadu_si512(Q2K_SHUF_SC23.as_ptr() as *const _);
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+
+        let rg_start = r0 >> 2;
+        let rg_end = (r1 + 3) >> 2;
+        for rg in rg_start..rg_end {
+            let grp = r4_ptr.add(rg * nb);
+            let mut acc0 = _mm_setzero_ps();
+            let mut acc1 = _mm_setzero_ps();
+            let mut acc2 = _mm_setzero_ps();
+            for i in 0..nb {
+                let blk = &*grp.add(i);
+                prefetch_q2k_r4_next(r4_ptr, nb, rg, rg_end, i);
+                let y_blk = y_packed.add(i * 3);
+                let mut sv0 = [zero256; 4];
+                let mut sv1 = [zero256; 4];
+                let mut sv2 = [zero256; 4];
+                for k in 0..4 {
+                    let q_all = _mm512_loadu_si512(blk.q2[k].as_ptr() as *const _);
+                    let sc_raw = _mm_loadu_si128(blk.scales[k].as_ptr() as *const __m128i);
+                    let sc_bcast = _mm512_broadcast_i32x4(_mm_and_si128(sc_raw, mask_lo4));
+
+                    let sc01 = _mm512_shuffle_epi8(sc_bcast, shuf_sc01);
+                    let w0 = _mm512_and_si512(q_all, m03);
+                    let w1 = _mm512_and_si512(_mm512_srli_epi16(q_all, 2), m03);
+                    let yp0 = (*y_blk).qs.as_ptr();
+                    let yp1 = (*y_blk.add(1)).qs.as_ptr();
+                    let yp2 = (*y_blk.add(2)).qs.as_ptr();
+                    let a0 = fold512_to_256(_mm512_madd_epi16(
+                        _mm512_packs_epi32(
+                            _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(yp0 as *const _)),
+                            _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(yp0.add(64) as *const _)),
+                        ),
+                        sc01,
+                    ));
+                    let a1 = fold512_to_256(_mm512_madd_epi16(
+                        _mm512_packs_epi32(
+                            _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(yp1 as *const _)),
+                            _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(yp1.add(64) as *const _)),
+                        ),
+                        sc01,
+                    ));
+                    let a2 = fold512_to_256(_mm512_madd_epi16(
+                        _mm512_packs_epi32(
+                            _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(yp2 as *const _)),
+                            _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(yp2.add(64) as *const _)),
+                        ),
+                        sc01,
+                    ));
+
+                    let sc23 = _mm512_shuffle_epi8(sc_bcast, shuf_sc23);
+                    let w2 = _mm512_and_si512(_mm512_srli_epi16(q_all, 4), m03);
+                    let w3 = _mm512_and_si512(_mm512_srli_epi16(q_all, 6), m03);
+                    sv0[k] = _mm256_add_epi32(
+                        a0,
+                        fold512_to_256(_mm512_madd_epi16(
+                            _mm512_packs_epi32(
+                                _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(yp0.add(128) as *const _)),
+                                _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(yp0.add(192) as *const _)),
+                            ),
+                            sc23,
+                        )),
+                    );
+                    sv1[k] = _mm256_add_epi32(
+                        a1,
+                        fold512_to_256(_mm512_madd_epi16(
+                            _mm512_packs_epi32(
+                                _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(yp1.add(128) as *const _)),
+                                _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(yp1.add(192) as *const _)),
+                            ),
+                            sc23,
+                        )),
+                    );
+                    sv2[k] = _mm256_add_epi32(
+                        a2,
+                        fold512_to_256(_mm512_madd_epi16(
+                            _mm512_packs_epi32(
+                                _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(yp2.add(128) as *const _)),
+                                _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(yp2.add(192) as *const _)),
+                            ),
+                            sc23,
+                        )),
+                    );
+                }
+
+                let isum0 = hsum4_ymm_i32(sv0[0], sv0[1], sv0[2], sv0[3]);
+                let isum1 = hsum4_ymm_i32(sv1[0], sv1[1], sv1[2], sv1[3]);
+                let isum2 = hsum4_ymm_i32(sv2[0], sv2[1], sv2[2], sv2[3]);
+
+                let bs0 = _mm256_loadu_si256((*y_blk).bsums.as_ptr() as *const __m256i);
+                let bs1 = _mm256_loadu_si256((*y_blk.add(1)).bsums.as_ptr() as *const __m256i);
+                let bs2 = _mm256_loadu_si256((*y_blk.add(2)).bsums.as_ptr() as *const __m256i);
+                let mut mv0 = [zero256; 4];
+                let mut mv1 = [zero256; 4];
+                let mut mv2 = [zero256; 4];
+                for k in 0..4 {
+                    let sc_raw = _mm_loadu_si128(blk.scales[k].as_ptr() as *const __m128i);
+                    let sc_hi = _mm_and_si128(_mm_srli_epi16(sc_raw, 4), mask_lo4);
+                    let mins_i16 = _mm256_cvtepu8_epi16(sc_hi);
+                    mv0[k] = _mm256_madd_epi16(mins_i16, bs0);
+                    mv1[k] = _mm256_madd_epi16(mins_i16, bs1);
+                    mv2[k] = _mm256_madd_epi16(mins_i16, bs2);
+                }
+                let summs0 = hsum4_ymm_i32(mv0[0], mv0[1], mv0[2], mv0[3]);
+                let summs1 = hsum4_ymm_i32(mv1[0], mv1[1], mv1[2], mv1[3]);
+                let summs2 = hsum4_ymm_i32(mv2[0], mv2[1], mv2[2], mv2[3]);
+
+                let vd = _mm_cvtph_ps(_mm_loadl_epi64(blk.d.as_ptr() as *const __m128i));
+                let vdmin = _mm_cvtph_ps(_mm_loadl_epi64(blk.dmin.as_ptr() as *const __m128i));
+                let term0 = _mm_fnmadd_ps(
+                    vdmin,
+                    _mm_cvtepi32_ps(summs0),
+                    _mm_mul_ps(vd, _mm_cvtepi32_ps(isum0)),
+                );
+                let term1 = _mm_fnmadd_ps(
+                    vdmin,
+                    _mm_cvtepi32_ps(summs1),
+                    _mm_mul_ps(vd, _mm_cvtepi32_ps(isum1)),
+                );
+                let term2 = _mm_fnmadd_ps(
+                    vdmin,
+                    _mm_cvtepi32_ps(summs2),
+                    _mm_mul_ps(vd, _mm_cvtepi32_ps(isum2)),
+                );
+                acc0 = _mm_fmadd_ps(_mm_set1_ps((*y_blk).d), term0, acc0);
+                acc1 = _mm_fmadd_ps(_mm_set1_ps((*y_blk.add(1)).d), term1, acc1);
+                acc2 = _mm_fmadd_ps(_mm_set1_ps((*y_blk.add(2)).d), term2, acc2);
+            }
+            let r_base = rg << 2;
+            store_group4(acc0, r_base, r0, r1, out_local);
+            store_group4(acc1, r_base, r0, r1, out_local.add(out_stride));
+            store_group4(acc2, r_base, r0, r1, out_local.add(2 * out_stride));
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
     pub unsafe fn matmul_q2_k_r4_mt<const M: usize>(
         r4_ptr: *const BlockQ2KR4,
         nb: usize,
@@ -2668,50 +3135,58 @@ mod q2k_r4_avx512 {
             let mut sum_hi = [_mm_setzero_ps(); 4];
             for i in 0..nb {
                 let blk = &*grp.add(i);
-                if i + 2 < nb {
-                    let pf = grp.add(i + 2) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(320), _MM_HINT_T0);
-                }
+                prefetch_q2k_r4_next(r4_ptr, nb, rg, rg_end, i);
                 let y_blk = y_packed.add(i * M);
 
                 for k in 0..4 {
                     let mut yb_k = y_blk;
-                    if M >= 2 {
+                    let mut blk_k = blk as *const BlockQ2KR4;
+                    if k > 0 {
+                        if M > 4 {
+                            core::arch::asm!(
+                                "/* {0} {1} {2} {3} */",
+                                in(xmm_reg) sum_lo[k - 1],
+                                in(xmm_reg) sum_hi[k - 1],
+                                inout(reg) yb_k,
+                                inout(reg) blk_k,
+                                options(nomem, nostack, preserves_flags),
+                            );
+                        } else {
+                            core::arch::asm!(
+                                "/* {0} {1} {2} */",
+                                in(xmm_reg) sum_lo[k - 1],
+                                inout(reg) yb_k,
+                                inout(reg) blk_k,
+                                options(nomem, nostack, preserves_flags),
+                            );
+                        }
+                    } else {
                         core::arch::asm!(
-                            "/* {0} */",
+                            "/* {0} {1} */",
                             inout(reg) yb_k,
-                            options(nomem, nostack, preserves_flags)
+                            inout(reg) blk_k,
+                            options(nomem, nostack, preserves_flags),
                         );
                     }
-                    let q_all = _mm512_loadu_si512(blk.q2[k].as_ptr() as *const _);
+                    let q_all = _mm512_loadu_si512((*blk_k).q2[k].as_ptr() as *const _);
+                    let sc_raw = _mm_loadu_si128((*blk_k).scales[k].as_ptr() as *const __m128i);
+                    let sc_bcast = _mm512_broadcast_i32x4(_mm_and_si128(sc_raw, mask_lo4));
+                    let sc01 = _mm512_shuffle_epi8(sc_bcast, shuf_sc01);
+                    let sc23 = _mm512_shuffle_epi8(sc_bcast, shuf_sc23);
                     let w0 = _mm512_and_si512(q_all, m03);
                     let w1 = _mm512_and_si512(_mm512_srli_epi16(q_all, 2), m03);
                     let w2 = _mm512_and_si512(_mm512_srli_epi16(q_all, 4), m03);
                     let w3 = _mm512_and_si512(_mm512_srli_epi16(q_all, 6), m03);
 
-                    let sc_raw = _mm_loadu_si128(blk.scales[k].as_ptr() as *const __m128i);
-                    let sc_lo = _mm_and_si128(sc_raw, mask_lo4);
-                    let sc_bcast = _mm512_broadcast_i32x4(sc_lo);
-                    let sc01 = _mm512_shuffle_epi8(sc_bcast, shuf_sc01);
-                    let sc23 = _mm512_shuffle_epi8(sc_bcast, shuf_sc23);
-
                     let eval_sv = |t: usize| -> __m256i {
                         let yptr = (*yb_k.add(t)).qs.as_ptr();
                         let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(yptr as *const _));
                         let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(yptr.add(64) as *const _));
+                        let a01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01);
                         let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(yptr.add(128) as *const _));
                         let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(yptr.add(192) as *const _));
-                        let p01 = _mm512_packs_epi32(dp0, dp1);
-                        let p23 = _mm512_packs_epi32(dp2, dp3);
-                        fold512_to_256(_mm512_add_epi32(
-                            _mm512_madd_epi16(p01, sc01),
-                            _mm512_madd_epi16(p23, sc23),
-                        ))
+                        let a23 = _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23);
+                        fold512_to_256(_mm512_add_epi32(a01, a23))
                     };
 
                     let sv0 = eval_sv(0);
@@ -2719,7 +3194,6 @@ mod q2k_r4_avx512 {
                     let sv2 = if M > 2 { eval_sv(2) } else { zero256 };
                     let sv3 = if M > 3 { eval_sv(3) } else { zero256 };
                     let tot_sv_lo = hsum4_ymm_i32(sv0, sv1, sv2, sv3);
-
                     let tot_sv_hi = if M > 4 {
                         let sv4 = eval_sv(4);
                         let sv5 = if M > 5 { eval_sv(5) } else { zero256 };
@@ -2730,27 +3204,37 @@ mod q2k_r4_avx512 {
                         _mm_setzero_si128()
                     };
 
-                    let sc_hi = _mm_and_si128(_mm_srli_epi16(sc_raw, 4), mask_lo4);
+                    let mut blk_p2 = blk_k;
+                    let mut yb_p2 = yb_k;
+                    if M > 4 {
+                        core::arch::asm!(
+                            "/* {0} {1} {2} {3} */",
+                            in(xmm_reg) tot_sv_lo,
+                            in(xmm_reg) tot_sv_hi,
+                            inout(reg) blk_p2,
+                            inout(reg) yb_p2,
+                            options(nomem, nostack, preserves_flags),
+                        );
+                    }
+                    let sc_raw2 = _mm_loadu_si128((*blk_p2).scales[k].as_ptr() as *const __m128i);
+                    let sc_hi = _mm_and_si128(_mm_srli_epi16(sc_raw2, 4), mask_lo4);
                     let mins_i16 = _mm256_cvtepu8_epi16(sc_hi);
-                    let eval_mv = |t: usize| -> __m256i {
-                        let bs = _mm256_loadu_si256((*yb_k.add(t)).bsums.as_ptr() as *const __m256i);
-                        _mm256_madd_epi16(mins_i16, bs)
-                    };
-
-                    let mv0 = eval_mv(0);
-                    let mv1 = eval_mv(1);
-                    let mv2 = if M > 2 { eval_mv(2) } else { zero256 };
-                    let mv3 = if M > 3 { eval_mv(3) } else { zero256 };
+                    let mv0 = _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2).bsums.as_ptr() as *const __m256i));
+                    let mv1 = _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(1)).bsums.as_ptr() as *const __m256i));
+                    let mv2 = if M > 2 { _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(2)).bsums.as_ptr() as *const __m256i)) } else { zero256 };
+                    let mv3 = if M > 3 { _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(3)).bsums.as_ptr() as *const __m256i)) } else { zero256 };
                     let tot_mv_lo = hsum4_ymm_i32(mv0, mv1, mv2, mv3);
 
-                    let vd_k = _mm_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.d[k] as i32)));
-                    let vdmin_k = _mm_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(blk.dmin[k] as i32)));
                     let d_lo = _mm_set_ps(
-                        if M > 3 { (*yb_k.add(3)).d } else { 0.0 },
-                        if M > 2 { (*yb_k.add(2)).d } else { 0.0 },
-                        (*yb_k.add(1)).d,
-                        (*yb_k).d,
+                        if M > 3 { (*yb_p2.add(3)).d } else { 0.0 },
+                        if M > 2 { (*yb_p2.add(2)).d } else { 0.0 },
+                        (*yb_p2.add(1)).d,
+                        (*yb_p2).d,
                     );
+                    let vd_s = _mm_cvtph_ps(_mm_cvtsi32_si128((*blk_p2).d[k] as i32));
+                    let vd_k = _mm_shuffle_ps(vd_s, vd_s, 0x00);
+                    let vdmin_s = _mm_cvtph_ps(_mm_cvtsi32_si128((*blk_p2).dmin[k] as i32));
+                    let vdmin_k = _mm_shuffle_ps(vdmin_s, vdmin_s, 0x00);
                     let term_lo = _mm_fnmadd_ps(
                         vdmin_k,
                         _mm_cvtepi32_ps(tot_mv_lo),
@@ -2759,17 +3243,17 @@ mod q2k_r4_avx512 {
                     sum_lo[k] = _mm_fmadd_ps(d_lo, term_lo, sum_lo[k]);
 
                     if M > 4 {
-                        let mv4 = eval_mv(4);
-                        let mv5 = if M > 5 { eval_mv(5) } else { zero256 };
-                        let mv6 = if M > 6 { eval_mv(6) } else { zero256 };
-                        let mv7 = if M > 7 { eval_mv(7) } else { zero256 };
-                        let tot_mv_hi = hsum4_ymm_i32(mv4, mv5, mv6, mv7);
                         let d_hi = _mm_set_ps(
-                            if M > 7 { (*yb_k.add(7)).d } else { 0.0 },
-                            if M > 6 { (*yb_k.add(6)).d } else { 0.0 },
-                            if M > 5 { (*yb_k.add(5)).d } else { 0.0 },
-                            (*yb_k.add(4)).d,
+                            if M > 7 { (*yb_p2.add(7)).d } else { 0.0 },
+                            if M > 6 { (*yb_p2.add(6)).d } else { 0.0 },
+                            if M > 5 { (*yb_p2.add(5)).d } else { 0.0 },
+                            (*yb_p2.add(4)).d,
                         );
+                        let mv4 = _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(4)).bsums.as_ptr() as *const __m256i));
+                        let mv5 = if M > 5 { _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(5)).bsums.as_ptr() as *const __m256i)) } else { zero256 };
+                        let mv6 = if M > 6 { _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(6)).bsums.as_ptr() as *const __m256i)) } else { zero256 };
+                        let mv7 = if M > 7 { _mm256_madd_epi16(mins_i16, _mm256_loadu_si256((*yb_p2.add(7)).bsums.as_ptr() as *const __m256i)) } else { zero256 };
+                        let tot_mv_hi = hsum4_ymm_i32(mv4, mv5, mv6, mv7);
                         let term_hi = _mm_fnmadd_ps(
                             vdmin_k,
                             _mm_cvtepi32_ps(tot_mv_hi),
@@ -2825,8 +3309,8 @@ pub unsafe fn matmul_q2_k_r4_packed_slice(
     if has_avx512_vnni_cached() {
         match m {
             1 => q2k_r4_avx512::matmul_q2_k_r4_m1(r4_ptr, nb, r0, r1, y_packed, out_local),
-            2 => q2k_r4_avx512::matmul_q2_k_r4_mt::<2>(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
-            3 => q2k_r4_avx512::matmul_q2_k_r4_mt::<3>(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
+            2 => q2k_r4_avx512::matmul_q2_k_r4_m2(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
+            3 => q2k_r4_avx512::matmul_q2_k_r4_m3(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
             4 => q2k_r4_avx512::matmul_q2_k_r4_mt::<4>(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
             5 => q2k_r4_avx512::matmul_q2_k_r4_mt::<5>(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
             6 => q2k_r4_avx512::matmul_q2_k_r4_mt::<6>(r4_ptr, nb, r0, r1, y_packed, out_local, out_stride),
@@ -2956,7 +3440,7 @@ struct DsparkR4ExpertPtrs {
 unsafe impl Send for DsparkR4ExpertPtrs {}
 unsafe impl Sync for DsparkR4ExpertPtrs {}
 
-struct DsparkQ2KR4Cache {
+pub(crate) struct DsparkQ2KR4Cache {
     _arena: ThpArena,
     n_expert: usize,
     ptrs: Vec<DsparkR4ExpertPtrs>,
@@ -3006,6 +3490,7 @@ impl DsparkQ2KR4Cache {
                 down_ptr: dn,
             });
         }
+        arena.finalize_hugepages();
 
         #[cfg(target_os = "linux")]
         let done_via_pread = if let Some((gguf, man)) = drop_gguf {
@@ -3137,20 +3622,8 @@ impl DsparkQ2KR4Cache {
         gguf: &GgufModel,
         man: &DsparkGgufManifest,
     ) -> bool {
-        use std::os::unix::fs::FileExt;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         if n_expert == 0 || layers.len() != man.layers.len() {
             return false;
-        }
-        struct PreadTask<'a> {
-            file: &'a std::fs::File,
-            file_off: u64,
-            nbytes: usize,
-            raw_ptr: usize,
-            mat_bytes: usize,
-            il: usize,
-            kind: u8,
         }
         let mut tasks = Vec::with_capacity(layers.len() * 3);
         for (il, (lyr, lm)) in layers.iter().zip(man.layers.iter()).enumerate() {
@@ -3167,7 +3640,7 @@ impl DsparkQ2KR4Cache {
                 if mat_bytes == 0 || nbytes < n_expert.saturating_mul(mat_bytes) {
                     return false;
                 }
-                tasks.push(PreadTask {
+                tasks.push(DsparkPreadTask {
                     file,
                     file_off,
                     nbytes,
@@ -3178,96 +3651,662 @@ impl DsparkQ2KR4Cache {
                 });
             }
         }
+        Self::run_seq_pread_repack(
+            &mut tasks,
+            ptrs,
+            n_expert,
+            d,
+            ff,
+            nb_d,
+            nb_ff,
+            ng_d,
+            ng_ff,
+            Some(pool),
+            drop_raw_mmap,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_seq_pread_repack(
+        tasks: &mut [DsparkPreadTask<'_>],
+        ptrs: &[DsparkR4ExpertPtrs],
+        n_expert: usize,
+        d: usize,
+        ff: usize,
+        nb_d: usize,
+        nb_ff: usize,
+        ng_d: usize,
+        ng_ff: usize,
+        pool: Option<&Dsv41CpuPool>,
+        drop_raw_mmap: bool,
+    ) -> bool {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
         tasks.sort_unstable_by_key(|t| t.file_off);
-        for t in &tasks {
+        for t in tasks.iter() {
             fadvise_sequential_file(t.file, t.file_off, t.nbytes);
         }
-
-        let total_items = tasks.len().saturating_mul(n_expert);
         let max_mat = tasks.iter().map(|t| t.mat_bytes).max().unwrap_or(0);
-        if total_items == 0 || max_mat == 0 {
+        if tasks.is_empty() || max_mat == 0 {
             return false;
         }
 
-        const BATCH: usize = 2;
-        let n_workers = pool.n_threads().clamp(1, 8).min(total_items);
+        const BATCH: usize = 4;
+        const RING_BUFS: usize = 3;
+        let (work_tx, work_rx) = mpsc::sync_channel::<(usize, usize, usize, Vec<u8>)>(RING_BUFS);
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(RING_BUFS);
+        for _ in 0..RING_BUFS {
+            let _ = free_tx.send(vec![0u8; BATCH * max_mat]);
+        }
+
         let ok = AtomicBool::new(true);
-        let tasks_ref = &tasks;
+        let tasks_ref: &[DsparkPreadTask<'_>] = tasks;
         std::thread::scope(|scope| {
-            for wid in 0..n_workers {
-                let item_start = wid * total_items / n_workers;
-                let item_end = (wid + 1) * total_items / n_workers;
-                let ok_ref = &ok;
-                scope.spawn(move || {
-                    let mut buf = vec![0u8; BATCH * max_mat];
-                    let mut pos = item_start;
-                    while pos < item_end {
-                        if !ok_ref.load(Ordering::Relaxed) {
+            let ok_r = &ok;
+            scope.spawn(move || {
+                for (tidx, task) in tasks_ref.iter().enumerate() {
+                    let mut eid0 = 0usize;
+                    while eid0 < n_expert {
+                        if !ok_r.load(Ordering::Relaxed) {
                             return;
                         }
-                        let tidx = pos / n_expert;
-                        let eid0 = pos % n_expert;
-                        let rem_in_task = n_expert - eid0;
-                        let rem_in_worker = item_end - pos;
-                        let cnt = rem_in_task.min(rem_in_worker).min(BATCH);
-                        let task = &tasks_ref[tidx];
+                        let Ok(mut buf) = free_rx.recv() else {
+                            return;
+                        };
+                        let cnt = (n_expert - eid0).min(BATCH);
                         let len = cnt * task.mat_bytes;
                         let off = task.file_off + (eid0 * task.mat_bytes) as u64;
                         if task.file.read_exact_at(&mut buf[..len], off).is_err() {
-                            ok_ref.store(false, Ordering::Relaxed);
+                            ok_r.store(false, Ordering::Relaxed);
                             return;
                         }
-                        if drop_raw_mmap {
-                            fadvise_dontneed_file(task.file, off, len);
+                        if work_tx.send((tidx, eid0, cnt, buf)).is_err() {
+                            return;
                         }
-                        let layer_ptrs = &ptrs[task.il * n_expert..(task.il + 1) * n_expert];
-                        for li in 0..cnt {
-                            let eid = eid0 + li;
-                            let p = layer_ptrs[eid];
-                            let src = &buf[li * task.mat_bytes..(li + 1) * task.mat_bytes];
-                            // SAFETY: each worker owns a disjoint [item_start, item_end) range in ThpArena.
-                            unsafe {
-                                match task.kind {
-                                    0 => repack_q2_k_r4_range(
-                                        src,
-                                        ff,
-                                        nb_d,
-                                        p.gate_ptr as *mut BlockQ2KR4,
-                                        0,
-                                        ng_ff,
-                                    ),
-                                    1 => repack_q2_k_r4_range(
-                                        src,
-                                        ff,
-                                        nb_d,
-                                        p.up_ptr as *mut BlockQ2KR4,
-                                        0,
-                                        ng_ff,
-                                    ),
-                                    _ => repack_q2_k_r4_range(
-                                        src,
-                                        d,
-                                        nb_ff,
-                                        p.down_ptr as *mut BlockQ2KR4,
-                                        0,
-                                        ng_d,
-                                    ),
+                        eid0 += cnt;
+                    }
+                    if drop_raw_mmap {
+                        fadvise_dontneed_file(task.file, task.file_off, task.nbytes);
+                    }
+                }
+            });
+
+            while let Ok((tidx, eid0, cnt, buf)) = work_rx.recv() {
+                let task = &tasks_ref[tidx];
+                let layer_ptrs = &ptrs[task.il * n_expert..(task.il + 1) * n_expert];
+                if let Some(p) = pool {
+                    struct BatchCtx<'a> {
+                        buf: &'a [u8],
+                        layer_ptrs: &'a [DsparkR4ExpertPtrs],
+                        eid0: usize,
+                        mat_bytes: usize,
+                        kind: u8,
+                        d: usize,
+                        ff: usize,
+                        nb_d: usize,
+                        nb_ff: usize,
+                        ng_d: usize,
+                        ng_ff: usize,
+                    }
+                    let bctx = BatchCtx {
+                        buf: &buf,
+                        layer_ptrs,
+                        eid0,
+                        mat_bytes: task.mat_bytes,
+                        kind: task.kind,
+                        d,
+                        ff,
+                        nb_d,
+                        nb_ff,
+                        ng_d,
+                        ng_ff,
+                    };
+                    // SAFETY: each li in 0..cnt writes a disjoint expert buffer in ThpArena.
+                    p.parallel_for(cnt, &bctx, |c, li| unsafe {
+                        let ptr = c.layer_ptrs[c.eid0 + li];
+                        let src = &c.buf[li * c.mat_bytes..(li + 1) * c.mat_bytes];
+                        match c.kind {
+                            0 => repack_q2_k_r4_range(src, c.ff, c.nb_d, ptr.gate_ptr as *mut BlockQ2KR4, 0, c.ng_ff),
+                            1 => repack_q2_k_r4_range(src, c.ff, c.nb_d, ptr.up_ptr as *mut BlockQ2KR4, 0, c.ng_ff),
+                            _ => repack_q2_k_r4_range(src, c.d, c.nb_ff, ptr.down_ptr as *mut BlockQ2KR4, 0, c.ng_d),
+                        }
+                    });
+                } else {
+                    let mid = cnt / 2;
+                    let buf_ref: &[u8] = &buf;
+                    std::thread::scope(|rs| {
+                        let run_range = |lo: usize, hi: usize| {
+                            for li in lo..hi {
+                                let ptr = layer_ptrs[eid0 + li];
+                                let src = &buf_ref[li * task.mat_bytes..(li + 1) * task.mat_bytes];
+                                // SAFETY: each li in [lo, hi) writes a disjoint expert buffer in ThpArena.
+                                unsafe {
+                                    match task.kind {
+                                        0 => repack_q2_k_r4_range(src, ff, nb_d, ptr.gate_ptr as *mut BlockQ2KR4, 0, ng_ff),
+                                        1 => repack_q2_k_r4_range(src, ff, nb_d, ptr.up_ptr as *mut BlockQ2KR4, 0, ng_ff),
+                                        _ => repack_q2_k_r4_range(src, d, nb_ff, ptr.down_ptr as *mut BlockQ2KR4, 0, ng_d),
+                                    }
                                 }
                             }
+                        };
+                        if mid > 0 && mid < cnt {
+                            rs.spawn(move || run_range(mid, cnt));
+                            run_range(0, mid);
+                        } else {
+                            run_range(0, cnt);
                         }
-                        pos += cnt;
-                    }
-                });
+                    });
+                }
+                let _ = free_tx.send(buf);
             }
         });
 
         if drop_raw_mmap {
-            for t in &tasks {
-                madvise_dontneed(t.raw_ptr as *const u8, t.nbytes);
+            for t in tasks.iter() {
+                if t.raw_ptr != 0 {
+                    madvise_dontneed(t.raw_ptr as *const u8, t.nbytes);
+                }
                 fadvise_dontneed_file(t.file, t.file_off, t.nbytes);
             }
         }
         ok.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_bundle_standalone(gguf_path: &Path) -> Option<DsparkPreloadBundle> {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        const DIRECT_ALIGN: usize = 4096;
+        const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+        const GAP_SEEK_BYTES: u64 = 4 * 1024 * 1024;
+        const RING_BUFS: usize = 3;
+        const N_WORKERS: usize = 6;
+
+        #[cfg(target_arch = "x86_64")]
+        const LINUX_O_DIRECT: i32 = 0x4000;
+        #[cfg(target_arch = "aarch64")]
+        const LINUX_O_DIRECT: i32 = 0x10000;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const LINUX_O_DIRECT: i32 = 0;
+
+        struct AlignedDirectBuf {
+            raw: Vec<u8>,
+            off: usize,
+        }
+        impl AlignedDirectBuf {
+            fn new(cap: usize) -> Self {
+                let raw = vec![0u8; cap + DIRECT_ALIGN];
+                let rem = (raw.as_ptr() as usize) & (DIRECT_ALIGN - 1);
+                let off = if rem == 0 { 0 } else { DIRECT_ALIGN - rem };
+                debug_assert!((((raw.as_ptr() as usize) + off) & (DIRECT_ALIGN - 1)) == 0);
+                Self { raw, off }
+            }
+            #[inline]
+            fn as_slice(&self, len: usize) -> &[u8] {
+                &self.raw[self.off..self.off + len]
+            }
+            #[inline]
+            fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+                &mut self.raw[self.off..self.off + len]
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum SliceKind {
+            NonMoe { idx: usize },
+            Moe { il: usize, kind: u8, eid: usize },
+        }
+        #[derive(Clone, Copy)]
+        struct StreamSlice {
+            file_off: u64,
+            nbytes: usize,
+            kind: SliceKind,
+        }
+        impl StreamSlice {
+            #[inline]
+            fn end(&self) -> u64 {
+                self.file_off + self.nbytes as u64
+            }
+        }
+
+        let t0 = Instant::now();
+        let (n_layers, n_expert, d, ff, non_moe_names, mut non_moe_vecs, mut slices, max_moe_bytes, total_moe_experts) = {
+            let gguf = GgufModel::open(gguf_path).ok()?;
+            let cfg = Dspark1017Config::from_gguf(&gguf).ok()?;
+            let man = DsparkGgufManifest::from_gguf(&gguf, &cfg).ok()?;
+            let n_expert = cfg.n_expert;
+            let d = cfg.n_embd;
+            let ff = cfg.n_ff;
+            if n_expert == 0
+                || man.layers.is_empty()
+                || (d % QK_K) != 0
+                || (ff % QK_K) != 0
+                || !man.layers.iter().all(|lm| {
+                    lm.ffn_gate_exps.ggml_type == GgmlType::Q2_K
+                        && lm.ffn_up_exps.ggml_type == GgmlType::Q2_K
+                        && lm.ffn_down_exps.ggml_type == GgmlType::Q2_K
+                })
+            {
+                return None;
+            }
+            let (first_file, _, _) = gguf.tensor_file_loc(&man.fc.name)?;
+            let file_len = first_file.metadata().ok()?.len();
+
+            let mut non_moe_names: Vec<String> = Vec::with_capacity(man.layers.len() * 21 + 6);
+            let mut non_moe_vecs: Vec<Vec<u8>> = Vec::with_capacity(man.layers.len() * 21 + 6);
+            let mut slices: Vec<StreamSlice> =
+                Vec::with_capacity(man.layers.len() * (21 + 3 * n_expert) + 6);
+
+            let mut push_non_moe = |tname: &str| -> Option<()> {
+                let (file, file_off, nbytes) = gguf.tensor_file_loc(tname)?;
+                if !core::ptr::eq(file, first_file)
+                    || file_off.checked_add(nbytes as u64)? > file_len
+                {
+                    return None;
+                }
+                let idx = non_moe_names.len();
+                non_moe_names.push(tname.to_string());
+                non_moe_vecs.push(vec![0u8; nbytes]);
+                if nbytes > 0 {
+                    slices.push(StreamSlice {
+                        file_off,
+                        nbytes,
+                        kind: SliceKind::NonMoe { idx },
+                    });
+                }
+                Some(())
+            };
+
+            push_non_moe(&man.fc.name)?;
+            push_non_moe(&man.enc_output_norm.name)?;
+            push_non_moe(&man.output_norm.name)?;
+            push_non_moe(&man.conf_proj.name)?;
+            push_non_moe(&man.markov_w1.name)?;
+            push_non_moe(&man.markov_w2.name)?;
+
+            for lm in &man.layers {
+                let non_moe_specs = [
+                    &lm.attn_norm.name,
+                    &lm.attn_sinks.name,
+                    &lm.wq_a.name,
+                    &lm.attn_q_a_norm.name,
+                    &lm.wq_b.name,
+                    &lm.wkv.name,
+                    &lm.attn_kv_a_norm.name,
+                    &lm.wo_a.name,
+                    &lm.wo_b.name,
+                    &lm.hc_attn_fn.name,
+                    &lm.hc_attn_base.name,
+                    &lm.hc_attn_scale.name,
+                    &lm.hc_ffn_fn.name,
+                    &lm.hc_ffn_base.name,
+                    &lm.hc_ffn_scale.name,
+                    &lm.ffn_norm.name,
+                    &lm.ffn_gate_inp.name,
+                    &lm.exp_probs_b.name,
+                    &lm.ffn_gate_shexp.name,
+                    &lm.ffn_up_shexp.name,
+                    &lm.ffn_down_shexp.name,
+                ];
+                for tname in non_moe_specs {
+                    push_non_moe(tname)?;
+                }
+            }
+            drop(push_non_moe);
+
+            let mut max_moe_bytes = 0usize;
+            let mut total_moe_experts = 0usize;
+            for (il, lm) in man.layers.iter().enumerate() {
+                let moe_specs = [
+                    (0u8, &lm.ffn_gate_exps.name),
+                    (1u8, &lm.ffn_up_exps.name),
+                    (2u8, &lm.ffn_down_exps.name),
+                ];
+                for (kind, tname) in moe_specs {
+                    let (file, file_off, nbytes) = gguf.tensor_file_loc(tname)?;
+                    if !core::ptr::eq(file, first_file)
+                        || nbytes == 0
+                        || (nbytes % n_expert) != 0
+                        || file_off.checked_add(nbytes as u64)? > file_len
+                    {
+                        return None;
+                    }
+                    let mat_b = nbytes / n_expert;
+                    if mat_b > max_moe_bytes {
+                        max_moe_bytes = mat_b;
+                    }
+                    for eid in 0..n_expert {
+                        slices.push(StreamSlice {
+                            file_off: file_off + (eid * mat_b) as u64,
+                            nbytes: mat_b,
+                            kind: SliceKind::Moe { il, kind, eid },
+                        });
+                        total_moe_experts += 1;
+                    }
+                }
+            }
+            (
+                man.layers.len(),
+                n_expert,
+                d,
+                ff,
+                non_moe_names,
+                non_moe_vecs,
+                slices,
+                max_moe_bytes,
+                total_moe_experts,
+            )
+        };
+
+        if slices.is_empty() || max_moe_bytes == 0 {
+            return None;
+        }
+        slices.sort_unstable_by_key(|s| s.file_off);
+        let max_end = slices.iter().map(|s| s.end()).max().unwrap_or(0);
+
+        let nb_d = d / QK_K;
+        let nb_ff = ff / QK_K;
+        let gate_r4_bytes = q2_k_r4_matrix_bytes(ff, nb_d);
+        let up_r4_bytes = q2_k_r4_matrix_bytes(ff, nb_d);
+        let down_r4_bytes = q2_k_r4_matrix_bytes(d, nb_ff);
+        let ng_ff = r4_n_groups(ff);
+        let ng_d = r4_n_groups(d);
+
+        let arena = ThpArena::new();
+        let total_exps = n_layers * n_expert;
+        let mut ptrs = Vec::with_capacity(total_exps);
+        for _ in 0..total_exps {
+            let g = arena.alloc_aligned64(gate_r4_bytes) as *const BlockQ2KR4;
+            let u = arena.alloc_aligned64(up_r4_bytes) as *const BlockQ2KR4;
+            let dn = arena.alloc_aligned64(down_r4_bytes) as *const BlockQ2KR4;
+            ptrs.push(DsparkR4ExpertPtrs {
+                gate_ptr: g,
+                up_ptr: u,
+                down_ptr: dn,
+            });
+        }
+        arena.finalize_hugepages();
+
+        #[derive(Clone, Copy)]
+        struct MoeTask {
+            data_ptr: usize,
+            nbytes: usize,
+            il: usize,
+            kind: u8,
+            eid: usize,
+        }
+
+        let (work_tx, work_rx) = mpsc::sync_channel::<(u64, usize, AlignedDirectBuf)>(RING_BUFS);
+        let (free_tx, free_rx) = mpsc::sync_channel::<AlignedDirectBuf>(RING_BUFS);
+        for _ in 0..RING_BUFS {
+            let _ = free_tx.send(AlignedDirectBuf::new(CHUNK_BYTES));
+        }
+
+        let ok = AtomicBool::new(true);
+        let slices_ref: &[StreamSlice] = &slices;
+        let ptrs_ref: &[DsparkR4ExpertPtrs] = &ptrs;
+        let mut non_moe_filled = vec![0usize; non_moe_vecs.len()];
+        let mut repacked_experts = 0usize;
+
+        std::thread::scope(|scope| {
+            let ok_r = &ok;
+            scope.spawn(move || {
+                let (mut file, mut use_direct) = if LINUX_O_DIRECT != 0 {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(LINUX_O_DIRECT)
+                        .open(gguf_path)
+                    {
+                        Ok(f) => (f, true),
+                        Err(_) => match std::fs::File::open(gguf_path) {
+                            Ok(f) => {
+                                fadvise_sequential_file(&f, 0, max_end as usize);
+                                (f, false)
+                            }
+                            Err(_) => {
+                                ok_r.store(false, Ordering::Relaxed);
+                                return;
+                            }
+                        },
+                    }
+                } else {
+                    match std::fs::File::open(gguf_path) {
+                        Ok(f) => {
+                            fadvise_sequential_file(&f, 0, max_end as usize);
+                            (f, false)
+                        }
+                        Err(_) => {
+                            ok_r.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                };
+
+                let mut cur_idx = 0usize;
+                let mut pos = slices_ref[0].file_off & !(DIRECT_ALIGN as u64 - 1);
+                while pos < max_end {
+                    if !ok_r.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    while cur_idx < slices_ref.len() && slices_ref[cur_idx].end() <= pos {
+                        cur_idx += 1;
+                    }
+                    if cur_idx >= slices_ref.len() {
+                        break;
+                    }
+                    if slices_ref[cur_idx].file_off > pos + GAP_SEEK_BYTES {
+                        pos = slices_ref[cur_idx].file_off & !(DIRECT_ALIGN as u64 - 1);
+                    }
+                    let Ok(mut buf) = free_rx.recv() else {
+                        return;
+                    };
+                    let want = ((max_end - pos) as usize).min(CHUNK_BYTES);
+                    let req = if use_direct {
+                        ((want + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1)).min(CHUNK_BYTES)
+                    } else {
+                        want
+                    };
+                    let mut got = 0usize;
+                    while got < want {
+                        let target = if use_direct { req } else { want };
+                        let dst = &mut buf.as_mut_slice(target)[got..];
+                        match file.read_at(dst, pos + got as u64) {
+                            Ok(0) => break,
+                            Ok(n) => got += n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) if use_direct && got == 0 => {
+                                let Ok(fb) = std::fs::File::open(gguf_path) else {
+                                    ok_r.store(false, Ordering::Relaxed);
+                                    return;
+                                };
+                                fadvise_sequential_file(&fb, pos, (max_end - pos) as usize);
+                                file = fb;
+                                use_direct = false;
+                            }
+                            Err(_) => {
+                                ok_r.store(false, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                    if got < want {
+                        ok_r.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    if !use_direct {
+                        fadvise_dontneed_file(&file, pos, got);
+                    }
+                    if work_tx.send((pos, got, buf)).is_err() {
+                        return;
+                    }
+                    pos += got as u64;
+                }
+            });
+
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(N_WORKERS);
+            let mut worker_txs: Vec<mpsc::SyncSender<Vec<MoeTask>>> = Vec::with_capacity(N_WORKERS);
+            for _ in 0..N_WORKERS {
+                let (tx, rx) = mpsc::sync_channel::<Vec<MoeTask>>(1);
+                let dtx = done_tx.clone();
+                scope.spawn(move || {
+                    while let Ok(jobs) = rx.recv() {
+                        for job in jobs {
+                            let ptr = ptrs_ref[job.il * n_expert + job.eid];
+                            // SAFETY: job.data_ptr points into live chunk buffer while consumer waits on done_rx and ptr targets disjoint ThpArena slots.
+                            unsafe {
+                                let src = core::slice::from_raw_parts(
+                                    job.data_ptr as *const u8,
+                                    job.nbytes,
+                                );
+                                match job.kind {
+                                    0 => repack_q2_k_r4_range(src, ff, nb_d, ptr.gate_ptr as *mut BlockQ2KR4, 0, ng_ff),
+                                    1 => repack_q2_k_r4_range(src, ff, nb_d, ptr.up_ptr as *mut BlockQ2KR4, 0, ng_ff),
+                                    _ => repack_q2_k_r4_range(src, d, nb_ff, ptr.down_ptr as *mut BlockQ2KR4, 0, ng_d),
+                                }
+                            }
+                        }
+                        let _ = dtx.send(());
+                    }
+                });
+                worker_txs.push(tx);
+            }
+            drop(done_tx);
+
+            let mut first_active = 0usize;
+            let mut carry_buf = vec![0u8; max_moe_bytes];
+            let mut carry_state: Option<(usize, usize)> = None;
+            let mut complete_moe: Vec<MoeTask> = Vec::with_capacity(16);
+
+            while let Ok((chunk_pos, chunk_len, buf)) = work_rx.recv() {
+                let chunk_end = chunk_pos + chunk_len as u64;
+                let data = buf.as_slice(chunk_len);
+                while first_active < slices_ref.len() && slices_ref[first_active].end() <= chunk_pos {
+                    first_active += 1;
+                }
+                complete_moe.clear();
+
+                let mut si = first_active;
+                while si < slices_ref.len() && slices_ref[si].file_off < chunk_end {
+                    let s = slices_ref[si];
+                    if s.end() > chunk_pos {
+                        if let SliceKind::Moe { il, kind, eid } = s.kind {
+                            if s.file_off >= chunk_pos && s.end() <= chunk_end {
+                                let off = (s.file_off - chunk_pos) as usize;
+                                complete_moe.push(MoeTask {
+                                    data_ptr: data.as_ptr() as usize + off,
+                                    nbytes: s.nbytes,
+                                    il,
+                                    kind,
+                                    eid,
+                                });
+                            }
+                        }
+                    }
+                    si += 1;
+                }
+
+                let mut dispatched = 0usize;
+                if !complete_moe.is_empty() {
+                    let per_w = (complete_moe.len() + N_WORKERS - 1) / N_WORKERS;
+                    for (wi, tx) in worker_txs.iter().enumerate() {
+                        let lo = wi * per_w;
+                        let hi = (lo + per_w).min(complete_moe.len());
+                        if lo < hi {
+                            let _ = tx.send(complete_moe[lo..hi].to_vec());
+                            dispatched += 1;
+                        }
+                    }
+                }
+
+                let mut sj = first_active;
+                while sj < slices_ref.len() && slices_ref[sj].file_off < chunk_end {
+                    let s = slices_ref[sj];
+                    if s.end() > chunk_pos {
+                        let ov_lo = s.file_off.max(chunk_pos);
+                        let ov_hi = s.end().min(chunk_end);
+                        let src_off = (ov_lo - chunk_pos) as usize;
+                        let dst_off = (ov_lo - s.file_off) as usize;
+                        let copy_len = (ov_hi - ov_lo) as usize;
+                        match s.kind {
+                            SliceKind::NonMoe { idx } => {
+                                non_moe_vecs[idx][dst_off..dst_off + copy_len]
+                                    .copy_from_slice(&data[src_off..src_off + copy_len]);
+                                non_moe_filled[idx] += copy_len;
+                            }
+                            SliceKind::Moe { il, kind, eid } => {
+                                if s.file_off < chunk_pos || s.end() > chunk_end {
+                                    let filled = match carry_state {
+                                        Some((prev_si, f)) if prev_si == sj => f + copy_len,
+                                        _ => copy_len,
+                                    };
+                                    carry_buf[dst_off..dst_off + copy_len]
+                                        .copy_from_slice(&data[src_off..src_off + copy_len]);
+                                    if filled == s.nbytes {
+                                        let ptr = ptrs_ref[il * n_expert + eid];
+                                        // SAFETY: carry_buf holds full s.nbytes expert slice and ptr targets disjoint ThpArena slot.
+                                        unsafe {
+                                            let src = &carry_buf[..s.nbytes];
+                                            match kind {
+                                                0 => repack_q2_k_r4_range(src, ff, nb_d, ptr.gate_ptr as *mut BlockQ2KR4, 0, ng_ff),
+                                                1 => repack_q2_k_r4_range(src, ff, nb_d, ptr.up_ptr as *mut BlockQ2KR4, 0, ng_ff),
+                                                _ => repack_q2_k_r4_range(src, d, nb_ff, ptr.down_ptr as *mut BlockQ2KR4, 0, ng_d),
+                                            }
+                                        }
+                                        repacked_experts += 1;
+                                        carry_state = None;
+                                    } else {
+                                        carry_state = Some((sj, filled));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sj += 1;
+                }
+
+                for _ in 0..dispatched {
+                    let _ = done_rx.recv();
+                }
+                repacked_experts += complete_moe.len();
+                let _ = free_tx.send(buf);
+            }
+            drop(worker_txs);
+        });
+
+        if !ok.load(Ordering::Relaxed)
+            || repacked_experts != total_moe_experts
+            || non_moe_filled
+                .iter()
+                .zip(non_moe_vecs.iter())
+                .any(|(&f, v)| f != v.len())
+        {
+            return None;
+        }
+
+        let mut non_moe: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (name, vec) in non_moe_names.into_iter().zip(non_moe_vecs.into_iter()) {
+            non_moe.insert(name, vec);
+        }
+
+        let total_bytes = arena.allocated_bytes();
+        let r4 = Self {
+            _arena: arena,
+            n_expert,
+            ptrs,
+            total_bytes,
+        };
+        Some(DsparkPreloadBundle {
+            r4,
+            non_moe,
+            markov_w1_warm: true,
+            build_ms: t0.elapsed().as_millis() as u64,
+        })
     }
 
     #[inline]
@@ -3275,6 +4314,41 @@ impl DsparkQ2KR4Cache {
         debug_assert!(eid < self.n_expert);
         unsafe { *self.ptrs.get_unchecked(il * self.n_expert + eid) }
     }
+}
+
+pub(crate) struct DsparkPreloadBundle {
+    pub(crate) r4: DsparkQ2KR4Cache,
+    pub(crate) non_moe: std::collections::BTreeMap<String, Vec<u8>>,
+    pub(crate) markov_w1_warm: bool,
+    pub(crate) build_ms: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct DsparkPreadTask<'a> {
+    file: &'a std::fs::File,
+    file_off: u64,
+    nbytes: usize,
+    raw_ptr: usize,
+    mat_bytes: usize,
+    il: usize,
+    kind: u8,
+}
+
+pub(crate) fn spawn_dspark_r4_preload(
+    gguf_path: std::path::PathBuf,
+) -> std::thread::JoinHandle<Option<(std::path::PathBuf, DsparkPreloadBundle)>> {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        {
+            let bundle = DsparkQ2KR4Cache::build_bundle_standalone(&gguf_path)?;
+            Some((gguf_path, bundle))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = gguf_path;
+            None
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -3466,18 +4540,13 @@ fn eval_dspark_layer_q2_k_r4_moe(
         for mi in 0..g.m {
             let g_sl = &mut g_tmp[mi * QK_K..(mi + 1) * QK_K];
             let u_sl = &u_tmp[mi * QK_K..(mi + 1) * QK_K];
-            for k in 0..QK_K {
-                let gv = g_sl[k];
-                let silu = (gv / (1.0f32 + (-gv).exp())).min(c.clamp);
-                let uv = u_sl[k].clamp(-c.clamp, c.clamp);
-                g_sl[k] = silu * uv;
-            }
+            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
             let q_dst = &mut *mid_base.add(mi);
             quantize_row_q8_k(g_sl, core::slice::from_mut(q_dst));
         }
     });
 
-    const DN_CHUNK: usize = 16;
+    const DN_CHUNK: usize = 32;
     let n_dn_chunks = (d + DN_CHUNK - 1) / DN_CHUNK;
     struct R4DnCtx<'a> {
         groups: &'a [DsparkExpertGroup],
@@ -3521,9 +4590,7 @@ fn eval_dspark_layer_q2_k_r4_moe(
                 let (tok, w) = g.pairs[mi];
                 let src = &tmp[mi * DN_CHUNK..mi * DN_CHUNK + len];
                 let dst = &mut acc[tok][..len];
-                for k in 0..len {
-                    dst[k] += w * src[k];
-                }
+                fmadd_scaled_f32(dst.as_mut_ptr(), src.as_ptr(), w, len);
             }
         }
         let out_p = c.out_ptr as *mut f32;
@@ -4196,6 +5263,9 @@ struct DsparkKernels {
     moe_route_fast: CudaFunction,
     kv_write_raw_f16: CudaFunction,
     dspark_attn_bidir_swa: CudaFunction,
+    dspark_logits_max_f32: CudaFunction,
+    dspark_logits_argmax_finalize: CudaFunction,
+    dspark_logits_filter_cutoff: CudaFunction,
 }
 
 impl DsparkKernels {
@@ -4232,6 +5302,9 @@ impl DsparkKernels {
             moe_route_fast: m.function("k_moe_route_fast")?,
             kv_write_raw_f16: m.function("k_kv_write_raw_f16")?,
             dspark_attn_bidir_swa: m.function("k_dspark_attn_bidir_swa")?,
+            dspark_logits_max_f32: m.function("k_dspark_logits_max_f32")?,
+            dspark_logits_argmax_finalize: m.function("k_dspark_logits_argmax_finalize")?,
+            dspark_logits_filter_cutoff: m.function("k_dspark_logits_filter_cutoff")?,
         })
     }
 }
@@ -4243,6 +5316,8 @@ struct DsparkGraphs {
     post_moe_to_next_attn: Vec<CudaGraphExec>,
     final_collapse: CudaGraphExec,
     head_q5k: CudaGraphExec,
+    inject_main_hidden_ptr: u64,
+    inject_kv: Vec<CudaGraphExec>,
 }
 
 #[inline]
@@ -4313,17 +5388,24 @@ pub struct Dspark1017Runner {
     dev_markov_e_q8_1: CudaBuffer,
     dev_base_logits: CudaBuffer,
     dev_markov_delta: CudaBuffer,
+    dev_logit_block_max: CudaBuffer,
+    dev_logit_block_idx: CudaBuffer,
+    dev_logit_compact: CudaBuffer,
     kv_history_rings: [CudaBuffer; DSPARK_NUM_LAYERS],
     kv_history_valid_from: usize,
+    ev_inject_done: CudaEvent,
+    inject_pending: bool,
 
     pin_emb: CudaPinnedBuffer,
     pin_cur: CudaPinnedBuffer,
     pin_h_collapsed: CudaPinnedBuffer,
     pin_cpu_moe_out: CudaPinnedBuffer,
     pin_logits_row: CudaPinnedBuffer,
+    pin_logit_compact: CudaPinnedBuffer,
     pin_topk_ids: CudaPinnedBuffer,
     pin_topk_wts: CudaPinnedBuffer,
     pin_pos: CudaPinnedBuffer,
+    pin_inject_pos: CudaPinnedBuffer,
     pin_markov_e: CudaPinnedBuffer,
     markov_e_f32: Vec<f32>,
 }
@@ -4497,6 +5579,102 @@ fn sample_draft_logits_slice(
     (chosen, q_dist)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn sample_compact_draft_candidates(
+    ids: &[u32],
+    vals: &[f32],
+    eff_vocab_size: usize,
+    pruned: Option<&PrunedDraftVocab>,
+    temperature: f32,
+    top_k: usize,
+    top_n_qdist: usize,
+    rng_u01: f64,
+) -> Option<(i32, Vec<(i32, f32)>)> {
+    if eff_vocab_size == 0 || ids.is_empty() || ids.len() != vals.len() {
+        return None;
+    }
+    let map_id = |aidx: usize| -> i32 {
+        match pruned {
+            Some(pv) => pv.to_full_id(aidx),
+            None => aidx as i32,
+        }
+    };
+    let is_greedy = temperature <= 0.0 || top_k == 1;
+    if is_greedy {
+        let mut best_id = usize::MAX;
+        let mut best_v = f32::NEG_INFINITY;
+        for (&id, &v) in ids.iter().zip(vals.iter()) {
+            let iu = id as usize;
+            if iu >= eff_vocab_size {
+                return None;
+            }
+            if v > best_v || (v == best_v && iu < best_id) {
+                best_v = v;
+                best_id = iu;
+            }
+        }
+        if best_id == usize::MAX {
+            return None;
+        }
+        return Some((map_id(best_id), Vec::new()));
+    }
+
+    let inv_t = 1.0f32 / temperature.max(1e-5);
+    let k_keep = if top_k > 0 {
+        top_k.min(top_n_qdist.max(1)).min(eff_vocab_size)
+    } else {
+        top_n_qdist.max(1).min(eff_vocab_size)
+    };
+    if top_k > 0 && ids.len() < k_keep {
+        return None;
+    }
+    let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(ids.len());
+    for (&id, &v) in ids.iter().zip(vals.iter()) {
+        let iu = id as usize;
+        if iu >= eff_vocab_size {
+            return None;
+        }
+        pairs.push((iu, v));
+    }
+    if k_keep < pairs.len() {
+        pairs.select_nth_unstable_by(k_keep - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        pairs.truncate(k_keep);
+    }
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let max_l = pairs[0].1;
+    if !max_l.is_finite() {
+        return None;
+    }
+    let mut probs = Vec::with_capacity(pairs.len());
+    let mut psum = 0.0f64;
+    for &(id, lg) in &pairs {
+        let p = (((lg - max_l) * inv_t) as f64).exp();
+        probs.push((map_id(id), p));
+        psum += p;
+    }
+    if psum <= 0.0 {
+        let tid = probs[0].0;
+        return Some((tid, vec![(tid, 1.0)]));
+    }
+    let mut q_dist = Vec::with_capacity(probs.len());
+    let target_u = rng_u01.clamp(0.0, 1.0 - 1e-12) * psum;
+    let mut acc = 0.0f64;
+    let mut chosen = probs[probs.len() - 1].0;
+    let mut picked = false;
+    for &(fid, p) in &probs {
+        acc += p;
+        if !picked && acc >= target_u {
+            chosen = fid;
+            picked = true;
+        }
+        q_dist.push((fid, (p / psum) as f32));
+    }
+    Some((chosen, q_dist))
+}
+
 #[inline]
 fn next_rng_u01(state: &mut u64) -> f64 {
     let mut x = if *state == 0 { 0x9E37_79B9_7F4A_7C15 } else { *state };
@@ -4539,20 +5717,6 @@ impl Dspark1017Runner {
             .map(|p| p.pruned_len())
             .unwrap_or(rt.vocab_size);
 
-        let model = Dspark1017Model::load_with_pruned_vocab(
-            &rt.ctx,
-            &stream,
-            gguf_path,
-            pruned_vocab.as_ref(),
-        )?;
-        let cfg = &model.cfg;
-        if cfg.n_embd != rt.cfg.n_embd || cfg.vocab_size != rt.vocab_size {
-            return Err(format!(
-                "DSpark config mismatch vs target: embd {}/{}, vocab {}/{}",
-                cfg.n_embd, rt.cfg.n_embd, cfg.vocab_size, rt.vocab_size
-            ));
-        }
-
         let (
             _draft_output_weight_owned,
             draft_output_weight_ptr,
@@ -4569,14 +5733,16 @@ impl Dspark1017Runner {
                 .tensor_bytes("output.weight")
                 .ok_or("target GGUF missing output.weight bytes")?;
             let out_ty = out_info.ggml_type;
-            let out_row_bytes = out_ty.nbytes(cfg.n_embd).map_err(|e| e.to_string())?;
+            let out_row_bytes = out_ty.nbytes(rt.cfg.n_embd).map_err(|e| e.to_string())?;
             let use_q8_soa = dspark_use_q8_0_soa();
             let sub = pv.extract_pruned_rows(out_raw, out_row_bytes)?;
             let can_soa = use_q8_soa && out_ty == GgmlType::Q8_0 && sub.len() % 34 == 0;
             let buf = rt.ctx.alloc_bytes(sub.len())?;
             if can_soa {
                 let mut soa = Vec::new();
-                repack_q8_0_to_soa_into(&sub, &mut soa);
+                let n_threads = Dsv41RuntimeConfig::from_env_or_default().dspark_cpu_threads;
+                let repack_pool = Dsv41CpuPool::global(n_threads);
+                repack_q8_0_to_soa_into_par(&sub, &mut soa, repack_pool);
                 buf.upload_at_async_raw(0, soa.as_ptr(), soa.len(), &stream)?;
                 stream.synchronize()?;
             } else {
@@ -4595,6 +5761,32 @@ impl Dspark1017Runner {
                 0usize,
             )
         };
+
+        let preloaded = if dspark_use_q2_k_r4() {
+            rt.take_preloaded_dspark_r4(gguf_path)
+        } else {
+            None
+        };
+        let (preloaded_r4, preloaded_non_moe, markov_w1_warm) = match preloaded {
+            Some(b) => (Some((b.r4, b.build_ms)), Some(b.non_moe), b.markov_w1_warm),
+            None => (None, None, false),
+        };
+
+        let model = Dspark1017Model::load_with_pruned_vocab_preloaded(
+            &rt.ctx,
+            &stream,
+            gguf_path,
+            pruned_vocab.as_ref(),
+            preloaded_non_moe,
+            markov_w1_warm,
+        )?;
+        let cfg = &model.cfg;
+        if cfg.n_embd != rt.cfg.n_embd || cfg.vocab_size != rt.vocab_size {
+            return Err(format!(
+                "DSpark config mismatch vs target: embd {}/{}, vocab {}/{}",
+                cfg.n_embd, rt.cfg.n_embd, cfg.vocab_size, rt.vocab_size
+            ));
+        }
 
         let mut mask_emb_row = vec![0.0f32; cfg.n_embd];
         dequant_token_row(&rt.model, cfg.mask_token_id, cfg.n_embd, &mut mask_emb_row)?;
@@ -4644,6 +5836,11 @@ impl Dspark1017Runner {
             .alloc_bytes((cfg.markov_rank / 32).max(1) * BLOCK_Q8_1_BYTES)?;
         let dev_base_logits = rt.ctx.alloc_bytes(b * eff_vocab_size * 4)?;
         let dev_markov_delta = rt.ctx.alloc_bytes(eff_vocab_size * 4)?;
+        let dev_logit_block_max = rt.ctx.alloc_bytes(DSPARK_LOGIT_REDUCE_BLOCKS * 4)?;
+        let dev_logit_block_idx = rt.ctx.alloc_bytes(DSPARK_LOGIT_REDUCE_BLOCKS * 4)?;
+        let logit_compact_bytes = 16 + DSPARK_LOGIT_COMPACT_CAP * 8;
+        let dev_logit_compact = rt.ctx.alloc_bytes(logit_compact_bytes)?;
+        let ev_inject_done = rt.ctx.new_event()?;
         let hist_ring_bytes = DSPARK_HISTORY_RING_SLOTS * hd * 2;
         let kv_history_rings = [
             rt.ctx.alloc_bytes(hist_ring_bytes)?,
@@ -4672,9 +5869,11 @@ impl Dspark1017Runner {
         let pin_h_collapsed = rt.ctx.alloc_pinned_bytes(b * d * 4)?;
         let pin_cpu_moe_out = rt.ctx.alloc_pinned_bytes(b * d * 4)?;
         let pin_logits_row = rt.ctx.alloc_pinned_bytes(eff_vocab_size * 4)?;
+        let pin_logit_compact = rt.ctx.alloc_pinned_bytes(logit_compact_bytes)?;
         let pin_topk_ids = rt.ctx.alloc_pinned_bytes(b * cfg.n_expert_used.max(4) * 4)?;
         let pin_topk_wts = rt.ctx.alloc_pinned_bytes(b * cfg.n_expert_used.max(4) * 4)?;
         let pin_pos = rt.ctx.alloc_pinned_bytes(DSPARK_CAPTURE_MAX_M * 4)?;
+        let pin_inject_pos = rt.ctx.alloc_pinned_bytes(DSPARK_CAPTURE_MAX_M * 4)?;
         let pin_markov_e = rt.ctx.alloc_pinned_bytes(cfg.markov_rank * 4)?;
 
         let scratch_bytes = cur_f32.bytes()
@@ -4709,6 +5908,9 @@ impl Dspark1017Runner {
             + dev_markov_e_q8_1.bytes()
             + dev_base_logits.bytes()
             + dev_markov_delta.bytes()
+            + dev_logit_block_max.bytes()
+            + dev_logit_block_idx.bytes()
+            + dev_logit_compact.bytes()
             + 3 * hist_ring_bytes;
         let total_vram_bytes = model.total_vram_bytes + draft_output_vram_bytes + scratch_bytes;
 
@@ -4717,25 +5919,35 @@ impl Dspark1017Runner {
         let pool = Dsv41CpuPool::global(n_threads);
 
         let q2k_r4_cache = if dspark_use_q2_k_r4() {
-            let t_rp = Instant::now();
-            let cache = DsparkQ2KR4Cache::build_all(
-                &model.layers,
-                cfg.n_expert,
-                d,
-                ff,
-                pool,
-                true,
-                Some((&model.gguf, &model.manifest)),
-            );
-            if let Some(ref c) = cache {
+            if let Some((c, preload_ms)) = preloaded_r4 {
                 eprintln!(
-                    "[dspark] repacked {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP) in {:.0} ms",
+                    "[dspark] claimed preloaded {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP, overlapped build {} ms)",
                     model.layers.len() * cfg.n_expert,
                     (c.total_bytes as f64) / (1024.0 * 1024.0),
-                    t_rp.elapsed().as_secs_f64() * 1000.0
+                    preload_ms
                 );
+                Some(c)
+            } else {
+                let t_rp = Instant::now();
+                let cache = DsparkQ2KR4Cache::build_all(
+                    &model.layers,
+                    cfg.n_expert,
+                    d,
+                    ff,
+                    pool,
+                    true,
+                    Some((&model.gguf, &model.manifest)),
+                );
+                if let Some(ref c) = cache {
+                    eprintln!(
+                        "[dspark] repacked {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP) in {:.0} ms",
+                        model.layers.len() * cfg.n_expert,
+                        (c.total_bytes as f64) / (1024.0 * 1024.0),
+                        t_rp.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                cache
             }
-            cache
         } else {
             if dspark_prefault_mmap() {
                 let t_pf = Instant::now();
@@ -4768,7 +5980,6 @@ impl Dspark1017Runner {
             None
         };
 
-        const DSPARK_HYBRID_TARGET_R4_MAX_MIB: usize = 10_240;
         if rt.runtime_cfg.cpu_r4
             && !rt.runtime_cfg.r4_eager
             && rt.runtime_cfg.r4_max_mib == DEFAULT_R4_MAX_MIB
@@ -4840,22 +6051,29 @@ impl Dspark1017Runner {
             dev_markov_e_q8_1,
             dev_base_logits,
             dev_markov_delta,
+            dev_logit_block_max,
+            dev_logit_block_idx,
+            dev_logit_compact,
             kv_history_rings,
             kv_history_valid_from: 0,
+            ev_inject_done,
+            inject_pending: false,
             pin_emb,
             pin_cur,
             pin_h_collapsed,
             pin_cpu_moe_out,
             pin_logits_row,
+            pin_logit_compact,
             pin_topk_ids,
             pin_topk_wts,
             pin_pos,
+            pin_inject_pos,
             pin_markov_e,
             markov_e_f32,
         };
 
         if dspark_use_graphs() {
-            match runner.capture_graphs() {
+            match runner.capture_graphs(rt.dspark_main_hidden_device_ptr()) {
                 Ok(g) => runner.graphs = Some(g),
                 Err(e) => eprintln!("[dspark] CUDA Graph capture unavailable ({e}); using eager launches"),
             }
@@ -4863,7 +6081,20 @@ impl Dspark1017Runner {
         Ok(runner)
     }
 
+    #[inline]
+    pub fn inject_done_event(&self) -> &CudaEvent {
+        &self.ev_inject_done
+    }
+
+    #[inline]
+    pub fn take_inject_pending(&mut self) -> bool {
+        let was = self.inject_pending;
+        self.inject_pending = false;
+        was
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
+        self.inject_pending = false;
         self.model.reset_kv(&self.stream)?;
         for r in &self.kv_history_rings {
             r.memset_zero_async(0, r.bytes(), &self.stream)?;
@@ -4925,6 +6156,7 @@ impl Dspark1017Runner {
             pos += seg;
         }
         self.stream.synchronize()?;
+        self.inject_pending = false;
         self.model.committed_seq_len = new_seq_len;
         Ok(())
     }
@@ -6193,7 +7425,115 @@ impl Dspark1017Runner {
         }
     }
 
-    fn capture_graphs(&self) -> Result<DsparkGraphs, String> {
+    fn launch_inject_kv_chunk(
+        &self,
+        chunk_hidden_ptr: u64,
+        chunk_pos_ptr: u64,
+        chunk: usize,
+    ) -> Result<(), String> {
+        let d = self.model.cfg.n_embd;
+        let hd = DSV41_HEAD_DIM;
+        let swa = self.model.cfg.sliding_window;
+        let fc_ptr = self.model.weight_bufs[self.model.fc.buf_idx].as_device_ptr();
+
+        self.matmul_dev(
+            fc_ptr,
+            self.model.fc.ty,
+            self.model.fc.is_q8_0_soa,
+            chunk_hidden_ptr,
+            self.x_q8_1.as_device_ptr(),
+            self.cur_f32.as_device_ptr(),
+            chunk,
+            d,
+            DSPARK_MAIN_HIDDEN_DIM,
+            false,
+        )?;
+        self.rms_norm(
+            self.cur_f32.as_device_ptr(),
+            self.model.weight_bufs[self.model.enc_output_norm.buf_idx].as_device_ptr(),
+            self.cur_f32.as_device_ptr(),
+            chunk,
+            d,
+        )?;
+        self.quantize_q8_1(
+            self.cur_f32.as_device_ptr(),
+            self.x_q8_1.as_device_ptr(),
+            chunk,
+            d,
+        )?;
+
+        for il in 0..self.model.cfg.block_count {
+            let lyr = &self.model.layers[il];
+            let wkv_ptr = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
+            self.matmul_dev(
+                wkv_ptr,
+                lyr.wkv.ty,
+                lyr.wkv.is_q8_0_soa,
+                self.cur_f32.as_device_ptr(),
+                self.x_q8_1.as_device_ptr(),
+                self.kv_blk.as_device_ptr(),
+                chunk,
+                hd,
+                d,
+                true,
+            )?;
+            self.rms_norm(
+                self.kv_blk.as_device_ptr(),
+                self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
+                self.kv_blk.as_device_ptr(),
+                chunk,
+                hd,
+            )?;
+            self.apply_rope_at(self.kv_blk.as_device_ptr(), chunk_pos_ptr, chunk, 1, 1.0)?;
+
+            let mut kvp = self.kv_blk.as_device_ptr();
+            let mut ringp = self.model.mtp_kv_rings[il].as_device_ptr();
+            let mut posp = chunk_pos_ptr;
+            let mut nt_i = chunk as i32;
+            let mut hd_i = hd as i32;
+            let mut rs_i = swa as i32;
+            // SAFETY: device pointers and ring size match k_kv_write_raw_f16 ABI.
+            unsafe {
+                self.kernels.kv_write_raw_f16.launch(
+                    (div_ceil(chunk * hd, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut kvp as *mut _ as *mut c_void,
+                        &mut ringp as *mut _ as *mut c_void,
+                        &mut posp as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut hd_i as *mut _ as *mut c_void,
+                        &mut rs_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+
+            let mut hringp = self.kv_history_rings[il].as_device_ptr();
+            let mut hrs_i = DSPARK_HISTORY_RING_SLOTS as i32;
+            // SAFETY: kv_history_rings holds DSPARK_HISTORY_RING_SLOTS rows of hd f16 elements.
+            unsafe {
+                self.kernels.kv_write_raw_f16.launch(
+                    (div_ceil(chunk * hd, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut kvp as *mut _ as *mut c_void,
+                        &mut hringp as *mut _ as *mut c_void,
+                        &mut posp as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut hd_i as *mut _ as *mut c_void,
+                        &mut hrs_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_graphs(&self, main_hidden_ptr: Option<u64>) -> Result<DsparkGraphs, String> {
         self.stream.synchronize()?;
         let n_layers = self.model.cfg.block_count;
         let pre_attn_l0 = self.capture_one(|s| s.launch_pre_attn_layer(0, true))?;
@@ -6212,6 +7552,19 @@ impl Dspark1017Runner {
         }
         let final_collapse = self.capture_one(|s| s.launch_final_collapse())?;
         let head_q5k = self.capture_one(|s| s.launch_head_q5k())?;
+        let mut inject_kv = Vec::new();
+        let inject_main_hidden_ptr = main_hidden_ptr.unwrap_or(0);
+        if inject_main_hidden_ptr != 0 {
+            let pos_ptr = self.dev_pos.as_device_ptr();
+            inject_kv.reserve(DSV41_MAX_SPEC_M);
+            for chunk in 1..=DSV41_MAX_SPEC_M {
+                inject_kv.push(
+                    self.capture_one(|s| {
+                        s.launch_inject_kv_chunk(inject_main_hidden_ptr, pos_ptr, chunk)
+                    })?,
+                );
+            }
+        }
         self.stream.synchronize()?;
         Ok(DsparkGraphs {
             pre_attn_l0,
@@ -6220,10 +7573,26 @@ impl Dspark1017Runner {
             post_moe_to_next_attn,
             final_collapse,
             head_q5k,
+            inject_main_hidden_ptr,
+            inject_kv,
         })
     }
 
     pub fn inject_committed_kv(
+        &mut self,
+        rt: &Dsv41Runtime,
+        start_pos: usize,
+        n_committed: usize,
+    ) -> Result<(), String> {
+        self.inject_committed_kv_async(rt, start_pos, n_committed)?;
+        if self.inject_pending {
+            self.stream.synchronize()?;
+            self.inject_pending = false;
+        }
+        Ok(())
+    }
+
+    pub fn inject_committed_kv_async(
         &mut self,
         rt: &Dsv41Runtime,
         start_pos: usize,
@@ -6236,6 +7605,10 @@ impl Dspark1017Runner {
             .dspark_main_hidden_device_ptr()
             .ok_or("rt.dspark_main_hidden capture is not enabled")?;
         let t0 = Instant::now();
+        if self.inject_pending {
+            self.ev_inject_done.synchronize()?;
+            self.inject_pending = false;
+        }
         let d = self.model.cfg.n_embd;
         let hd = DSV41_HEAD_DIM;
         let swa = self.model.cfg.sliding_window;
@@ -6243,14 +7616,14 @@ impl Dspark1017Runner {
         let cap_start_pos = start_pos + (n_committed - cap_n);
         let end_pos = start_pos + n_committed;
 
-        // SAFETY: pin_pos and dev_pos hold DSPARK_CAPTURE_MAX_M i32 elements and cap_n <= DSPARK_CAPTURE_MAX_M.
+        // SAFETY: pin_inject_pos and dev_pos hold DSPARK_CAPTURE_MAX_M i32 elements and cap_n <= DSPARK_CAPTURE_MAX_M.
         unsafe {
-            let pos_sl = pin_mut_slice::<i32>(&mut self.pin_pos, cap_n);
+            let pos_sl = pin_mut_slice::<i32>(&mut self.pin_inject_pos, cap_n);
             for j in 0..cap_n {
                 pos_sl[j] = (cap_start_pos + j) as i32;
             }
             self.dev_pos
-                .upload_at_async(0, pin_slice::<i32>(&self.pin_pos, cap_n), &self.stream)?;
+                .upload_at_async(0, pin_slice::<i32>(&self.pin_inject_pos, cap_n), &self.stream)?;
         }
 
         let fc_ptr = self.model.weight_bufs[self.model.fc.buf_idx].as_device_ptr();
@@ -6453,6 +7826,18 @@ impl Dspark1017Runner {
                     )?;
                 }
             }
+            self.stream.synchronize()?;
+        } else if cap_n <= DSV41_MAX_SPEC_M
+            && self
+                .graphs
+                .as_ref()
+                .is_some_and(|g| g.inject_main_hidden_ptr == main_hidden_ptr && cap_n <= g.inject_kv.len())
+        {
+            if let Some(ref g) = self.graphs {
+                g.inject_kv[cap_n - 1].launch(&self.stream)?;
+            }
+            self.ev_inject_done.record(&self.stream)?;
+            self.inject_pending = true;
         } else {
             let mut off = 0usize;
             while off < cap_n {
@@ -6460,105 +7845,12 @@ impl Dspark1017Runner {
                 let chunk_hidden_ptr =
                     main_hidden_ptr + (off * DSPARK_MAIN_HIDDEN_DIM * 4) as u64;
                 let chunk_pos_ptr = self.dev_pos.as_device_ptr() + (off * 4) as u64;
-
-                self.matmul_dev(
-                    fc_ptr,
-                    self.model.fc.ty,
-                    self.model.fc.is_q8_0_soa,
-                    chunk_hidden_ptr,
-                    self.x_q8_1.as_device_ptr(),
-                    self.cur_f32.as_device_ptr(),
-                    chunk,
-                    d,
-                    DSPARK_MAIN_HIDDEN_DIM,
-                    false,
-                )?;
-                self.rms_norm(
-                    self.cur_f32.as_device_ptr(),
-                    self.model.weight_bufs[self.model.enc_output_norm.buf_idx].as_device_ptr(),
-                    self.cur_f32.as_device_ptr(),
-                    chunk,
-                    d,
-                )?;
-                self.quantize_q8_1(
-                    self.cur_f32.as_device_ptr(),
-                    self.x_q8_1.as_device_ptr(),
-                    chunk,
-                    d,
-                )?;
-
-                for il in 0..self.model.cfg.block_count {
-                    let lyr = &self.model.layers[il];
-                    let wkv_ptr = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
-                    self.matmul_dev(
-                        wkv_ptr,
-                        lyr.wkv.ty,
-                        lyr.wkv.is_q8_0_soa,
-                        self.cur_f32.as_device_ptr(),
-                        self.x_q8_1.as_device_ptr(),
-                        self.kv_blk.as_device_ptr(),
-                        chunk,
-                        hd,
-                        d,
-                        true,
-                    )?;
-                    self.rms_norm(
-                        self.kv_blk.as_device_ptr(),
-                        self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
-                        self.kv_blk.as_device_ptr(),
-                        chunk,
-                        hd,
-                    )?;
-                    self.apply_rope_at(self.kv_blk.as_device_ptr(), chunk_pos_ptr, chunk, 1, 1.0)?;
-
-                    let mut kvp = self.kv_blk.as_device_ptr();
-                    let mut ringp = self.model.mtp_kv_rings[il].as_device_ptr();
-                    let mut posp = chunk_pos_ptr;
-                    let mut nt_i = chunk as i32;
-                    let mut hd_i = hd as i32;
-                    let mut rs_i = swa as i32;
-                    // SAFETY: device pointers and ring size match k_kv_write_raw_f16 ABI.
-                    unsafe {
-                        self.kernels.kv_write_raw_f16.launch(
-                            (div_ceil(chunk * hd, 256), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut kvp as *mut _ as *mut c_void,
-                                &mut ringp as *mut _ as *mut c_void,
-                                &mut posp as *mut _ as *mut c_void,
-                                &mut nt_i as *mut _ as *mut c_void,
-                                &mut hd_i as *mut _ as *mut c_void,
-                                &mut rs_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    }
-
-                    let mut hringp = self.kv_history_rings[il].as_device_ptr();
-                    let mut hrs_i = DSPARK_HISTORY_RING_SLOTS as i32;
-                    // SAFETY: kv_history_rings holds DSPARK_HISTORY_RING_SLOTS rows of hd f16 elements.
-                    unsafe {
-                        self.kernels.kv_write_raw_f16.launch(
-                            (div_ceil(chunk * hd, 256), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut kvp as *mut _ as *mut c_void,
-                                &mut hringp as *mut _ as *mut c_void,
-                                &mut posp as *mut _ as *mut c_void,
-                                &mut nt_i as *mut _ as *mut c_void,
-                                &mut hd_i as *mut _ as *mut c_void,
-                                &mut hrs_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    }
-                }
+                self.launch_inject_kv_chunk(chunk_hidden_ptr, chunk_pos_ptr, chunk)?;
                 off += chunk;
             }
+            self.ev_inject_done.record(&self.stream)?;
+            self.inject_pending = true;
         }
-        self.stream.synchronize()?;
         if cap_start_pos != self.model.committed_seq_len
             || self.kv_history_valid_from > cap_start_pos
         {
@@ -6609,6 +7901,30 @@ impl Dspark1017Runner {
         top_k: usize,
         rng_state: &mut u64,
         scheduler: &DsparkConfidenceScheduler,
+    ) -> Result<DsparkBlockOutput, String> {
+        self.draft_block_5_with_live_costs(
+            rt,
+            anchor_tok,
+            anchor_pos,
+            temperature,
+            top_k,
+            rng_state,
+            scheduler,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_5_with_live_costs(
+        &mut self,
+        rt: &Dsv41Runtime,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        temperature: f32,
+        top_k: usize,
+        rng_state: &mut u64,
+        scheduler: &DsparkConfidenceScheduler,
+        live_costs: Option<&LiveVerifyCostTracker>,
     ) -> Result<DsparkBlockOutput, String> {
         if self.model.committed_seq_len != anchor_pos {
             return Err(format!(
@@ -6688,6 +8004,7 @@ impl Dspark1017Runner {
                 )?;
             }
             self.stream.synchronize()?;
+            self.inject_pending = false;
             if prof {
                 self.profile.post_attn_router_us += ts_post.elapsed().as_micros() as u64;
             }
@@ -6963,6 +8280,14 @@ impl Dspark1017Runner {
                 self.stats.draft_early_stops += 1;
                 break;
             }
+            if i == 0 {
+                if let Some(lc) = live_costs {
+                    if !scheduler.can_reach_live_roi_from_step0(conf_i, b, lc) {
+                        self.stats.draft_early_stops += 1;
+                        break;
+                    }
+                }
+            }
             surv *= (conf_i * scheduler.conf_calib).clamp(0.0, 1.0);
             self.stats.draft_markov_steps += 1;
 
@@ -6981,23 +8306,9 @@ impl Dspark1017Runner {
             }
 
             let row_byte_off = i * self.eff_vocab_size * 4;
-            if i == 0 {
-                let mut dp = self.dev_base_logits.as_device_ptr() + row_byte_off as u64;
-                let mut sp = self.dev_markov_delta.as_device_ptr();
-                let mut n_i = self.eff_vocab_size as i32;
-                unsafe {
-                    self.kernels.add_inplace.launch(
-                        (div_ceil(self.eff_vocab_size, 256), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut dp as *mut _ as *mut c_void,
-                            &mut sp as *mut _ as *mut c_void,
-                            &mut n_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
+            let row_ptr = self.dev_base_logits.as_device_ptr() + row_byte_off as u64;
+            let delta_ptr: u64 = if i == 0 {
+                self.dev_markov_delta.as_device_ptr()
             } else {
                 match mw2_t.ty {
                     GgmlType::F16 => {
@@ -7026,13 +8337,14 @@ impl Dspark1017Runner {
                             rank,
                             0,
                             1.0,
-                            self.dev_base_logits.as_device_ptr() + row_byte_off as u64,
+                            row_ptr,
                             CUDA_R_32F,
                             self.eff_vocab_size,
                             0,
                             1,
                             &self.stream,
                         )?;
+                        0u64
                     }
                     other => {
                         unsafe {
@@ -7056,45 +8368,155 @@ impl Dspark1017Runner {
                             rank,
                             false,
                         )?;
-                        let mut dp = self.dev_base_logits.as_device_ptr() + row_byte_off as u64;
-                        let mut sp = self.dev_markov_delta.as_device_ptr();
-                        let mut n_i = self.eff_vocab_size as i32;
-                        unsafe {
-                            self.kernels.add_inplace.launch(
-                                (div_ceil(self.eff_vocab_size, 256), 1, 1),
-                                (256, 1, 1),
-                                0,
-                                &self.stream,
-                                &mut [
-                                    &mut dp as *mut _ as *mut c_void,
-                                    &mut sp as *mut _ as *mut c_void,
-                                    &mut n_i as *mut _ as *mut c_void,
-                                ],
-                            )?;
-                        }
+                        self.dev_markov_delta.as_device_ptr()
                     }
                 }
-            }
-
-            unsafe {
-                self.dev_base_logits.download_at_async(
-                    row_byte_off,
-                    pin_mut_slice::<f32>(&mut self.pin_logits_row, self.eff_vocab_size),
-                    &self.stream,
-                )?;
-            }
-            self.stream.synchronize()?;
+            };
 
             let u01 = next_rng_u01(rng_state);
-            let logits_row = unsafe { pin_slice::<f32>(&self.pin_logits_row, self.eff_vocab_size) };
-            let (tok_i, q_dist) = sample_draft_logits_slice(
-                logits_row,
-                self.pruned_vocab.as_ref(),
-                temperature,
-                top_k,
-                64,
-                u01,
-            );
+            let is_greedy = temperature <= 0.0 || top_k == 1;
+            let compact_base = self.dev_logit_compact.as_device_ptr();
+            let mut lp = row_ptr;
+            let mut dp = delta_ptr;
+            let mut bmax_p = self.dev_logit_block_max.as_device_ptr();
+            let mut bidx_p = self.dev_logit_block_idx.as_device_ptr();
+            let mut cnt_p = compact_base + 8;
+            let mut n_i = self.eff_vocab_size as i32;
+            // SAFETY: device pointers and counts match k_dspark_logits_max_f32 ABI.
+            unsafe {
+                self.kernels.dspark_logits_max_f32.launch(
+                    (DSPARK_LOGIT_REDUCE_BLOCKS as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut lp as *mut _ as *mut c_void,
+                        &mut dp as *mut _ as *mut c_void,
+                        &mut bmax_p as *mut _ as *mut c_void,
+                        &mut bidx_p as *mut _ as *mut c_void,
+                        &mut cnt_p as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut out_max_p = compact_base;
+            let mut out_argmax_p = compact_base + 4;
+            let mut nb_i = DSPARK_LOGIT_REDUCE_BLOCKS as i32;
+            // SAFETY: device pointers match k_dspark_logits_argmax_finalize ABI.
+            unsafe {
+                self.kernels.dspark_logits_argmax_finalize.launch(
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut bmax_p as *mut _ as *mut c_void,
+                        &mut bidx_p as *mut _ as *mut c_void,
+                        &mut out_max_p as *mut _ as *mut c_void,
+                        &mut out_argmax_p as *mut _ as *mut c_void,
+                        &mut nb_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+
+            let (tok_i, q_dist) = if is_greedy {
+                // SAFETY: pin_logit_compact holds at least 4 u32 header words.
+                unsafe {
+                    self.dev_logit_compact.download_at_async(
+                        0,
+                        pin_mut_slice::<u32>(&mut self.pin_logit_compact, 4),
+                        &self.stream,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                let hdr = unsafe { pin_slice::<u32>(&self.pin_logit_compact, 4) };
+                let aidx = (hdr[1] as usize).min(self.eff_vocab_size.saturating_sub(1));
+                let full_id = match self.pruned_vocab {
+                    Some(ref pv) => pv.to_full_id(aidx),
+                    None => aidx as i32,
+                };
+                (full_id, Vec::new())
+            } else {
+                let inv_t = 1.0f32 / temperature.max(1e-5);
+                let mut margin = 20.0f32 / inv_t;
+                let mut ids_p = compact_base + 16;
+                let mut vals_p = compact_base + 16 + (DSPARK_LOGIT_COMPACT_CAP * 4) as u64;
+                let mut max_out_i = DSPARK_LOGIT_COMPACT_CAP as i32;
+                // SAFETY: device pointers and capacities match k_dspark_logits_filter_cutoff ABI.
+                unsafe {
+                    self.kernels.dspark_logits_filter_cutoff.launch(
+                        (DSPARK_LOGIT_REDUCE_BLOCKS as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut lp as *mut _ as *mut c_void,
+                            &mut out_max_p as *mut _ as *mut c_void,
+                            &mut ids_p as *mut _ as *mut c_void,
+                            &mut vals_p as *mut _ as *mut c_void,
+                            &mut cnt_p as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut margin as *mut _ as *mut c_void,
+                            &mut max_out_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let total_words = 4 + 2 * DSPARK_LOGIT_COMPACT_CAP;
+                // SAFETY: pin_logit_compact holds 16 + DSPARK_LOGIT_COMPACT_CAP * 8 bytes.
+                unsafe {
+                    self.dev_logit_compact.download_at_async(
+                        0,
+                        pin_mut_slice::<u32>(&mut self.pin_logit_compact, total_words),
+                        &self.stream,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                let compact_res = {
+                    let words = unsafe { pin_slice::<u32>(&self.pin_logit_compact, total_words) };
+                    let max_l = f32::from_bits(words[0]);
+                    let cnt = words[2] as usize;
+                    if max_l.is_finite() && cnt > 0 && cnt <= DSPARK_LOGIT_COMPACT_CAP {
+                        let ids_sl = &words[4..4 + cnt];
+                        let f32_all =
+                            unsafe { pin_slice::<f32>(&self.pin_logit_compact, total_words) };
+                        let vals_sl = &f32_all[4 + DSPARK_LOGIT_COMPACT_CAP..4 + DSPARK_LOGIT_COMPACT_CAP + cnt];
+                        sample_compact_draft_candidates(
+                            ids_sl,
+                            vals_sl,
+                            self.eff_vocab_size,
+                            self.pruned_vocab.as_ref(),
+                            temperature,
+                            top_k,
+                            64,
+                            u01,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some(res) = compact_res {
+                    res
+                } else {
+                    unsafe {
+                        self.dev_base_logits.download_at_async(
+                            row_byte_off,
+                            pin_mut_slice::<f32>(&mut self.pin_logits_row, self.eff_vocab_size),
+                            &self.stream,
+                        )?;
+                    }
+                    self.stream.synchronize()?;
+                    let logits_row =
+                        unsafe { pin_slice::<f32>(&self.pin_logits_row, self.eff_vocab_size) };
+                    sample_draft_logits_slice(
+                        logits_row,
+                        self.pruned_vocab.as_ref(),
+                        temperature,
+                        top_k,
+                        64,
+                        u01,
+                    )
+                }
+            };
             tokens.push(DsparkDraftToken {
                 token_id: tok_i,
                 raw_conf: conf_i,
@@ -7112,7 +8534,11 @@ impl Dspark1017Runner {
         }
 
         let used_confs = &raw_confs[..tokens.len()];
-        let (k_post, _) = scheduler.select_post_draft_k(used_confs);
+        let (k_post, _) = if let Some(lc) = live_costs {
+            scheduler.select_live_post_draft_k(used_confs, lc)
+        } else {
+            scheduler.select_post_draft_k(used_confs)
+        };
         tokens.truncate(k_post);
 
         let dt_us = t_all.elapsed().as_micros() as u64;

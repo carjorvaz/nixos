@@ -239,12 +239,15 @@ unsafe fn unpack_high_bit_planes_c(
     let h256 = _mm256_loadu_si256(p_hi as *const __m256i);
     let h512 = _mm512_permutexvar_epi64(c.qidx_dup, _mm512_castsi256_si512(h256));
     let dup = _mm512_shuffle_epi8(h512, c.dup_half);
-    for (j, p) in planes.iter_mut().enumerate() {
-        let tm = ((((0x10u16 << j) << 8) | (0x01u16 << j)) as u16) as i16;
-        let m64 = _mm512_test_epi8_mask(dup, _mm512_set1_epi16(tm));
-        let hi_b = _mm512_maskz_set1_epi8(m64, hi_val);
-        *p = _mm512_or_si512(*p, hi_b);
-    }
+    let hi_v = _mm512_set1_epi8(hi_val);
+    let m0 = _mm512_test_epi8_mask(dup, _mm512_set1_epi16(0x1001u16 as i16));
+    planes[0] = _mm512_mask_add_epi8(planes[0], m0, planes[0], hi_v);
+    let m1 = _mm512_test_epi8_mask(dup, _mm512_set1_epi16(0x2002u16 as i16));
+    planes[1] = _mm512_mask_add_epi8(planes[1], m1, planes[1], hi_v);
+    let m2 = _mm512_test_epi8_mask(dup, _mm512_set1_epi16(0x4004u16 as i16));
+    planes[2] = _mm512_mask_add_epi8(planes[2], m2, planes[2], hi_v);
+    let m3 = _mm512_test_epi8_mask(dup, _mm512_set1_epi16(0x8008u16 as i16));
+    planes[3] = _mm512_mask_add_epi8(planes[3], m3, planes[3], hi_v);
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
@@ -332,10 +335,13 @@ unsafe fn unpack_planes_no_vbmi<const CODE: u8>(pl: *const u8, c: &UnpackConsts)
                 unpack_high_bit_planes_c(pl.add(128), 16, c, &mut planes);
             } else if CODE == CODE_S6K {
                 let w6 = _mm512_loadu_si512(pl.add(128) as *const __m512i);
-                planes[0] = _mm512_or_si512(planes[0], _mm512_and_si512(_mm512_slli_epi16::<4>(w6), c.m30));
-                planes[1] = _mm512_or_si512(planes[1], _mm512_and_si512(_mm512_slli_epi16::<2>(w6), c.m30));
-                planes[2] = _mm512_or_si512(planes[2], _mm512_and_si512(w6, c.m30));
-                planes[3] = _mm512_or_si512(planes[3], _mm512_and_si512(_mm512_srli_epi16::<2>(w6), c.m30));
+                planes[0] =
+                    _mm512_ternarylogic_epi32::<0xF8>(planes[0], _mm512_slli_epi16::<4>(w6), c.m30);
+                planes[1] =
+                    _mm512_ternarylogic_epi32::<0xF8>(planes[1], _mm512_slli_epi16::<2>(w6), c.m30);
+                planes[2] = _mm512_ternarylogic_epi32::<0xF8>(planes[2], w6, c.m30);
+                planes[3] =
+                    _mm512_ternarylogic_epi32::<0xF8>(planes[3], _mm512_srli_epi16::<2>(w6), c.m30);
             }
             planes
         }
@@ -385,12 +391,29 @@ unsafe fn decode_blk_scales<const CODE: u8>(blk: *const u8, c: &UnpackConsts) ->
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
-unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool>(
+unsafe fn prefetch_sb_lines(p: *const u8, sb: usize) {
+    _mm_prefetch(p as *const i8, _MM_HINT_T0);
+    if sb > 96 {
+        _mm_prefetch(p.add(64) as *const i8, _MM_HINT_T0);
+    }
+    if sb > 160 {
+        _mm_prefetch(p.add(128) as *const i8, _MM_HINT_T0);
+    }
+    if sb > 224 {
+        _mm_prefetch(p.add(192) as *const i8, _MM_HINT_T0);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     row: *const u8,
     xs: &[ActPtrs; M],
     out: &mut [f32; M],
     c: &UnpackConsts,
+    pf0: *const u8,
     inner_pf: bool,
 ) {
     let sb = sk_sb_bytes_c(CODE);
@@ -398,18 +421,10 @@ unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool>(
     let mut facc = [_mm512_setzero_ps(); M];
 
     for s in 0..n_sb {
-        if inner_pf && s + 2 < n_sb {
-            let pf_blk = row.add((s + 2) * sb);
-            _mm_prefetch(pf_blk as *const i8, _MM_HINT_T0);
-            if sb > 64 {
-                _mm_prefetch(pf_blk.add(64) as *const i8, _MM_HINT_T0);
-            }
-            if sb > 128 {
-                _mm_prefetch(pf_blk.add(128) as *const i8, _MM_HINT_T0);
-            }
-            if sb > 192 {
-                _mm_prefetch(pf_blk.add(192) as *const i8, _MM_HINT_T0);
-            }
+        if DO_PF {
+            prefetch_sb_lines(pf0.add(s * sb), sb);
+        } else if inner_pf && s + 2 < n_sb {
+            prefetch_sb_lines(row.add((s + 2) * sb), sb);
         }
         let blk = row.add(s * sb);
         let (effv, effh) = decode_blk_scales::<CODE>(blk, c);
@@ -468,7 +483,8 @@ unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
-unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool>(
+#[allow(clippy::too_many_arguments)]
+unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     row0: *const u8,
     row1: *const u8,
@@ -476,6 +492,8 @@ unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool>(
     out0: &mut [f32; M],
     out1: &mut [f32; M],
     c: &UnpackConsts,
+    pf0: *const u8,
+    pf1: *const u8,
 ) {
     let sb = sk_sb_bytes_c(CODE);
     let signed_u8_bias = CODE == CODE_S8K || CODE == CODE_S1_5;
@@ -483,6 +501,10 @@ unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool>(
     let mut facc1 = [_mm512_setzero_ps(); M];
 
     for s in 0..n_sb {
+        if DO_PF {
+            prefetch_sb_lines(pf0.add(s * sb), sb);
+            prefetch_sb_lines(pf1.add(s * sb), sb);
+        }
         let b0 = row0.add(s * sb);
         let b1 = row1.add(s * sb);
         let (effv0, effh0) = decode_blk_scales::<CODE>(b0, c);
@@ -568,6 +590,133 @@ unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool>(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn row_dot_4r_m1<const CODE: u8, const HI: bool, const DO_PF: bool>(
+    n_sb: usize,
+    row0: *const u8,
+    row1: *const u8,
+    row2: *const u8,
+    row3: *const u8,
+    a: &ActPtrs,
+    c: &UnpackConsts,
+    pf0: *const u8,
+    rbytes: usize,
+) -> [f32; 4] {
+    let sb = sk_sb_bytes_c(CODE);
+    let signed_u8_bias = CODE == CODE_S8K || CODE == CODE_S1_5;
+    let mut facc0 = _mm512_setzero_ps();
+    let mut facc1 = _mm512_setzero_ps();
+    let mut facc2 = _mm512_setzero_ps();
+    let mut facc3 = _mm512_setzero_ps();
+
+    for s in 0..n_sb {
+        if DO_PF {
+            prefetch_sb_lines(pf0.add(s * sb), sb);
+            prefetch_sb_lines(pf0.add(rbytes + s * sb), sb);
+            prefetch_sb_lines(pf0.add(2 * rbytes + s * sb), sb);
+            prefetch_sb_lines(pf0.add(3 * rbytes + s * sb), sb);
+        }
+        let xj_s = &*a.xj.add(s);
+        let x0 = _mm512_load_si512(xj_s[0].as_ptr() as *const __m512i);
+        let x1 = _mm512_load_si512(xj_s[1].as_ptr() as *const __m512i);
+        let x2 = _mm512_load_si512(xj_s[2].as_ptr() as *const __m512i);
+        let x3 = _mm512_load_si512(xj_s[3].as_ptr() as *const __m512i);
+        let xd_s = _mm512_load_ps((*a.xd.add(s)).as_ptr());
+        let sbias = if signed_u8_bias {
+            let mut sumx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, x0);
+            sumx = _mm512_dpbusd_epi32(sumx, c.ones, x1);
+            sumx = _mm512_dpbusd_epi32(sumx, c.ones, x2);
+            sumx = _mm512_dpbusd_epi32(sumx, c.ones, x3);
+            _mm512_slli_epi32::<7>(sumx)
+        } else {
+            _mm512_setzero_si512()
+        };
+        let (xb0, xb1, xb2, xb3, xdb_s, sbb) = if HI {
+            let xjb_s = &*a.xjb.add(s);
+            let b0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
+            let b1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
+            let b2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
+            let b3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
+            let db = _mm512_load_ps((*a.xdb.add(s)).as_ptr());
+            let bb = if signed_u8_bias {
+                let mut sumxb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, b0);
+                sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, b1);
+                sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, b2);
+                sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, b3);
+                _mm512_slli_epi32::<7>(sumxb)
+            } else {
+                _mm512_setzero_si512()
+            };
+            (b0, b1, b2, b3, db, bb)
+        } else {
+            (
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_si512(),
+                _mm512_setzero_ps(),
+                _mm512_setzero_si512(),
+            )
+        };
+        let xs4_s = if !signed_u8_bias {
+            _mm512_load_ps((*a.xs4.add(s)).as_ptr())
+        } else {
+            _mm512_setzero_ps()
+        };
+
+        macro_rules! accum_row_m1 {
+            ($rptr:expr, $facc:expr) => {{
+                let blk = $rptr.add(s * sb);
+                let (effv, effh) = decode_blk_scales::<CODE>(blk, c);
+                let p = unpack_planes_no_vbmi::<CODE>(blk.add(6), c);
+                let mut acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
+                acc = _mm512_dpbusd_epi32(acc, p[1], x1);
+                acc = _mm512_dpbusd_epi32(acc, p[2], x2);
+                acc = _mm512_dpbusd_epi32(acc, p[3], x3);
+                if signed_u8_bias {
+                    acc = _mm512_sub_epi32(acc, sbias);
+                }
+                $facc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(acc),
+                    _mm512_mul_ps(effv, xd_s),
+                    $facc,
+                );
+                if HI {
+                    let mut accb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], xb0);
+                    accb = _mm512_dpbusd_epi32(accb, p[1], xb1);
+                    accb = _mm512_dpbusd_epi32(accb, p[2], xb2);
+                    accb = _mm512_dpbusd_epi32(accb, p[3], xb3);
+                    if signed_u8_bias {
+                        accb = _mm512_sub_epi32(accb, sbb);
+                    }
+                    $facc = _mm512_fmadd_ps(
+                        _mm512_cvtepi32_ps(accb),
+                        _mm512_mul_ps(effv, xdb_s),
+                        $facc,
+                    );
+                }
+                if !signed_u8_bias {
+                    $facc = _mm512_fnmadd_ps(effh, xs4_s, $facc);
+                }
+            }};
+        }
+
+        accum_row_m1!(row0, facc0);
+        accum_row_m1!(row1, facc1);
+        accum_row_m1!(row2, facc2);
+        accum_row_m1!(row3, facc3);
+    }
+
+    [
+        _mm512_reduce_add_ps(facc0),
+        _mm512_reduce_add_ps(facc1),
+        _mm512_reduce_add_ps(facc2),
+        _mm512_reduce_add_ps(facc3),
+    ]
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
     n_sb: usize,
     w: *const u8,
@@ -580,29 +729,76 @@ unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
     let rbytes = n_sb * sk_sb_bytes_c(CODE);
     let c = load_unpack_consts::<CODE>();
     let inner_pf = pf_rows == 0;
+    let pf_dist = if pf_rows > 0 { pf_rows.max(4) } else { 0 };
     let use_2r = matches!(
         CODE,
         CODE_S2K | CODE_S3K | CODE_S4K | CODE_S5K | CODE_S6K | CODE_S8K
     );
 
     let mut r = 0usize;
-    if use_2r {
+    if use_2r && M == 1 {
+        while r + 3 < nrows {
+            let vals = if pf_dist > 0 && r + pf_dist + 3 < nrows {
+                row_dot_4r_m1::<CODE, HI, true>(
+                    n_sb,
+                    w.add(r * rbytes),
+                    w.add((r + 1) * rbytes),
+                    w.add((r + 2) * rbytes),
+                    w.add((r + 3) * rbytes),
+                    &xs[0],
+                    &c,
+                    w.add((r + pf_dist) * rbytes),
+                    rbytes,
+                )
+            } else {
+                row_dot_4r_m1::<CODE, HI, false>(
+                    n_sb,
+                    w.add(r * rbytes),
+                    w.add((r + 1) * rbytes),
+                    w.add((r + 2) * rbytes),
+                    w.add((r + 3) * rbytes),
+                    &xs[0],
+                    &c,
+                    core::ptr::null(),
+                    rbytes,
+                )
+            };
+            *out.add(r) = vals[0];
+            *out.add(r + 1) = vals[1];
+            *out.add(r + 2) = vals[2];
+            *out.add(r + 3) = vals[3];
+            r += 4;
+        }
+    }
+    if use_2r && M <= 4 {
         while r + 1 < nrows {
-            if pf_rows > 0 {
-                let pf_r = r + pf_rows;
-                if pf_r < nrows {
-                    let pp = w.add(pf_r * rbytes);
-                    let pf_end = if pf_r + 1 < nrows { 2 * rbytes } else { rbytes };
-                    let mut o = 0;
-                    while o < pf_end {
-                        _mm_prefetch(pp.add(o) as *const i8, _MM_HINT_T0);
-                        o += 64;
-                    }
-                }
-            }
             let mut o0 = [0.0f32; M];
             let mut o1 = [0.0f32; M];
-            row_dot_2r::<CODE, M, HI>(n_sb, w.add(r * rbytes), w.add((r + 1) * rbytes), xs, &mut o0, &mut o1, &c);
+            if pf_dist > 0 && r + pf_dist + 1 < nrows {
+                row_dot_2r::<CODE, M, HI, true>(
+                    n_sb,
+                    w.add(r * rbytes),
+                    w.add((r + 1) * rbytes),
+                    xs,
+                    &mut o0,
+                    &mut o1,
+                    &c,
+                    w.add((r + pf_dist) * rbytes),
+                    w.add((r + pf_dist + 1) * rbytes),
+                );
+            } else {
+                row_dot_2r::<CODE, M, HI, false>(
+                    n_sb,
+                    w.add(r * rbytes),
+                    w.add((r + 1) * rbytes),
+                    xs,
+                    &mut o0,
+                    &mut o1,
+                    &c,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                );
+            }
             for i in 0..M {
                 *out.add(i * out_stride + r) = o0[i];
                 *out.add(i * out_stride + r + 1) = o1[i];
@@ -611,16 +807,28 @@ unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
         }
     }
     while r < nrows {
-        if pf_rows > 0 && r + pf_rows < nrows {
-            let pp = w.add((r + pf_rows) * rbytes);
-            let mut o = 0;
-            while o < rbytes {
-                _mm_prefetch(pp.add(o) as *const i8, _MM_HINT_T0);
-                o += 64;
-            }
-        }
         let mut o = [0.0f32; M];
-        row_dot_1r::<CODE, M, HI>(n_sb, w.add(r * rbytes), xs, &mut o, &c, inner_pf);
+        if pf_dist > 0 && r + pf_dist < nrows {
+            row_dot_1r::<CODE, M, HI, true>(
+                n_sb,
+                w.add(r * rbytes),
+                xs,
+                &mut o,
+                &c,
+                w.add((r + pf_dist) * rbytes),
+                false,
+            );
+        } else {
+            row_dot_1r::<CODE, M, HI, false>(
+                n_sb,
+                w.add(r * rbytes),
+                xs,
+                &mut o,
+                &c,
+                core::ptr::null(),
+                inner_pf,
+            );
+        }
         for i in 0..M {
             *out.add(i * out_stride + r) = o[i];
         }
@@ -629,14 +837,15 @@ unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
-pub unsafe fn rows_gemm_ptrs_avx512(
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn rows_gemm_ptrs_raw_avx512(
     code: SkCode,
     n_sb: usize,
     w: &[u8],
     nrows: usize,
     out_stride: usize,
     xs: &[ActPtrs],
-    out: &mut [f32],
+    out: *mut f32,
     hi: bool,
     pf_rows: usize,
 ) {
@@ -645,7 +854,7 @@ pub unsafe fn rows_gemm_ptrs_avx512(
     let mut g0 = 0;
     while g0 < m {
         let mg = (m - g0).min(8);
-        let op = out.as_mut_ptr().add(g0 * out_stride);
+        let op = out.add(g0 * out_stride);
         macro_rules! disp_cm {
             ($code:expr, $n:expr, $hi:expr) => {{
                 let mut arr = [xs[g0]; $n];
@@ -696,6 +905,32 @@ pub unsafe fn rows_gemm_ptrs_avx512(
         }
         g0 += mg;
     }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn rows_gemm_ptrs_avx512(
+    code: SkCode,
+    n_sb: usize,
+    w: &[u8],
+    nrows: usize,
+    out_stride: usize,
+    xs: &[ActPtrs],
+    out: &mut [f32],
+    hi: bool,
+    pf_rows: usize,
+) {
+    rows_gemm_ptrs_raw_avx512(
+        code,
+        n_sb,
+        w,
+        nrows,
+        out_stride,
+        xs,
+        out.as_mut_ptr(),
+        hi,
+        pf_rows,
+    );
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]

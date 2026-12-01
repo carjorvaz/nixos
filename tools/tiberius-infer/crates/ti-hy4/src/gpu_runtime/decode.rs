@@ -8,16 +8,16 @@ use ti_kv::{SeqKvState, KV_BLOCK_SIZE};
 use ti_sched::{compute_target_probs, DraftCandidate, SamplingParams};
 
 use crate::dfly2::{
-    DFLY_BMAX, DFLY_HIDDEN, DFLY_KMAX, DFLY_MASK_ID, DFLY_MLP_INTER, DFLY_NH, DFLY_NUM_LAYERS,
-    DFLY_Q_LORA, DFLY_TARGET_KV_LAYERS, DFLY_TOPN_CANDS,
+    dfly_should_accept_conf, DFLY_BMAX, DFLY_HIDDEN, DFLY_KMAX, DFLY_MASK_ID, DFLY_MLP_INTER,
+    DFLY_NH, DFLY_NUM_LAYERS, DFLY_Q_LORA, DFLY_TARGET_KV_LAYERS, DFLY_TOPN_CANDS,
 };
 use crate::profile::StepProfile;
 use crate::weights::weight_fmt_to_sk;
 
 use super::telemetry::{classify_step_tokens, Hy4PhaseTelemetry};
 use super::{
-    choose_hy4_prefill_pcie_take, BatchTokenStep, DecodeGraphSet, DflyGraphSet, DflyLayerGraphs,
-    Hy4GpuRuntime, ATTN_SUBCHUNK, MAX_LOGIT_ROWS, PREFILL_D2D_MAX_SWAPS_PER_LAYER,
+    choose_hy4_prefill_pcie_take, BatchTokenStep, DecodeGraphSet, DflyGraphSet, Hy4GpuRuntime,
+    ATTN_SUBCHUNK, MAX_GPU_MOE_TASKS, MAX_LOGIT_ROWS, PREFILL_D2D_MAX_SWAPS_PER_LAYER,
 };
 
 impl Hy4GpuRuntime {
@@ -869,9 +869,18 @@ impl Hy4GpuRuntime {
 
             let n_gp = self.scratch_gpu_eids.len();
             let n_pcie = self.scratch_pcie_eids.len();
+            let mut pos_of_on_d2h = false;
+            let mut tasks_waited = false;
             if total_gpu_pairs > 0 {
+                let use_fused_decode_gpu = !is_prefill
+                    && m <= 8
+                    && n_pcie == 0
+                    && self.scratch_m1_eids.len() + self.scratch_m2_eids.len()
+                        <= MAX_GPU_MOE_TASKS
+                    && self.scratch_m2_eids.iter().all(|&(_, mg, _)| mg <= 8)
+                    && total_gpu_pairs <= ATTN_SUBCHUNK;
                 let need_tok_idx_h2d = is_prefill
-                    || !self.scratch_m2_eids.is_empty()
+                    || (!use_fused_decode_gpu && !self.scratch_m2_eids.is_empty())
                     || self
                         .scratch_pcie_eids
                         .iter()
@@ -928,7 +937,8 @@ impl Hy4GpuRuntime {
                         )
                     };
                     pos_of_s.copy_from_slice(&self.scratch_pos_of[..n_pairs]);
-                    self.d_pos_of.upload_async(pos_of_s, &self.stream)?;
+                    self.d_pos_of.upload_async(pos_of_s, &self.stream_d2h)?;
+                    pos_of_on_d2h = true;
                     step_telem.pcie_bytes_moved = step_telem
                         .pcie_bytes_moved
                         .saturating_add((n_pairs * 4) as u64);
@@ -1205,13 +1215,20 @@ impl Hy4GpuRuntime {
                                     .saturating_add(meta.body_bytes as u64);
                             }
                         }
-                        if m <= 8 && all_m2_le8 && total_res_pairs <= ATTN_SUBCHUNK {
+                        if m <= 8
+                            && all_m2_le8
+                            && total_res_pairs <= ATTN_SUBCHUNK
+                            && self.scratch_m1_eids.len() + self.scratch_m2_eids.len()
+                                <= MAX_GPU_MOE_TASKS
+                        {
                             self.launch_decode_gpu_experts_batched(
                                 base,
                                 ml,
                                 m,
                                 cfg.swiglu_limit,
+                                true,
                             )?;
+                            tasks_waited = true;
                         } else {
                             if !self.scratch_m1_eids.is_empty() {
                                 self.launch_m1_gpu_experts_batched(
@@ -1356,7 +1373,9 @@ impl Hy4GpuRuntime {
                 let zcpu_host = unsafe {
                     core::slice::from_raw_parts(self.h_z_cpu.as_ptr() as *const f32, m * HY4_D)
                 };
-                self.d_z_cpu.upload_async(zcpu_host, &self.stream)?;
+                self.d_z_cpu.upload_async(zcpu_host, &self.stream_d2h)?;
+                self.ev_zcpu_ready.record(&self.stream_d2h)?;
+                self.stream.wait_event(&self.ev_zcpu_ready)?;
                 step_telem.pcie_bytes_moved = step_telem
                     .pcie_bytes_moved
                     .saturating_add((m * HY4_D * 4) as u64);
@@ -1411,6 +1430,10 @@ impl Hy4GpuRuntime {
                     }
                 }
             } else {
+                if pos_of_on_d2h && !tasks_waited && !has_cpu {
+                    self.ev_tasks_ready.record(&self.stream_d2h)?;
+                    self.stream.wait_event(&self.ev_tasks_ready)?;
+                }
                 let (mut pyp, mut ppo, mut pew, mut pcpu, mut pzout) = (
                     self.d_y_pairs.as_device_ptr(),
                     self.d_pos_of.as_device_ptr(),
@@ -1962,7 +1985,7 @@ impl Hy4GpuRuntime {
                     &mut cid as *mut _ as *mut c_void,
                 ];
                 self.kernels.k_mla_prep_q_sk.launch(
-                    (DFLY_NH as u32, 1, 1),
+                    (DFLY_NH as u32, 8, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
@@ -2011,7 +2034,7 @@ impl Hy4GpuRuntime {
                 self.kernels.k_mla_vup_gate_sk.launch(
                     (64, DFLY_NH as u32, 1),
                     (128, 1, 1),
-                    0,
+                    (b * 512 * 4) as u32,
                     &self.stream,
                     &mut a,
                 )?;
@@ -2546,6 +2569,76 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dfly_body(
+        &self,
+        b: usize,
+        k_req: usize,
+        sb: usize,
+        cand_n: usize,
+        use_topn: bool,
+        hi: bool,
+        fp16_i: i32,
+        kv_q8_i: i32,
+        theta_sparse: f32,
+    ) -> Result<(), String> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| "missing dfly state".to_string())?;
+        self.launch_dfly_mtp_fuse(b, hi, fp16_i)?;
+        for d in 0..DFLY_NUM_LAYERS {
+            let dl = &dfly.layers[d];
+            let target_kv_ptr = self.layers[DFLY_TARGET_KV_LAYERS[d]].kv_cache_ptr;
+            let draft_kv_ptr = dfly.d_draft_kv.as_device_ptr() + (d * DFLY_BMAX * sb) as u64;
+            self.launch_dfly_layer_pre_attn(d, b, sb, hi, fp16_i, kv_q8_i, theta_sparse)?;
+            {
+                let (mut pqa, mut ptc, mut pdc, mut ps, mut pctx, mut pbt, mut ppos) = (
+                    self.d_qa.as_device_ptr(),
+                    target_kv_ptr,
+                    draft_kv_ptr,
+                    dl.sinks_ptr,
+                    self.d_ctx.as_device_ptr(),
+                    self.d_block_tables.as_device_ptr(),
+                    self.d_pos.as_device_ptr(),
+                );
+                let (mut bs_i, mut kq8_i, mut fr, mut nh_i, mut b_i) = (
+                    KV_BLOCK_SIZE as i32,
+                    kv_q8_i,
+                    fp16_i,
+                    DFLY_NH as i32,
+                    b as i32,
+                );
+                // SAFETY: target_kv_ptr, draft_kv_ptr, block table, d_pos, and d_ctx match reserved KV and b x DFLY_NH.
+                unsafe {
+                    let mut a: [*mut c_void; 12] = [
+                        &mut pqa as *mut _ as *mut c_void,
+                        &mut ptc as *mut _ as *mut c_void,
+                        &mut pdc as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                        &mut pctx as *mut _ as *mut c_void,
+                        &mut pbt as *mut _ as *mut c_void,
+                        &mut bs_i as *mut _ as *mut c_void,
+                        &mut ppos as *mut _ as *mut c_void,
+                        &mut kq8_i as *mut _ as *mut c_void,
+                        &mut fr as *mut _ as *mut c_void,
+                        &mut nh_i as *mut _ as *mut c_void,
+                        &mut b_i as *mut _ as *mut c_void,
+                    ];
+                    self.kernels.k_dfly_paged_attn.launch(
+                        (DFLY_NH as u32, b as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut a,
+                    )?;
+                }
+            }
+            self.launch_dfly_layer_post_attn(d, b, hi, fp16_i)?;
+        }
+        self.launch_dfly_final_topn(b, k_req, cand_n, use_topn, hi, fp16_i)
+    }
+
     pub fn dfly_draft_tokens(
         &mut self,
         anchor_tok: i32,
@@ -2620,12 +2713,6 @@ impl Hy4GpuRuntime {
         }
 
         let has_dfly_graph = self.use_cuda_graphs && self.dfly_graphs.contains_key(&k_req);
-        let mut cap_layers: Option<Vec<DflyLayerGraphs>> =
-            if self.use_cuda_graphs && !has_dfly_graph {
-                Some(Vec::with_capacity(DFLY_NUM_LAYERS))
-            } else {
-                None
-            };
         let mut cap_graph_set: Option<DflyGraphSet> = None;
 
         let lm_code_opt = if self.head.lm_head.format == WeightFormat::F32 {
@@ -2648,124 +2735,44 @@ impl Hy4GpuRuntime {
             self.d_o_proj
                 .copy_from_dev_async(0, h_slot_src, DFLY_HIDDEN * 4, &self.stream)?;
 
-            let cap_mtp = if has_dfly_graph {
-                self.dfly_graphs[&k_req].mtp_fuse.launch(&self.stream)?;
-                None
-            } else if cap_layers.is_some() {
-                self.stream.begin_capture()?;
-                self.launch_dfly_mtp_fuse(b, hi, fp16_i)?;
-                let g = self.stream.end_capture_instantiate()?;
-                g.launch(&self.stream)?;
-                Some(g)
-            } else {
-                self.launch_dfly_mtp_fuse(b, hi, fp16_i)?;
-                None
-            };
-
-            for d in 0..DFLY_NUM_LAYERS {
-                let dl = &dfly.layers[d];
-                let target_kv_ptr = self.layers[DFLY_TARGET_KV_LAYERS[d]].kv_cache_ptr;
-                let draft_kv_ptr = dfly.d_draft_kv.as_device_ptr() + (d * DFLY_BMAX * sb) as u64;
-
-                let cap_pre = if has_dfly_graph {
-                    self.dfly_graphs[&k_req].layers[d]
-                        .pre_attn
-                        .launch(&self.stream)?;
-                    None
-                } else if cap_layers.is_some() {
-                    self.stream.begin_capture()?;
-                    self.launch_dfly_layer_pre_attn(d, b, sb, hi, fp16_i, kv_q8_i, theta_sparse)?;
-                    let g = self.stream.end_capture_instantiate()?;
-                    g.launch(&self.stream)?;
-                    Some(g)
-                } else {
-                    self.launch_dfly_layer_pre_attn(d, b, sb, hi, fp16_i, kv_q8_i, theta_sparse)?;
-                    None
-                };
-
-                {
-                    let (mut pqa, mut ptc, mut pdc, mut ps, mut pctx, mut pbt) = (
-                        self.d_qa.as_device_ptr(),
-                        target_kv_ptr,
-                        draft_kv_ptr,
-                        dl.sinks_ptr,
-                        self.d_ctx.as_device_ptr(),
-                        self.d_block_tables.as_device_ptr(),
-                    );
-                    let (mut bs_i, mut ap_i, mut kq8_i, mut fr, mut nh_i, mut b_i) = (
-                        KV_BLOCK_SIZE as i32,
-                        anchor_pos as i32,
-                        kv_q8_i,
-                        fp16_i,
-                        DFLY_NH as i32,
-                        b as i32,
-                    );
-                    // SAFETY: target_kv_ptr, draft_kv_ptr, block table, and d_ctx match reserved KV and b x DFLY_NH.
-                    unsafe {
-                        let mut a: [*mut c_void; 12] = [
-                            &mut pqa as *mut _ as *mut c_void,
-                            &mut ptc as *mut _ as *mut c_void,
-                            &mut pdc as *mut _ as *mut c_void,
-                            &mut ps as *mut _ as *mut c_void,
-                            &mut pctx as *mut _ as *mut c_void,
-                            &mut pbt as *mut _ as *mut c_void,
-                            &mut bs_i as *mut _ as *mut c_void,
-                            &mut ap_i as *mut _ as *mut c_void,
-                            &mut kq8_i as *mut _ as *mut c_void,
-                            &mut fr as *mut _ as *mut c_void,
-                            &mut nh_i as *mut _ as *mut c_void,
-                            &mut b_i as *mut _ as *mut c_void,
-                        ];
-                        self.kernels.k_dfly_paged_attn.launch(
-                            (DFLY_NH as u32, b as u32, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut a,
-                        )?;
-                    }
-                }
-
-                if has_dfly_graph {
-                    self.dfly_graphs[&k_req].layers[d]
-                        .post_attn_mlp
-                        .launch(&self.stream)?;
-                } else if let (Some(ref mut cl), Some(pre_attn)) = (&mut cap_layers, cap_pre) {
-                    self.stream.begin_capture()?;
-                    self.launch_dfly_layer_post_attn(d, b, hi, fp16_i)?;
-                    let post_attn_mlp = self.stream.end_capture_instantiate()?;
-                    post_attn_mlp.launch(&self.stream)?;
-                    cl.push(DflyLayerGraphs {
-                        pre_attn,
-                        post_attn_mlp,
-                    });
-                } else {
-                    self.launch_dfly_layer_post_attn(d, b, hi, fp16_i)?;
-                }
-            }
-
             if has_dfly_graph {
-                self.dfly_graphs[&k_req]
-                    .final_lm_topn
-                    .launch(&self.stream)?;
-            } else if let (Some(cl), Some(mtp_fuse)) = (cap_layers.take(), cap_mtp) {
+                self.dfly_graphs[&k_req].body.launch(&self.stream)?;
+            } else if self.use_cuda_graphs {
                 self.stream.begin_capture()?;
-                self.launch_dfly_final_topn(b, k_req, cand_n, lm_code_opt.is_some(), hi, fp16_i)?;
-                let final_lm_topn = self.stream.end_capture_instantiate()?;
-                final_lm_topn.launch(&self.stream)?;
+                self.launch_dfly_body(
+                    b,
+                    k_req,
+                    sb,
+                    cand_n,
+                    lm_code_opt.is_some(),
+                    hi,
+                    fp16_i,
+                    kv_q8_i,
+                    theta_sparse,
+                )?;
+                let body = self.stream.end_capture_instantiate()?;
+                body.launch(&self.stream)?;
                 let mut hc_steps = Vec::with_capacity(k_req);
                 for _ in 0..k_req {
                     hc_steps.push(None);
                 }
                 cap_graph_set = Some(DflyGraphSet {
-                    mtp_fuse,
-                    layers: cl,
-                    final_lm_topn,
+                    body,
                     hc_conf_enabled: self.dfly_conf_threshold > 0.0,
                     hc_steps,
                 });
             } else {
-                self.launch_dfly_final_topn(b, k_req, cand_n, lm_code_opt.is_some(), hi, fp16_i)?;
+                self.launch_dfly_body(
+                    b,
+                    k_req,
+                    sb,
+                    cand_n,
+                    lm_code_opt.is_some(),
+                    hi,
+                    fp16_i,
+                    kv_q8_i,
+                    theta_sparse,
+                )?;
             }
         }
 
@@ -2774,6 +2781,18 @@ impl Hy4GpuRuntime {
         }
         if lm_code_opt.is_some() && cand_n > 0 {
             lm_head_reads = lm_head_reads.saturating_add(self.head.lm_head.bytes as u64);
+            let dfly = self
+                .dfly
+                .as_ref()
+                .ok_or_else(|| "missing dfly state".to_string())?;
+            // SAFETY: dfly.h_cand holds DFLY_KMAX * DFLY_TOPN_CANDS >= k_req * cand_n i32 elements.
+            let c_ids_all = unsafe {
+                core::slice::from_raw_parts_mut(
+                    dfly.h_cand.as_ptr() as *mut i32,
+                    k_req * cand_n,
+                )
+            };
+            dfly.d_cand.download_at_async(0, c_ids_all, &self.stream)?;
         }
 
         let mut prev_tok = anchor_tok;
@@ -2789,7 +2808,7 @@ impl Hy4GpuRuntime {
                 ids_s[0] = prev_tok;
                 self.d_ids.upload_async(ids_s, &self.stream)?;
             }
-            let check_conf = conf_enabled && j > 1;
+            let check_conf = conf_enabled;
             let hc_graph_ready = self.use_cuda_graphs
                 && self
                     .dfly_graphs
@@ -2836,11 +2855,6 @@ impl Hy4GpuRuntime {
                         .dfly
                         .as_ref()
                         .ok_or_else(|| "missing dfly state".to_string())?;
-                    let cand_off = (j - 1) * cand_n * 4;
-                    // SAFETY: dfly.h_cand holds DFLY_TOPN_CANDS >= cand_n i32 elements.
-                    let c_ids = unsafe {
-                        core::slice::from_raw_parts_mut(dfly.h_cand.as_ptr() as *mut i32, cand_n)
-                    };
                     // SAFETY: dfly.h_cscore holds DFLY_TOPN_CANDS >= cand_n f32 elements.
                     let c_sc = unsafe {
                         core::slice::from_raw_parts_mut(
@@ -2848,18 +2862,23 @@ impl Hy4GpuRuntime {
                             cand_n,
                         )
                     };
-                    dfly.d_cand
-                        .download_at_async(cand_off, c_ids, &self.stream)?;
                     dfly.d_cscore.download_at_async(0, c_sc, &self.stream)?;
                     self.stream.synchronize()?;
                     if check_conf {
                         // SAFETY: stream synchronized; dfly.h_conf holds 1 valid f32 written by d_conf D2H.
                         let conf_val = unsafe { *(dfly.h_conf.as_ptr() as *const f32) };
-                        if conf_val < self.dfly_conf_threshold {
+                        if !dfly_should_accept_conf(conf_val, self.dfly_conf_threshold) {
                             stop_low_conf = true;
                         }
                     }
                     if !stop_low_conf {
+                        // SAFETY: stream synchronized; dfly.h_cand holds k_req * cand_n valid i32s downloaded after body.
+                        let c_ids = unsafe {
+                            core::slice::from_raw_parts(
+                                (dfly.h_cand.as_ptr() as *const i32).add((j - 1) * cand_n),
+                                cand_n,
+                            )
+                        };
                         self.dfly_cand_ids[..cand_n].copy_from_slice(c_ids);
                         self.dfly_cand_scores[..cand_n].copy_from_slice(c_sc);
                     }
@@ -2901,7 +2920,7 @@ impl Hy4GpuRuntime {
                         .ok_or_else(|| "missing dfly state".to_string())?;
                     // SAFETY: stream synchronized; dfly.h_conf holds 1 valid f32 written by d_conf D2H.
                     let conf_val = unsafe { *(dfly.h_conf.as_ptr() as *const f32) };
-                    if conf_val < self.dfly_conf_threshold {
+                    if !dfly_should_accept_conf(conf_val, self.dfly_conf_threshold) {
                         break;
                     }
                 }

@@ -2,20 +2,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use ti_cpu::{
-    expert_forward_f64_oracle, fp32_to_fp16_bits, quantize_dyn_act_row, round_f16,
-    rows_gemm_dyn_dispatch, DynActRow, Hy4ExpertArena, MoePool, SkCode, HY4_D, HY4_E, HY4_TOPK,
+    dot_sk_q8_1_row_scalar, expert_forward_f64_oracle, fp32_to_fp16_bits, quantize_act_row,
+    quantize_dyn_act_row, quantize_q8_1_g64, residual_blocks_q8_1, round_f16, rows_gemm_dispatch,
+    rows_gemm_dyn_dispatch, ActRow, BlockQ8_1G64, DynActRow, Hy4ExpertArena, MoePool, SkCode,
+    HY4_D, HY4_E, HY4_NB, HY4_TOPK,
 };
 use ti_format::Hy4Config;
 use ti_hy4::attn::rope64_interleaved;
 use ti_hy4::dfly2::{
-    dfly_tensor_candidates, resolve_dfly_tensor, DraftMode, DFLY_BMAX, DFLY_KMAX, DFLY_MASK_ID,
-    DFLY_TARGET_KV_LAYERS,
+    dfly_should_accept_conf, dfly_tensor_candidates, resolve_dfly_tensor, DraftMode, DFLY_BMAX,
+    DFLY_KMAX, DFLY_MASK_ID, DFLY_TARGET_KV_LAYERS,
 };
-use ti_hy4::fast_moe::{has_fast_avx512, FastMoePool};
+use ti_hy4::fast_moe::{
+    decode_schedule_mode, has_fast_avx512, DecodeScheduleMode, FastMoePool,
+};
 use ti_hy4::gpu_runtime::{
-    audit_ptx, choose_hy4_prefill_pcie_take, load_or_compile_ptx, GpuRuntimeOptions,
-    Hy4PhaseTelemetry, ATTN_SUBCHUNK, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, MAX_PREFILL_CHUNK,
-    PCIE_ROOFLINE_BPS, PREFILL_D2D_MAX_SWAPS_PER_LAYER,
+    audit_ptx, choose_hy4_prefill_pcie_take, load_or_compile_ptx, use_4w_f32_gemv, use_4w_sk_gemv,
+    GpuRuntimeOptions, Hy4PhaseTelemetry, ATTN_SUBCHUNK, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
+    MAX_PREFILL_CHUNK, PCIE_ROOFLINE_BPS, PREFILL_D2D_MAX_SWAPS_PER_LAYER,
 };
 use ti_hy4::mhc::{add_rms_post, hc_pre_mix_norm};
 use ti_hy4::moe_layer::route_topk;
@@ -25,13 +29,14 @@ use ti_hy4::profile::{
 };
 use ti_hy4::vcache::{
     align4k, AdaptiveVcache, GpuExpertEntry, VcachePromoteCmd, VcacheSlotState,
-    VCACHE_ADMIT_MIN_HITS, VCACHE_DECAY, VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT,
+    VCACHE_ADMIT_MIN_HITS, VCACHE_CROSS_CLASS_PENALTY, VCACHE_DECAY,
+    VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT, VCACHE_HYST_STEADY, VCACHE_HYST_WARMUP,
     VCACHE_PREFILL_SCORE_CAP, VCACHE_PREFILL_VICTIM_DECODE_DISCOUNT,
-    VCACHE_STALE_PREFILL_VICTIM_DISCOUNT, VPROM_MAX_PER_LAYER,
+    VCACHE_STALE_PREFILL_VICTIM_DISCOUNT, VCACHE_WARMUP_STEPS, VPROM_MAX_PER_LAYER,
 };
 use ti_hy4::RowPool;
 
-use crate::diff_cpu::independent_dot_sk_f64;
+use crate::diff_cpu::{independent_dot_and_l1_sk_f64, independent_dot_sk_f64};
 use crate::harness::{
     check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng, TempDirGuard,
     TempFileGuard, ZipfSampler, ENV_MUTEX,
@@ -3196,23 +3201,464 @@ fn run_hy4_two_tier_vcache_w3_dst(seed: u64, ticks: u64) -> Result<(u64, u64), S
     Ok((checks, trace_hash))
 }
 
+fn simulate_dfly_conf_prefix(confs: &[f32], threshold: f32, k_req: usize) -> usize {
+    let conf_enabled = threshold > 0.0;
+    let mut drafted = 0usize;
+    for j in 1..=k_req {
+        if conf_enabled {
+            let conf_val = confs[j - 1];
+            if !dfly_should_accept_conf(conf_val, threshold) {
+                break;
+            }
+        }
+        drafted += 1;
+    }
+    drafted
+}
+
+fn make_random_sk_row_hy4(code: SkCode, n_sb: usize, rng: &mut SimRng) -> Vec<u8> {
+    let sb = code.superblock_bytes();
+    let mut row = vec![0u8; n_sb * sb];
+    let scale_pool: [u16; 6] = [0x2C00, 0x3000, 0x3400, 0x3800, 0x3A00, 0x3C00];
+    for s in 0..n_sb {
+        let blk = &mut row[s * sb..(s + 1) * sb];
+        let d_bits = scale_pool[rng.next_usize(scale_pool.len())];
+        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+        for g in 0..4 {
+            blk[2 + g] = rng.range_usize(128, 255) as u8;
+        }
+        for b in &mut blk[6..] {
+            let v = rng.next_u8();
+            *b = if code == SkCode::S1_5 { v % 243 } else { v };
+        }
+    }
+    row
+}
+
+fn run_hy4_w4_dfly_conf_and_schedule_mode_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w4_dfly_conf_and_schedule_mode_diff";
+    let mut rng = SimRng::new(seed ^ 0x4744_000E);
+    let mut checks = 0u64;
+
+    let thresholds: [f32; 13] = [
+        -1.0,
+        -0.0,
+        0.0,
+        1e-6,
+        0.15,
+        0.35,
+        0.50,
+        0.70,
+        0.90,
+        1.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let edge_confs: [f32; 8] = [
+        -0.5,
+        -0.0,
+        0.0,
+        0.5,
+        1.0,
+        1.05,
+        f32::NAN,
+        f32::INFINITY,
+    ];
+
+    for (ti, &thr) in thresholds.iter().enumerate() {
+        let mut conf_grid: Vec<f32> = Vec::with_capacity(115);
+        conf_grid.extend_from_slice(&edge_confs);
+        conf_grid.push(f32::NEG_INFINITY);
+        for step in 0..=100usize {
+            conf_grid.push((step as f32) / 100.0);
+        }
+        if thr.is_finite() && thr > 0.0 {
+            let bits = thr.to_bits();
+            conf_grid.push(thr);
+            if bits > 0 {
+                conf_grid.push(f32::from_bits(bits - 1));
+            }
+            if bits < u32::MAX {
+                conf_grid.push(f32::from_bits(bits + 1));
+            }
+        }
+        for &c in &conf_grid {
+            let got = dfly_should_accept_conf(c, thr);
+            let exp = if !thr.is_finite() || thr <= 0.0 {
+                true
+            } else {
+                c.is_finite() && c >= thr
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                ti as u64,
+                got == exp,
+                "dfly_should_accept_conf matches exact threshold and NaN/Inf oracle",
+                || format!("thr={thr} conf={c} got={got} exp={exp}"),
+            )?;
+        }
+        if thr.is_finite() && thr > 0.0 {
+            for s in 0..100usize {
+                let c_lo = (s as f32) / 100.0;
+                let c_hi = ((s + 1) as f32) / 100.0;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    20 + ti as u64,
+                    !dfly_should_accept_conf(c_lo, thr) || dfly_should_accept_conf(c_hi, thr),
+                    "dfly_should_accept_conf is monotone non-decreasing in conf",
+                    || format!("thr={thr} c_lo={c_lo} c_hi={c_hi}"),
+                )?;
+            }
+        }
+    }
+    checks += 2;
+
+    for thr in [0.25f32, 0.35, 0.50, 0.70, 0.80] {
+        let low_j1_high_tail = [thr - 0.01, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99];
+        let nan_j1_high_tail = [f32::NAN, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99];
+        let high_4 = [0.95f32, 0.92, 0.88, 0.82];
+        for k_req in 1..=8usize {
+            let d_low = simulate_dfly_conf_prefix(&low_j1_high_tail, thr, k_req);
+            let d_nan = simulate_dfly_conf_prefix(&nan_j1_high_tail, thr, k_req);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                40 + k_req as u64,
+                d_low == 0 && d_nan == 0,
+                "j==1 confidence gating rejects low-confidence and NaN single-token drafts to block k=1 net-loss verifies",
+                || format!("thr={thr} k_req={k_req} d_low={d_low} d_nan={d_nan}"),
+            )?;
+        }
+        let d_max4 = simulate_dfly_conf_prefix(&high_4, thr, 4);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            50,
+            d_max4 == 4,
+            "high-confidence sequence up to max_k=4 accepts all 4 tokens",
+            || format!("thr={thr} d_max4={d_max4}"),
+        )?;
+
+        for k_req in 1..=8usize {
+            for break_at in 0..=k_req {
+                let mut seq = [0.0f32; 8];
+                for j in 0..k_req {
+                    seq[j] = if j < break_at {
+                        (thr + 0.05).min(1.0)
+                    } else if j == break_at && (seed as usize + j) % 3 == 0 {
+                        f32::NAN
+                    } else {
+                        (thr - 0.05).max(0.0)
+                    };
+                }
+                let got_k = simulate_dfly_conf_prefix(&seq, thr, k_req);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    60 + (k_req * 16 + break_at) as u64,
+                    got_k == break_at,
+                    "dfly_should_accept_conf stops at exact first failing j in 1..=8",
+                    || format!("thr={thr} k_req={k_req} break_at={break_at} got_k={got_k}"),
+                )?;
+            }
+        }
+    }
+
+    for k_req in 1..=8usize {
+        let all_zero = [0.0f32; 8];
+        let all_nan = [f32::NAN; 8];
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            190 + k_req as u64,
+            simulate_dfly_conf_prefix(&all_zero, 0.0, k_req) == k_req
+                && simulate_dfly_conf_prefix(&all_nan, 0.0, k_req) == k_req
+                && simulate_dfly_conf_prefix(&all_zero, -0.5, k_req) == k_req,
+            "non-positive threshold disables confidence gating across j=1..=8",
+            || format!("k_req={k_req}"),
+        )?;
+    }
+
+    for case in 0..32u64 {
+        let k_req = rng.range_usize(1, 8);
+        let thr = if rng.chance(1, 5) {
+            0.0
+        } else {
+            0.05 + rng.next_f32() * 0.90
+        };
+        let mut seq = [0.0f32; 8];
+        for j in 0..k_req {
+            seq[j] = if rng.chance(1, 12) {
+                f32::NAN
+            } else {
+                rng.next_f32()
+            };
+        }
+        let got_k = simulate_dfly_conf_prefix(&seq, thr, k_req);
+        let exp_k = if thr <= 0.0 {
+            k_req
+        } else {
+            seq[..k_req]
+                .iter()
+                .take_while(|&&c| c.is_finite() && c >= thr)
+                .count()
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + case,
+            got_k == exp_k && got_k <= k_req,
+            "randomized j=1..=8 dfly_should_accept_conf prefix matches oracle",
+            || format!("k_req={k_req} thr={thr} got={got_k} exp={exp_k}"),
+        )?;
+    }
+    checks += 3;
+
+    let thread_counts: [usize; 12] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64];
+    for &nt in &thread_counts {
+        let thr = nt.max(1).saturating_mul(3);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            300 + nt as u64,
+            decode_schedule_mode(0, nt) == DecodeScheduleMode::SuperblockAligned
+                && decode_schedule_mode(thr - 1, nt) == DecodeScheduleMode::SuperblockAligned
+                && decode_schedule_mode(thr, nt) == DecodeScheduleMode::WholeExpert
+                && decode_schedule_mode(thr + 1, nt) == DecodeScheduleMode::WholeExpert
+                && decode_schedule_mode(512, nt) == DecodeScheduleMode::WholeExpert,
+            "decode_schedule_mode switches cleanly at exact nact == 3 * n_threads.max(1) boundary",
+            || format!("nt={nt} thr={thr}"),
+        )?;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        390,
+        decode_schedule_mode(35, 12) == DecodeScheduleMode::SuperblockAligned
+            && decode_schedule_mode(36, 12) == DecodeScheduleMode::WholeExpert
+            && decode_schedule_mode(usize::MAX - 1, usize::MAX)
+                == DecodeScheduleMode::SuperblockAligned
+            && decode_schedule_mode(usize::MAX, usize::MAX) == DecodeScheduleMode::WholeExpert
+            && decode_schedule_mode(usize::MAX, 12) == DecodeScheduleMode::WholeExpert,
+        "decode_schedule_mode matches 12-thread boundary (35 vs 36) and saturates safely at usize::MAX",
+        || "boundary/saturation mismatch".to_string(),
+    )?;
+    for case in 0..32u64 {
+        let nt = rng.range_usize(0, 64);
+        let nact = rng.range_usize(0, 256);
+        let m = decode_schedule_mode(nact, nt);
+        let exp = if nact >= nt.max(1) * 3 {
+            DecodeScheduleMode::WholeExpert
+        } else {
+            DecodeScheduleMode::SuperblockAligned
+        };
+        let m_more_act = decode_schedule_mode(nact + 1, nt);
+        let m_more_thr = decode_schedule_mode(nact, nt + 1);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            400 + case,
+            m == exp
+                && (m != DecodeScheduleMode::WholeExpert
+                    || m_more_act == DecodeScheduleMode::WholeExpert)
+                && (m != DecodeScheduleMode::SuperblockAligned
+                    || m_more_thr == DecodeScheduleMode::SuperblockAligned),
+            "decode_schedule_mode satisfies exact threshold, monotonicity in nact, and anti-monotonicity in n_threads",
+            || format!("nt={nt} nact={nact} m={m:?} exp={exp:?}"),
+        )?;
+    }
+    checks += 2;
+
+    Ok(checks)
+}
+
+fn build_decode_routing_for_counts(
+    m: usize,
+    counts: &[usize],
+    pop: usize,
+    shift: usize,
+) -> (Vec<i32>, Vec<f32>) {
+    assert!(counts.len() <= pop && counts.len() <= HY4_TOPK);
+    let mut eids = vec![-1i32; m * HY4_TOPK];
+    let mut ew = vec![0.0f32; m * HY4_TOPK];
+    let mut tok_slot = vec![0usize; m];
+    for (a, &cnt) in counts.iter().enumerate() {
+        assert!(cnt >= 1 && cnt <= m);
+        let eid = ((a + shift) % pop) as i32;
+        for j in 0..cnt {
+            let t = (a + j) % m;
+            let s = tok_slot[t];
+            assert!(s < HY4_TOPK);
+            eids[t * HY4_TOPK + s] = eid;
+            ew[t * HY4_TOPK + s] = 0.14 + 0.03 * (s as f32) + 0.01 * (a as f32);
+            tok_slot[t] = s + 1;
+        }
+    }
+    (eids, ew)
+}
+
+fn run_hy4_w4_row_dot_4r_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w4_row_dot_4r_distinct_tokens_diff";
+    let mut rng = SimRng::new(seed ^ 0x4744_4B04);
+    let mut checks = 0u64;
+
+    const ALL_CODES: [SkCode; 8] = [
+        SkCode::S1_25,
+        SkCode::S1_5,
+        SkCode::S2K,
+        SkCode::S3K,
+        SkCode::S4K,
+        SkCode::S5K,
+        SkCode::S6K,
+        SkCode::S8K,
+    ];
+    let codes: &[SkCode] = if exhaustive {
+        &ALL_CODES
+    } else {
+        const CORE_CODES: [SkCode; 6] = [
+            SkCode::S2K,
+            SkCode::S3K,
+            SkCode::S4K,
+            SkCode::S5K,
+            SkCode::S6K,
+            SkCode::S8K,
+        ];
+        &CORE_CODES
+    };
+    let max_m = 8usize;
+    let mut xs_f32: Vec<Vec<f32>> = Vec::with_capacity(max_m);
+    let mut acts_lo = vec![ActRow::default(); max_m];
+    let mut acts_hi = vec![ActRow::default(); max_m];
+    let mut q1s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+    let mut q2s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+    for t in 0..max_m {
+        let scale = 0.6 + rng.next_f32() * 1.8;
+        let x: Vec<f32> = (0..HY4_D).map(|_| rng.signed_f32(scale)).collect();
+        quantize_act_row(&x, false, &mut acts_lo[t]);
+        quantize_act_row(&x, true, &mut acts_hi[t]);
+        quantize_q8_1_g64(&x, &mut q1s[t]);
+        residual_blocks_q8_1(&x, &q1s[t], &mut q2s[t]);
+        xs_f32.push(x);
+    }
+
+    let nrows_list: &[usize] = if exhaustive {
+        &[1, 2, 3, 4, 5, 7, 8, 9]
+    } else {
+        &[3, 4, 5]
+    };
+    let m_list: &[usize] = &[1, 2, 4, 8];
+
+    for &code in codes {
+        let row_b = 6 * code.superblock_bytes();
+        let max_rows = *nrows_list.iter().max().unwrap();
+        let mut w_full = Vec::with_capacity(max_rows * row_b);
+        for _ in 0..max_rows {
+            w_full.extend_from_slice(&make_random_sk_row_hy4(code, 6, &mut rng));
+        }
+        let mut ref_lo = vec![0.0f32; max_m * max_rows];
+        let mut ref_hi = vec![0.0f32; max_m * max_rows];
+        let mut ref_f64 = vec![(0.0f64, 0.0f64); max_m * max_rows];
+        for r in 0..max_rows {
+            let row = &w_full[r * row_b..(r + 1) * row_b];
+            for t in 0..max_m {
+                ref_lo[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
+                ref_hi[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
+                ref_f64[t * max_rows + r] = independent_dot_and_l1_sk_f64(row, code, &xs_f32[t]);
+            }
+        }
+        for &nrows in nrows_list {
+            let w_sub = &w_full[..nrows * row_b];
+            for &m in m_list {
+                let ptrs_lo: Vec<*const ActRow> =
+                    (0..m).map(|t| &acts_lo[t] as *const ActRow).collect();
+                let ptrs_hi: Vec<*const ActRow> =
+                    (0..m).map(|t| &acts_hi[t] as *const ActRow).collect();
+                let mut out_lo = vec![0.0f32; m * nrows];
+                let mut out_hi = vec![0.0f32; m * nrows];
+                rows_gemm_dispatch(code, w_sub, nrows, &ptrs_lo, &mut out_lo, false, 2);
+                rows_gemm_dispatch(code, w_sub, nrows, &ptrs_hi, &mut out_hi, true, 2);
+                for t in 0..m {
+                    for r in 0..nrows {
+                        let (rf64, l1) = ref_f64[t * max_rows + r];
+                        let atol_sc = 1e-4 + 1e-5 * l1;
+                        let atol_f64 = 5e-2 + 5e-4 * l1;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                            &format!("{code:?} m={m} nrows={nrows} lo vs scalar"),
+                            out_lo[t * nrows + r] as f64,
+                            ref_lo[t * max_rows + r] as f64,
+                            atol_sc,
+                            1e-5,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                            &format!("{code:?} m={m} nrows={nrows} hi vs scalar"),
+                            out_hi[t * nrows + r] as f64,
+                            ref_hi[t * max_rows + r] as f64,
+                            atol_sc,
+                            1e-5,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                            &format!("{code:?} m={m} nrows={nrows} hi vs f64 oracle"),
+                            out_hi[t * nrows + r] as f64,
+                            rf64,
+                            atol_f64,
+                            5e-3,
+                        )?;
+                    }
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
 fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
     let scenario = "hy4_fast_moe_pool_vs_moepool_and_f64_oracle";
     let mut rng = SimRng::new(seed ^ 0xFA57_000B);
     let mut checks = 0u64;
 
-    let threads = 2 + (seed as usize % 3);
-    let fast_pool = FastMoePool::new(threads);
-    let ref_pool = MoePool::new(threads);
+    let pool_we = FastMoePool::new(2);
+    let pool_sb = FastMoePool::new(3);
+    let ref_pool = MoePool::new(3);
     let _avx = has_fast_avx512();
     check_invariant(
         SUITE,
         scenario,
         seed,
         0,
-        fast_pool.n_threads() >= 1,
-        "FastMoePool initializes >= 1 worker thread",
-        || format!("threads={}", fast_pool.n_threads()),
+        pool_we.n_threads() == 2
+            && pool_sb.n_threads() == 3
+            && decode_schedule_mode(6, pool_we.n_threads()) == DecodeScheduleMode::WholeExpert
+            && decode_schedule_mode(6, pool_sb.n_threads())
+                == DecodeScheduleMode::SuperblockAligned,
+        "FastMoePool initializes worker pools spanning WholeExpert and SuperblockAligned regimes",
+        || format!("we={} sb={}", pool_we.n_threads(), pool_sb.n_threads()),
     )?;
     checks += 1;
 
@@ -3231,7 +3677,7 @@ fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure
         vec![(ci, all_combos[ci])]
     };
 
-    let pop = 8usize;
+    let pop = 12usize;
     for (ci, (gu, dn)) in selected {
         let arena = Hy4ExpertArena::from_synthetic_limit(
             1,
@@ -3248,7 +3694,7 @@ fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure
         let eids_masked = vec![-1i32; 4 * HY4_TOPK];
         let ew_masked = vec![0.25f32; 4 * HY4_TOPK];
         let mut out_masked = vec![99.0f32; 4 * HY4_D];
-        fast_pool.forward_layer_f32(
+        pool_sb.forward_layer_f32(
             &arena,
             0,
             4,
@@ -3270,54 +3716,220 @@ fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure
         )?;
         checks += 1;
 
-        let batch_sizes: &[usize] = if exhaustive {
-            &[1, 4, 256, 257]
-        } else {
-            &[1, 257]
-        };
-        for &m in batch_sizes {
+        for &m in &[1usize, 2, 4, 8] {
+            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
+            let (sb_counts, we_counts, x_counts): (&[usize], &[usize], &[usize]) = match m {
+                1 => (&[1, 1], &[1, 1, 1, 1, 1, 1, 1, 1, 1], &[1, 1, 1, 1, 1, 1]),
+                2 => (
+                    &[2, 2, 1],
+                    &[2, 2, 2, 2, 1, 1, 1, 1, 1],
+                    &[2, 2, 2, 1, 1, 1],
+                ),
+                4 => (
+                    &[4, 2, 2, 1],
+                    &[4, 4, 3, 3, 2, 2, 1, 1, 1],
+                    &[4, 3, 2, 2, 1, 1],
+                ),
+                8 => (
+                    &[8, 4, 2, 1],
+                    &[8, 6, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1],
+                    &[8, 5, 4, 2, 2, 1],
+                ),
+                _ => unreachable!(),
+            };
+
+            let hi_modes: &[bool] = if m == 2 || m == 8 {
+                &[true, false]
+            } else {
+                &[true]
+            };
+
+            for &hi in hi_modes {
+                let tol_ref = if hi { 1e-4 } else { 5e-4 };
+
+                let (eids_sb, ew_sb) = build_decode_routing_for_counts(m, sb_counts, pop, ci);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (m * 16 + 1) as u64,
+                    decode_schedule_mode(sb_counts.len(), pool_sb.n_threads())
+                        == DecodeScheduleMode::SuperblockAligned,
+                    "small-nact decode routing targets SuperblockAligned mode",
+                    || format!("nact={} thr={}", sb_counts.len(), pool_sb.n_threads()),
+                )?;
+                let mut out_sb = vec![0.0f32; m * HY4_D];
+                let mut out_sb2 = vec![0.0f32; m * HY4_D];
+                let mut out_ref_sb = vec![0.0f32; m * HY4_D];
+                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_sb, &ew_sb, &mut out_sb, hi, 2);
+                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_sb, &ew_sb, &mut out_sb2, hi, 2);
+                ref_pool.forward_layer(&arena, 0, m, &z, &eids_sb, &ew_sb, &mut out_ref_sb, hi, 2);
+                let diff_sb = rel_l2_f32(&out_sb, &out_ref_sb);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (m * 16 + 2) as u64,
+                    out_sb.iter().all(|v| v.is_finite())
+                        && diff_sb <= tol_ref
+                        && out_sb
+                            .iter()
+                            .zip(&out_sb2)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "SuperblockAligned FastMoePool matches MoePool and is bit-deterministic across repeated runs",
+                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_sb:.3e} tol={tol_ref:.3e}"),
+                )?;
+
+                let (eids_we, ew_we) = build_decode_routing_for_counts(m, we_counts, pop, ci + 1);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (m * 16 + 3) as u64,
+                    decode_schedule_mode(we_counts.len(), pool_sb.n_threads())
+                        == DecodeScheduleMode::WholeExpert,
+                    "large-nact decode routing targets WholeExpert mode",
+                    || format!("nact={} thr={}", we_counts.len(), pool_sb.n_threads()),
+                )?;
+                let mut out_we = vec![0.0f32; m * HY4_D];
+                let mut out_we2 = vec![0.0f32; m * HY4_D];
+                let mut out_ref_we = vec![0.0f32; m * HY4_D];
+                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_we, &ew_we, &mut out_we, hi, 2);
+                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_we, &ew_we, &mut out_we2, hi, 2);
+                ref_pool.forward_layer(&arena, 0, m, &z, &eids_we, &ew_we, &mut out_ref_we, hi, 2);
+                let diff_we = rel_l2_f32(&out_we, &out_ref_we);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (m * 16 + 4) as u64,
+                    out_we.iter().all(|v| v.is_finite())
+                        && diff_we <= tol_ref
+                        && out_we
+                            .iter()
+                            .zip(&out_we2)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "WholeExpert FastMoePool matches MoePool and is bit-deterministic across repeated runs",
+                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_we:.3e} tol={tol_ref:.3e}"),
+                )?;
+
+                let (eids_x, ew_x) = build_decode_routing_for_counts(m, x_counts, pop, ci + 2);
+                let mut out_x_we = vec![0.0f32; m * HY4_D];
+                let mut out_x_sb = vec![0.0f32; m * HY4_D];
+                let mut out_x_ref = vec![0.0f32; m * HY4_D];
+                pool_we.forward_layer_f32(&arena, 0, m, &z, &eids_x, &ew_x, &mut out_x_we, hi, 2);
+                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_x, &ew_x, &mut out_x_sb, hi, 2);
+                ref_pool.forward_layer(&arena, 0, m, &z, &eids_x, &ew_x, &mut out_x_ref, hi, 2);
+                let diff_x = rel_l2_f32(&out_x_we, &out_x_ref);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (m * 16 + 5) as u64,
+                    out_x_we
+                        .iter()
+                        .zip(&out_x_sb)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                        && diff_x <= tol_ref,
+                    "WholeExpert and SuperblockAligned schedules produce bit-identical output on identical decode routing",
+                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_x:.3e}"),
+                )?;
+
+                if hi && (m == 1 || m == 2) {
+                    let mut oracle_sb = vec![0.0f32; m * HY4_D];
+                    for t in 0..m {
+                        for s in 0..HY4_TOPK {
+                            let e = eids_sb[t * HY4_TOPK + s];
+                            if e >= 0 {
+                                let (meta, body) = arena.expert(0, e as usize).unwrap();
+                                let y = expert_forward_f64_oracle(
+                                    body,
+                                    meta,
+                                    &z[t * HY4_D..(t + 1) * HY4_D],
+                                );
+                                for d in 0..HY4_D {
+                                    oracle_sb[t * HY4_D + d] += ew_sb[t * HY4_TOPK + s] * y[d];
+                                }
+                            }
+                        }
+                    }
+                    let diff_oracle_sb = rel_l2_f32(&out_sb, &oracle_sb);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (m * 16 + 6) as u64,
+                        diff_oracle_sb <= 1e-3,
+                        "FastMoePool row_dot_4r decode (m<=2) SuperblockAligned matches independent f64 oracle within 1e-3 rel_l2",
+                        || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_oracle_sb:.3e}"),
+                    )?;
+                    if m == 2 && (ci == 0 || !exhaustive) {
+                        let mut oracle_we = vec![0.0f32; m * HY4_D];
+                        for t in 0..m {
+                            for s in 0..HY4_TOPK {
+                                let e = eids_we[t * HY4_TOPK + s];
+                                if e >= 0 {
+                                    let (meta, body) = arena.expert(0, e as usize).unwrap();
+                                    let y = expert_forward_f64_oracle(
+                                        body,
+                                        meta,
+                                        &z[t * HY4_D..(t + 1) * HY4_D],
+                                    );
+                                    for d in 0..HY4_D {
+                                        oracle_we[t * HY4_D + d] +=
+                                            ew_we[t * HY4_TOPK + s] * y[d];
+                                    }
+                                }
+                            }
+                        }
+                        let diff_oracle_we = rel_l2_f32(&out_we, &oracle_we);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (m * 16 + 7) as u64,
+                            diff_oracle_we <= 1e-3,
+                            "FastMoePool row_dot_4r decode (m=2) WholeExpert matches independent f64 oracle within 1e-3 rel_l2",
+                            || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_oracle_we:.3e}"),
+                        )?;
+                    }
+                }
+            }
+            checks += 2;
+        }
+
+        let prefill_sizes: &[usize] = if exhaustive { &[256, 257] } else { &[257] };
+        for &m in prefill_sizes {
             let hi = m <= 256;
             let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
             let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
             let mut eids = vec![-1i32; m * HY4_TOPK];
             let mut ew = vec![0.0f32; m * HY4_TOPK];
-            if m <= 4 {
-                for t in 0..m {
-                    for s in 0..2usize {
-                        let e = ((t * 3 + s * 5 + ci) % pop) as i32;
-                        eids[t * HY4_TOPK + s] = e;
-                        ew[t * HY4_TOPK + s] = 0.25 + (s as f32) * 0.15;
-                    }
-                }
-            } else {
-                for e in 0..pop {
-                    let count = if m > 256 {
-                        if e == pop - 1 { 9 } else { e + 1 }
+            for e in 0..pop {
+                let count = if m > 256 {
+                    if e == pop - 1 { 9 } else { (e % 7) + 1 }
+                } else {
+                    (e % 3) + 1
+                };
+                for j in 0..count {
+                    let t = if (e == 0 || e == 2) && j == 0 {
+                        0
+                    } else if (e == 1 || e == 3) && j == 0 {
+                        m - 1
                     } else {
-                        (e % 3) + 1
+                        ((e * 29 + j * 17 + ci * 7) % (m - 2)) + 1
                     };
-                    for j in 0..count {
-                        let t = if (e == 0 || e == 2) && j == 0 {
-                            0
-                        } else if (e == 1 || e == 3) && j == 0 {
-                            m - 1
-                        } else {
-                            ((e * 29 + j * 17 + ci * 7) % (m - 2)) + 1
-                        };
-                        let slot = (e + j) % HY4_TOPK;
-                        if eids[t * HY4_TOPK + slot] < 0 {
-                            eids[t * HY4_TOPK + slot] = e as i32;
-                            ew[t * HY4_TOPK + slot] = 0.12 + (j as f32) * 0.03;
-                        }
+                    let slot = (e + j) % HY4_TOPK;
+                    if eids[t * HY4_TOPK + slot] < 0 {
+                        eids[t * HY4_TOPK + slot] = e as i32;
+                        ew[t * HY4_TOPK + slot] = 0.12 + (j as f32) * 0.03;
                     }
                 }
             }
             let mut out_fast = vec![0.0f32; m * HY4_D];
             let mut out_ref = vec![0.0f32; m * HY4_D];
-
-            fast_pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_fast, hi, 2);
+            pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_fast, hi, 2);
             ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, hi, 2);
-
             let diff_ref = rel_l2_f32(&out_fast, &out_ref);
             let tol_ref = if hi { 1e-4 } else { 5e-4 };
             check_invariant(
@@ -3326,48 +3938,22 @@ fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure
                 seed,
                 m as u64,
                 out_fast.iter().all(|v| v.is_finite()) && diff_ref <= tol_ref,
-                "FastMoePool forward_layer_f32 matches reference MoePool within tolerance",
+                "FastMoePool prefill forward_layer_f32 matches reference MoePool within tolerance",
                 || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_ref:.3e} tol={tol_ref:.3e}"),
             )?;
-            if m <= 4 {
-                let mut out_fast2 = vec![0.0f32; m * HY4_D];
-                fast_pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_fast2, hi, 2);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    m as u64,
-                    out_fast == out_fast2,
-                    "FastMoePool decode/non-fused path is bit-deterministic across repeated runs",
-                    || format!("{gu:?}/{dn:?} m={m} non-deterministic"),
-                )?;
-            }
-            if m == 1 {
-                let mut oracle_sum = vec![0.0f32; HY4_D];
-                for s in 0..HY4_TOPK {
-                    let e = eids[s];
-                    if e >= 0 {
-                        let (meta, body) = arena.expert(0, e as usize).unwrap();
-                        let y = expert_forward_f64_oracle(body, meta, &z);
-                        for d in 0..HY4_D {
-                            oracle_sum[d] += ew[s] * y[d];
-                        }
-                    }
-                }
-                let diff_oracle = rel_l2_f32(&out_fast, &oracle_sum);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    1,
-                    diff_oracle <= 1e-3,
-                    "FastMoePool m=1 matches independent f64 oracle within 1e-3 rel_l2",
-                    || format!("{gu:?}/{dn:?} rel_l2={diff_oracle:.3e}"),
-                )?;
-            }
             if m > 256 {
                 let mut out_f16_lo = vec![0.0f32; m * HY4_D];
-                fast_pool.forward_layer_f16(&arena, 0, m, &z_f16, &eids, &ew, &mut out_f16_lo, false, 2);
+                pool_sb.forward_layer_f16(
+                    &arena,
+                    0,
+                    m,
+                    &z_f16,
+                    &eids,
+                    &ew,
+                    &mut out_f16_lo,
+                    false,
+                    2,
+                );
                 let diff_f16_lo = rel_l2_f32(&out_f16_lo, &out_ref);
                 check_invariant(
                     SUITE,
@@ -3381,7 +3967,17 @@ fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure
                 if exhaustive && ci == 0 {
                     let mut out_f16_hi = vec![0.0f32; m * HY4_D];
                     let mut out_ref_hi = vec![0.0f32; m * HY4_D];
-                    fast_pool.forward_layer_f16(&arena, 0, m, &z_f16, &eids, &ew, &mut out_f16_hi, true, 2);
+                    pool_sb.forward_layer_f16(
+                        &arena,
+                        0,
+                        m,
+                        &z_f16,
+                        &eids,
+                        &ew,
+                        &mut out_f16_hi,
+                        true,
+                        2,
+                    );
                     ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref_hi, true, 2);
                     let diff_f16_hi = rel_l2_f32(&out_f16_hi, &out_ref_hi);
                     check_invariant(
@@ -3402,12 +3998,771 @@ fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure
     Ok(checks)
 }
 
+fn run_hy4_w4_c2_4w_gemv_dispatch_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w4_c2_4w_gemv_dispatch_diff";
+    let mut rng = SimRng::new(seed ^ 0x4744_C201);
+    let mut checks = 0u64;
+
+    const N_GRID: [usize; 17] = [
+        0,
+        1,
+        2,
+        68,
+        512,
+        576,
+        1024,
+        1536,
+        3071,
+        3072,
+        3073,
+        4096,
+        9216,
+        16384,
+        18432,
+        131072,
+        usize::MAX,
+    ];
+    const K_GRID: [usize; 27] = [
+        0, 1, 4, 256, 512, 1020, 1023, 1024, 1025, 1026, 1027, 1028, 1536, 1792, 2044, 2047, 2048,
+        2052, 2304, 2560, 2816, 3072, 3076, 3328, 4096, 9216, 16384,
+    ];
+    const M_GRID: [usize; 8] = [1, 2, 3, 4, 5, 8, 16, 64];
+
+    for (ni, &n) in N_GRID.iter().enumerate() {
+        for (ki, &k) in K_GRID.iter().enumerate() {
+            let got_sk = use_4w_sk_gemv(n, k);
+            let got_f32 = use_4w_f32_gemv(n, k);
+            let exp_sk = n > 0 && n <= 3072 && k >= 2048 && (k % 1024) == 0;
+            let exp_f32 = n > 0 && n <= 3072 && k >= 1024 && (k % 4) == 0;
+            let warp_align_ok = (!got_sk || ((k / 256) % 4 == 0 && k >= 2048))
+                && (!got_f32 || (k % 4 == 0 && k >= 1024));
+            let dominance_ok = !got_sk || got_f32;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                ((ni << 8) | ki) as u64,
+                got_sk == exp_sk && got_f32 == exp_f32 && warp_align_ok && dominance_ok,
+                "use_4w_sk_gemv and use_4w_f32_gemv match exact (n, k) boundary, warp alignment, and dominance invariants",
+                || {
+                    format!(
+                        "n={n} k={k} sk={got_sk}/{exp_sk} f32={got_f32}/{exp_f32}"
+                    )
+                },
+            )?;
+        }
+    }
+    checks += 2;
+
+    const TRUNK_SHAPES: [(&str, usize, usize, bool, bool); 9] = [
+        ("router", 512, 3072, true, true),
+        ("kv_a", 576, 3072, true, true),
+        ("q_a", 1536, 3072, true, true),
+        ("shared_gu", 1536, 3072, true, true),
+        ("o_proj_4k", 3072, 4096, true, true),
+        ("o_proj_16k", 3072, 16384, true, true),
+        ("shared_dn", 3072, 1536, false, true),
+        ("q_b", 18432, 1536, false, false),
+        ("lm_head", 131072, 3072, false, false),
+    ];
+    for (si, &(name, n, k, exp_sk, exp_f32)) in TRUNK_SHAPES.iter().enumerate() {
+        let sk = use_4w_sk_gemv(n, k);
+        let f32_4w = use_4w_f32_gemv(n, k);
+        for &m in &M_GRID {
+            let mut m0 = 0usize;
+            while m0 < m {
+                let mc = (m - m0).min(8);
+                let grid_sk = if sk { n } else { (n + 3) / 4 };
+                let grid_f32 = if f32_4w { n } else { (n + 3) / 4 };
+                let occ_ok = (!sk || grid_sk >= 68) && (!f32_4w || grid_f32 >= 68);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    1000 + (si * 32 + m) as u64,
+                    sk == exp_sk
+                        && f32_4w == exp_f32
+                        && mc >= 1
+                        && mc <= 8
+                        && occ_ok
+                        && grid_sk >= (n + 3) / 4
+                        && grid_f32 >= (n + 3) / 4,
+                    "Hy4 trunk shapes dispatch 4w vs 1w with TU102 SM occupancy >= 68 CTAs across all M chunks",
+                    || {
+                        format!(
+                            "shape={name} m={m} mc={mc} n={n} k={k} sk={sk}/{exp_sk} f32={f32_4w}/{exp_f32} grid=({grid_sk},{grid_f32})"
+                        )
+                    },
+                )?;
+                m0 += mc;
+            }
+        }
+    }
+    checks += 2;
+
+    for case in 0..64u64 {
+        let n = if rng.chance(1, 3) {
+            rng.range_usize(0, 3200)
+        } else {
+            rng.range_usize(1, 131_072)
+        };
+        let k = match case % 4 {
+            0 => rng.range_usize(0, 64) * 256,
+            1 => rng.range_usize(0, 24) * 1024,
+            2 => rng.range_usize(0, 4096) * 4,
+            _ => rng.range_usize(0, 16384),
+        };
+        let sk = use_4w_sk_gemv(n, k);
+        let f32_4w = use_4w_f32_gemv(n, k);
+        let exp_sk = (1..=3072).contains(&n) && k >= 2048 && (k % 1024) == 0;
+        let exp_f32 = (1..=3072).contains(&n) && k >= 1024 && (k % 4) == 0;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2000 + case,
+            sk == exp_sk && f32_4w == exp_f32 && (!sk || f32_4w),
+            "randomized (n, k) 4w GEMV dispatch matches exact predicate and dominance",
+            || format!("n={n} k={k} sk={sk}/{exp_sk} f32={f32_4w}/{exp_f32}"),
+        )?;
+    }
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_hy4_w4_c2_cross_class_vcache_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "hy4_w4_c2_cross_class_vcache_spillover_dst";
+    let mut rng = SimRng::new(seed ^ 0x4744_C202);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0xC205_5C1A_5501;
+
+    const SQ96_CLASSES: [usize; 3] = [3_121_152, 4_005_888, 4_890_624];
+    const SQ128_CLASSES: [usize; 3] = [4_005_888, 4_890_624, 6_070_272];
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        (VCACHE_CROSS_CLASS_PENALTY - 1.5).abs() < 1e-6
+            && (VCACHE_HYST_WARMUP - 1.05).abs() < 1e-6
+            && (VCACHE_HYST_STEADY - 1.25).abs() < 1e-6
+            && VCACHE_WARMUP_STEPS == 128,
+        "VCACHE_CROSS_CLASS_PENALTY == 1.5 and hysteresis constants exact",
+        || {
+            format!(
+                "penalty={} warmup={} steady={} steps={}",
+                VCACHE_CROSS_CLASS_PENALTY,
+                VCACHE_HYST_WARMUP,
+                VCACHE_HYST_STEADY,
+                VCACHE_WARMUP_STEPS
+            )
+        },
+    )?;
+    checks += 1;
+
+    {
+        let small = SQ96_CLASSES[0];
+        let mid = SQ96_CLASSES[1];
+        let large = SQ96_CLASSES[2];
+        let offs = vec![8192usize, 8192 + small, 8192 + small + mid];
+        let caps = vec![small, mid, large];
+        let make_pool = |v_small: f32, v_mid: f32, v_large: f32, steps: u64| {
+            let mut vc = AdaptiveVcache::new_with_slots(3, offs.clone(), caps.clone(), 8192);
+            for _ in 0..steps {
+                vc.advance_step();
+            }
+            let mut res = vec![None; 3 * HY4_E];
+            let init_scores = [v_small, v_mid, v_large];
+            for s in 0..3usize {
+                let eid = 10 + s;
+                vc.slots[s] = VcacheSlotState::Ready { ml: 0, eid };
+                res[eid] = Some(GpuExpertEntry {
+                    dev_offset: offs[s],
+                    dn_off: 1024,
+                    gu_code: SkCode::S4K,
+                    dn_code: SkCode::S5K,
+                    vcache_slot: s as i32,
+                });
+                vc.seed_expert(0, eid, init_scores[s], 4);
+            }
+            (vc, res)
+        };
+
+        let (mut vc_exact, mut res_exact) = make_pool(8.0, 0.2, 0.1, 0);
+        vc_exact.seed_expert(1, 40, 10.0, 4);
+        let cmd_exact = vc_exact.try_promote_eid_with_active(
+            1,
+            40,
+            &mut res_exact,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            cmd_exact.as_ref().is_some_and(|c| {
+                c.vslot == 0 && c.evicted == Some((0, 10)) && caps[c.vslot] == small
+            }),
+            "exact-class qualifying victim strictly beats cheaper larger-class victim",
+            || format!("cmd_exact={cmd_exact:?}"),
+        )?;
+
+        let (mut vc_gap, mut res_gap) = make_pool(20.0, 8.0, 7.0, 0);
+        vc_gap.seed_expert(1, 41, 10.0, 4);
+        let cmd_gap_try = vc_gap.try_promote_eid_with_active(
+            1,
+            41,
+            &mut res_gap,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            None,
+        );
+        let cmd_gap_layer = vc_gap.plan_layer_promotions_with_active(
+            1,
+            &[(41, 1.0)],
+            &mut res_gap,
+            |_, _| Some((small, 1024, SkCode::S3K, SkCode::S4K)),
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        let cmd_gap_rebal = vc_gap.plan_global_rebalance(
+            &mut res_gap,
+            |_, _| Some((small, 1024, SkCode::S3K, SkCode::S4K)),
+            2,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            cmd_gap_try.is_none() && cmd_gap_layer.is_empty() && cmd_gap_rebal.is_empty(),
+            "cross-class penalty gap (between hyst and hyst*1.5) blocks spillover across try, layer, and global rebalance",
+            || {
+                format!(
+                    "try={cmd_gap_try:?} layer={cmd_gap_layer:?} rebal={cmd_gap_rebal:?}"
+                )
+            },
+        )?;
+
+        let (mut vc_spill, mut res_spill) = make_pool(20.0, 6.0, 0.5, 0);
+        vc_spill.seed_expert(1, 42, 10.0, 4);
+        let cmd_spill = vc_spill.try_promote_eid_with_active(
+            1,
+            42,
+            &mut res_spill,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            cmd_spill.as_ref().is_some_and(|c| {
+                c.vslot == 1
+                    && c.evicted == Some((0, 11))
+                    && caps[c.vslot] == mid
+                    && caps[c.vslot] > small
+            }),
+            "cross-class spillover prefers smallest qualifying larger slot (mid over large) to limit VRAM waste",
+            || format!("cmd_spill={cmd_spill:?}"),
+        )?;
+
+        let (mut vc_layer, mut res_layer) = make_pool(20.0, 6.0, 1.0, 0);
+        vc_layer.seed_expert(1, 43, 10.0, 4);
+        let cmds_layer = vc_layer.plan_layer_promotions_with_active(
+            1,
+            &[(43, 1.0)],
+            &mut res_layer,
+            |_, _| Some((small, 1024, SkCode::S3K, SkCode::S4K)),
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            cmds_layer.len() == 1
+                && cmds_layer[0].vslot == 1
+                && cmds_layer[0].evicted == Some((0, 11))
+                && caps[cmds_layer[0].vslot] > small,
+            "plan_layer_promotions_with_active fast-filter admits cross-class spillover above hyst*1.5",
+            || format!("cmds_layer={cmds_layer:?}"),
+        )?;
+
+        let (mut vc_rebal, mut res_rebal) = make_pool(20.0, 5.5, 1.0, 0);
+        vc_rebal.seed_expert(1, 44, 10.0, 4);
+        let cmds_rebal = vc_rebal.plan_global_rebalance(
+            &mut res_rebal,
+            |_, _| Some((small, 1024, SkCode::S3K, SkCode::S4K)),
+            2,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            cmds_rebal.len() == 1
+                && cmds_rebal[0].vslot == 2
+                && cmds_rebal[0].evicted == Some((0, 12))
+                && caps[cmds_rebal[0].vslot] > small,
+            "plan_global_rebalance spills into lowest-score qualifying larger slot above hyst*1.5",
+            || format!("cmds_rebal={cmds_rebal:?}"),
+        )?;
+
+        let (mut vc_oversize, mut res_oversize) = make_pool(0.01, 0.01, 2000.0, 0);
+        vc_oversize.seed_expert(1, 45, 1000.0, 8);
+        let cmd_over_try = vc_oversize.try_promote_eid_with_active(
+            1,
+            45,
+            &mut res_oversize,
+            large,
+            1024,
+            SkCode::S6K,
+            SkCode::S8K,
+            None,
+        );
+        let cmd_over_layer = vc_oversize.plan_layer_promotions_with_active(
+            1,
+            &[(45, 1.0)],
+            &mut res_oversize,
+            |_, _| Some((large, 1024, SkCode::S6K, SkCode::S8K)),
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        let cmd_over_rebal = vc_oversize.plan_global_rebalance(
+            &mut res_oversize,
+            |_, _| Some((large, 1024, SkCode::S6K, SkCode::S8K)),
+            2,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            6,
+            cmd_over_try.is_none() && cmd_over_layer.is_empty() && cmd_over_rebal.is_empty(),
+            "large expert never spills downward into smaller slots (slot_bytes >= expert_bytes invariant)",
+            || {
+                format!(
+                    "try={cmd_over_try:?} layer={cmd_over_layer:?} rebal={cmd_over_rebal:?}"
+                )
+            },
+        )?;
+
+        let (mut vc_steady_no, mut res_steady_no) = make_pool(20.0, 6.0, 6.0, VCACHE_WARMUP_STEPS);
+        vc_steady_no.seed_expert(1, 46, 10.0, 4);
+        let cmd_steady_no = vc_steady_no.try_promote_eid_with_active(
+            1,
+            46,
+            &mut res_steady_no,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            None,
+        );
+        let (mut vc_steady_yes, mut res_steady_yes) = make_pool(20.0, 5.0, 6.0, VCACHE_WARMUP_STEPS);
+        vc_steady_yes.seed_expert(1, 47, 10.0, 4);
+        let cmd_steady_yes = vc_steady_yes.try_promote_eid_with_active(
+            1,
+            47,
+            &mut res_steady_yes,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            cmd_steady_no.is_none()
+                && cmd_steady_yes
+                    .as_ref()
+                    .is_some_and(|c| c.vslot == 1 && caps[c.vslot] > small),
+            "steady-state cross-class penalty uses VCACHE_HYST_STEADY * 1.5 (1.875)",
+            || format!("no={cmd_steady_no:?} yes={cmd_steady_yes:?}"),
+        )?;
+
+        let (mut vc_same, mut res_same) = make_pool(20.0, 0.1, 6.0, VCACHE_WARMUP_STEPS);
+        vc_same.seed_expert(0, 48, 10.0, 4);
+        let mut active_mask = [0u64; 8];
+        hy4_active_mask_set(&mut active_mask, 11);
+        let cmd_same_blocked = vc_same.try_promote_eid_with_active(
+            0,
+            48,
+            &mut res_same,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            Some(&active_mask),
+        );
+        vc_same.seed_expert(0, 12, 5.5, 4);
+        let cmd_same_ok = vc_same.try_promote_eid_with_active(
+            0,
+            48,
+            &mut res_same,
+            small,
+            1024,
+            SkCode::S3K,
+            SkCode::S4K,
+            Some(&active_mask),
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            8,
+            cmd_same_blocked.is_none()
+                && cmd_same_ok.as_ref().is_some_and(|c| {
+                    c.vslot == 2 && c.evicted == Some((0, 12)) && caps[c.vslot] > small
+                }),
+            "same-layer cross-class spillover respects active_mask and same_hyst * 1.5 (1.725)",
+            || format!("blocked={cmd_same_blocked:?} ok={cmd_same_ok:?}"),
+        )?;
+        checks += 4;
+    }
+
+    let classes = if (seed & 1) == 0 {
+        SQ96_CLASSES
+    } else {
+        SQ128_CLASSES
+    };
+    let n_layers = 4usize;
+    let mut slot_offsets = Vec::with_capacity(12);
+    let mut slot_caps = Vec::with_capacity(12);
+    let mut cursor = 8192usize;
+    let layout: [usize; 12] = [0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2];
+    for &cls in &layout {
+        slot_offsets.push(cursor);
+        slot_caps.push(classes[cls]);
+        cursor += classes[cls];
+    }
+
+    let mut exp_bytes = vec![classes[0]; n_layers * HY4_E];
+    let mut exp_codes = vec![(SkCode::S3K, SkCode::S4K); n_layers * HY4_E];
+    for ml in 0..n_layers {
+        for eid in 0..HY4_E {
+            let cls = if eid < 64 {
+                0
+            } else if eid < 256 {
+                1
+            } else {
+                2
+            };
+            exp_bytes[ml * HY4_E + eid] = classes[cls];
+            exp_codes[ml * HY4_E + eid] = match cls {
+                0 => (SkCode::S3K, SkCode::S4K),
+                1 => (SkCode::S4K, SkCode::S5K),
+                _ => (SkCode::S6K, SkCode::S8K),
+            };
+        }
+    }
+
+    let mut vc = AdaptiveVcache::new_with_slots(n_layers, slot_offsets.clone(), slot_caps.clone(), 8192);
+    let mut resident = vec![None; n_layers * HY4_E];
+    let mut inflight: Vec<VcachePromoteCmd> = Vec::new();
+    let meta_of = |ml: usize, eid: usize| -> Option<(usize, usize, SkCode, SkCode)> {
+        let idx = ml * HY4_E + eid;
+        let (gu, dn) = exp_codes[idx];
+        Some((exp_bytes[idx], 1024 + (eid & 3) * 64, gu, dn))
+    };
+
+    for s in 0..12usize {
+        let (ml, eid, sc) = if s < 2 {
+            (0usize, s, 35.0f32)
+        } else if s < 7 {
+            (0usize, 64 + s, 1.0f32)
+        } else {
+            (0usize, 256 + s, 1.0f32)
+        };
+        vc.slots[s] = VcacheSlotState::Ready { ml, eid };
+        resident[ml * HY4_E + eid] = Some(GpuExpertEntry {
+            dev_offset: slot_offsets[s],
+            dn_off: 1024,
+            gu_code: exp_codes[ml * HY4_E + eid].0,
+            dn_code: exp_codes[ml * HY4_E + eid].1,
+            vcache_slot: s as i32,
+        });
+        vc.seed_expert(ml, eid, sc, 6);
+    }
+
+    let mut spillover_promotes = 0u64;
+    let mut large_reclaims = 0u64;
+
+    for i in 0..4usize {
+        let eid = 10 + i;
+        vc.seed_expert(1, eid, 24.0 - (i as f32) * 1.5, 4);
+    }
+    let spill_cmds = vc.plan_layer_promotions_with_active(
+        1,
+        &[(10, 1.0), (11, 1.0), (12, 1.0), (13, 1.0)],
+        &mut resident,
+        meta_of,
+        VPROM_MAX_PER_LAYER,
+        None,
+    );
+    for cmd in spill_cmds {
+        let bsz = exp_bytes[cmd.ml * HY4_E + cmd.eid];
+        if slot_caps[cmd.vslot] > bsz {
+            spillover_promotes += 1;
+        }
+        trace_hash = trace_hash
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((cmd.vslot as u64) << 16)
+            ^ (cmd.eid as u64);
+        vc.complete_promotion(&cmd, &mut resident);
+    }
+    audit_hy4_vcache_state(
+        scenario,
+        seed,
+        20,
+        &vc,
+        &resident,
+        &slot_offsets,
+        &slot_caps,
+        &exp_bytes,
+        500.0,
+    )?;
+
+    let chaos_ticks = ticks.clamp(64, 140);
+    let reclaim_tick = chaos_ticks / 2;
+    for t in 0..chaos_ticks {
+        vc.advance_step();
+        if t == 16 && vc.step_count < VCACHE_WARMUP_STEPS {
+            for _ in 0..(VCACHE_WARMUP_STEPS - vc.step_count) {
+                vc.advance_step();
+            }
+        }
+
+        if !inflight.is_empty() && (t % 2 == 0 || inflight.len() >= 4) {
+            let pick = rng.next_usize(inflight.len());
+            let cmd = inflight.swap_remove(pick);
+            vc.complete_promotion(&cmd, &mut resident);
+            trace_hash = trace_hash
+                .wrapping_mul(0x517C_C1B7_2722_0A95)
+                ^ ((cmd.vslot as u64) << 8)
+                ^ (cmd.eid as u64);
+        }
+
+        let ml = rng.next_usize(n_layers);
+        let mut active_mask = [0u64; 8];
+        let mut layer_misses: Vec<(usize, f32)> = Vec::new();
+        let n_routed = 8usize;
+        for r in 0..n_routed {
+            let eid = if t < reclaim_tick {
+                if r < 5 {
+                    rng.range_usize(0, 23)
+                } else if r < 7 {
+                    rng.range_usize(64, 87)
+                } else {
+                    rng.range_usize(256, 279)
+                }
+            } else if r < 6 {
+                rng.range_usize(256, 271)
+            } else {
+                rng.range_usize(0, 15)
+            };
+            hy4_active_mask_set(&mut active_mask, eid);
+            let idx = ml * HY4_E + eid;
+            let res_slot = resident[idx].map(|e| e.vcache_slot as usize);
+            if t % 7 == 0 {
+                vc.record_prefill_chunk_access(ml, eid, 6, res_slot);
+            } else {
+                vc.touch_decode_hit(ml, eid, 0.5 + rng.next_f32() * 0.5, res_slot);
+            }
+            if res_slot.is_none() {
+                layer_misses.push((eid, 1.0));
+            }
+        }
+
+        if t == reclaim_tick {
+            for cmd in inflight.drain(..) {
+                vc.complete_promotion(&cmd, &mut resident);
+            }
+            let empty_mask = [0u64; 8];
+            for k in 0..8usize {
+                let lg_eid = 260 + k;
+                if resident[2 * HY4_E + lg_eid].is_none() && !vc.promoting_mask[2 * HY4_E + lg_eid] {
+                    vc.seed_expert(2, lg_eid, 200.0, 8);
+                    if let Some(cmd) = vc.try_promote_eid_with_active(
+                        2,
+                        lg_eid,
+                        &mut resident,
+                        classes[2],
+                        1024,
+                        SkCode::S6K,
+                        SkCode::S8K,
+                        Some(&empty_mask),
+                    ) {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            100 + t,
+                            slot_caps[cmd.vslot] >= classes[2],
+                            "large expert reclamation strictly lands in large-class slot",
+                            || format!("vslot={} cap={} need={}", cmd.vslot, slot_caps[cmd.vslot], classes[2]),
+                        )?;
+                        large_reclaims += 1;
+                        inflight.push(cmd);
+                        if large_reclaims >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_cmds = if t % 5 == 0 {
+            vc.plan_global_rebalance(&mut resident, meta_of, 2)
+        } else if t % 7 == 0 {
+            let mut out = Vec::new();
+            if let Some(&(eid, _)) = layer_misses.first() {
+                let (bsz, dn_off, gu, dn) = meta_of(ml, eid).unwrap();
+                if let Some(cmd) = vc.try_promote_prefill_eid_with_active(
+                    ml,
+                    eid,
+                    &mut resident,
+                    bsz,
+                    dn_off,
+                    gu,
+                    dn,
+                    Some(&active_mask),
+                ) {
+                    out.push(cmd);
+                }
+            }
+            out
+        } else {
+            vc.plan_layer_promotions_with_active(
+                ml,
+                &layer_misses,
+                &mut resident,
+                meta_of,
+                VPROM_MAX_PER_LAYER,
+                Some(&active_mask),
+            )
+        };
+
+        for cmd in new_cmds {
+            let bsz = exp_bytes[cmd.ml * HY4_E + cmd.eid];
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                100 + t,
+                slot_caps[cmd.vslot] >= bsz && cmd.dev_offset == slot_offsets[cmd.vslot],
+                "every promotion command preserves slot_bytes >= expert_bytes and exact dev_offset",
+                || format!("vslot={} cap={} bsz={}", cmd.vslot, slot_caps[cmd.vslot], bsz),
+            )?;
+            if t % 5 != 0 {
+                if let Some((eml, eeid)) = cmd.evicted {
+                    if eml == ml {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            100 + t,
+                            !hy4_active_mask_has(&active_mask, eeid),
+                            "active same-layer expert is never evicted during cross-class spillover",
+                            || format!("t={t} ml={ml} evicted_active={eeid}"),
+                        )?;
+                    }
+                }
+            }
+            if slot_caps[cmd.vslot] > bsz {
+                spillover_promotes += 1;
+            }
+            if bsz == classes[2] {
+                large_reclaims += 1;
+            }
+            trace_hash = trace_hash
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ ((cmd.vslot as u64) << 20)
+                ^ ((cmd.ml as u64) << 12)
+                ^ (cmd.eid as u64);
+            inflight.push(cmd);
+        }
+
+        audit_hy4_vcache_state(
+            scenario,
+            seed,
+            100 + t,
+            &vc,
+            &resident,
+            &slot_offsets,
+            &slot_caps,
+            &exp_bytes,
+            500.0,
+        )?;
+    }
+
+    for cmd in inflight.drain(..) {
+        vc.complete_promotion(&cmd, &mut resident);
+    }
+    audit_hy4_vcache_state(
+        scenario,
+        seed,
+        999,
+        &vc,
+        &resident,
+        &slot_offsets,
+        &slot_caps,
+        &exp_bytes,
+        500.0,
+    )?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1000,
+        spillover_promotes >= 3 && large_reclaims >= 1 && vc.step_count >= VCACHE_WARMUP_STEPS,
+        "guaranteed cross-class spillover, large-slot reclamation, and warmup-to-steady transition occurred",
+        || {
+            format!(
+                "spillover={spillover_promotes} large_reclaims={large_reclaims} steps={}",
+                vc.step_count
+            )
+        },
+    )?;
+    trace_hash = trace_hash
+        .wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ spillover_promotes
+        ^ (large_reclaims << 16)
+        ^ vc.promotes_total;
+    checks += 4;
+
+    Ok((checks, trace_hash))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vc_hash: Option<(u64, u64)> = None;
     let mut first_sc_hash: Option<(u64, u64)> = None;
     let mut first_al_hash: Option<(u64, u64)> = None;
     let mut first_tt_hash: Option<(u64, u64)> = None;
+    let mut first_cc_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -3415,6 +4770,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_mhc_diff(seed)?;
         checks += run_router_and_rope_and_fp16_diff(seed)?;
         checks += run_dfly2_ptx_npy_profile_checks(seed, is_heavy)?;
+        checks += run_hy4_w4_dfly_conf_and_schedule_mode_diff(seed)?;
+        checks += run_hy4_w4_c2_4w_gemv_dispatch_diff(seed)?;
         checks += run_hy4_phase_telemetry_dst(seed)?;
         let (vc_checks, vc_hash) = run_hy4_vcache_dst(seed)?;
         checks += vc_checks;
@@ -3436,9 +4793,15 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         if first_tt_hash.is_none() {
             first_tt_hash = Some((seed, tt_hash));
         }
+        let (cc_checks, cc_hash) = run_hy4_w4_c2_cross_class_vcache_dst(seed, cfg.ticks)?;
+        checks += cc_checks;
+        if first_cc_hash.is_none() {
+            first_cc_hash = Some((seed, cc_hash));
+        }
         checks += run_hy4_prefill_pcie_and_fp16_boundary_diff(seed)?;
         if is_heavy {
             checks += run_dyn_act_and_row_pool_diff(seed)?;
+            checks += run_hy4_w4_row_dot_4r_diff(seed, idx == 0)?;
             checks += run_fast_moe_pool_diff(seed, idx == 0)?;
         }
         report.seeds_run += 1;
@@ -3447,7 +4810,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             + 16
             + cfg.ticks.clamp(96, 160)
             + 16
-            + cfg.ticks.clamp(32, 64);
+            + cfg.ticks.clamp(32, 64)
+            + cfg.ticks.clamp(64, 140);
         report.checks_passed += checks;
     }
 
@@ -3499,6 +4863,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             16 + cfg.ticks.clamp(32, 64),
             replay_hash == exp_hash,
             "identical seed produces bit-identical Hy4 Wave-3 two-tier AdaptiveVcache trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_cc_hash {
+        let (_, replay_hash) = run_hy4_w4_c2_cross_class_vcache_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "hy4_w4_c2_cross_class_vcache_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(64, 140),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Hy4 Wave-4 C2 cross-class spillover AdaptiveVcache trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

@@ -12,6 +12,7 @@ pub const VCACHE_PREFILL_SCORE_CAP: f32 = 56.0;
 pub const VCACHE_PREFILL_VICTIM_DECODE_DISCOUNT: f32 = 0.08;
 pub const VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT: f32 = 0.10;
 pub const VCACHE_STALE_PREFILL_VICTIM_DISCOUNT: f32 = 0.25;
+pub const VCACHE_CROSS_CLASS_PENALTY: f32 = 1.5;
 
 #[inline]
 pub fn align4k(n: usize) -> usize {
@@ -296,6 +297,7 @@ impl AdaptiveVcache {
         let mut has_exact_class = false;
         let mut best_exact: Option<(usize, f32, Option<(usize, usize)>)> = None;
         let mut best_fallback: Option<(usize, usize, f32, Option<(usize, usize)>)> = None;
+        let mut best_cross: Option<(usize, usize, f32, Option<(usize, usize)>)> = None;
 
         for (s_idx, &st) in self.slots.iter().enumerate() {
             let cap = self.slot_caps[s_idx];
@@ -318,6 +320,13 @@ impl AdaptiveVcache {
                         .unwrap_or(true);
                     if take {
                         best_fallback = Some((s_idx, cap, -1.0, None));
+                    }
+                    let take_cross = best_cross
+                        .as_ref()
+                        .map(|&(_, bcap, bv, _)| bv >= 0.0 || cap < bcap)
+                        .unwrap_or(true);
+                    if take_cross {
+                        best_cross = Some((s_idx, cap, -1.0, None));
                     }
                 }
                 VcacheSlotState::Ready { ml: vml, eid: veid } => {
@@ -359,6 +368,17 @@ impl AdaptiveVcache {
                             if take {
                                 best_fallback = Some((s_idx, cap, vs, Some((vml, veid))));
                             }
+                            if cand_score > vs * (eff_hyst * VCACHE_CROSS_CLASS_PENALTY) {
+                                let take_cross = best_cross
+                                    .as_ref()
+                                    .map(|&(_, bcap, bv, _)| {
+                                        bv >= 0.0 && (cap < bcap || (cap == bcap && vs < bv))
+                                    })
+                                    .unwrap_or(true);
+                                if take_cross {
+                                    best_cross = Some((s_idx, cap, vs, Some((vml, veid))));
+                                }
+                            }
                         }
                     }
                 }
@@ -367,8 +387,12 @@ impl AdaptiveVcache {
         }
 
         let (vslot, evicted) = if has_exact_class {
-            let (s, _, ev) = best_exact?;
-            (s, ev)
+            if let Some((s, _, ev)) = best_exact {
+                (s, ev)
+            } else {
+                let (s, _, _, ev) = best_cross?;
+                (s, ev)
+            }
         } else {
             let (s, _, _, ev) = best_fallback?;
             (s, ev)
@@ -643,10 +667,26 @@ impl AdaptiveVcache {
                     }
                 }
                 let can_win = if let Some(ci) = exact_ci {
-                    class_free[ci]
+                    let mut ok = class_free[ci]
                         || (cand_admit
                             && (cand_score > class_min_other[ci] * hyst
-                                || cand_score > class_min_same[ci] * same_hyst))
+                                || cand_score > class_min_same[ci] * same_hyst));
+                    if !ok {
+                        let cross_hyst = hyst * VCACHE_CROSS_CLASS_PENALTY;
+                        let cross_same = same_hyst * VCACHE_CROSS_CLASS_PENALTY;
+                        for ci2 in 0..n_classes {
+                            if class_caps[ci2] > cand_cap
+                                && (class_free[ci2]
+                                    || (cand_admit
+                                        && (cand_score > class_min_other[ci2] * cross_hyst
+                                            || cand_score > class_min_same[ci2] * cross_same)))
+                            {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    ok
                 } else {
                     let mut ok = false;
                     for ci in 0..n_classes {
@@ -811,6 +851,19 @@ impl AdaptiveVcache {
                 }
                 chosen = Some(vi);
                 break;
+            }
+            if chosen.is_none() && has_exact {
+                let cross_hyst = hyst * VCACHE_CROSS_CLASS_PENALTY;
+                for (vi, &(_, vcap, v_score, evicted)) in victims.iter().enumerate() {
+                    if victim_used[vi] || vcap <= cand_cap {
+                        continue;
+                    }
+                    if evicted.is_some() && cand_score <= v_score * cross_hyst {
+                        break;
+                    }
+                    chosen = Some(vi);
+                    break;
+                }
             }
             let Some(vi) = chosen else {
                 continue;

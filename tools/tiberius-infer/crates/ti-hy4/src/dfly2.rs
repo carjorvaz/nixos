@@ -113,6 +113,13 @@ pub fn dfly_tensor_candidates(layer_idx: usize, suffix: &str) -> [String; 2] {
     ]
 }
 
+pub fn dfly_should_accept_conf(conf: f32, threshold: f32) -> bool {
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return true;
+    }
+    conf.is_finite() && conf >= threshold
+}
+
 pub fn resolve_dfly_tensor<'a, T: Copy>(
     map: &'a BTreeMap<String, T>,
     candidates: &[&str],

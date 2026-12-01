@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
+use ti_cuda::CudaEvent;
 use ti_format::gguf::GgmlType;
 
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
@@ -141,6 +142,23 @@ impl Dsv41Runtime {
 
     pub fn dspark_main_hidden_device_ptr(&self) -> Option<u64> {
         self.dspark_main_hidden.as_ref().map(|b| b.as_device_ptr())
+    }
+
+    pub fn wait_external_event(&self, ev: &CudaEvent) -> Result<(), String> {
+        self.stream.wait_event(ev)
+    }
+
+    pub(crate) fn take_preloaded_dspark_r4(
+        &mut self,
+        gguf_path: &std::path::Path,
+    ) -> Option<crate::dspark::DsparkPreloadBundle> {
+        let handle = self.dspark_r4_preload.take()?;
+        let (loaded_path, bundle) = handle.join().ok()??;
+        if loaded_path == gguf_path {
+            Some(bundle)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn dspark_inject_scratch(&self) -> (u64, usize, u64, usize, u64, usize, u64, usize) {

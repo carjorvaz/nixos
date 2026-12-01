@@ -892,8 +892,8 @@ impl CpuMoeExperts {
         self.sub_batches.clear();
         self.slot_meta.clear();
         self.r4_reqs.clear();
-        let mut slot_toks = 0usize;
         let mut has_mt = false;
+        let mut max_sb_m = 0usize;
         let fuse_stage1 = ff % QK_K == 0;
         for (eid, pairs) in cpu_jobs {
             for ch in pairs.chunks(MAX_PACKED_M) {
@@ -903,34 +903,55 @@ impl CpuMoeExperts {
                 if m > 1 {
                     has_mt = true;
                 }
+                if m > max_sb_m {
+                    max_sb_m = m;
+                }
                 self.sub_batches.push(SubBatch {
                     eid: *eid,
                     m,
                     toks_off: off,
-                    mid_off: slot_toks,
+                    mid_off: 0,
                 });
-                self.r4_reqs.push((*eid, m));
-                if !fuse_stage1 {
-                    for local_t in 0..m {
-                        self.slot_meta.push((slot_toks, m, local_t));
-                    }
-                }
-                slot_toks += m;
             }
+        }
+        if self.sub_batches.is_empty() {
+            out_f32.fill(0.0);
+            return;
+        }
+        if self.sub_batches.len() > 1 && has_mt {
+            self.sub_batches.sort_unstable_by(|a, b| b.m.cmp(&a.m).then_with(|| a.eid.cmp(&b.eid)));
+        }
+        let mut slot_toks = 0usize;
+        for sb in &mut self.sub_batches {
+            sb.mid_off = slot_toks;
+            self.r4_reqs.push((sb.eid, sb.m));
+            if !fuse_stage1 {
+                for local_t in 0..sb.m {
+                    self.slot_meta.push((slot_toks, sb.m, local_t));
+                }
+            }
+            slot_toks += sb.m;
         }
         if slot_toks == 0 {
             out_f32.fill(0.0);
             return;
         }
+        let use_fused_down_mt = nt <= 8 && max_sb_m <= 8;
+        let n_workers = exec_pool.n_workers();
+        let use_stage1_sub64 = fuse_stage1
+            && max_sb_m <= 8
+            && self.sub_batches.len() * nb_ff < 3 * n_workers;
         if slot_toks * nb_ff > self.q8_mid.len() {
             self.q8_mid.resize(slot_toks * nb_ff, BlockQ8K::default());
         }
-        if slot_toks * d > self.down_buf.len() {
+        if !use_fused_down_mt && slot_toks * d > self.down_buf.len() {
             self.down_buf.resize(slot_toks * d, 0.0);
         }
-        if !fuse_stage1 && slot_toks * ff > self.gate_buf.len() {
+        if (!fuse_stage1 || use_stage1_sub64) && slot_toks * ff > self.gate_buf.len() {
             self.gate_buf.resize(slot_toks * ff, 0.0);
-            self.up_buf.resize(slot_toks * ff, 0.0);
+            if !fuse_stage1 {
+                self.up_buf.resize(slot_toks * ff, 0.0);
+            }
         }
         if has_mt && slot_toks * nb_x > self.q8_x_packed.len() {
             self.q8_x_packed.resize(slot_toks * nb_x, BlockQ8K::default());
@@ -996,175 +1017,231 @@ impl CpuMoeExperts {
         if fuse_stage1 {
             let r4_gate_blk = r4_block_bytes_ext(lr.gate_ty, iq1m_nolut).unwrap_or(0);
             let r4_up_blk = r4_block_bytes_ext(lr.up_ty, iq1m_nolut).unwrap_or(0);
-            struct FusedStage1Ctx<'a> {
-                lr: &'a LayerMoERef,
-                use_r4: bool,
-                iq1m_nolut: bool,
-                r4_ptrs: &'a [R4ExpertPtrs],
-                r4_gate_blk: usize,
-                r4_up_blk: usize,
-                rb_gate: usize,
-                rb_up: usize,
-                nb_x: usize,
-                nb_ff: usize,
-                clamp: f32,
-                sub_batches: &'a [SubBatch],
-                flat_pairs: &'a [(usize, f32)],
-                q8_x_ptr: usize,
-                q8_x_packed_ptr: usize,
-                q8_mid_ptr: usize,
-            }
-            let gu_ctx = FusedStage1Ctx {
-                lr,
-                use_r4: use_r4_layer,
-                iq1m_nolut,
-                r4_ptrs: &self.r4_ptrs,
-                r4_gate_blk,
-                r4_up_blk,
-                rb_gate,
-                rb_up,
-                nb_x,
-                nb_ff,
-                clamp,
-                sub_batches: &self.sub_batches,
-                flat_pairs: &self.flat_pairs,
-                q8_x_ptr: self.q8_x.as_ptr() as usize,
-                q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
-                q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
-            };
             let total_gu_blks = self.sub_batches.len() * nb_ff;
-            exec_pool.parallel_for(total_gu_blks, &gu_ctx, |c, item| {
-                let sb_idx = item / c.nb_ff;
-                let blk = item % c.nb_ff;
-                let sb = &c.sub_batches[sb_idx];
-                let m = sb.m;
-                let r0 = blk * QK_K;
-                let r1 = r0 + QK_K;
-                let mut g_uninit = core::mem::MaybeUninit::<[f32; MAX_PACKED_M * QK_K]>::uninit();
-                let mut u_uninit = core::mem::MaybeUninit::<[f32; MAX_PACKED_M * QK_K]>::uninit();
-                let g_ptr = g_uninit.as_mut_ptr() as *mut f32;
-                let u_ptr = u_uninit.as_mut_ptr() as *mut f32;
-                let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
-                // SAFETY: each (sb_idx, blk) owns disjoint q8_mid blocks and writes all m * QK_K tile floats before read.
-                unsafe {
-                    if m == 1 {
-                        let tok = c.flat_pairs[sb.toks_off].0;
-                        let y0 = core::slice::from_raw_parts(
-                            (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
-                            c.nb_x,
-                        );
-                        let g_sl = core::slice::from_raw_parts_mut(g_ptr, QK_K);
-                        let u_sl = core::slice::from_raw_parts_mut(u_ptr, QK_K);
-                        if rp.is_valid() {
-                            matmul_r4_m1_slice_ext(
-                                c.lr.gate_ty,
-                                rp.gate_ptr,
+            if use_stage1_sub64 {
+                const CHUNK_GU: usize = 64;
+                const SUB_PER_BLK: usize = QK_K / CHUNK_GU;
+                let stack_done: [AtomicU8; 256] = core::array::from_fn(|_| AtomicU8::new(0));
+                let heap_done: Vec<AtomicU8> = if total_gu_blks > 256 {
+                    (0..total_gu_blks).map(|_| AtomicU8::new(0)).collect()
+                } else {
+                    Vec::new()
+                };
+                let done_slice: &[AtomicU8] = if total_gu_blks <= 256 {
+                    &stack_done[..total_gu_blks]
+                } else {
+                    &heap_done[..total_gu_blks]
+                };
+                struct FusedStage1SubCtx<'a> {
+                    lr: &'a LayerMoERef,
+                    use_r4: bool,
+                    iq1m_nolut: bool,
+                    r4_ptrs: &'a [R4ExpertPtrs],
+                    r4_gate_blk: usize,
+                    r4_up_blk: usize,
+                    rb_gate: usize,
+                    rb_up: usize,
+                    ff: usize,
+                    nb_x: usize,
+                    nb_ff: usize,
+                    clamp: f32,
+                    sub_batches: &'a [SubBatch],
+                    flat_pairs: &'a [(usize, f32)],
+                    q8_x_ptr: usize,
+                    q8_x_packed_ptr: usize,
+                    gate_ptr: usize,
+                    q8_mid_ptr: usize,
+                    done_cnt: &'a [AtomicU8],
+                }
+                let sctx = FusedStage1SubCtx {
+                    lr,
+                    use_r4: use_r4_layer,
+                    iq1m_nolut,
+                    r4_ptrs: &self.r4_ptrs,
+                    r4_gate_blk,
+                    r4_up_blk,
+                    rb_gate,
+                    rb_up,
+                    ff,
+                    nb_x,
+                    nb_ff,
+                    clamp,
+                    sub_batches: &self.sub_batches,
+                    flat_pairs: &self.flat_pairs,
+                    q8_x_ptr: self.q8_x.as_ptr() as usize,
+                    q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
+                    gate_ptr: self.gate_buf.as_mut_ptr() as usize,
+                    q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
+                    done_cnt: done_slice,
+                };
+                exec_pool.parallel_for(total_gu_blks * SUB_PER_BLK, &sctx, |c, item| {
+                    let blk_global = item / SUB_PER_BLK;
+                    let sub = item % SUB_PER_BLK;
+                    let sb_idx = blk_global / c.nb_ff;
+                    let blk = blk_global % c.nb_ff;
+                    let sb = &c.sub_batches[sb_idx];
+                    let m = sb.m;
+                    let r0 = blk * QK_K + sub * CHUNK_GU;
+                    let r1 = r0 + CHUNK_GU;
+                    let mut g_tmp = [0.0f32; 8 * CHUNK_GU];
+                    let mut u_tmp = [0.0f32; 8 * CHUNK_GU];
+                    let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
+                    // SAFETY: each (sb_idx, blk, sub) owns disjoint gate_buf sub-ranges and atomic counter guards block quantization.
+                    unsafe {
+                        if m == 1 {
+                            let tok = c.flat_pairs[sb.toks_off].0;
+                            let y0 = core::slice::from_raw_parts(
+                                (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
                                 c.nb_x,
-                                r0,
-                                r1,
-                                y0,
-                                g_sl,
-                                c.iq1m_nolut,
                             );
-                            matmul_r4_m1_slice_ext(
-                                c.lr.up_ty,
-                                rp.up_ptr,
-                                c.nb_x,
-                                r0,
-                                r1,
-                                y0,
-                                u_sl,
-                                c.iq1m_nolut,
-                            );
+                            if rp.is_valid() {
+                                matmul_r4_m1_slice_ext(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, &mut g_tmp[..CHUNK_GU], c.iq1m_nolut);
+                                matmul_r4_m1_slice_ext(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, &mut u_tmp[..CHUNK_GU], c.iq1m_nolut);
+                            } else {
+                                let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
+                                let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
+                                matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, &mut g_tmp[..CHUNK_GU]);
+                                matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, &mut u_tmp[..CHUNK_GU]);
+                            }
+                            swiglu_clamp_inplace(&mut g_tmp[..CHUNK_GU], &u_tmp[..CHUNK_GU], c.clamp);
+                            let dst = (c.gate_ptr as *mut f32).add(sb.mid_off * c.ff + r0);
+                            core::ptr::copy_nonoverlapping(g_tmp.as_ptr(), dst, CHUNK_GU);
+                            if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
+                                let blk_sl = core::slice::from_raw_parts(
+                                    (c.gate_ptr as *const f32).add(sb.mid_off * c.ff + blk * QK_K),
+                                    QK_K,
+                                );
+                                let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk);
+                                quantize_row_q8_k(blk_sl, core::slice::from_mut(q_dst));
+                            }
                         } else {
-                            let g_mat = core::slice::from_raw_parts(
-                                c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes),
-                                c.lr.gate_mat_bytes,
-                            );
-                            let u_mat = core::slice::from_raw_parts(
-                                c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes),
-                                c.lr.up_mat_bytes,
-                            );
-                            matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, g_sl);
-                            matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, u_sl);
-                        }
-                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
-                        let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk);
-                        quantize_row_q8_k(g_sl, core::slice::from_mut(q_dst));
-                    } else {
-                        let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
-                        if rp.is_valid() {
-                            let rg0 = r0 / 4;
-                            matmul_r4_packed_ptr_ext(
-                                c.lr.gate_ty,
-                                rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk),
-                                c.nb_x,
-                                0,
-                                QK_K,
-                                packed,
-                                m,
-                                g_ptr,
-                                QK_K,
-                                c.iq1m_nolut,
-                            );
-                            matmul_r4_packed_ptr_ext(
-                                c.lr.up_ty,
-                                rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk),
-                                c.nb_x,
-                                0,
-                                QK_K,
-                                packed,
-                                m,
-                                u_ptr,
-                                QK_K,
-                                c.iq1m_nolut,
-                            );
-                        } else {
-                            let g_mat = core::slice::from_raw_parts(
-                                c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes),
-                                c.lr.gate_mat_bytes,
-                            );
-                            let u_mat = core::slice::from_raw_parts(
-                                c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes),
-                                c.lr.up_mat_bytes,
-                            );
-                            matmul_rows_packed_tile_ptr(
-                                c.lr.gate_ty,
-                                g_mat,
-                                c.rb_gate,
-                                r0,
-                                r1,
-                                packed,
-                                c.nb_x,
-                                m,
-                                g_ptr,
-                                QK_K,
-                            );
-                            matmul_rows_packed_tile_ptr(
-                                c.lr.up_ty,
-                                u_mat,
-                                c.rb_up,
-                                r0,
-                                r1,
-                                packed,
-                                c.nb_x,
-                                m,
-                                u_ptr,
-                                QK_K,
-                            );
-                        }
-                        let g_sl = core::slice::from_raw_parts_mut(g_ptr, m * QK_K);
-                        let u_sl = core::slice::from_raw_parts(u_ptr, m * QK_K);
-                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
-                        let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
-                        let mut q_one = [BlockQ8K::default(); 1];
-                        for local_t in 0..m {
-                            quantize_row_q8_k(&g_sl[local_t * QK_K..(local_t + 1) * QK_K], &mut q_one);
-                            *dst_blk.add(local_t) = q_one[0];
+                            let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
+                            if rp.is_valid() {
+                                let rg0 = r0 / 4;
+                                matmul_r4_packed_ptr_ext(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk), c.nb_x, 0, CHUNK_GU, packed, m, g_tmp.as_mut_ptr(), CHUNK_GU, c.iq1m_nolut);
+                                matmul_r4_packed_ptr_ext(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk), c.nb_x, 0, CHUNK_GU, packed, m, u_tmp.as_mut_ptr(), CHUNK_GU, c.iq1m_nolut);
+                            } else {
+                                let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
+                                let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
+                                matmul_rows_packed_tile_ptr(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, packed, c.nb_x, m, g_tmp.as_mut_ptr(), CHUNK_GU);
+                                matmul_rows_packed_tile_ptr(c.lr.up_ty, u_mat, c.rb_up, r0, r1, packed, c.nb_x, m, u_tmp.as_mut_ptr(), CHUNK_GU);
+                            }
+                            swiglu_clamp_inplace(&mut g_tmp[..m * CHUNK_GU], &u_tmp[..m * CHUNK_GU], c.clamp);
+                            for local_t in 0..m {
+                                let dst = (c.gate_ptr as *mut f32).add((sb.mid_off + local_t) * c.ff + r0);
+                                core::ptr::copy_nonoverlapping(g_tmp.as_ptr().add(local_t * CHUNK_GU), dst, CHUNK_GU);
+                            }
+                            if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
+                                let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
+                                let mut q_one = [BlockQ8K::default(); 1];
+                                for local_t in 0..m {
+                                    let blk_sl = core::slice::from_raw_parts(
+                                        (c.gate_ptr as *const f32).add((sb.mid_off + local_t) * c.ff + blk * QK_K),
+                                        QK_K,
+                                    );
+                                    quantize_row_q8_k(blk_sl, &mut q_one);
+                                    *dst_blk.add(local_t) = q_one[0];
+                                }
+                            }
                         }
                     }
+                });
+            } else {
+                struct FusedStage1Ctx<'a> {
+                    lr: &'a LayerMoERef,
+                    use_r4: bool,
+                    iq1m_nolut: bool,
+                    r4_ptrs: &'a [R4ExpertPtrs],
+                    r4_gate_blk: usize,
+                    r4_up_blk: usize,
+                    rb_gate: usize,
+                    rb_up: usize,
+                    nb_x: usize,
+                    nb_ff: usize,
+                    clamp: f32,
+                    sub_batches: &'a [SubBatch],
+                    flat_pairs: &'a [(usize, f32)],
+                    q8_x_ptr: usize,
+                    q8_x_packed_ptr: usize,
+                    q8_mid_ptr: usize,
                 }
-            });
+                let gu_ctx = FusedStage1Ctx {
+                    lr,
+                    use_r4: use_r4_layer,
+                    iq1m_nolut,
+                    r4_ptrs: &self.r4_ptrs,
+                    r4_gate_blk,
+                    r4_up_blk,
+                    rb_gate,
+                    rb_up,
+                    nb_x,
+                    nb_ff,
+                    clamp,
+                    sub_batches: &self.sub_batches,
+                    flat_pairs: &self.flat_pairs,
+                    q8_x_ptr: self.q8_x.as_ptr() as usize,
+                    q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
+                    q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
+                };
+                exec_pool.parallel_for(total_gu_blks, &gu_ctx, |c, item| {
+                    let sb_idx = item / c.nb_ff;
+                    let blk = item % c.nb_ff;
+                    let sb = &c.sub_batches[sb_idx];
+                    let m = sb.m;
+                    let r0 = blk * QK_K;
+                    let r1 = r0 + QK_K;
+                    let mut g_uninit = core::mem::MaybeUninit::<[f32; MAX_PACKED_M * QK_K]>::uninit();
+                    let mut u_uninit = core::mem::MaybeUninit::<[f32; MAX_PACKED_M * QK_K]>::uninit();
+                    let g_ptr = g_uninit.as_mut_ptr() as *mut f32;
+                    let u_ptr = u_uninit.as_mut_ptr() as *mut f32;
+                    let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
+                    // SAFETY: each (sb_idx, blk) owns disjoint q8_mid blocks and writes all m * QK_K tile floats before read.
+                    unsafe {
+                        if m == 1 {
+                            let tok = c.flat_pairs[sb.toks_off].0;
+                            let y0 = core::slice::from_raw_parts(
+                                (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
+                                c.nb_x,
+                            );
+                            let g_sl = core::slice::from_raw_parts_mut(g_ptr, QK_K);
+                            let u_sl = core::slice::from_raw_parts_mut(u_ptr, QK_K);
+                            if rp.is_valid() {
+                                matmul_r4_m1_slice_ext(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, g_sl, c.iq1m_nolut);
+                                matmul_r4_m1_slice_ext(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, u_sl, c.iq1m_nolut);
+                            } else {
+                                let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
+                                let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
+                                matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, g_sl);
+                                matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, u_sl);
+                            }
+                            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                            let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk);
+                            quantize_row_q8_k(g_sl, core::slice::from_mut(q_dst));
+                        } else {
+                            let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
+                            if rp.is_valid() {
+                                let rg0 = r0 / 4;
+                                matmul_r4_packed_ptr_ext(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk), c.nb_x, 0, QK_K, packed, m, g_ptr, QK_K, c.iq1m_nolut);
+                                matmul_r4_packed_ptr_ext(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk), c.nb_x, 0, QK_K, packed, m, u_ptr, QK_K, c.iq1m_nolut);
+                            } else {
+                                let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
+                                let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
+                                matmul_rows_packed_tile_ptr(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, packed, c.nb_x, m, g_ptr, QK_K);
+                                matmul_rows_packed_tile_ptr(c.lr.up_ty, u_mat, c.rb_up, r0, r1, packed, c.nb_x, m, u_ptr, QK_K);
+                            }
+                            let g_sl = core::slice::from_raw_parts_mut(g_ptr, m * QK_K);
+                            let u_sl = core::slice::from_raw_parts(u_ptr, m * QK_K);
+                            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                            let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
+                            let mut q_one = [BlockQ8K::default(); 1];
+                            for local_t in 0..m {
+                                quantize_row_q8_k(&g_sl[local_t * QK_K..(local_t + 1) * QK_K], &mut q_one);
+                                *dst_blk.add(local_t) = q_one[0];
+                            }
+                        }
+                    }
+                });
+            }
         } else {
             let chunk_ff = if self.sub_batches.len() >= 16 { 128usize } else { 64usize };
             let ff_chunks_per_sb = (ff + chunk_ff - 1) / chunk_ff;
@@ -1364,6 +1441,136 @@ impl CpuMoeExperts {
             }
         }
 
+        if use_fused_down_mt {
+            const DN_CHUNK: usize = 32;
+            let n_d_chunks = (d + DN_CHUNK - 1) / DN_CHUNK;
+            let r4_down_blk = r4_block_bytes_ext(lr.down_ty, iq1m_nolut).unwrap_or(0);
+            struct FusedDownMtCtx<'a> {
+                lr: &'a LayerMoERef,
+                use_r4: bool,
+                iq1m_nolut: bool,
+                r4_ptrs: &'a [R4ExpertPtrs],
+                r4_down_blk: usize,
+                rb_down: usize,
+                nt: usize,
+                d: usize,
+                nb_ff: usize,
+                sub_batches: &'a [SubBatch],
+                flat_pairs: &'a [(usize, f32)],
+                q8_mid_ptr: usize,
+                out_ptr: usize,
+            }
+            let dctx = FusedDownMtCtx {
+                lr,
+                use_r4: use_r4_layer,
+                iq1m_nolut,
+                r4_ptrs: &self.r4_ptrs,
+                r4_down_blk,
+                rb_down,
+                nt,
+                d,
+                nb_ff,
+                sub_batches: &self.sub_batches,
+                flat_pairs: &self.flat_pairs,
+                q8_mid_ptr: self.q8_mid.as_ptr() as usize,
+                out_ptr: out_f32.as_mut_ptr() as usize,
+            };
+            exec_pool.parallel_for(n_d_chunks, &dctx, |c, ci| {
+                let r0 = ci * DN_CHUNK;
+                let r1 = (r0 + DN_CHUNK).min(c.d);
+                let len = r1 - r0;
+                let mut acc = [[0.0f32; DN_CHUNK]; 8];
+                let mut tmp = [0.0f32; 8 * DN_CHUNK];
+                // SAFETY: each ci owns disjoint [r0..r1) columns across all nt output rows.
+                unsafe {
+                    for (sb_idx, sb) in c.sub_batches.iter().enumerate() {
+                        let m = sb.m;
+                        let packed = (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
+                        let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
+                        if rp.is_valid() {
+                            if m == 1 {
+                                let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
+                                matmul_r4_m1_slice_ext(
+                                    c.lr.down_ty,
+                                    rp.down_ptr,
+                                    c.nb_ff,
+                                    r0,
+                                    r1,
+                                    y_mid,
+                                    &mut tmp[..len],
+                                    c.iq1m_nolut,
+                                );
+                            } else {
+                                let rg0 = r0 / 4;
+                                matmul_r4_packed_ptr_ext(
+                                    c.lr.down_ty,
+                                    rp.down_ptr.add(rg0 * c.nb_ff * c.r4_down_blk),
+                                    c.nb_ff,
+                                    0,
+                                    len,
+                                    packed,
+                                    m,
+                                    tmp.as_mut_ptr(),
+                                    DN_CHUNK,
+                                    c.iq1m_nolut,
+                                );
+                            }
+                        } else {
+                            let mat = core::slice::from_raw_parts(
+                                c.lr.down_ptr.add(sb.eid * c.lr.down_mat_bytes),
+                                c.lr.down_mat_bytes,
+                            );
+                            if m == 1 {
+                                let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
+                                matmul_rows_m1_slice(
+                                    c.lr.down_ty,
+                                    mat,
+                                    c.rb_down,
+                                    r0,
+                                    r1,
+                                    y_mid,
+                                    &mut tmp[..len],
+                                );
+                            } else {
+                                matmul_rows_packed_tile_ptr(
+                                    c.lr.down_ty,
+                                    mat,
+                                    c.rb_down,
+                                    r0,
+                                    r1,
+                                    packed,
+                                    c.nb_ff,
+                                    m,
+                                    tmp.as_mut_ptr(),
+                                    DN_CHUNK,
+                                );
+                            }
+                        }
+                        for local_t in 0..m {
+                            let (tok, w) = c.flat_pairs[sb.toks_off + local_t];
+                            fmadd_scaled_f32(
+                                acc[tok].as_mut_ptr(),
+                                tmp.as_ptr().add(local_t * DN_CHUNK),
+                                w,
+                                len,
+                            );
+                        }
+                    }
+                    let out_p = c.out_ptr as *mut f32;
+                    for t in 0..c.nt {
+                        core::ptr::copy_nonoverlapping(
+                            acc[t].as_ptr(),
+                            out_p.add(t * c.d + r0),
+                            len,
+                        );
+                    }
+                }
+            });
+
+            self.stage_async_r4_candidates(il, exec_pool);
+            return;
+        }
+
         let chunk_d = if self.sub_batches.len() <= 2 {
             32usize
         } else if self.sub_batches.len() >= 16 {
@@ -1480,13 +1687,16 @@ impl CpuMoeExperts {
         if self.tok_slots.len() < slot_toks {
             self.tok_slots.resize(slot_toks, (0, 0.0));
         }
-        for (slot, &(t, w)) in self.flat_pairs.iter().enumerate() {
-            let pos = self.tok_counts[t] as usize;
-            self.tok_counts[t] += 1;
-            self.tok_slots[pos] = (slot as u32, w);
+        for sb in &self.sub_batches {
+            for local_t in 0..sb.m {
+                let (t, w) = self.flat_pairs[sb.toks_off + local_t];
+                let pos = self.tok_counts[t] as usize;
+                self.tok_counts[t] += 1;
+                self.tok_slots[pos] = ((sb.mid_off + local_t) as u32, w);
+            }
         }
 
-        if nt >= 16 {
+        if nt >= 2 {
             let tok_chunk = if nt >= 64 { 16usize } else { 1usize };
             let n_tok_chunks = (nt + tok_chunk - 1) / tok_chunk;
             struct TokScatterCtx<'a> {

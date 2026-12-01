@@ -472,7 +472,7 @@ impl Default for Dsv41RuntimeConfig {
             dspark_profile: false,
             dspark_prefault: true,
             dspark_woa_f16: true,
-            dspark_lazy_head_thresh: 0.75,
+            dspark_lazy_head_thresh: 0.42,
         }
     }
 }

@@ -379,8 +379,68 @@ fn run_c1_decode(
     Ok(())
 }
 
-fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn std::error::Error>> {
-    println!("\n=== Live M=1,2,3,4,6,8 Coherent Verification Curve (TI_DSV41_BENCH_MCURVE=1) ===");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CohStreamMode {
+    Fixed,
+    Rollout,
+}
+
+impl CohStreamMode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fixed" => Ok(Self::Fixed),
+            "rollout" => Ok(Self::Rollout),
+            other => Err(format!(
+                "invalid --coh-mode {other:?} (expected 'fixed' or 'rollout')"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Rollout => "rollout",
+        }
+    }
+}
+
+const FIXED_COH_TEXT: &str = "In a multi-tier sparse mixture-of-experts inference engine running on a single-socket Xeon Cascade Lake server with five-channel DDR4 and an RTX 2080 Ti, decode latency is bounded by two complementary ceilings: GDDR6 memory bandwidth for dense trunk projections and VRAM-resident experts, and DDR4 streaming bandwidth for CPU-resident cold experts. When batching speculative verification tokens from M=1 to M=8, reusing a single weight read across multiple active tokens amortizes DRAM transfer cost while keeping KV-cache reads small inside the sliding window. To avoid lock contention and TLB thrashing across worker threads, hot experts are repacked into four-row interleaved blocks inside hugepage-backed Zone-A arenas bound to NUMA node zero.\n\n```rust\npub struct RingWindow<const N: usize> {\n    buf: [u32; N],\n    head: usize,\n    len: usize,\n}\n\nimpl<const N: usize> RingWindow<N> {\n    pub const fn new() -> Self {\n        Self { buf: [0; N], head: 0, len: 0 }\n    }\n    pub fn push(&mut self, val: u32) {\n        self.buf[self.head] = val;\n        self.head = (self.head + 1) % N;\n        if self.len < N {\n            self.len += 1;\n        }\n    }\n    pub fn sum(&self) -> u64 {\n        let mut acc = 0u64;\n        for i in 0..self.len {\n            acc += self.buf[i] as u64;\n        }\n        acc\n    }\n}\n```\n\nThe scheduler tracks acceptance rates, target entropy, and verification wall-clock cost per batch size so speculative decoding only launches when expected accepted tokens per millisecond exceed baseline single-token execution.";
+
+fn hash_tokens_fnv1a(toks: &[i32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &t in toks {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn build_fixed_coh_stream(rt: &Dsv41Runtime, base_p: &[i32], target_len: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(target_len);
+    if let Some(vocab) = BenchVocab::from_gguf(&rt.model) {
+        vocab.encode_text_body(FIXED_COH_TEXT, &mut out);
+        out.retain(|&id| id >= 0 && (id as usize) < rt.vocab_size);
+    }
+    let mut idx = 0usize;
+    while out.len() < target_len {
+        let tok = base_p[idx % base_p.len()];
+        out.push(if (tok as usize) < rt.vocab_size { tok } else { 1 });
+        idx += 1;
+    }
+    out.truncate(target_len);
+    out
+}
+
+fn run_mcurve_bench(
+    rt: &mut Dsv41Runtime,
+    coh_mode: CohStreamMode,
+) -> Result<VerifyCostModel, Box<dyn std::error::Error>> {
+    println!(
+        "\n=== Live M=1,2,3,4,6,8 Coherent Verification Curve (TI_DSV41_BENCH_MCURVE=1, coh_mode={}) ===",
+        coh_mode.as_str()
+    );
     let base_p: Vec<i32> = vec![
         671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102, 294, 29585, 344, 76405, 16,
     ];
@@ -390,15 +450,32 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
     }
     coh_prompt.truncate(64);
 
-    rt.reset()?;
-    let mut hist = coh_prompt.clone();
-    let mut next = argmax_f32(&rt.forward_with_history(&coh_prompt, &hist)?) as i32;
-    let mut coh_stream = Vec::with_capacity(280);
-    for _ in 0..280 {
-        coh_stream.push(next);
-        hist.push(next);
-        next = argmax_f32(&rt.forward_with_history(&[next], &hist)?) as i32;
-    }
+    let coh_stream = match coh_mode {
+        CohStreamMode::Fixed => {
+            let fixed = build_fixed_coh_stream(rt, &base_p, 280);
+            rt.reset()?;
+            let mut hist = coh_prompt.clone();
+            let _ = rt.forward_with_history(&coh_prompt, &hist)?;
+            for &tok in &fixed {
+                hist.push(tok);
+                let _ = rt.forward_with_history(&[tok], &hist)?;
+            }
+            fixed
+        }
+        CohStreamMode::Rollout => {
+            rt.reset()?;
+            let mut hist = coh_prompt.clone();
+            let mut next = argmax_f32(&rt.forward_with_history(&coh_prompt, &hist)?) as i32;
+            let mut stream = Vec::with_capacity(280);
+            for _ in 0..280 {
+                stream.push(next);
+                hist.push(next);
+                next = argmax_f32(&rt.forward_with_history(&[next], &hist)?) as i32;
+            }
+            stream
+        }
+    };
+    let stream_hash = hash_tokens_fnv1a(&coh_stream);
     rt.reset()?;
     let mut h_warm = coh_prompt.clone();
     let _ = rt.forward_with_history(&coh_prompt, &h_warm)?;
@@ -409,7 +486,9 @@ fn run_mcurve_bench(rt: &mut Dsv41Runtime) -> Result<VerifyCostModel, Box<dyn st
         rt.commit_spec_kv(sp, sp + 4)?;
     }
     println!(
-        "  warmup complete (2-pass coherent): vcache_hit={:.2}% swaps={} cross={} zc_dma={} | SysRSS={:.2} GiB | MemAvail={:.2} GiB",
+        "  warmup complete (2-pass coherent, coh_mode={} len={} hash=0x{stream_hash:016x}): vcache_hit={:.2}% swaps={} cross={} zc_dma={} | SysRSS={:.2} GiB | MemAvail={:.2} GiB",
+        coh_mode.as_str(),
+        coh_stream.len(),
         rt.vcache.hit_rate_pct(),
         rt.vcache.swaps,
         rt.vcache.cross_layer_swaps,
@@ -1357,11 +1436,41 @@ fn run_spec_dspark_bench(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let model_path = args.get(1).map(PathBuf::from).unwrap_or_else(|| {
+    let mut model_path: Option<PathBuf> = None;
+    let mut coh_mode_cli: Option<CohStreamMode> = None;
+    let mut ai = 1usize;
+    while ai < args.len() {
+        let a = &args[ai];
+        if a == "--coh-mode" {
+            let val = args
+                .get(ai + 1)
+                .ok_or("missing value after --coh-mode (expected 'fixed' or 'rollout')")?;
+            coh_mode_cli = Some(CohStreamMode::parse(val)?);
+            ai += 2;
+        } else if let Some(val) = a.strip_prefix("--coh-mode=") {
+            coh_mode_cli = Some(CohStreamMode::parse(val)?);
+            ai += 1;
+        } else if a.starts_with('-') {
+            return Err(format!("unknown argument {a:?}").into());
+        } else if model_path.is_none() {
+            model_path = Some(PathBuf::from(a));
+            ai += 1;
+        } else {
+            return Err(format!("unexpected positional argument {a:?}").into());
+        }
+    }
+    let model_path = model_path.unwrap_or_else(|| {
         PathBuf::from(
             "/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
         )
     });
+    let coh_mode = match coh_mode_cli {
+        Some(m) => m,
+        None => match std::env::var("TI_DSV41_COH_MODE") {
+            Ok(v) if !v.trim().is_empty() => CohStreamMode::parse(&v)?,
+            _ => CohStreamMode::Fixed,
+        },
+    };
 
     let max_ctx = std::env::var("TI_DSV41_MAX_CTX")
         .ok()
@@ -1394,7 +1503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from);
     if run_mcurve || run_spec || run_dspark {
         let cost_seed = if run_mcurve {
-            run_mcurve_bench(&mut rt)?
+            run_mcurve_bench(&mut rt, coh_mode)?
         } else {
             VerifyCostModel::tiberius_regime_b()
         };

@@ -70,6 +70,20 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS (763B)",
     },
+    "dsv41-http-off": {
+        "model": "deepseek-v4.1-flash",
+        "formula": "dsv41",
+        "ceiling_score": 54.500,
+        "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP off-ms4)",
+        "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (off-ms4)",
+    },
+    "dsv41-http-hybrid": {
+        "model": "deepseek-v4.1-flash",
+        "formula": "dsv41",
+        "ceiling_score": 33.500,
+        "ceiling_desc": "c1=35.0, prefill=1600 tok/s (live HTTP base ceiling; DSpark spec lifts c1, c4=n/a)",
+        "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid)",
+    },
 }
 
 
@@ -491,7 +505,7 @@ def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Opt
 
     ordered_tracks = [t for t in TRACKS if t in by_track] + [t for t in sorted(by_track) if t not in TRACKS]
 
-    palette = ["#38bdf8", "#34d399", "#fbbf24", "#c084fc", "#f97316", "#f472b6"]
+    palette = ["#38bdf8", "#34d399", "#fbbf24", "#c084fc", "#f97316", "#f472b6", "#2dd4bf"]
     cards_html: List[str] = []
     charts_html: List[str] = []
 
@@ -724,6 +738,10 @@ def run_self_test() -> int:
         assert s_hy4 == 19.149, f"unexpected hy4 score: {s_hy4}"
         s_dsv = compute_score("dsv41-iq2xxs", {"c1_decode": 29.94, "c4_aggregate": 36.62, "prefill_4096": 494.4, "prefill_32000": 459.6})
         assert s_dsv == 30.726, f"unexpected dsv41 score: {s_dsv}"
+        s_http_off = compute_score("dsv41-http-off", {"c1_decode": 17.61, "c4_aggregate": 22.83, "prefill_4096": 702.7, "prefill_32000": 839.8})
+        assert s_http_off == 23.367, f"unexpected dsv41-http-off score: {s_http_off}"
+        s_http_hyb = compute_score("dsv41-http-hybrid", {"c1_decode": 20.14, "prefill_4096": 790.0, "prefill_32000": 834.9})
+        assert s_http_hyb == 18.195, f"unexpected dsv41-http-hybrid score: {s_http_hyb}"
 
         record_entry(
             fp,
@@ -835,18 +853,39 @@ def run_self_test() -> int:
         lrow = json.loads(ledger_p.read_text(encoding="utf-8").strip())
         m, g_ok = ledger_row_to_metrics(lrow)
         record_entry(fp, track="dsv41-iq2xxs", run="dsv-run-1", commit="1234abc", status="baseline", metrics=m, gates_ok=g_ok)
+        record_entry(
+            fp,
+            track="dsv41-http-off",
+            run="http-off-base",
+            commit="49f2b57",
+            status="baseline",
+            metrics={"c1_decode": 17.61, "c4_aggregate": 22.83, "prefill_4096": 702.7, "prefill_32000": 839.8, "peak_vram_mib": 20752.0, "peak_sys_ram_gib": 26.9, "optane_max_media_c": 71.0},
+            gates_ok=True,
+        )
+        record_entry(
+            fp,
+            track="dsv41-http-hybrid",
+            run="http-hyb-base",
+            commit="49f2b57",
+            status="baseline",
+            metrics={"c1_decode": 20.14, "prefill_4096": 790.0, "prefill_32000": 834.9, "peak_vram_mib": 20836.0, "peak_sys_ram_gib": 25.5, "optane_max_media_c": 72.0, "spec_accept_rate_pct": 77.57},
+            gates_ok=True,
+        )
 
         rows = load_entries(fp)
         errs, summary = validate_entries(rows)
         assert not errs, f"unexpected errors: {errs}"
         assert "hy4-sq128-off" in summary and "dsv41-iq2xxs" in summary
+        assert "dsv41-http-off" in summary and "dsv41-http-hybrid" in summary
 
         md_text = render_markdown(rows)
         md.write_text(md_text, encoding="utf-8")
         assert "acc-2" in md_text and "rej-3" in md_text and "dsv-run-1" in md_text
+        assert "http-off-base" in md_text and "http-hyb-base" in md_text
 
         ascii_out = render_ascii_curve(rows)
         assert "hy4-sq128-off" in ascii_out and "dsv41-iq2xxs" in ascii_out
+        assert "dsv41-http-off" in ascii_out and "dsv41-http-hybrid" in ascii_out
 
         html_text = render_html_viewer(rows)
         html_out.write_text(html_text, encoding="utf-8")
