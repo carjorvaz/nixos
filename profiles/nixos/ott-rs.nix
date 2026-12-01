@@ -80,8 +80,9 @@ in
     enable = true;
     package = ottRsPackage;
     environmentFile = config.age.secrets.piusTelegramEnv.path;
-    interval = "*-*-* 00,04,08,12,16,20:00:00";
-    randomizedDelaySec = "10min";
+    logLevel = "ott_rs=info";
+    interval = "*-*-* 00,04,08,12,16,20:15:00";
+    randomizedDelaySec = "2min";
     force = true;
     telegram.enable = true;
 
