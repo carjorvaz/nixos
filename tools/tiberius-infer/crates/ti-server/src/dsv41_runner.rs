@@ -148,11 +148,16 @@ impl Dsv41ModelRunner {
                 in_use: false,
             })
             .collect();
+        let mut cascade = HybridDraftCascade::new(suffix, dspark_sched, dspark_enabled);
+        cascade.entropy_gate.high_entropy_nats = 2.60;
+        cascade.entropy_gate.wake_entropy_nats = 1.05;
+        cascade.entropy_gate.base_cooldown_steps = 2;
+        cascade.entropy_gate.max_cooldown_steps = 8;
         Self {
             dspark,
             rt,
             spec_mode,
-            cascade: HybridDraftCascade::new(suffix, dspark_sched, dspark_enabled),
+            cascade,
             slots,
             last_step_metrics: RunnerStepMetrics::default(),
             pending_spec_start_pos: None,
@@ -490,9 +495,9 @@ impl ModelRunner for Dsv41ModelRunner {
                     &used_confs,
                     accepted_row,
                 );
-                if accepted_row >= 2 {
+                if accepted_row >= 1 {
                     self.cascade.entropy_gate.record_dspark_win();
-                } else if accepted_row == 0 && !used_confs.is_empty() {
+                } else if accepted_row == 0 && used_confs.len() >= 2 {
                     self.cascade.entropy_gate.trigger_low_roi_cooldown();
                 }
             }
@@ -594,7 +599,7 @@ impl ModelRunner for Dsv41ModelRunner {
             let elapsed_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
             self.slots[slot0].kv_tokens.extend_from_slice(tokens);
 
-            if self.active_slot_count() == 1 {
+            if self.spec_mode != Dsv41SpecMode::Off && self.active_slot_count() == 1 {
                 if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
                     self.cascade.suffix.extend_tokens(tokens);
                     if tokens.len() <= DSV41_MAX_SPEC_M {
@@ -616,10 +621,12 @@ impl ModelRunner for Dsv41ModelRunner {
                     }
                 } else {
                     self.last_verify_elapsed_ms = Some(elapsed_ms);
-                    self.cascade
-                        .dspark_sched
-                        .cost_model
-                        .observe_ms(tokens.len(), elapsed_ms);
+                    if !matches!(self.pending_draft_source, PendingDraftSource::Dspark { .. }) {
+                        self.cascade
+                            .dspark_sched
+                            .cost_model
+                            .observe_ms(tokens.len(), elapsed_ms);
+                    }
                     if let Some(ref lg) = lg_opt {
                         let vocab = self.rt.vocab_size;
                         if lg.len() >= vocab {

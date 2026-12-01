@@ -767,24 +767,29 @@ impl Hy4GpuRuntime {
         let d_q_b = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 256 * 4)?;
         let d_gate = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 256 * 4)?;
         let d_kv_a = ctx.alloc_bytes(ATTN_SUBCHUNK * 576 * 4)?;
-        let d_kv_b_f32 =
-            ctx.alloc_bytes((max_nh * 448 * 512 * 4).max(prefill_layout.total_bytes))?;
-        let d_qa = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 576 * 4)?;
+        let d_kv_b_f32 = ctx.alloc_bytes(if has_cublas {
+            prefill_layout.total_bytes
+        } else {
+            (max_nh * 448 * 512 * 4).max(prefill_layout.total_bytes)
+        })?;
+        let d_qa_bytes = (ATTN_SUBCHUNK * max_nh * 576 * 4)
+            .max(5 * ATTN_SUBCHUNK * cfg.hidden * 4)
+            .max(prefill_layout.qa_scratch_bytes);
+        let d_qa = ctx.alloc_bytes(d_qa_bytes)?;
         let d_ctx = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 512 * 4)?;
-        let d_o_buf = ctx.alloc_bytes(ATTN_SUBCHUNK * max_nh * 256 * 4)?;
         let d_o_proj = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.hidden * 4)?;
 
-        let d_qs1 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 4) * 4)?;
-        let d_d1 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
-        let d_s1 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
-        let d_qs2 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 4) * 4)?;
-        let d_d2 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
-        let d_s2 = ctx.alloc_bytes(ATTN_SUBCHUNK * (max_k / 64) * 4)?;
+        let q8_elems = (8 * max_k).max(ATTN_SUBCHUNK * HY4_D);
+        let d_qs1 = ctx.alloc_bytes(q8_elems)?;
+        let d_d1 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
+        let d_s1 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
+        let d_qs2 = ctx.alloc_bytes(q8_elems)?;
+        let d_d2 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
+        let d_s2 = ctx.alloc_bytes((q8_elems / 64) * 4)?;
 
         let d_eng_raw = ctx.alloc_bytes(ATTN_SUBCHUNK * ENGRAM_COLS * ENGRAM_ROW_BYTES)?;
         let d_eng_valid = ctx.alloc_bytes(ATTN_SUBCHUNK * ENGRAM_COLS)?;
         let d_eng_er = ctx.alloc_bytes(ATTN_SUBCHUNK * 1536 * 4)?;
-        let d_eng_kv = ctx.alloc_bytes(5 * ATTN_SUBCHUNK * cfg.hidden * 4)?;
 
         let d_mlp_g = ctx.alloc_bytes(mlp_elems * 4)?;
         let d_mlp_u = ctx.alloc_bytes(mlp_elems * 4)?;
@@ -833,7 +838,6 @@ impl Hy4GpuRuntime {
             + d_kv_b_f32.bytes()
             + d_qa.bytes()
             + d_ctx.bytes()
-            + d_o_buf.bytes()
             + d_mlp_g.bytes()
             + d_mlp_u.bytes()
             + d_mlp_h.bytes()
@@ -844,7 +848,6 @@ impl Hy4GpuRuntime {
             + d_gpu_tok_idx.bytes()
             + d_gpu_tok_w.bytes()
             + d_y_pairs.bytes()
-            + d_eng_kv.bytes()
             + d_logits.bytes()
             + 64 * 1024 * 1024;
 
@@ -914,7 +917,7 @@ impl Hy4GpuRuntime {
 
         if opts.vram_experts_mib > 0 {
             let max_headroom =
-                VRAM_HARD_CAP_BYTES.saturating_sub(base_vram + pcie_vram_bytes + 256 * 1024 * 1024);
+                VRAM_HARD_CAP_BYTES.saturating_sub(base_vram + pcie_vram_bytes + 104 * 1024 * 1024);
             let budget = (opts.vram_experts_mib * 1024 * 1024).min(max_headroom);
             if budget > 8 * 1024 * 1024 {
                 let mut candidates: Vec<(usize, usize, usize, usize, SkCode, SkCode)> = Vec::new();
@@ -1006,27 +1009,33 @@ impl Hy4GpuRuntime {
                 let mut total_buf_bytes = used;
                 if vcache_frac > 0.0 && budget > vcache_base {
                     let vcache_budget = budget - vcache_base;
-                    let mut class_counts: BTreeMap<usize, usize> = BTreeMap::new();
-                    let mut total_non_static = 0usize;
+                    let mut class_weights: BTreeMap<usize, f64> = BTreeMap::new();
+                    let mut total_non_static_w = 0.0f64;
                     for &(ml, eid) in &ordered_pairs {
-                        if is_static[ml * HY4_E + eid] {
+                        let idx = ml * HY4_E + eid;
+                        if is_static[idx] {
                             continue;
                         }
                         if let Some((meta, _)) = weights.arena.expert(ml, eid) {
                             let cap = align4k(meta.body_bytes);
                             if cap > 0 {
-                                *class_counts.entry(cap).or_insert(0) += 1;
-                                total_non_static += 1;
+                                let w = profile_counts
+                                    .as_ref()
+                                    .and_then(|c| c.get(idx).copied())
+                                    .map(|c| c.max(1) as f64)
+                                    .unwrap_or(1.0);
+                                *class_weights.entry(cap).or_insert(0.0) += w;
+                                total_non_static_w += w;
                             }
                         }
                     }
                     let mut is_vcache = vec![false; moe_layers * HY4_E];
                     let mut cursor = vcache_base;
-                    if total_non_static > 0 {
-                        for (&cap, &cc) in &class_counts {
+                    if total_non_static_w > 0.0 {
+                        for (&cap, &cw) in &class_weights {
                             let floor_bytes = ((vcache_budget as f64)
                                 * 0.15
-                                * (cc as f64 / total_non_static as f64))
+                                * (cw / total_non_static_w))
                                 as usize;
                             let floor_slots = (floor_bytes / cap).max(1);
                             let mut taken = 0usize;
@@ -1251,7 +1260,6 @@ impl Hy4GpuRuntime {
             d_kv_b_f32,
             d_qa,
             d_ctx,
-            d_o_buf,
             d_o_proj,
             d_qs1,
             d_d1,
@@ -1262,7 +1270,6 @@ impl Hy4GpuRuntime {
             d_eng_raw,
             d_eng_valid,
             d_eng_er,
-            d_eng_kv,
             d_mlp_g,
             d_mlp_u,
             d_mlp_h,
@@ -1310,6 +1317,7 @@ impl Hy4GpuRuntime {
             scratch_pcie_eids: Vec::with_capacity(HY4_TOPK * 4),
             scratch_miss_counts: [0; HY4_E],
             scratch_pcie_scores: Vec::with_capacity(HY4_TOPK * 4),
+            scratch_pcie_cands: Vec::with_capacity(HY4_E),
             scratch_row_ids: [0u64; ENGRAM_COLS],
             scratch_cpu_seen: [0u8; HY4_E],
             scratch_cpu_unique_eids: Vec::with_capacity(HY4_E),

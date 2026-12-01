@@ -243,6 +243,9 @@ impl Dsv41Runtime {
                 }
                 Ok(false)
             }
+        } else if self.cfg.hc_mult == 4 && (self.cfg.n_embd & 3) == 0 {
+            self.launch_layer_ffn_post(0, nt)?;
+            Ok(false)
         } else {
             let mut fsub = 0usize;
             while fsub < nt {

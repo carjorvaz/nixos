@@ -21,6 +21,35 @@ const HOST_PAGE_SIZE: usize = 4096;
 #[cfg(target_os = "linux")]
 extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+}
+
+#[inline]
+pub(crate) fn fadvise_dontneed_file(file: &std::fs::File, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const PAGE: u64 = 4096;
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        let Some(raw_end) = offset.checked_add(len as u64) else {
+            return;
+        };
+        let start = (offset + PAGE - 1) & !(PAGE - 1);
+        let end = raw_end & !(PAGE - 1);
+        if end > start {
+            // SAFETY: posix_fadvise operates on an open read-only GGUF file descriptor and page-aligned subrange.
+            unsafe {
+                let _ = posix_fadvise(
+                    file.as_raw_fd(),
+                    start as i64,
+                    (end - start) as i64,
+                    POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
 }
 
 #[inline]

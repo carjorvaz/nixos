@@ -5,6 +5,7 @@ mod prefill;
 mod spec;
 pub mod telemetry;
 
+pub use decode::choose_prefill_pcie_take;
 pub use telemetry::{
     Dsv41PhaseTelemetry, RuntimeStats, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
 };
@@ -181,6 +182,8 @@ struct Kernels {
     indexer_topk_sort: CudaFunction,
     gather_attn_kv_f16: CudaFunction,
     attn_softmax_sinks_f16: CudaFunction,
+    gather_raw_span_f16: CudaFunction,
+    attn_softmax_sinks_swa_f16: CudaFunction,
     dsv41_attn_f16: CudaFunction,
 
     dequant_q8_0_soa_f16: CudaFunction,
@@ -467,6 +470,7 @@ impl Drop for Dsv41Runtime {
         let _ = self.stream_soa_repack.synchronize();
         let _ = self.vcache.sync_copy_stream();
         self.moe.wait_cpu_jobs_bg(self.pool);
+        self.moe.stop_r4_prewarm();
     }
 }
 

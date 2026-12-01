@@ -391,6 +391,9 @@ pub struct Dsv41RuntimeConfig {
     pub r4_stats: bool,
     pub r4_async: bool,
     pub r4_iq1m_nolut: bool,
+    pub r4_prewarm_mib: usize,
+    pub r4_prewarm_ms: u64,
+    pub r4_bg_prewarm_mib: usize,
     pub numa_node0: NumaNode0Policy,
     pub vcache_mode: VcacheMode,
     pub vcache_floor: usize,
@@ -450,6 +453,9 @@ impl Default for Dsv41RuntimeConfig {
             r4_stats: false,
             r4_async: true,
             r4_iq1m_nolut: false,
+            r4_prewarm_mib: 0,
+            r4_prewarm_ms: 2000,
+            r4_bg_prewarm_mib: 0,
             numa_node0: NumaNode0Policy::Bind,
             vcache_mode: VcacheMode::Global,
             vcache_floor: DEFAULT_MIN_SLOTS_PER_LAYER,
@@ -489,6 +495,12 @@ fn parse_env_u32(name: &str, raw: &str) -> Result<u32, String> {
     raw.trim()
         .parse::<u32>()
         .map_err(|e| format!("invalid u32 for {name}: {raw:?} ({e})"))
+}
+
+fn parse_env_u64(name: &str, raw: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|e| format!("invalid u64 for {name}: {raw:?} ({e})"))
 }
 
 fn parse_env_u8(name: &str, raw: &str) -> Result<u8, String> {
@@ -646,6 +658,19 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_R4_IQ1M_NOLUT") {
             cfg.r4_iq1m_nolut = parse_env_bool("TI_DSV41_R4_IQ1M_NOLUT", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_PREWARM_MIB") {
+            cfg.r4_prewarm_mib = parse_env_usize("TI_DSV41_R4_PREWARM_MIB", &v)?;
+        } else if cfg.deterministic {
+            cfg.r4_prewarm_mib = 0;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_PREWARM_MS") {
+            cfg.r4_prewarm_ms = parse_env_u64("TI_DSV41_R4_PREWARM_MS", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_BG_PREWARM_MIB") {
+            cfg.r4_bg_prewarm_mib = parse_env_usize("TI_DSV41_R4_BG_PREWARM_MIB", &v)?;
+        } else if cfg.deterministic {
+            cfg.r4_bg_prewarm_mib = 0;
         }
         if let Some(v) = get_ne("TI_DSV41_NUMA_NODE0") {
             cfg.numa_node0 = NumaNode0Policy::parse(&v)

@@ -2,20 +2,25 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use ti_cuda::{CudaContext, CudaEvent, CudaStream, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
+use ti_format::gguf::GgmlType;
 
+use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
 use crate::kv::{Dsv41KvCache, DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_IDX_DIM};
 use crate::vcache::VramExpertLoc;
 
 use super::cuda_graphs::GraphCaptureState;
 use super::{
-    align256, div_ceil, pin_mut_slice, pin_slice, Dsv41Runtime, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES,
-    FP16_STAGE_BYTES, GPU_MOE_MAX_M,
+    align256, div_ceil, pin_mut_slice, pin_slice, DevWeight, Dsv41Runtime, ATTN_SUBCHUNK,
+    BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES, GPU_MOE_MAX_M,
 };
 
 pub(super) struct PrefillProfileState {
     ev_sub: Vec<[CudaEvent; 6]>,
     ev_tail: Option<[CudaEvent; 4]>,
+    ev_pool: Vec<CudaEvent>,
+    spans: Vec<(u8, usize, usize)>,
+    spans_used: usize,
     pre_ms: f64,
     idx_ms: f64,
     attn_ms: f64,
@@ -57,6 +62,9 @@ impl PrefillProfileState {
         Ok(Self {
             ev_sub,
             ev_tail,
+            ev_pool: Vec::new(),
+            spans: Vec::new(),
+            spans_used: 0,
             pre_ms: 0.0,
             idx_ms: 0.0,
             attn_ms: 0.0,
@@ -70,6 +78,39 @@ impl PrefillProfileState {
 
     pub(super) fn is_enabled(&self) -> bool {
         self.ev_tail.is_some()
+    }
+
+    pub(super) fn begin_span(
+        &mut self,
+        phase: u8,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+    ) -> Result<Option<usize>, String> {
+        if self.ev_tail.is_none() {
+            return Ok(None);
+        }
+        let sidx = self.spans_used;
+        let e0 = sidx * 2;
+        let e1 = e0 + 1;
+        while self.ev_pool.len() <= e1 {
+            self.ev_pool.push(ctx.new_event()?);
+        }
+        if sidx < self.spans.len() {
+            self.spans[sidx] = (phase, e0, e1);
+        } else {
+            self.spans.push((phase, e0, e1));
+        }
+        self.spans_used = sidx + 1;
+        self.ev_pool[e0].record(stream)?;
+        Ok(Some(sidx))
+    }
+
+    pub(super) fn end_span(&self, token: Option<usize>, stream: &CudaStream) -> Result<(), String> {
+        if let Some(sidx) = token {
+            let (_, _, e1) = self.spans[sidx];
+            self.ev_pool[e1].record(stream)?;
+        }
+        Ok(())
     }
 
     pub(super) fn record_sub(&self, sub_idx: usize, slot: usize, stream: &CudaStream) -> Result<(), String> {
@@ -95,15 +136,30 @@ impl PrefillProfileState {
         if let Some(ref ev) = self.ev_tail {
             ev[3].record(stream)?;
             stream.synchronize()?;
-            for s in 0..n_subchunks {
-                self.pre_ms += self.ev_sub[s][1].elapsed_ms_since(&self.ev_sub[s][0])? as f64;
-                self.idx_ms += self.ev_sub[s][2].elapsed_ms_since(&self.ev_sub[s][1])? as f64;
-                self.attn_ms += self.ev_sub[s][3].elapsed_ms_since(&self.ev_sub[s][2])? as f64;
-                self.post_ms += self.ev_sub[s][4].elapsed_ms_since(&self.ev_sub[s][3])? as f64;
-                self.sh_ms += self.ev_sub[s][5].elapsed_ms_since(&self.ev_sub[s][4])? as f64;
-            }
-            if hoist_shexp {
-                self.sh_ms += ev[0].elapsed_ms_since(&self.ev_sub[n_subchunks - 1][5])? as f64;
+            if self.spans_used > 0 {
+                for &(phase, e0, e1) in &self.spans[..self.spans_used] {
+                    let ms = self.ev_pool[e1].elapsed_ms_since(&self.ev_pool[e0])? as f64;
+                    match phase {
+                        0 => self.pre_ms += ms,
+                        1 => self.idx_ms += ms,
+                        2 => self.attn_ms += ms,
+                        3 => self.post_ms += ms,
+                        4 => self.sh_ms += ms,
+                        _ => {}
+                    }
+                }
+                self.spans_used = 0;
+            } else {
+                for s in 0..n_subchunks {
+                    self.pre_ms += self.ev_sub[s][1].elapsed_ms_since(&self.ev_sub[s][0])? as f64;
+                    self.idx_ms += self.ev_sub[s][2].elapsed_ms_since(&self.ev_sub[s][1])? as f64;
+                    self.attn_ms += self.ev_sub[s][3].elapsed_ms_since(&self.ev_sub[s][2])? as f64;
+                    self.post_ms += self.ev_sub[s][4].elapsed_ms_since(&self.ev_sub[s][3])? as f64;
+                    self.sh_ms += self.ev_sub[s][5].elapsed_ms_since(&self.ev_sub[s][4])? as f64;
+                }
+                if hoist_shexp {
+                    self.sh_ms += ev[0].elapsed_ms_since(&self.ev_sub[n_subchunks - 1][5])? as f64;
+                }
             }
             self.moe_gpu_ms += ev[1].elapsed_ms_since(&ev[0])? as f64;
             self.cpu_add_ms += ev[2].elapsed_ms_since(&ev[1])? as f64;
@@ -994,6 +1050,38 @@ impl Dsv41Runtime {
         k_sel_layer: usize,
         kq_scale: f32,
     ) -> Result<(), String> {
+        self.run_layer_attn_prefill_tc_impl(
+            il,
+            kv_slot_idx,
+            sub0,
+            local_off,
+            sub_m,
+            sub_pos,
+            active_comp_cache,
+            active_topk,
+            active_n_vis,
+            k_sel_layer,
+            kq_scale,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_layer_attn_prefill_tc_impl(
+        &self,
+        il: usize,
+        kv_slot_idx: usize,
+        sub0: usize,
+        local_off: usize,
+        sub_m: usize,
+        sub_pos: usize,
+        active_comp_cache: u64,
+        active_topk: u64,
+        active_n_vis: u64,
+        k_sel_layer: usize,
+        kq_scale: f32,
+        q_f16_base: Option<u64>,
+    ) -> Result<(), String> {
         const ATTN_TC_B: usize = 64;
         let nh = self.cfg.n_head;
         let hd = DSV41_HEAD_DIM;
@@ -1004,6 +1092,139 @@ impl Dsv41Runtime {
         let mut b0 = 0usize;
         while b0 < sub_m {
             let b_cnt = (sub_m - b0).min(ATTN_TC_B);
+            let q_f16_p = if let Some(qf_base) = q_f16_base {
+                qf_base + (b0 * nh * hd * 2) as u64
+            } else {
+                let dst_p = self.x_f16_stage.as_device_ptr();
+                let q_src_p = self.q.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
+                self.f32_to_f16(q_src_p, dst_p, b_cnt * nh * hd)?;
+                dst_p
+            };
+            let out_dst_p = self.attn_out.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
+            let pos_b_p = self.dev_pos.as_device_ptr() + ((sub0 + b0) * 4) as u64;
+
+            let span_start = (sub_pos + b0).saturating_sub(swa.saturating_sub(1));
+            let span_end = sub_pos + b0 + b_cnt;
+            let span_len = span_end - span_start;
+            let span_stride_k = ((span_len + 7) & !7).max(8);
+            let swa_kv_bytes = align256(span_stride_k * hd * 2);
+            let swa_s_bytes = align256(b_cnt * nh * span_stride_k * 4);
+            let swa_p_bytes = align256(b_cnt * nh * span_stride_k * 2);
+            let use_shared_swa = has_comp_i == 0
+                && b_cnt >= 2
+                && (hd & 7) == 0
+                && swa_kv_bytes + swa_s_bytes + swa_p_bytes <= FP16_STAGE_BYTES;
+
+            if use_shared_swa {
+                let kv_f16_p = self.w_f16_stage.as_device_ptr();
+                let s_f32_p = kv_f16_p + swa_kv_bytes as u64;
+                let p_f16_p = s_f32_p + swa_s_bytes as u64;
+                {
+                    let mut ring_p = kv_ref.raw_rings[il].as_device_ptr();
+                    let mut kv_p = kv_f16_p;
+                    let mut ss_i = span_start as i32;
+                    let mut sl_i = span_len as i32;
+                    let mut sk_i = span_stride_k as i32;
+                    let mut hd_i = hd as i32;
+                    let mut rrs_i = rrs as i32;
+                    // SAFETY: raw_rings and w_f16_stage bounds match k_gather_raw_span_f16 ABI.
+                    unsafe {
+                        self.kernels.gather_raw_span_f16.launch(
+                            (span_stride_k as u32, 1, 1),
+                            (64, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut ring_p as *mut _ as *mut c_void,
+                                &mut kv_p as *mut _ as *mut c_void,
+                                &mut ss_i as *mut _ as *mut c_void,
+                                &mut sl_i as *mut _ as *mut c_void,
+                                &mut sk_i as *mut _ as *mut c_void,
+                                &mut hd_i as *mut _ as *mut c_void,
+                                &mut rrs_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                self._cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    span_stride_k,
+                    b_cnt * nh,
+                    hd,
+                    kq_scale,
+                    kv_f16_p,
+                    hd,
+                    0,
+                    q_f16_p,
+                    hd,
+                    0,
+                    0.0,
+                    s_f32_p,
+                    CUDA_R_32F,
+                    span_stride_k,
+                    0,
+                    1,
+                    &self.stream,
+                )?;
+                {
+                    let mut sp = s_f32_p;
+                    let mut sinks_p = self.weight_bufs[self.layers[il].attn_sinks.buf_idx].as_device_ptr();
+                    let mut pos_p = pos_b_p;
+                    let mut pp = p_f16_p;
+                    let mut b_i = b_cnt as i32;
+                    let mut nh_i = nh as i32;
+                    let mut swa_i = swa as i32;
+                    let mut ss_i = span_start as i32;
+                    let mut sl_i = span_len as i32;
+                    let mut sk_i = span_stride_k as i32;
+                    // SAFETY: score and prob slices inside w_f16_stage match k_attn_softmax_sinks_swa_f16 ABI.
+                    unsafe {
+                        self.kernels.attn_softmax_sinks_swa_f16.launch(
+                            (nh as u32, b_cnt as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut sp as *mut _ as *mut c_void,
+                                &mut sinks_p as *mut _ as *mut c_void,
+                                &mut pos_p as *mut _ as *mut c_void,
+                                &mut pp as *mut _ as *mut c_void,
+                                &mut b_i as *mut _ as *mut c_void,
+                                &mut nh_i as *mut _ as *mut c_void,
+                                &mut swa_i as *mut _ as *mut c_void,
+                                &mut ss_i as *mut _ as *mut c_void,
+                                &mut sl_i as *mut _ as *mut c_void,
+                                &mut sk_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                self._cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    hd,
+                    b_cnt * nh,
+                    span_stride_k,
+                    1.0,
+                    kv_f16_p,
+                    hd,
+                    0,
+                    p_f16_p,
+                    span_stride_k,
+                    0,
+                    0.0,
+                    out_dst_p,
+                    CUDA_R_32F,
+                    hd,
+                    0,
+                    1,
+                    &self.stream,
+                )?;
+                b0 += b_cnt;
+                continue;
+            }
+
             let max_raw = swa.min(sub_pos + b0 + b_cnt);
             let max_k = max_raw + if has_comp_i != 0 { k_sel_layer } else { 0 };
             let stride_k = ((max_k + 7) & !7).max(8);
@@ -1016,15 +1237,9 @@ impl Dsv41Runtime {
             let kv_f16_p = self.w_f16_stage.as_device_ptr();
             let s_f32_p = kv_f16_p + kv_bytes as u64;
             let p_f16_p = s_f32_p + s_bytes as u64;
-            let q_f16_p = self.x_f16_stage.as_device_ptr();
 
-            let q_src_p = self.q.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
-            let out_dst_p = self.attn_out.as_device_ptr() + ((local_off + b0) * nh * hd * 4) as u64;
-            let pos_b_p = self.dev_pos.as_device_ptr() + ((sub0 + b0) * 4) as u64;
             let tk_b_p = if has_comp_i != 0 { active_topk + (b0 * k_sel_layer * 4) as u64 } else { 0 };
             let nv_b_p = if has_comp_i != 0 { active_n_vis + (b0 * 4) as u64 } else { 0 };
-
-            self.f32_to_f16(q_src_p, q_f16_p, b_cnt * nh * hd)?;
 
             {
                 let mut ring_p = kv_ref.raw_rings[il].as_device_ptr();
@@ -1386,6 +1601,1465 @@ impl Dsv41Runtime {
             unsafe {
                 self.kernels.add_inplace.launch((div_ceil(cur_len, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [&mut dst as *mut _ as *mut c_void, &mut src as *mut _ as *mut c_void, &mut n_i as *mut _ as *mut c_void])?;
             }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mixes_hoisted(
+        &self,
+        inp_base: u64,
+        fn_f16_ptr: u64,
+        scale_w: DevWeight,
+        base_w: DevWeight,
+        pre_out: u64,
+        post_out: u64,
+        comb_out: u64,
+        nt: usize,
+    ) -> Result<(), String> {
+        let hc = self.cfg.hc_mult;
+        let hc_dim = hc * self.cfg.n_embd;
+        let mut s0 = 0usize;
+        while s0 < nt {
+            let sm = (nt - s0).min(ATTN_SUBCHUNK);
+            let inp_s = inp_base + (s0 * hc_dim * 4) as u64;
+            self.rms_norm(inp_s, 0, self.hc_flat.as_device_ptr(), sm, hc_dim)?;
+            self.f32_to_f16(
+                self.hc_flat.as_device_ptr(),
+                self.x_f16_stage.as_device_ptr(),
+                sm * hc_dim,
+            )?;
+            self._cublas.gemm_f16_tn_f32(
+                fn_f16_ptr,
+                self.x_f16_stage.as_device_ptr(),
+                self.hc_mixes.as_device_ptr(),
+                sm,
+                24,
+                hc_dim,
+                &self.stream,
+            )?;
+            let mut mixes = self.hc_mixes.as_device_ptr();
+            let mut scale = self.weight_bufs[scale_w.buf_idx].as_device_ptr();
+            let mut base = self.weight_bufs[base_w.buf_idx].as_device_ptr();
+            let mut pre = pre_out + (s0 * hc * 4) as u64;
+            let mut post = post_out + (s0 * hc * 4) as u64;
+            let mut comb = comb_out + (s0 * hc * hc * 4) as u64;
+            let mut nt_i = sm as i32;
+            let mut iters = self.cfg.hc_sinkhorn_iters as i32;
+            let mut eps = self.cfg.hc_eps;
+            // SAFETY: device pointers and shapes match k_hc_mix_sinkhorn kernel ABI.
+            unsafe {
+                self.kernels.hc_mix_sinkhorn.launch(
+                    (div_ceil(sm, 64), 1, 1),
+                    (64, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut mixes as *mut _ as *mut c_void,
+                        &mut scale as *mut _ as *mut c_void,
+                        &mut base as *mut _ as *mut c_void,
+                        &mut pre as *mut _ as *mut c_void,
+                        &mut post as *mut _ as *mut c_void,
+                        &mut comb as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut iters as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            s0 += sm;
+        }
+        Ok(())
+    }
+
+    pub(super) fn can_hoist_prefill_layer(&self, il: usize, nt: usize) -> bool {
+        if nt <= ATTN_SUBCHUNK || self.cfg.hc_mult != 4 || (self.cfg.n_embd & 3) != 0 {
+            return false;
+        }
+        let d = self.cfg.n_embd;
+        let hc = self.cfg.hc_mult;
+        let nh = self.cfg.n_head;
+        let hd = DSV41_HEAD_DIM;
+        let n_lora_q = self.cfg.n_lora_q;
+        let n_ih = self.cfg.indexer_head_count;
+        let idx_dim = DSV41_IDX_DIM;
+        let ng = self.cfg.o_group_count;
+        let out_g = self.cfg.o_lora_rank;
+        let in_g = nh * hd / ng;
+        let ff_exp = self.cfg.n_ff_exp;
+        let n_exp = self.cfg.n_expert;
+        let hc_dim = hc * d;
+        let lyr = &self.layers[il];
+
+        if lyr.hc_attn_fn.n_out != 24
+            || lyr.hc_attn_fn.k_in != hc_dim
+            || lyr.hc_ffn_fn.n_out != 24
+            || lyr.hc_ffn_fn.k_in != hc_dim
+            || lyr.wo_a.ty != GgmlType::Q5_K
+        {
+            return false;
+        }
+        if ATTN_SUBCHUNK * hc_dim * 2 > self.x_f16_stage.bytes()
+            || nt * hc * 4 > self.attn_pre.bytes()
+            || nt * hc * 4 > self.attn_post.bytes()
+            || nt * hc * hc * 4 > self.attn_comb.bytes()
+            || align256(lyr.hc_attn_fn.n_out * lyr.hc_attn_fn.k_in * 2) > FP16_STAGE_BYTES
+        {
+            return false;
+        }
+
+        let stage1_w_bytes = align256(n_lora_q * d * 2)
+            + align256(hd * d * 2)
+            + 2 * align256(hd * d * 2)
+            + align256(n_ih * d * 2);
+        if stage1_w_bytes > FP16_STAGE_BYTES {
+            return false;
+        }
+
+        let stage1_moe_bytes = align256(nt * n_lora_q * 4)
+            + align256(nt * hd * 4)
+            + align256(nt * n_ih * 4)
+            + 3 * align256(nt * hd * 4)
+            + align256(nt * idx_dim * 4);
+        if stage1_moe_bytes > self.dev_moe_out.bytes() {
+            return false;
+        }
+
+        let ratio = self.cfg.compress_ratios[il] as usize;
+        if ratio != 0 && self.cfg.topk_src[il] as usize == il {
+            let iq_w = match lyr.indexer_attn_q_b {
+                Some(w) => w,
+                None => return false,
+            };
+            if align256(iq_w.n_out * iq_w.k_in * 2) > FP16_STAGE_BYTES
+                || nt * n_lora_q * 2 > self.x_f16_stage.bytes()
+                || nt * n_ih * idx_dim * 4 > self.cur_f32.bytes()
+            {
+                return false;
+            }
+        }
+
+        let f16_sub_bytes = ATTN_SUBCHUNK * nh * hd * 2;
+        if (f16_sub_bytes & 255) != 0
+            || align256(lyr.wq_b.n_out * lyr.wq_b.k_in * 2) > FP16_STAGE_BYTES
+            || align256(ng * out_g * in_g * 2) > FP16_STAGE_BYTES
+            || self.q.bytes() < 2 * f16_sub_bytes
+            || self.attn_out.bytes() < (2 * ATTN_SUBCHUNK * ng * out_g * 4).max(ATTN_SUBCHUNK * nh * hd * 4)
+            || nt * ng * out_g * 2 > self.cur_f32.bytes()
+            || 4 * ATTN_SUBCHUNK * n_lora_q * 2 > self.x_f16_stage.bytes()
+        {
+            return false;
+        }
+
+        let stage3_w_bytes = align256(lyr.hc_ffn_fn.n_out * lyr.hc_ffn_fn.k_in * 2)
+            + align256(n_exp * d * 2)
+            + 3 * align256(ff_exp * d * 2);
+        if align256(lyr.wo_b.n_out * lyr.wo_b.k_in * 2) > FP16_STAGE_BYTES
+            || stage3_w_bytes > FP16_STAGE_BYTES
+            || nt * hd * 2 > self.x_f16_stage.bytes()
+            || self.x_f16_stage.bytes() < d * 2
+            || self.x_f16_stage.bytes() < ff_exp * 2
+            || self.q.bytes() < ff_exp * 4
+            || self.attn_out.bytes() < ff_exp * 4
+            || self.oa.bytes() < n_exp * 4
+        {
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_hoisted_prefill_layer(
+        &mut self,
+        il: usize,
+        kv_slot_idx: usize,
+        nt: usize,
+        history: &[i32],
+        start_pos: usize,
+        dspark_active: bool,
+        cand_sub_max: &mut [usize],
+        pf_prof: &mut PrefillProfileState,
+    ) -> Result<(), String> {
+        let d = self.cfg.n_embd;
+        let hc = self.cfg.hc_mult;
+        let nh = self.cfg.n_head;
+        let hd = DSV41_HEAD_DIM;
+        let n_lora_q = self.cfg.n_lora_q;
+        let n_ih = self.cfg.indexer_head_count;
+        let idx_dim = DSV41_IDX_DIM;
+        let ng = self.cfg.o_group_count;
+        let out_g = self.cfg.o_lora_rank;
+        let in_g = nh * hd / ng;
+        let ff_exp = self.cfg.n_ff_exp;
+        let n_exp = self.cfg.n_expert;
+        let n_nope = hd - self.cfg.n_rot;
+        let kq_scale = 1.0f32 / (hd as f32).sqrt();
+        let ratio = self.cfg.compress_ratios[il] as usize;
+        let comp_rope = ratio != 0;
+        let has_kv_src = ratio != 0 && self.cfg.kv_src[il] as usize == il;
+        let has_topk_src = ratio != 0 && self.cfg.topk_src[il] as usize == il;
+        let pick_blk = has_topk_src && self.cfg.cand_src == il as i32;
+        let total_comp_end = if ratio != 0 { (start_pos + nt) / ratio } else { 0 };
+        let total_blk_end = if ratio != 0 {
+            (total_comp_end + self.cfg.cand_block_size - 1) / self.cfg.cand_block_size
+        } else {
+            0
+        };
+        let need_idx = has_topk_src
+            && total_comp_end > 0
+            && !(self.opt_trunk
+                && total_comp_end <= self.cfg.indexer_top_k
+                && (!pick_blk || total_blk_end <= self.cfg.cand_topk_blocks));
+
+        if let Some(ei) = self.cfg.engram_index(il) {
+            if let (Some(ekv), Some(egate)) = (self.layers[il].engram_kv, self.layers[il].engram_gate) {
+                let te = Instant::now();
+                let n_cols = self.cfg.ple_n_heads;
+                let h_dim = self.cfg.ple_head_dim;
+                let hoist_ekv = align256(ekv.n_out * ekv.k_in * 2) <= FP16_STAGE_BYTES
+                    && ATTN_SUBCHUNK * ekv.k_in * 2 <= self.x_f16_stage.bytes();
+                if hoist_ekv {
+                    self.dequant_weight_f16(ekv, self.w_f16_stage.as_device_ptr())?;
+                }
+                let mut sub0 = 0usize;
+                while sub0 < nt {
+                    let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+                    let sub_pos = start_pos + sub0;
+                    engram_hash_sequence(
+                        &self.cfg,
+                        ei,
+                        &history[..sub_pos + sub_m],
+                        sub_pos,
+                        &mut self.host_engram_ids[..sub_m * n_cols],
+                    );
+                    // SAFETY: pin_engram_rows[ei] holds max_chunk * n_cols * h_dim f32 values; subchunks are disjoint.
+                    let eng_out = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (self.pin_engram_rows[ei].as_mut_ptr() as *mut f32)
+                                .add(sub0 * n_cols * h_dim),
+                            sub_m * n_cols * h_dim,
+                        )
+                    };
+                    if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
+                        gather_engram_rows_f32(
+                            engram_tbl,
+                            h_dim,
+                            &self.host_engram_ids[..sub_m * n_cols],
+                            eng_out,
+                        );
+                    } else if let Some((file, base_off, _)) =
+                        self.model.tensor_file_loc("per_layer_token_embd.weight")
+                    {
+                        gather_engram_rows_pread(
+                            file,
+                            base_off,
+                            h_dim,
+                            &self.host_engram_ids[..sub_m * n_cols],
+                            eng_out,
+                            if sub_m >= 64 { Some(self.pool) } else { None },
+                        )
+                        .map_err(|e| format!("engram pread failed: {e}"))?;
+                    }
+                    self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream)?;
+                    self.phase_telemetry.pcie_bytes_moved = self
+                        .phase_telemetry
+                        .pcie_bytes_moved
+                        .saturating_add((sub_m * n_cols * h_dim * 4) as u64);
+                    if hoist_ekv {
+                        self.f32_to_f16(
+                            self.engram_rows_dev[ei].as_device_ptr(),
+                            self.x_f16_stage.as_device_ptr(),
+                            sub_m * ekv.k_in,
+                        )?;
+                        self._cublas.gemm_f16_tn_f32(
+                            self.w_f16_stage.as_device_ptr(),
+                            self.x_f16_stage.as_device_ptr(),
+                            self.engram_kv_proj.as_device_ptr(),
+                            sub_m,
+                            ekv.n_out,
+                            ekv.k_in,
+                            &self.stream,
+                        )?;
+                        let mut x = self.inp_buf.as_device_ptr() + (sub0 * hc * d * 4) as u64;
+                        let mut kvp = self.engram_kv_proj.as_device_ptr();
+                        let mut eg = self.weight_bufs[egate.buf_idx].as_device_ptr();
+                        let mut nt_i = sub_m as i32;
+                        let mut hc_i = hc as i32;
+                        let mut d_i = d as i32;
+                        let mut eps = self.cfg.rms_eps;
+                        // SAFETY: device pointers and dimensions match k_engram_apply ABI.
+                        unsafe {
+                            self.kernels.engram_apply.launch(
+                                (hc as u32, sub_m as u32, 1),
+                                (256, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut x as *mut _ as *mut c_void,
+                                    &mut kvp as *mut _ as *mut c_void,
+                                    &mut eg as *mut _ as *mut c_void,
+                                    &mut nt_i as *mut _ as *mut c_void,
+                                    &mut hc_i as *mut _ as *mut c_void,
+                                    &mut d_i as *mut _ as *mut c_void,
+                                    &mut eps as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
+                    } else {
+                        self.launch_engram_gpu(il, ei, sub0, sub_m)?;
+                    }
+                    sub0 += sub_m;
+                }
+                let eng_us = te.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.engram_us += eng_us;
+                }
+                self.phase_telemetry.engram_us = self.phase_telemetry.engram_us.saturating_add(eng_us);
+            }
+        }
+
+        let sp_pre1 = pf_prof.begin_span(0, &self.ctx, &self.stream)?;
+        let t_pre1 = Instant::now();
+        if dspark_active && (37..=39).contains(&il) {
+            let cap_n = nt.min(DSPARK_CAPTURE_MAX_M);
+            let cap_off = nt - cap_n;
+            self.launch_pool_mhc_mean(
+                self.inp_buf.as_device_ptr() + (cap_off * hc * d * 4) as u64,
+                self.dspark_main_hidden.as_ref().unwrap().as_device_ptr(),
+                cap_n,
+                il - 37,
+            )?;
+        }
+
+        let lyr = &self.layers[il];
+        let hc_attn_fn = lyr.hc_attn_fn;
+        let hc_attn_scale = lyr.hc_attn_scale;
+        let hc_attn_base = lyr.hc_attn_base;
+        let attn_norm_ptr = self.weight_bufs[lyr.attn_norm.buf_idx].as_device_ptr();
+        let wq_a = lyr.wq_a;
+        let wq_b = lyr.wq_b;
+        let wkv = lyr.wkv;
+        let attn_q_a_norm_ptr = self.weight_bufs[lyr.attn_q_a_norm.buf_idx].as_device_ptr();
+        let attn_kv_a_norm_ptr = self.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr();
+        let wo_a = lyr.wo_a;
+        let wo_b = lyr.wo_b;
+        let hc_ffn_fn = lyr.hc_ffn_fn;
+        let hc_ffn_scale = lyr.hc_ffn_scale;
+        let hc_ffn_base = lyr.hc_ffn_base;
+        let ffn_norm_ptr = self.weight_bufs[lyr.ffn_norm.buf_idx].as_device_ptr();
+        let ffn_gate_inp = lyr.ffn_gate_inp;
+        let exp_probs_b_ptr = self.weight_bufs[lyr.exp_probs_b.buf_idx].as_device_ptr();
+        let wg_sh = lyr.ffn_gate_shexp;
+        let wu_sh = lyr.ffn_up_shexp;
+        let wd_sh = lyr.ffn_down_shexp;
+        let comp_wkv = lyr.attn_comp_wkv;
+        let comp_wgate = lyr.attn_comp_wgate;
+        let comp_norm = lyr.attn_comp_norm;
+        let ik_w_opt = lyr.indexer_attn_k;
+        let ik_n_opt = lyr.indexer_k_norm;
+        let iq_w_opt = lyr.indexer_attn_q_b;
+        let iw_w_opt = lyr.indexer_proj;
+
+        let qr_all_p = self.dev_moe_out.as_device_ptr();
+        let kv_cur_all_p = qr_all_p + align256(nt * n_lora_q * 4) as u64;
+        let iw_all_p = kv_cur_all_p + align256(nt * hd * 4) as u64;
+        let comp_kv_all_p = iw_all_p + align256(nt * n_ih * 4) as u64;
+        let comp_score_all_p = comp_kv_all_p + align256(nt * hd * 4) as u64;
+        let comp_latent_all_p = comp_score_all_p + align256(nt * hd * 4) as u64;
+        let ik_all_p = comp_latent_all_p + align256(nt * hd * 4) as u64;
+
+        self.dequant_weight_f16(hc_attn_fn, self.w_f16_stage.as_device_ptr())?;
+        self.hc_mixes_hoisted(
+            self.inp_buf.as_device_ptr(),
+            self.w_f16_stage.as_device_ptr(),
+            hc_attn_scale,
+            hc_attn_base,
+            self.attn_pre.as_device_ptr(),
+            self.attn_post.as_device_ptr(),
+            self.attn_comb.as_device_ptr(),
+            nt,
+        )?;
+        if il == 0 {
+            self.hc_take0(self.inp_buf.as_device_ptr(), self.cur_f32.as_device_ptr(), nt)?;
+        } else {
+            self.hc_pre(
+                self.inp_buf.as_device_ptr(),
+                self.pre_prev.as_device_ptr(),
+                self.cur_f32.as_device_ptr(),
+                nt,
+            )?;
+        }
+        self.rms_norm(
+            self.cur_f32.as_device_ptr(),
+            attn_norm_ptr,
+            self.cur_f32.as_device_ptr(),
+            nt,
+            d,
+        )?;
+
+        let wq_a_f16 = self.w_f16_stage.as_device_ptr();
+        let wkv_f16 = wq_a_f16 + align256(n_lora_q * d * 2) as u64;
+        let comp_wkv_f16 = wkv_f16 + align256(hd * d * 2) as u64;
+        let comp_wgate_f16 = comp_wkv_f16 + align256(hd * d * 2) as u64;
+        let iw_f16 = comp_wgate_f16 + align256(hd * d * 2) as u64;
+
+        self.dequant_weight_f16(wq_a, wq_a_f16)?;
+        self.dequant_weight_f16(wkv, wkv_f16)?;
+        if has_kv_src {
+            self.dequant_weight_f16(comp_wkv.unwrap(), comp_wkv_f16)?;
+            if ratio == 2 {
+                self.dequant_weight_f16(comp_wgate.unwrap(), comp_wgate_f16)?;
+            }
+        }
+        if need_idx {
+            self.dequant_weight_f16(iw_w_opt.unwrap(), iw_f16)?;
+        }
+
+        let s1_tile_m = (self.x_f16_stage.bytes() / (d * 2)).min(nt).min(1024).max(1);
+        let mut t0 = 0usize;
+        while t0 < nt {
+            let tm = (nt - t0).min(s1_tile_m);
+            let cur_t = self.cur_f32.as_device_ptr() + (t0 * d * 4) as u64;
+            let xf_p = self.x_f16_stage.as_device_ptr();
+            self.f32_to_f16(cur_t, xf_p, tm * d)?;
+            self._cublas.gemm_f16_tn_f32(
+                wq_a_f16,
+                xf_p,
+                qr_all_p + (t0 * n_lora_q * 4) as u64,
+                tm,
+                n_lora_q,
+                d,
+                &self.stream,
+            )?;
+            self._cublas.gemm_f16_tn_f32(
+                wkv_f16,
+                xf_p,
+                kv_cur_all_p + (t0 * hd * 4) as u64,
+                tm,
+                hd,
+                d,
+                &self.stream,
+            )?;
+            if has_kv_src {
+                self._cublas.gemm_f16_tn_f32(
+                    comp_wkv_f16,
+                    xf_p,
+                    comp_kv_all_p + (t0 * hd * 4) as u64,
+                    tm,
+                    hd,
+                    d,
+                    &self.stream,
+                )?;
+                if ratio == 2 {
+                    self._cublas.gemm_f16_tn_f32(
+                        comp_wgate_f16,
+                        xf_p,
+                        comp_score_all_p + (t0 * hd * 4) as u64,
+                        tm,
+                        hd,
+                        d,
+                        &self.stream,
+                    )?;
+                }
+            }
+            if need_idx {
+                self._cublas.gemm_f16_tn_f32(
+                    iw_f16,
+                    xf_p,
+                    iw_all_p + (t0 * n_ih * 4) as u64,
+                    tm,
+                    n_ih,
+                    d,
+                    &self.stream,
+                )?;
+            }
+            t0 += tm;
+        }
+
+        self.rms_norm(qr_all_p, attn_q_a_norm_ptr, qr_all_p, nt, n_lora_q)?;
+        self.rms_norm(kv_cur_all_p, attn_kv_a_norm_ptr, kv_cur_all_p, nt, hd)?;
+        self.apply_rope(
+            kv_cur_all_p,
+            self.dev_pos.as_device_ptr(),
+            nt,
+            1,
+            hd,
+            n_nope,
+            comp_rope,
+            1.0,
+        )?;
+        if need_idx {
+            let mut ptr = iw_all_p;
+            let mut s = 1.0f32 / ((n_ih * idx_dim) as f32).sqrt();
+            let mut n_i = (nt * n_ih) as i32;
+            // SAFETY: iw_all_p holds nt * n_ih f32 elements inside dev_moe_out.
+            unsafe {
+                self.kernels.scale_inplace.launch(
+                    (div_ceil(nt * n_ih, 256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut ptr as *mut _ as *mut c_void,
+                        &mut s as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+        }
+        let pre1_us = t_pre1.elapsed().as_micros() as u64;
+        if self.profile_phases {
+            self.stats.trunk_us += pre1_us;
+        }
+        self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(pre1_us);
+        pf_prof.end_span(sp_pre1, &self.stream)?;
+
+        let sp_idx = pf_prof.begin_span(1, &self.ctx, &self.stream)?;
+        let t_idx = Instant::now();
+        if has_kv_src {
+            let kv_slot = Dsv41KvCache::comp_slot_for_src_layer(il).ok_or("bad kv_src")?;
+            let cnorm = comp_norm.unwrap();
+            let ik_w = ik_w_opt.unwrap();
+            let ik_n = ik_n_opt.unwrap();
+            let start_blocks = start_pos / ratio;
+            let end_blocks = (start_pos + nt) / ratio;
+            let n_out = end_blocks - start_blocks;
+
+            if ratio == 2 {
+                if n_out > 0 {
+                    let kv_ref = self.kv_slot(kv_slot_idx);
+                    let mut st_kv = kv_ref.state_kv_r2[kv_slot].as_device_ptr();
+                    let mut st_sc = kv_ref.state_score_r2[kv_slot].as_device_ptr();
+                    let mut ch_kv = comp_kv_all_p;
+                    let mut ch_sc = comp_score_all_p;
+                    let mut cnorm_p = self.weight_bufs[cnorm.buf_idx].as_device_ptr();
+                    let mut out_l = comp_latent_all_p;
+                    let mut sp_i = start_pos as i32;
+                    let mut nt_i = nt as i32;
+                    let mut hd_i = hd as i32;
+                    let mut eps = self.cfg.rms_eps;
+                    // SAFETY: device pointers and shapes match k_compress_r2_finish kernel ABI.
+                    unsafe {
+                        self.kernels.compress_r2_finish.launch(
+                            (n_out as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut st_kv as *mut _ as *mut c_void,
+                                &mut st_sc as *mut _ as *mut c_void,
+                                &mut ch_kv as *mut _ as *mut c_void,
+                                &mut ch_sc as *mut _ as *mut c_void,
+                                &mut cnorm_p as *mut _ as *mut c_void,
+                                &mut out_l as *mut _ as *mut c_void,
+                                &mut sp_i as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut hd_i as *mut _ as *mut c_void,
+                                &mut eps as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                if (start_pos + nt) % 2 == 1 {
+                    let off = (nt - 1) * hd * 4;
+                    let kv_ref = self.kv_slot(kv_slot_idx);
+                    kv_ref.state_kv_r2[kv_slot].copy_from_dev_async(
+                        0,
+                        comp_kv_all_p + off as u64,
+                        hd * 4,
+                        &self.stream,
+                    )?;
+                    kv_ref.state_score_r2[kv_slot].copy_from_dev_async(
+                        0,
+                        comp_score_all_p + off as u64,
+                        hd * 4,
+                        &self.stream,
+                    )?;
+                }
+            } else if n_out > 0 {
+                self.rms_norm(
+                    comp_kv_all_p,
+                    self.weight_bufs[cnorm.buf_idx].as_device_ptr(),
+                    comp_latent_all_p,
+                    n_out,
+                    hd,
+                )?;
+            }
+
+            if n_out > 0 {
+                self.matmul(ik_w, comp_latent_all_p, ik_all_p, n_out, false)?;
+                self.rms_norm(
+                    ik_all_p,
+                    self.weight_bufs[ik_n.buf_idx].as_device_ptr(),
+                    ik_all_p,
+                    n_out,
+                    idx_dim,
+                )?;
+                {
+                    // SAFETY: pin_comp_pos holds max_chunk i32 values and n_out <= nt <= max_chunk.
+                    let cp_sl = unsafe { pin_mut_slice::<i32>(&mut self.pin_comp_pos, n_out) };
+                    for (b, slot) in cp_sl.iter_mut().enumerate() {
+                        *slot = ((start_blocks + b) * ratio) as i32;
+                    }
+                    self.dev_comp_pos.upload_at_async(0, cp_sl, &self.stream)?;
+                }
+                self.apply_rope(
+                    ik_all_p,
+                    self.dev_comp_pos.as_device_ptr(),
+                    n_out,
+                    1,
+                    idx_dim,
+                    idx_dim - self.cfg.n_rot,
+                    true,
+                    1.0,
+                )?;
+                self.apply_rope(
+                    comp_latent_all_p,
+                    self.dev_comp_pos.as_device_ptr(),
+                    n_out,
+                    1,
+                    hd,
+                    n_nope,
+                    true,
+                    1.0,
+                )?;
+                let mut comp_p = comp_latent_all_p;
+                let mut ik_p = ik_all_p;
+                let mut cc_p = self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
+                let mut first_row = start_blocks as i32;
+                let mut n_blk_i = n_out as i32;
+                let mut hd_i = hd as i32;
+                let mut id_i = idx_dim as i32;
+                let mut st_i = DSV41_COMP_STRIDE as i32;
+                // SAFETY: device pointers and strides match k_pack_comp_cache_f16 ABI.
+                unsafe {
+                    self.kernels.pack_comp_cache_f16.launch(
+                        (div_ceil(n_out * DSV41_COMP_STRIDE, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut comp_p as *mut _ as *mut c_void,
+                            &mut ik_p as *mut _ as *mut c_void,
+                            &mut cc_p as *mut _ as *mut c_void,
+                            &mut first_row as *mut _ as *mut c_void,
+                            &mut n_blk_i as *mut _ as *mut c_void,
+                            &mut hd_i as *mut _ as *mut c_void,
+                            &mut id_i as *mut _ as *mut c_void,
+                            &mut st_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        if has_topk_src && total_comp_end > 0 {
+            let kv_src_il = self.cfg.kv_src[il] as usize;
+            let kv_slot = Dsv41KvCache::comp_slot_for_src_layer(kv_src_il).ok_or("bad kv_src")?;
+            let iq_all_p = self.cur_f32.as_device_ptr();
+            if need_idx {
+                self.dequant_weight_f16(iq_w_opt.unwrap(), self.w_f16_stage.as_device_ptr())?;
+                self.f32_to_f16(qr_all_p, self.x_f16_stage.as_device_ptr(), nt * n_lora_q)?;
+                self._cublas.gemm_f16_tn_f32(
+                    self.w_f16_stage.as_device_ptr(),
+                    self.x_f16_stage.as_device_ptr(),
+                    iq_all_p,
+                    nt,
+                    n_ih * idx_dim,
+                    n_lora_q,
+                    &self.stream,
+                )?;
+                self.apply_rope(
+                    iq_all_p,
+                    self.dev_pos.as_device_ptr(),
+                    nt,
+                    n_ih,
+                    idx_dim,
+                    idx_dim - self.cfg.n_rot,
+                    true,
+                    1.0,
+                )?;
+            }
+
+            let mut sub0 = 0usize;
+            while sub0 < nt {
+                let sub_idx = sub0 / ATTN_SUBCHUNK;
+                let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+                let sub_pos = start_pos + sub0;
+                let max_n_comp = (sub_pos + sub_m) / ratio;
+                if max_n_comp > 0 {
+                    let n_vis_dev = if ratio == 2 {
+                        self.dev_n_vis_r2.as_device_ptr() + (sub0 * 4) as u64
+                    } else {
+                        self.dev_n_vis_r1.as_device_ptr() + (sub0 * 4) as u64
+                    };
+                    let topk_sub_ptr =
+                        self.topk_idx.as_device_ptr() + (sub0 * self.cfg.indexer_top_k * 4) as u64;
+                    let cand_sub_ptr = self.cand_blocks.as_device_ptr()
+                        + (sub0 * self.cfg.cand_topk_blocks * 4) as u64;
+                    let n_blk_max =
+                        (max_n_comp + self.cfg.cand_block_size - 1) / self.cfg.cand_block_size;
+                    let skip_idx_score = self.opt_trunk
+                        && max_n_comp <= self.cfg.indexer_top_k
+                        && (!pick_blk || n_blk_max <= self.cfg.cand_topk_blocks);
+
+                    if !skip_idx_score {
+                        let prev_max = cand_sub_max[sub_idx];
+                        let use_blk =
+                            self.cfg.cand_src >= 0 && (il as i32) > self.cfg.cand_src && prev_max > 0;
+                        let mut cb_ptr: u64 = if use_blk { cand_sub_ptr } else { 0 };
+                        let mut n_cb_i: i32 = if use_blk {
+                            let n_blk_prev = (prev_max + self.cfg.cand_block_size - 1)
+                                / self.cfg.cand_block_size;
+                            self.cfg.cand_topk_blocks.min(n_blk_prev) as i32
+                        } else {
+                            0
+                        };
+                        let mut cbs_i = self.cfg.cand_block_size as i32;
+                        let mut iq_p = iq_all_p + (sub0 * n_ih * idx_dim * 4) as u64;
+                        let mut cc_p =
+                            self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
+                        let mut iw_p = iw_all_p + (sub0 * n_ih * 4) as u64;
+                        let mut nv_p = n_vis_dev;
+                        let mut sc_p = self.idx_scores.as_device_ptr();
+                        let mut nt_i = sub_m as i32;
+                        let mut mc_i = max_n_comp as i32;
+                        let mut nih_i = n_ih as i32;
+                        let mut id_i = idx_dim as i32;
+                        let mut st_i = DSV41_COMP_STRIDE as i32;
+                        let mut hd_i = hd as i32;
+                        let total_cand_keys = (n_cb_i as usize) * self.cfg.cand_block_size;
+                        if sub_m >= 32 && max_n_comp >= 128 && n_ih <= 32 && idx_dim == 128 {
+                            let iq_f16_p = self.x_f16_stage.as_device_ptr();
+                            self.f32_to_f16(iq_p, iq_f16_p, sub_m * n_ih * idx_dim)?;
+                            let tile_c = (FP16_STAGE_BYTES / (sub_m * n_ih * 4)).min(2048).max(64);
+                            let mut dots_p = self.w_f16_stage.as_device_ptr();
+                            let mut c0 = 0usize;
+                            while c0 < max_n_comp {
+                                let tile_n = (max_n_comp - c0).min(tile_c);
+                                let ik_tile_p =
+                                    cc_p + ((c0 * DSV41_COMP_STRIDE + hd) * 2) as u64;
+                                self._cublas.gemm_strided_batched_f16_in(
+                                    CUBLAS_OP_T,
+                                    CUBLAS_OP_N,
+                                    tile_n,
+                                    sub_m * n_ih,
+                                    idx_dim,
+                                    1.0,
+                                    ik_tile_p,
+                                    DSV41_COMP_STRIDE,
+                                    0,
+                                    iq_f16_p,
+                                    idx_dim,
+                                    0,
+                                    0.0,
+                                    dots_p,
+                                    CUDA_R_32F,
+                                    tile_n,
+                                    0,
+                                    1,
+                                    &self.stream,
+                                )?;
+                                let mut c0_i = c0 as i32;
+                                let mut tn_i = tile_n as i32;
+                                // SAFETY: dots_p aliases w_f16_stage with >= sub_m * n_ih * tile_n f32 elements.
+                                unsafe {
+                                    self.kernels.indexer_reduce_relu_w.launch(
+                                        (div_ceil(tile_n, 64), sub_m as u32, 1),
+                                        (64, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut dots_p as *mut _ as *mut c_void,
+                                            &mut iw_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut cb_ptr as *mut _ as *mut c_void,
+                                            &mut n_cb_i as *mut _ as *mut c_void,
+                                            &mut cbs_i as *mut _ as *mut c_void,
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut nih_i as *mut _ as *mut c_void,
+                                            &mut c0_i as *mut _ as *mut c_void,
+                                            &mut tn_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                }
+                                c0 += tile_n;
+                            }
+                        } else if use_blk && total_cand_keys < max_n_comp {
+                            let mut n_tot_sc = (sub_m * max_n_comp) as i32;
+                            // SAFETY: sc_p holds sub_m * max_n_comp f32 elements; kernel ABI matches.
+                            unsafe {
+                                self.kernels.fill_neg_inf.launch(
+                                    (div_ceil(sub_m * max_n_comp, 256), 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut sc_p as *mut _ as *mut c_void,
+                                        &mut n_tot_sc as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                                if self.opt_trunk && idx_dim == 128 {
+                                    self.kernels.lightning_indexer_score_cand_fast.launch(
+                                        (div_ceil(total_cand_keys, 4), sub_m as u32, 1),
+                                        (128, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut iq_p as *mut _ as *mut c_void,
+                                            &mut cc_p as *mut _ as *mut c_void,
+                                            &mut iw_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut cb_ptr as *mut _ as *mut c_void,
+                                            &mut n_cb_i as *mut _ as *mut c_void,
+                                            &mut cbs_i as *mut _ as *mut c_void,
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut nih_i as *mut _ as *mut c_void,
+                                            &mut st_i as *mut _ as *mut c_void,
+                                            &mut hd_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                } else {
+                                    self.kernels.lightning_indexer_score_cand.launch(
+                                        (div_ceil(total_cand_keys, 64), sub_m as u32, 1),
+                                        (64, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut iq_p as *mut _ as *mut c_void,
+                                            &mut cc_p as *mut _ as *mut c_void,
+                                            &mut iw_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut cb_ptr as *mut _ as *mut c_void,
+                                            &mut n_cb_i as *mut _ as *mut c_void,
+                                            &mut cbs_i as *mut _ as *mut c_void,
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut nih_i as *mut _ as *mut c_void,
+                                            &mut id_i as *mut _ as *mut c_void,
+                                            &mut st_i as *mut _ as *mut c_void,
+                                            &mut hd_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                }
+                            }
+                        } else {
+                            // SAFETY: sc_p holds sub_m * max_n_comp f32 elements; kernel ABI matches.
+                            unsafe {
+                                if self.opt_trunk && idx_dim == 128 {
+                                    self.kernels.lightning_indexer_score_fast.launch(
+                                        (div_ceil(max_n_comp, 4), sub_m as u32, 1),
+                                        (128, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut iq_p as *mut _ as *mut c_void,
+                                            &mut cc_p as *mut _ as *mut c_void,
+                                            &mut iw_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut cb_ptr as *mut _ as *mut c_void,
+                                            &mut n_cb_i as *mut _ as *mut c_void,
+                                            &mut cbs_i as *mut _ as *mut c_void,
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut nih_i as *mut _ as *mut c_void,
+                                            &mut st_i as *mut _ as *mut c_void,
+                                            &mut hd_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                } else {
+                                    self.kernels.lightning_indexer_score.launch(
+                                        (div_ceil(max_n_comp, 64), sub_m as u32, 1),
+                                        (64, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut iq_p as *mut _ as *mut c_void,
+                                            &mut cc_p as *mut _ as *mut c_void,
+                                            &mut iw_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut cb_ptr as *mut _ as *mut c_void,
+                                            &mut n_cb_i as *mut _ as *mut c_void,
+                                            &mut cbs_i as *mut _ as *mut c_void,
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut nih_i as *mut _ as *mut c_void,
+                                            &mut id_i as *mut _ as *mut c_void,
+                                            &mut st_i as *mut _ as *mut c_void,
+                                            &mut hd_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+
+                    if pick_blk {
+                        let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
+                        cand_sub_max[sub_idx] = max_n_comp;
+                        let bmax_row_bytes = n_blk_max.max(1) * 4;
+                        assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
+                        let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
+                        let mut bmax_p = self.w_f16_stage.as_device_ptr();
+                        let mut mc_i = max_n_comp as i32;
+                        let mut bs_i = self.cfg.cand_block_size as i32;
+                        let mut tkb_i = self.cfg.cand_topk_blocks as i32;
+                        let mut nco_i = n_cand_out as i32;
+                        let mut b_t0 = 0usize;
+                        while b_t0 < sub_m {
+                            let bm = (sub_m - b_t0).min(max_batch);
+                            let mut sc_p =
+                                self.idx_scores.as_device_ptr() + (b_t0 * max_n_comp * 4) as u64;
+                            let mut nv_p = n_vis_dev + (b_t0 * 4) as u64;
+                            let mut cb_out = cand_sub_ptr + (b_t0 * n_cand_out * 4) as u64;
+                            let mut nt_i = bm as i32;
+                            // SAFETY: bmax_p aliases w_f16_stage with >= bm * n_blk_max f32 elements.
+                            unsafe {
+                                self.kernels.cand_pool_topk.launch(
+                                    (bm as u32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut sc_p as *mut _ as *mut c_void,
+                                        &mut nv_p as *mut _ as *mut c_void,
+                                        &mut bmax_p as *mut _ as *mut c_void,
+                                        &mut cb_out as *mut _ as *mut c_void,
+                                        &mut nt_i as *mut _ as *mut c_void,
+                                        &mut mc_i as *mut _ as *mut c_void,
+                                        &mut bs_i as *mut _ as *mut c_void,
+                                        &mut tkb_i as *mut _ as *mut c_void,
+                                        &mut nco_i as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                            }
+                            b_t0 += bm;
+                        }
+                    }
+
+                    let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
+                    let mut sc_p = self.idx_scores.as_device_ptr();
+                    let mut nv_p = n_vis_dev;
+                    let mut tk_out = topk_sub_ptr;
+                    let mut nt_i = sub_m as i32;
+                    let mut mc_i = max_n_comp as i32;
+                    let mut tk_i = k_sel as i32;
+                    // SAFETY: idx_scores and topk_idx bounds match k_indexer_topk_sort ABI.
+                    unsafe {
+                        self.kernels.indexer_topk_sort.launch(
+                            (sub_m as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut sc_p as *mut _ as *mut c_void,
+                                &mut nv_p as *mut _ as *mut c_void,
+                                &mut tk_out as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut mc_i as *mut _ as *mut c_void,
+                                &mut tk_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                sub0 += sub_m;
+            }
+        }
+        let idx_us = t_idx.elapsed().as_micros() as u64;
+        if self.profile_phases {
+            self.stats.attn_us += idx_us;
+        }
+        self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(idx_us);
+        pf_prof.end_span(sp_idx, &self.stream)?;
+
+        let f16_sub_bytes = ATTN_SUBCHUNK * nh * hd * 2;
+        let mut slot_ptrs = [0u64; 4];
+        slot_ptrs[0] = self.q.as_device_ptr();
+        slot_ptrs[1] = slot_ptrs[0] + f16_sub_bytes as u64;
+        let mut macro_subs = 2usize;
+        if self.idx_scores.bytes() >= f16_sub_bytes {
+            slot_ptrs[2] = self.idx_scores.as_device_ptr();
+            macro_subs = 3;
+            if self.idx_scores.bytes() >= 2 * f16_sub_bytes {
+                slot_ptrs[3] = slot_ptrs[2] + f16_sub_bytes as u64;
+                macro_subs = 4;
+            }
+        }
+
+        let oa_f16_all_p = self.cur_f32.as_device_ptr();
+        let n_subchunks = (nt + ATTN_SUBCHUNK - 1) / ATTN_SUBCHUNK;
+        let kv_slot_opt = if ratio != 0 {
+            Some(Dsv41KvCache::comp_slot_for_src_layer(self.cfg.kv_src[il] as usize).ok_or("bad kv_src")?)
+        } else {
+            None
+        };
+        let raw_ring_ptr = self.kv_slot(kv_slot_idx).raw_rings[il].as_device_ptr();
+        let raw_ring_size = self.kv_slot(kv_slot_idx).raw_ring_size;
+        let comp_cache_ptr = kv_slot_opt
+            .map(|ks| self.kv_slot(kv_slot_idx).comp_caches[ks].as_device_ptr())
+            .unwrap_or(0);
+
+        let mut macro_sub0 = 0usize;
+        while macro_sub0 < n_subchunks {
+            let m_subs = (n_subchunks - macro_sub0).min(macro_subs);
+            let macro_tok0 = macro_sub0 * ATTN_SUBCHUNK;
+            let macro_toks = (nt - macro_tok0).min(m_subs * ATTN_SUBCHUNK);
+
+            let sp_wqb = pf_prof.begin_span(0, &self.ctx, &self.stream)?;
+            let t_wqb = Instant::now();
+            self.dequant_weight_f16(wq_b, self.w_f16_stage.as_device_ptr())?;
+            self.f32_to_f16(
+                qr_all_p + (macro_tok0 * n_lora_q * 4) as u64,
+                self.x_f16_stage.as_device_ptr(),
+                macro_toks * n_lora_q,
+            )?;
+            for s in 0..m_subs {
+                let sub0 = (macro_sub0 + s) * ATTN_SUBCHUNK;
+                let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+                let qr_f16_s =
+                    self.x_f16_stage.as_device_ptr() + (s * ATTN_SUBCHUNK * n_lora_q * 2) as u64;
+                self._cublas.gemm_f16_tn_f32(
+                    self.w_f16_stage.as_device_ptr(),
+                    qr_f16_s,
+                    self.attn_out.as_device_ptr(),
+                    sub_m,
+                    nh * hd,
+                    n_lora_q,
+                    &self.stream,
+                )?;
+                self.apply_rope(
+                    self.attn_out.as_device_ptr(),
+                    self.dev_pos.as_device_ptr() + (sub0 * 4) as u64,
+                    sub_m,
+                    nh,
+                    hd,
+                    n_nope,
+                    comp_rope,
+                    1.0,
+                )?;
+                self.f32_to_f16(self.attn_out.as_device_ptr(), slot_ptrs[s], sub_m * nh * hd)?;
+            }
+            let wqb_us = t_wqb.elapsed().as_micros() as u64;
+            if self.profile_phases {
+                self.stats.trunk_us += wqb_us;
+            }
+            self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(wqb_us);
+            pf_prof.end_span(sp_wqb, &self.stream)?;
+
+            for s in 0..m_subs {
+                let sub0 = (macro_sub0 + s) * ATTN_SUBCHUNK;
+                let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+                let sub_pos = start_pos + sub0;
+
+                let sp_at = pf_prof.begin_span(2, &self.ctx, &self.stream)?;
+                let t_at = Instant::now();
+                {
+                    let mut kv_p = kv_cur_all_p + (sub0 * hd * 4) as u64;
+                    let mut ring_p = raw_ring_ptr;
+                    let mut pos_p = self.dev_pos.as_device_ptr() + (sub0 * 4) as u64;
+                    let mut nt_i = sub_m as i32;
+                    let mut hd_i = hd as i32;
+                    let mut rs_i = raw_ring_size as i32;
+                    // SAFETY: kv_cur_all_p and raw_rings bounds match k_kv_write_raw_f16 ABI.
+                    unsafe {
+                        self.kernels.kv_write_raw_f16.launch(
+                            (div_ceil(sub_m * hd, 256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut kv_p as *mut _ as *mut c_void,
+                                &mut ring_p as *mut _ as *mut c_void,
+                                &mut pos_p as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut hd_i as *mut _ as *mut c_void,
+                                &mut rs_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                let max_n_comp = if ratio != 0 { (sub_pos + sub_m) / ratio } else { 0 };
+                let (active_cc, active_tk, active_nv, k_sel_layer) = if max_n_comp > 0 {
+                    let nv_dev = if ratio == 2 {
+                        self.dev_n_vis_r2.as_device_ptr() + (sub0 * 4) as u64
+                    } else {
+                        self.dev_n_vis_r1.as_device_ptr() + (sub0 * 4) as u64
+                    };
+                    (
+                        comp_cache_ptr,
+                        self.topk_idx.as_device_ptr() + (sub0 * self.cfg.indexer_top_k * 4) as u64,
+                        nv_dev,
+                        max_n_comp.min(self.cfg.indexer_top_k),
+                    )
+                } else {
+                    (0u64, 0u64, 0u64, 0usize)
+                };
+
+                self.run_layer_attn_prefill_tc_impl(
+                    il,
+                    kv_slot_idx,
+                    sub0,
+                    0,
+                    sub_m,
+                    sub_pos,
+                    active_cc,
+                    active_tk,
+                    active_nv,
+                    k_sel_layer,
+                    kq_scale,
+                    Some(slot_ptrs[s]),
+                )?;
+                let raw_kv_rows = (sub_pos + sub_m).min(self.cfg.sliding_window) as u64;
+                let kv_read_bytes = raw_kv_rows
+                    .saturating_mul((hd * 2) as u64)
+                    .saturating_add((k_sel_layer as u64).saturating_mul((DSV41_COMP_STRIDE * 2) as u64));
+                self.phase_telemetry.vram_bytes_moved = self
+                    .phase_telemetry
+                    .vram_bytes_moved
+                    .saturating_add(kv_read_bytes);
+                let at_us = t_at.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.attn_us += at_us;
+                }
+                self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(at_us);
+                pf_prof.end_span(sp_at, &self.stream)?;
+
+                let sp_ir = pf_prof.begin_span(3, &self.ctx, &self.stream)?;
+                let t_ir = Instant::now();
+                self.apply_rope(
+                    self.attn_out.as_device_ptr(),
+                    self.dev_pos.as_device_ptr() + (sub0 * 4) as u64,
+                    sub_m,
+                    nh,
+                    hd,
+                    n_nope,
+                    comp_rope,
+                    -1.0,
+                )?;
+                self.f32_to_f16(self.attn_out.as_device_ptr(), slot_ptrs[s], sub_m * nh * hd)?;
+                let ir_us = t_ir.elapsed().as_micros() as u64;
+                if self.profile_phases {
+                    self.stats.trunk_us += ir_us;
+                }
+                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(ir_us);
+                pf_prof.end_span(sp_ir, &self.stream)?;
+            }
+
+            let sp_woa = pf_prof.begin_span(3, &self.ctx, &self.stream)?;
+            let t_woa = Instant::now();
+            {
+                let mut w_p = self.weight_bufs[wo_a.buf_idx].as_device_ptr();
+                let mut wf_p = self.w_f16_stage.as_device_ptr();
+                let mut tot_out = (ng * out_g) as i32;
+                let mut in_g_i = in_g as i32;
+                let nb = in_g >> 8;
+                // SAFETY: wo_a is Q5_K of shape (ng * out_g, in_g) and fits in w_f16_stage.
+                unsafe {
+                    self.kernels.dequant_q5_k_f16.launch(
+                        (div_ceil(ng * out_g * nb, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut w_p as *mut _ as *mut c_void,
+                            &mut wf_p as *mut _ as *mut c_void,
+                            &mut tot_out as *mut _ as *mut c_void,
+                            &mut in_g_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            for pair in 0..2 {
+                let s_start = pair * 2;
+                if s_start >= m_subs {
+                    break;
+                }
+                let s_end = (s_start + 2).min(m_subs);
+                let pair_tok0 = (macro_sub0 + s_start) * ATTN_SUBCHUNK;
+                let pair_m = (nt - pair_tok0).min((s_end - s_start) * ATTN_SUBCHUNK);
+                self._cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    out_g,
+                    pair_m,
+                    in_g,
+                    1.0,
+                    self.w_f16_stage.as_device_ptr(),
+                    in_g,
+                    (out_g * in_g) as i64,
+                    slot_ptrs[s_start],
+                    ng * in_g,
+                    in_g as i64,
+                    0.0,
+                    self.attn_out.as_device_ptr(),
+                    CUDA_R_32F,
+                    ng * out_g,
+                    out_g as i64,
+                    ng,
+                    &self.stream,
+                )?;
+                self.f32_to_f16(
+                    self.attn_out.as_device_ptr(),
+                    oa_f16_all_p + (pair_tok0 * ng * out_g * 2) as u64,
+                    pair_m * ng * out_g,
+                )?;
+            }
+            let woa_us = t_woa.elapsed().as_micros() as u64;
+            if self.profile_phases {
+                self.stats.trunk_us += woa_us;
+            }
+            self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(woa_us);
+            pf_prof.end_span(sp_woa, &self.stream)?;
+
+            macro_sub0 += m_subs;
+        }
+
+        let sp_wob = pf_prof.begin_span(3, &self.ctx, &self.stream)?;
+        let t_wob = Instant::now();
+        self.dequant_weight_f16(wo_b, self.w_f16_stage.as_device_ptr())?;
+        self._cublas.gemm_f16_tn_f32(
+            self.w_f16_stage.as_device_ptr(),
+            oa_f16_all_p,
+            self.dev_moe_out.as_device_ptr(),
+            nt,
+            d,
+            ng * out_g,
+            &self.stream,
+        )?;
+
+        let hc_ffn_f16_p = self.w_f16_stage.as_device_ptr();
+        let gate_inp_f16_p = hc_ffn_f16_p + align256(hc_ffn_fn.n_out * hc_ffn_fn.k_in * 2) as u64;
+        let wg_sh_f16_p = gate_inp_f16_p + align256(n_exp * d * 2) as u64;
+        let wu_sh_f16_p = wg_sh_f16_p + align256(ff_exp * d * 2) as u64;
+        let wd_sh_f16_p = wu_sh_f16_p + align256(ff_exp * d * 2) as u64;
+        self.dequant_weight_f16(hc_ffn_fn, hc_ffn_f16_p)?;
+        self.dequant_weight_f16(ffn_gate_inp, gate_inp_f16_p)?;
+        let wob_us = t_wob.elapsed().as_micros() as u64;
+        if self.profile_phases {
+            self.stats.trunk_us += wob_us;
+        }
+        self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(wob_us);
+        pf_prof.end_span(sp_wob, &self.stream)?;
+
+        let sp_shw = pf_prof.begin_span(4, &self.ctx, &self.stream)?;
+        let t_shw = Instant::now();
+        self.dequant_weight_f16(wg_sh, wg_sh_f16_p)?;
+        self.dequant_weight_f16(wu_sh, wu_sh_f16_p)?;
+        self.dequant_weight_f16(wd_sh, wd_sh_f16_p)?;
+        let shw_us = t_shw.elapsed().as_micros() as u64;
+        if self.profile_phases {
+            self.stats.trunk_us += shw_us;
+        }
+        self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(shw_us);
+        pf_prof.end_span(sp_shw, &self.stream)?;
+
+        let s3_tile_m = 1024usize
+            .min(self.x_f16_stage.bytes() / (d * 2))
+            .min(self.x_f16_stage.bytes() / (ff_exp * 2))
+            .min(self.q.bytes() / (ff_exp * 4))
+            .min(self.attn_out.bytes() / (ff_exp * 4))
+            .min(self.oa.bytes() / (n_exp * 4))
+            .max(1);
+        let clamp_sh = self.cfg.swiglu_clamp_shexp[il];
+        let mut s3_t0 = 0usize;
+        while s3_t0 < nt {
+            let tm = (nt - s3_t0).min(s3_tile_m);
+            let inp_t = self.inp_buf.as_device_ptr() + (s3_t0 * hc * d * 4) as u64;
+            let cur_t = self.cur_f32.as_device_ptr() + (s3_t0 * d * 4) as u64;
+            let out_t = self.dev_moe_out.as_device_ptr() + (s3_t0 * d * 4) as u64;
+            let attn_pre_t = self.attn_pre.as_device_ptr() + (s3_t0 * hc * 4) as u64;
+            let attn_post_t = self.attn_post.as_device_ptr() + (s3_t0 * hc * 4) as u64;
+            let attn_comb_t = self.attn_comb.as_device_ptr() + (s3_t0 * hc * hc * 4) as u64;
+            let pre_prev_t = self.pre_prev.as_device_ptr() + (s3_t0 * hc * 4) as u64;
+            let ffn_post_t = self.ffn_post.as_device_ptr() + (s3_t0 * hc * 4) as u64;
+            let ffn_comb_t = self.ffn_comb.as_device_ptr() + (s3_t0 * hc * hc * 4) as u64;
+
+            let sp_post = pf_prof.begin_span(3, &self.ctx, &self.stream)?;
+            let t_post = Instant::now();
+            {
+                let mut cur = out_t;
+                let mut res = inp_t;
+                let mut post = attn_post_t;
+                let mut comb = attn_comb_t;
+                let mut nt_i = tm as i32;
+                let mut d_i = d as i32;
+                // SAFETY: device pointers and shapes match k_hc_post_inplace ABI.
+                unsafe {
+                    self.kernels.hc_post_inplace.launch(
+                        (div_ceil(tm * (d / 4), 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut cur as *mut _ as *mut c_void,
+                            &mut res as *mut _ as *mut c_void,
+                            &mut post as *mut _ as *mut c_void,
+                            &mut comb as *mut _ as *mut c_void,
+                            &mut nt_i as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            self.hc_mixes_hoisted(
+                inp_t,
+                hc_ffn_f16_p,
+                hc_ffn_scale,
+                hc_ffn_base,
+                pre_prev_t,
+                ffn_post_t,
+                ffn_comb_t,
+                tm,
+            )?;
+            self.hc_pre(inp_t, attn_pre_t, cur_t, tm)?;
+            self.rms_norm(cur_t, ffn_norm_ptr, cur_t, tm, d)?;
+
+            let xf_p = self.x_f16_stage.as_device_ptr();
+            self.f32_to_f16(cur_t, xf_p, tm * d)?;
+            self._cublas.gemm_f16_tn_f32(
+                gate_inp_f16_p,
+                xf_p,
+                self.oa.as_device_ptr(),
+                tm,
+                n_exp,
+                d,
+                &self.stream,
+            )?;
+            {
+                let mut l_p = self.oa.as_device_ptr();
+                let mut b_p = exp_probs_b_ptr;
+                let mut ids_p =
+                    self.dev_topk_ids.as_device_ptr() + (s3_t0 * self.cfg.n_expert_used * 4) as u64;
+                let mut w_p = self.dev_topk_weights.as_device_ptr()
+                    + (s3_t0 * self.cfg.n_expert_used * 4) as u64;
+                let mut nt_i = tm as i32;
+                let mut ne_i = n_exp as i32;
+                let mut tk_i = self.cfg.n_expert_used as i32;
+                let mut ws = if self.cfg.n_expert_used > 1 {
+                    self.cfg.expert_weights_scale
+                } else {
+                    1.0
+                };
+                // SAFETY: oa holds tm * n_exp logits and topk buffers hold nt * n_expert_used entries.
+                unsafe {
+                    if self.opt_trunk && n_exp <= 512 && self.cfg.n_expert_used <= 16 {
+                        self.kernels.moe_route_fast.launch(
+                            (tm as u32, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut l_p as *mut _ as *mut c_void,
+                                &mut b_p as *mut _ as *mut c_void,
+                                &mut ids_p as *mut _ as *mut c_void,
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut ne_i as *mut _ as *mut c_void,
+                                &mut tk_i as *mut _ as *mut c_void,
+                                &mut ws as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    } else {
+                        self.kernels.moe_route.launch(
+                            (tm as u32, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut l_p as *mut _ as *mut c_void,
+                                &mut b_p as *mut _ as *mut c_void,
+                                &mut ids_p as *mut _ as *mut c_void,
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut ne_i as *mut _ as *mut c_void,
+                                &mut tk_i as *mut _ as *mut c_void,
+                                &mut ws as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+            }
+            self.ev_router_ready.record(&self.stream)?;
+            self.stream_d2h.wait_event(&self.ev_router_ready)?;
+            let ids_off = s3_t0 * self.cfg.n_expert_used;
+            let ids_n = tm * self.cfg.n_expert_used;
+            let cur_off = s3_t0 * d;
+            let cur_n = tm * d;
+            // SAFETY: pinned host slices cover disjoint [s3_t0..s3_t0+tm] ranges within allocated buffers.
+            unsafe {
+                let id_sl = core::slice::from_raw_parts_mut(
+                    (self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off),
+                    ids_n,
+                );
+                let w_sl = core::slice::from_raw_parts_mut(
+                    (self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off),
+                    ids_n,
+                );
+                let c_sl = core::slice::from_raw_parts_mut(
+                    (self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off),
+                    cur_n,
+                );
+                self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
+                self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
+                self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+            }
+            self.phase_telemetry.pcie_bytes_moved = self
+                .phase_telemetry
+                .pcie_bytes_moved
+                .saturating_add((ids_n * 8 + cur_n * 4) as u64);
+            let post_us = t_post.elapsed().as_micros() as u64;
+            if self.profile_phases {
+                self.stats.trunk_us += post_us;
+            }
+            self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(post_us);
+            pf_prof.end_span(sp_post, &self.stream)?;
+
+            let sp_sh = pf_prof.begin_span(4, &self.ctx, &self.stream)?;
+            let t_sh = Instant::now();
+            let sh_g_p = self.q.as_device_ptr();
+            let sh_u_p = self.attn_out.as_device_ptr();
+            self._cublas.gemm_f16_tn_f32(wg_sh_f16_p, xf_p, sh_g_p, tm, ff_exp, d, &self.stream)?;
+            self._cublas.gemm_f16_tn_f32(wu_sh_f16_p, xf_p, sh_u_p, tm, ff_exp, d, &self.stream)?;
+            {
+                let n_swi = tm * ff_exp;
+                let mut g_p = sh_g_p;
+                let mut u_p = sh_u_p;
+                let mut n_i = n_swi as i32;
+                let mut cl = clamp_sh;
+                // SAFETY: q and attn_out each hold >= tm * ff_exp f32 elements.
+                unsafe {
+                    self.kernels.swiglu_clamp.launch(
+                        (div_ceil(n_swi, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut g_p as *mut _ as *mut c_void,
+                            &mut u_p as *mut _ as *mut c_void,
+                            &mut g_p as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut cl as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            self.f32_to_f16(sh_g_p, xf_p, tm * ff_exp)?;
+            self._cublas.gemm_f16_tn_f32(wd_sh_f16_p, xf_p, out_t, tm, d, ff_exp, &self.stream)?;
+            let sh_us = t_sh.elapsed().as_micros() as u64;
+            if self.profile_phases {
+                self.stats.trunk_us += sh_us;
+            }
+            self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sh_us);
+            pf_prof.end_span(sp_sh, &self.stream)?;
+
+            s3_t0 += tm;
         }
         Ok(())
     }

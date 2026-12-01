@@ -117,6 +117,11 @@ impl Hy4GpuRuntime {
         mc: usize,
         hi: bool,
     ) -> Result<(), String> {
+        assert!(
+            mc.saturating_mul(k) <= self.d_qs1.bytes(),
+            "q8 quant scratch overflow: mc={mc} k={k} cap={}",
+            self.d_qs1.bytes()
+        );
         let (mut px, mut pq1, mut pd1, mut ps1, mut pq2, mut pd2, mut ps2) = (
             x_dptr,
             self.d_qs1.as_device_ptr(),
@@ -636,7 +641,7 @@ impl Hy4GpuRuntime {
                 prep_eng,
                 &eh.key_projs[j],
                 self.d_eng_er.as_device_ptr(),
-                self.d_eng_kv.as_device_ptr() + (j * sub_m * cfg.hidden * 4) as u64,
+                self.d_qa.as_device_ptr() + (j * sub_m * cfg.hidden * 4) as u64,
                 sub_m,
                 hi,
             )?;
@@ -645,13 +650,13 @@ impl Hy4GpuRuntime {
             prep_eng,
             &eh.value_proj,
             self.d_eng_er.as_device_ptr(),
-            self.d_eng_kv.as_device_ptr() + (4 * sub_m * cfg.hidden * 4) as u64,
+            self.d_qa.as_device_ptr() + (4 * sub_m * cfg.hidden * 4) as u64,
             sub_m,
             hi,
         )?;
         let (mut px, mut pkv, mut pkvb, mut peg, mut ppg, mut phcs) = (
             self.d_x.as_device_ptr() + (sub0 * cfg.hc_mult * cfg.hidden * 4) as u64,
-            self.d_eng_kv.as_device_ptr(),
+            self.d_qa.as_device_ptr(),
             ec.d_kvb.as_device_ptr(),
             ec.d_egate.as_device_ptr(),
             ec.d_pre_gamma.as_device_ptr(),
@@ -743,7 +748,7 @@ impl Hy4GpuRuntime {
             x_cur,
             self.d_gate.as_device_ptr(),
             sub_m,
-            hi,
+            false,
         )?;
         self.trunk_linear_prepared_t(
             prep_cur,
@@ -924,11 +929,11 @@ impl Hy4GpuRuntime {
                     self.d_ctx.as_device_ptr(),
                     l.kv_b.dev_ptr,
                     self.d_gate.as_device_ptr(),
-                    self.d_o_buf.as_device_ptr(),
+                    self.d_q_b.as_device_ptr(),
                 );
                 let (mut nh_i, mut m_i, mut fr, mut cid) =
                     (l.nh as i32, sub_m as i32, fp16_i, l.kv_b_code);
-                // SAFETY: d_ctx, kv_b, d_gate, and d_o_buf cover sub_m x l.nh outputs.
+                // SAFETY: d_ctx, kv_b, d_gate, and d_q_b cover sub_m x l.nh outputs.
                 unsafe {
                     let mut a: [*mut c_void; 8] = [
                         &mut pctx as *mut _ as *mut c_void,
@@ -953,7 +958,7 @@ impl Hy4GpuRuntime {
             let pl = self.prefill_layout;
             let ws = self.d_kv_b_f32.as_device_ptr();
             let q_f16_ptr = ws + pl.q_f16_off as u64;
-            let qb_f16_ptr = ws + pl.qb_f16_off as u64;
+            let qb_f16_ptr = self.d_ctx.as_device_ptr();
             let kv_b_f16_ptr = self.d_w_f16.as_device_ptr();
 
             if l.kv_b_code == 0 {
@@ -1080,12 +1085,13 @@ impl Hy4GpuRuntime {
             let ctx_f16_ptr = q_f16_ptr;
             if let Some((p0, swa_ring)) = sub_contig_prefill {
                 let k_tile_ptr = ws + pl.k_tile_off as u64;
-                let s_tile_ptr = ws + pl.s_tile_off as u64;
-                let p_tile_ptr = ws + pl.p_tile_off as u64;
-                let ctx_tile_ptr = ws + pl.ctx_tile_off as u64;
-                let m_state_ptr = ws + pl.m_state_off as u64;
-                let l_state_ptr = ws + pl.l_state_off as u64;
-                let tile_corr_ptr = ws + pl.tile_corr_off as u64;
+                let qa_ws = self.d_qa.as_device_ptr();
+                let s_tile_ptr = qa_ws + pl.s_tile_off as u64;
+                let p_tile_ptr = qa_ws + pl.p_tile_off as u64;
+                let ctx_tile_ptr = qa_ws + pl.ctx_tile_off as u64;
+                let m_state_ptr = qa_ws + pl.m_state_off as u64;
+                let l_state_ptr = qa_ws + pl.l_state_off as u64;
+                let tile_corr_ptr = qa_ws + pl.tile_corr_off as u64;
 
                 {
                     let (mut ps, mut pm, mut plst, mut pctx) = (
@@ -1186,14 +1192,17 @@ impl Hy4GpuRuntime {
                         }
                     }
 
+                    let max_hc_tile = (pl.s_tile_cap_elems / (sub_m * k_len).max(1))
+                        .min(pl.hc)
+                        .max(1);
                     let mut h0 = 0usize;
                     while h0 < l.nh {
-                        let hc = pl.hc.min(l.nh - h0);
+                        let hc = max_hc_tile.min(l.nh - h0);
                         cb.gemm_strided_batched_f16_in(
                             CUBLAS_OP_T,
                             CUBLAS_OP_N,
                             k_len,
-                            sub_m,
+                            hc * sub_m,
                             576,
                             0.0625,
                             k_tile_ptr,
@@ -1201,13 +1210,13 @@ impl Hy4GpuRuntime {
                             0,
                             q_f16_ptr + (h0 * sub_m * 576 * 2) as u64,
                             576,
-                            (sub_m * 576) as i64,
+                            0,
                             0.0,
                             s_tile_ptr,
                             CUDA_R_32F,
                             k_len,
-                            (sub_m * k_len) as i64,
-                            hc,
+                            0,
+                            1,
                             &self.stream,
                         )?;
 
@@ -1269,7 +1278,7 @@ impl Hy4GpuRuntime {
                             CUBLAS_OP_N,
                             CUBLAS_OP_N,
                             512,
-                            sub_m,
+                            hc * sub_m,
                             k_len,
                             1.0,
                             k_tile_ptr,
@@ -1277,13 +1286,13 @@ impl Hy4GpuRuntime {
                             0,
                             p_tile_ptr,
                             k_len,
-                            (sub_m * k_len) as i64,
+                            0,
                             0.0,
                             ctx_tile_ptr,
                             CUDA_R_32F,
                             512,
-                            (sub_m * 512) as i64,
-                            hc,
+                            0,
+                            1,
                             &self.stream,
                         )?;
 
@@ -1461,7 +1470,7 @@ impl Hy4GpuRuntime {
                 l.nh * 512,
                 512,
                 0.0,
-                self.d_o_buf.as_device_ptr(),
+                self.d_q_b.as_device_ptr(),
                 CUDA_R_32F,
                 l.nh * 256,
                 256,
@@ -1470,9 +1479,9 @@ impl Hy4GpuRuntime {
             )?;
 
             {
-                let (mut po, mut pg) = (self.d_o_buf.as_device_ptr(), self.d_gate.as_device_ptr());
+                let (mut po, mut pg) = (self.d_q_b.as_device_ptr(), self.d_gate.as_device_ptr());
                 let (mut n_el, mut fr) = ((sub_m * l.nh * 256) as i32, fp16_i);
-                // SAFETY: d_o_buf and d_gate hold sub_m * l.nh * 256 elements within allocated buffers.
+                // SAFETY: d_q_b and d_gate hold sub_m * l.nh * 256 elements within allocated buffers.
                 unsafe {
                     let mut a: [*mut c_void; 4] = [
                         &mut po as *mut _ as *mut c_void,
@@ -1596,10 +1605,10 @@ impl Hy4GpuRuntime {
                 self.d_ctx.as_device_ptr(),
                 self.d_kv_b_f32.as_device_ptr(),
                 self.d_gate.as_device_ptr(),
-                self.d_o_buf.as_device_ptr(),
+                self.d_q_b.as_device_ptr(),
             );
             let (mut nh_i, mut m_i, mut fr) = (l.nh as i32, sub_m as i32, fp16_i);
-            // SAFETY: d_ctx, d_kv_b_f32, d_gate, and d_o_buf cover sub_m x l.nh outputs.
+            // SAFETY: d_ctx, d_kv_b_f32, d_gate, and d_q_b cover sub_m x l.nh outputs.
             unsafe {
                 let mut a: [*mut c_void; 7] = [
                     &mut pctx as *mut _ as *mut c_void,
@@ -1622,10 +1631,10 @@ impl Hy4GpuRuntime {
 
         self.trunk_linear_t(
             &l.o_proj,
-            self.d_o_buf.as_device_ptr(),
+            self.d_q_b.as_device_ptr(),
             self.d_o_proj.as_device_ptr(),
             sub_m,
-            hi,
+            false,
         )?;
         self.launch_hc_post_slice(
             self.d_o_proj.as_device_ptr(),
@@ -1794,7 +1803,14 @@ impl Hy4GpuRuntime {
             .as_ref()
             .ok_or_else(|| format!("missing sh_down on layer {il}"))?;
         let x_cur = self.d_cur.as_device_ptr() + (sub0 * cfg.hidden * 4) as u64;
-        let prep_sh = self.prepare_linear_input(x_cur, sub_m, sg.k, hi)?;
+        let prep_sh = if sub0 == 0
+            && sub_m <= 8
+            && l.router_gate.is_some_and(|rg| rg.k == sg.k)
+        {
+            PreparedLinearInput::Q8G64
+        } else {
+            self.prepare_linear_input(x_cur, sub_m, sg.k, hi)?
+        };
         self.trunk_linear_prepared_t(
             prep_sh,
             sg,
@@ -1946,9 +1962,8 @@ impl Hy4GpuRuntime {
             && sub_f32 <= self.d_f3m.bytes()
             && sub_f32 <= self.d_y_pairs.bytes()
             && sub_f32 <= self.d_cur.bytes()
-            && sub_f16 <= self.d_z_in.bytes()
-            && sub_f16 <= self.d_z_out.bytes()
-            && 2 * sub_f16 <= self.d_gate.bytes();
+            && 2 * sub_f16 <= self.d_gate.bytes()
+            && 2 * sub_f16 <= self.d_y_pairs.bytes();
         dsa8_ok || swa4_ok
     }
 
@@ -2074,10 +2089,10 @@ impl Hy4GpuRuntime {
             ]
         } else {
             [
-                self.d_z_in.as_device_ptr(),
-                self.d_z_out.as_device_ptr(),
                 self.d_gate.as_device_ptr(),
                 self.d_gate.as_device_ptr() + sub_f16 as u64,
+                self.d_y_pairs.as_device_ptr(),
+                self.d_y_pairs.as_device_ptr() + sub_f16 as u64,
                 0,
                 0,
                 0,
@@ -2090,15 +2105,16 @@ impl Hy4GpuRuntime {
         let q_b_f16_ptr = kv_b_f16_ptr + kv_b_f16_bytes as u64;
         let pl = self.prefill_layout;
         let ws = self.d_kv_b_f32.as_device_ptr();
+        let qa_ws = self.d_qa.as_device_ptr();
         let q_f16_ptr = ws + pl.q_f16_off as u64;
-        let qb_f16_ptr = ws + pl.qb_f16_off as u64;
+        let qb_f16_ptr = self.d_ctx.as_device_ptr();
         let k_tile_ptr = ws + pl.k_tile_off as u64;
-        let s_tile_ptr = ws + pl.s_tile_off as u64;
-        let p_tile_ptr = ws + pl.p_tile_off as u64;
-        let ctx_tile_ptr = ws + pl.ctx_tile_off as u64;
-        let m_state_ptr = ws + pl.m_state_off as u64;
-        let l_state_ptr = ws + pl.l_state_off as u64;
-        let tile_corr_ptr = ws + pl.tile_corr_off as u64;
+        let s_tile_ptr = qa_ws + pl.s_tile_off as u64;
+        let p_tile_ptr = qa_ws + pl.p_tile_off as u64;
+        let ctx_tile_ptr = qa_ws + pl.ctx_tile_off as u64;
+        let m_state_ptr = qa_ws + pl.m_state_off as u64;
+        let l_state_ptr = qa_ws + pl.l_state_off as u64;
+        let tile_corr_ptr = qa_ws + pl.tile_corr_off as u64;
         let ctx_f16_ptr = q_f16_ptr;
         let wv_ptr = kv_b_f16_ptr + (192 * 512 * 2) as u64;
         let is_swa_i = if l.is_swa { 1i32 } else { 0i32 };
@@ -2421,14 +2437,17 @@ impl Hy4GpuRuntime {
                         }
                     }
 
+                    let max_hc_tile = (pl.s_tile_cap_elems / (sub_m * k_len).max(1))
+                        .min(pl.hc)
+                        .max(1);
                     let mut h0 = 0usize;
                     while h0 < l.nh {
-                        let hc = pl.hc.min(l.nh - h0);
+                        let hc = max_hc_tile.min(l.nh - h0);
                         cb.gemm_strided_batched_f16_in(
                             CUBLAS_OP_T,
                             CUBLAS_OP_N,
                             k_len,
-                            sub_m,
+                            hc * sub_m,
                             576,
                             0.0625,
                             k_tile_ptr,
@@ -2436,13 +2455,13 @@ impl Hy4GpuRuntime {
                             0,
                             q_f16_ptr + (h0 * sub_m * 576 * 2) as u64,
                             576,
-                            (sub_m * 576) as i64,
+                            0,
                             0.0,
                             s_tile_ptr,
                             CUDA_R_32F,
                             k_len,
-                            (sub_m * k_len) as i64,
-                            hc,
+                            0,
+                            1,
                             &self.stream,
                         )?;
 
@@ -2504,7 +2523,7 @@ impl Hy4GpuRuntime {
                             CUBLAS_OP_N,
                             CUBLAS_OP_N,
                             512,
-                            sub_m,
+                            hc * sub_m,
                             k_len,
                             1.0,
                             k_tile_ptr,
@@ -2512,13 +2531,13 @@ impl Hy4GpuRuntime {
                             0,
                             p_tile_ptr,
                             k_len,
-                            (sub_m * k_len) as i64,
+                            0,
                             0.0,
                             ctx_tile_ptr,
                             CUDA_R_32F,
                             512,
-                            (sub_m * 512) as i64,
-                            hc,
+                            0,
+                            1,
                             &self.stream,
                         )?;
 
@@ -2617,7 +2636,7 @@ impl Hy4GpuRuntime {
                     l.nh * 512,
                     512,
                     0.0,
-                    self.d_o_buf.as_device_ptr(),
+                    self.d_q_b.as_device_ptr(),
                     CUDA_R_32F,
                     l.nh * 256,
                     256,
@@ -2626,9 +2645,9 @@ impl Hy4GpuRuntime {
                 )?;
 
                 {
-                    let (mut po, mut pg) = (self.d_o_buf.as_device_ptr(), gate_ptrs[s]);
+                    let (mut po, mut pg) = (self.d_q_b.as_device_ptr(), gate_ptrs[s]);
                     let (mut n_el, mut fr) = ((sub_m * l.nh * 256) as i32, fp16_i);
-                    // SAFETY: d_o_buf and gate_ptrs[s] hold sub_m * l.nh * 256 elements within allocated buffers.
+                    // SAFETY: d_q_b and gate_ptrs[s] hold sub_m * l.nh * 256 elements within allocated buffers.
                     unsafe {
                         let mut a: [*mut c_void; 4] = [
                             &mut po as *mut _ as *mut c_void,
@@ -2646,7 +2665,7 @@ impl Hy4GpuRuntime {
                     }
                 }
                 self.f32_to_f16_range(
-                    self.d_o_buf.as_device_ptr(),
+                    self.d_q_b.as_device_ptr(),
                     o_f16_ptrs[s],
                     sub_m * l.nh * 256,
                 )?;
@@ -2677,33 +2696,21 @@ impl Hy4GpuRuntime {
                     )?;
                 }
             } else {
-                let m0 = gm.min(ATTN_SUBCHUNK);
+                let m01 = gm.min(2 * ATTN_SUBCHUNK);
                 cb.gemm_f16_tn_f32(
                     self.d_w_f16.as_device_ptr(),
-                    self.d_z_in.as_device_ptr(),
+                    self.d_gate.as_device_ptr(),
                     self.d_f3m.as_device_ptr(),
-                    m0,
+                    m01,
                     l.o_proj.n,
                     l.o_proj.k,
                     &self.stream,
                 )?;
-                let m1 = gm.saturating_sub(ATTN_SUBCHUNK).min(ATTN_SUBCHUNK);
-                if m1 > 0 {
-                    cb.gemm_f16_tn_f32(
-                        self.d_w_f16.as_device_ptr(),
-                        self.d_z_out.as_device_ptr(),
-                        self.d_f3m.as_device_ptr() + (ATTN_SUBCHUNK * cfg.hidden * 4) as u64,
-                        m1,
-                        l.o_proj.n,
-                        l.o_proj.k,
-                        &self.stream,
-                    )?;
-                }
                 let m23 = gm.saturating_sub(2 * ATTN_SUBCHUNK);
                 if m23 > 0 {
                     cb.gemm_f16_tn_f32(
                         self.d_w_f16.as_device_ptr(),
-                        self.d_gate.as_device_ptr(),
+                        self.d_y_pairs.as_device_ptr(),
                         self.d_f3m.as_device_ptr() + (2 * ATTN_SUBCHUNK * cfg.hidden * 4) as u64,
                         m23,
                         l.o_proj.n,

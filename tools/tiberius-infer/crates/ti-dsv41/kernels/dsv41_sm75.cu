@@ -2451,6 +2451,95 @@ __global__ void k_attn_softmax_sinks_f16(
     }
 }
 
+__global__ void k_gather_raw_span_f16(
+    const __half* __restrict__ raw_ring,
+    __half* __restrict__ kv_dst,
+    int span_start, int span_len, int stride_k, int head_dim, int raw_ring_size
+) {
+    const int j = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (j >= stride_k) return;
+
+    uint4* dst4 = reinterpret_cast<uint4*>(kv_dst + (size_t)j * head_dim);
+    const int d8 = head_dim >> 3;
+    if (j < span_len) {
+        const int slot = (span_start + j) % raw_ring_size;
+        const uint4* src4 = reinterpret_cast<const uint4*>(raw_ring + (size_t)slot * head_dim);
+        for (int i = tid; i < d8; i += blockDim.x) {
+            dst4[i] = __ldg(src4 + i);
+        }
+    } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = tid; i < d8; i += blockDim.x) {
+            dst4[i] = z;
+        }
+    }
+}
+
+__global__ void k_attn_softmax_sinks_swa_f16(
+    const float* __restrict__ scores,
+    const float* __restrict__ attn_sinks,
+    const int32_t* __restrict__ pos,
+    __half* __restrict__ probs_f16,
+    int B, int n_head, int swa_window, int span_start, int span_len, int stride_k
+) {
+    __shared__ float s_tmp[4];
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (h >= n_head || b >= B) return;
+
+    const int cur_pos = pos[b];
+    const int raw_start = max(0, cur_pos - swa_window + 1);
+    const int j_lo = max(0, raw_start - span_start);
+    const int j_hi = min(span_len - 1, cur_pos - span_start);
+
+    const float* s_row = scores + ((size_t)b * n_head + h) * stride_k;
+    __half* p_row = probs_f16 + ((size_t)b * n_head + h) * stride_k;
+    const float sink = attn_sinks[h];
+
+    float mx = sink;
+    for (int j = j_lo + threadIdx.x; j <= j_hi; j += blockDim.x) {
+        mx = fmaxf(mx, s_row[j]);
+    }
+    mx = warp_reduce_max(mx);
+    if (lane == 0) s_tmp[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? s_tmp[lane] : -INFINITY;
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+        if (lane == 0) s_tmp[0] = v;
+    }
+    __syncthreads();
+    const float m_max = s_tmp[0];
+
+    float l_sum = 0.0f;
+    for (int j = j_lo + threadIdx.x; j <= j_hi; j += blockDim.x) {
+        l_sum += expf(s_row[j] - m_max);
+    }
+    l_sum = warp_reduce_sum(l_sum);
+    if (lane == 0) s_tmp[warp] = l_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? s_tmp[lane] : 0.0f;
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (lane == 0) s_tmp[0] = 1.0f / (v + expf(sink - m_max));
+    }
+    __syncthreads();
+    const float inv_l = s_tmp[0];
+
+    for (int j = threadIdx.x; j < stride_k; j += blockDim.x) {
+        float pv = 0.0f;
+        if (j >= j_lo && j <= j_hi) {
+            pv = expf(s_row[j] - m_max) * inv_l;
+        }
+        p_row[j] = __float2half(pv);
+    }
+}
+
 __global__ void k_dsv41_attn_f16(
     const float* __restrict__ q,
     const __half* __restrict__ raw_ring,

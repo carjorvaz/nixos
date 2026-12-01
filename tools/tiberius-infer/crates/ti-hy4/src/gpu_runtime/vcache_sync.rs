@@ -89,6 +89,7 @@ impl Hy4GpuRuntime {
         p_off: usize,
         y_out_dptr: u64,
         swiglu_limit: f32,
+        allow_fp16: bool,
     ) -> Result<(), String> {
         {
             let (mut psrc, mut pidx, mut pdst) = (
@@ -123,7 +124,7 @@ impl Hy4GpuRuntime {
         let wd_ptr = base + (dev_offset + dn_off) as u64;
         let sq_ptr = base + dev_offset as u64;
 
-        if mg >= 16 {
+        if allow_fp16 && mg >= 16 {
             if let Some(ref cb) = self.cublas {
                 let fused_w_ok = 2 * HY4_D * HY4_D <= self.max_w_f16_elems;
                 let c_ok = mg * HY4_D * 4 <= self.d_mlp_g.bytes()
@@ -202,31 +203,60 @@ impl Hy4GpuRuntime {
             }
         }
 
-        if mg > 8 && mg < 16 {
-            let mut m0 = 0usize;
-            while m0 < mg {
-                let mc = (mg - m0).min(8);
-                let x_off = self.d_mlp_h.as_device_ptr() + (m0 * HY4_D * 4) as u64;
-                self.quantize_q8_chunk(x_off, HY4_D, mc, self.moe_hi)?;
-                self.launch_gemv_q8_prepared(
-                    wg_ptr,
-                    gu_fmt,
-                    HY4_D,
-                    HY4_D,
-                    self.d_mlp_g.as_device_ptr() + (m0 * HY4_D * 4) as u64,
-                    mc,
-                    self.moe_hi,
-                )?;
-                self.launch_gemv_q8_prepared(
-                    wu_ptr,
-                    gu_fmt,
-                    HY4_D,
-                    HY4_D,
-                    self.d_mlp_u.as_device_ptr() + (m0 * HY4_D * 4) as u64,
-                    mc,
-                    self.moe_hi,
-                )?;
-                m0 += mc;
+        if mg > 8 {
+            if mg <= ATTN_SUBCHUNK {
+                self.quantize_q8_chunk(self.d_mlp_h.as_device_ptr(), HY4_D, mg, self.moe_hi)?;
+                let mut m0 = 0usize;
+                while m0 < mg {
+                    let mc = (mg - m0).min(8);
+                    self.launch_gemv_q8_prepared_at(
+                        wg_ptr,
+                        gu_fmt,
+                        HY4_D,
+                        HY4_D,
+                        self.d_mlp_g.as_device_ptr() + (m0 * HY4_D * 4) as u64,
+                        mc,
+                        self.moe_hi,
+                        m0,
+                    )?;
+                    self.launch_gemv_q8_prepared_at(
+                        wu_ptr,
+                        gu_fmt,
+                        HY4_D,
+                        HY4_D,
+                        self.d_mlp_u.as_device_ptr() + (m0 * HY4_D * 4) as u64,
+                        mc,
+                        self.moe_hi,
+                        m0,
+                    )?;
+                    m0 += mc;
+                }
+            } else {
+                let mut m0 = 0usize;
+                while m0 < mg {
+                    let mc = (mg - m0).min(8);
+                    let x_off = self.d_mlp_h.as_device_ptr() + (m0 * HY4_D * 4) as u64;
+                    self.quantize_q8_chunk(x_off, HY4_D, mc, self.moe_hi)?;
+                    self.launch_gemv_q8_prepared(
+                        wg_ptr,
+                        gu_fmt,
+                        HY4_D,
+                        HY4_D,
+                        self.d_mlp_g.as_device_ptr() + (m0 * HY4_D * 4) as u64,
+                        mc,
+                        self.moe_hi,
+                    )?;
+                    self.launch_gemv_q8_prepared(
+                        wu_ptr,
+                        gu_fmt,
+                        HY4_D,
+                        HY4_D,
+                        self.d_mlp_u.as_device_ptr() + (m0 * HY4_D * 4) as u64,
+                        mc,
+                        self.moe_hi,
+                    )?;
+                    m0 += mc;
+                }
             }
         } else {
             let prep_exp =
@@ -281,6 +311,44 @@ impl Hy4GpuRuntime {
                     &mut a,
                 )?;
             }
+        }
+        if !allow_fp16 && mg > 8 {
+            if mg <= ATTN_SUBCHUNK {
+                self.quantize_q8_chunk(self.d_mlp_h.as_device_ptr(), HY4_D, mg, self.moe_hi)?;
+                let mut m0 = 0usize;
+                while m0 < mg {
+                    let mc = (mg - m0).min(8);
+                    self.launch_gemv_q8_prepared_at(
+                        wd_ptr,
+                        dn_fmt,
+                        HY4_D,
+                        HY4_D,
+                        y_out_dptr + (m0 * HY4_D * 4) as u64,
+                        mc,
+                        self.moe_hi,
+                        m0,
+                    )?;
+                    m0 += mc;
+                }
+            } else {
+                let mut m0 = 0usize;
+                while m0 < mg {
+                    let mc = (mg - m0).min(8);
+                    let x_off = self.d_mlp_h.as_device_ptr() + (m0 * HY4_D * 4) as u64;
+                    self.quantize_q8_chunk(x_off, HY4_D, mc, self.moe_hi)?;
+                    self.launch_gemv_q8_prepared(
+                        wd_ptr,
+                        dn_fmt,
+                        HY4_D,
+                        HY4_D,
+                        y_out_dptr + (m0 * HY4_D * 4) as u64,
+                        mc,
+                        self.moe_hi,
+                    )?;
+                    m0 += mc;
+                }
+            }
+            return Ok(());
         }
         self.quantize_and_linear_raw(
             wd_ptr,
@@ -492,6 +560,216 @@ impl Hy4GpuRuntime {
                 1,
                 self.moe_hi,
                 idx,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn launch_decode_gpu_experts_batched(
+        &self,
+        base: u64,
+        ml: usize,
+        m: usize,
+        swiglu_limit: f32,
+    ) -> Result<(), String> {
+        let n_m1 = self.scratch_m1_eids.len();
+        let total_m2_pairs: usize = self.scratch_m2_eids.iter().map(|&(_, mg, _)| mg).sum();
+        let total_res_pairs = n_m1 + total_m2_pairs;
+        if total_res_pairs == 0 {
+            return Ok(());
+        }
+        assert!(
+            m <= 8 && total_res_pairs <= ATTN_SUBCHUNK,
+            "batched decode gpu moe bounds exceeded m={m} pairs={total_res_pairs}"
+        );
+        let base_ml = ml * HY4_E;
+        let g_base = self.d_mlp_g.as_device_ptr();
+        let u_base = self.d_mlp_u.as_device_ptr();
+        let h_base = self.d_mlp_h.as_device_ptr();
+        let y_base = self.d_y_pairs.as_device_ptr();
+
+        if n_m1 > 0 {
+            self.quantize_q8_chunk(self.d_z_in.as_device_ptr(), HY4_D, m, self.moe_hi)?;
+            assert!(
+                2 * n_m1 * HY4_D * 4 <= self.d_mlp_g.bytes(),
+                "d_mlp_g overflow for batched m1 n_m1={n_m1}"
+            );
+            for (idx, &(eid, tok, p_off)) in self.scratch_m1_eids.iter().enumerate() {
+                debug_assert_eq!(p_off, idx);
+                let ge = self.vram_experts[base_ml + eid]
+                    .ok_or_else(|| format!("missing vram expert entry ml={ml} eid={eid}"))?;
+                let gu_fmt = sk_code_to_weight_fmt(ge.gu_code)?;
+                let wg_ptr = base + (ge.dev_offset + 3072) as u64;
+                let g_ptr = g_base + (idx * 2 * HY4_D * 4) as u64;
+                self.launch_gemv_q8_prepared_at(
+                    wg_ptr,
+                    gu_fmt,
+                    2 * HY4_D,
+                    HY4_D,
+                    g_ptr,
+                    1,
+                    self.moe_hi,
+                    tok,
+                )?;
+            }
+            for (idx, &(eid, _, _)) in self.scratch_m1_eids.iter().enumerate() {
+                let ge = self.vram_experts[base_ml + eid]
+                    .ok_or_else(|| format!("missing vram expert entry ml={ml} eid={eid}"))?;
+                let g_ptr = g_base + (idx * 2 * HY4_D * 4) as u64;
+                let (mut pg, mut pu, mut psq, mut po) = (
+                    g_ptr,
+                    g_ptr + (HY4_D * 4) as u64,
+                    base + ge.dev_offset as u64,
+                    h_base + (idx * HY4_D * 4) as u64,
+                );
+                let (mut n_i, mut dm, mut lim) = (HY4_D as i32, HY4_D as i32, swiglu_limit);
+                // SAFETY: disjoint g/u slices in d_mlp_g and idx row in d_mlp_h stay within allocated buffers.
+                unsafe {
+                    let mut a: [*mut c_void; 7] = [
+                        &mut pg as *mut _ as *mut c_void,
+                        &mut pu as *mut _ as *mut c_void,
+                        &mut psq as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                        &mut dm as *mut _ as *mut c_void,
+                        &mut lim as *mut _ as *mut c_void,
+                    ];
+                    self.kernels.k_swiglu_clamp_sq.launch(
+                        (((HY4_D + 255) / 256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut a,
+                    )?;
+                }
+            }
+        }
+
+        if total_m2_pairs > 0 {
+            {
+                let (mut psrc, mut pidx, mut pdst) = (
+                    self.d_z_in.as_device_ptr(),
+                    self.d_gpu_tok_idx.as_device_ptr() + (n_m1 * 4) as u64,
+                    y_base,
+                );
+                let (mut m_out, mut d_i) = (total_m2_pairs as i32, HY4_D as i32);
+                // SAFETY: d_z_in, d_gpu_tok_idx[n_m1..], and d_y_pairs hold total_m2_pairs <= ATTN_SUBCHUNK rows.
+                unsafe {
+                    let mut a: [*mut c_void; 5] = [
+                        &mut psrc as *mut _ as *mut c_void,
+                        &mut pidx as *mut _ as *mut c_void,
+                        &mut pdst as *mut _ as *mut c_void,
+                        &mut m_out as *mut _ as *mut c_void,
+                        &mut d_i as *mut _ as *mut c_void,
+                    ];
+                    self.kernels.k_gather_rows.launch(
+                        (total_m2_pairs as u32, ((HY4_D + 255) / 256) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut a,
+                    )?;
+                }
+            }
+            self.quantize_q8_chunk(y_base, HY4_D, total_m2_pairs, self.moe_hi)?;
+            for &(eid, mg, p_off) in &self.scratch_m2_eids {
+                let local_off = p_off - n_m1;
+                let ge = self.vram_experts[base_ml + eid]
+                    .ok_or_else(|| format!("missing vram expert entry ml={ml} eid={eid}"))?;
+                let gu_fmt = sk_code_to_weight_fmt(ge.gu_code)?;
+                let rbytes_gu = 6 * ge.gu_code.superblock_bytes();
+                let wg_ptr = base + (ge.dev_offset + 3072) as u64;
+                let wu_ptr = wg_ptr + (HY4_D * rbytes_gu) as u64;
+                let g_ptr = g_base + (local_off * HY4_D * 4) as u64;
+                let u_ptr = u_base + (local_off * HY4_D * 4) as u64;
+                self.launch_gemv_q8_prepared_at(
+                    wg_ptr,
+                    gu_fmt,
+                    HY4_D,
+                    HY4_D,
+                    g_ptr,
+                    mg,
+                    self.moe_hi,
+                    local_off,
+                )?;
+                self.launch_gemv_q8_prepared_at(
+                    wu_ptr,
+                    gu_fmt,
+                    HY4_D,
+                    HY4_D,
+                    u_ptr,
+                    mg,
+                    self.moe_hi,
+                    local_off,
+                )?;
+            }
+            for &(eid, mg, p_off) in &self.scratch_m2_eids {
+                let local_off = p_off - n_m1;
+                let ge = self.vram_experts[base_ml + eid]
+                    .ok_or_else(|| format!("missing vram expert entry ml={ml} eid={eid}"))?;
+                let (mut pg, mut pu, mut psq, mut po) = (
+                    g_base + (local_off * HY4_D * 4) as u64,
+                    u_base + (local_off * HY4_D * 4) as u64,
+                    base + ge.dev_offset as u64,
+                    h_base + (p_off * HY4_D * 4) as u64,
+                );
+                let (mut n_i, mut dm, mut lim) =
+                    ((mg * HY4_D) as i32, HY4_D as i32, swiglu_limit);
+                // SAFETY: disjoint g/u slices and p_off..p_off+mg rows in d_mlp_h stay within allocated buffers.
+                unsafe {
+                    let mut a: [*mut c_void; 7] = [
+                        &mut pg as *mut _ as *mut c_void,
+                        &mut pu as *mut _ as *mut c_void,
+                        &mut psq as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                        &mut dm as *mut _ as *mut c_void,
+                        &mut lim as *mut _ as *mut c_void,
+                    ];
+                    self.kernels.k_swiglu_clamp_sq.launch(
+                        (((mg * HY4_D + 255) / 256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut a,
+                    )?;
+                }
+            }
+        }
+
+        self.quantize_q8_chunk(h_base, HY4_D, total_res_pairs, self.moe_hi)?;
+        for &(eid, _, p_off) in &self.scratch_m1_eids {
+            let ge = self.vram_experts[base_ml + eid]
+                .ok_or_else(|| format!("missing vram expert entry ml={ml} eid={eid}"))?;
+            let dn_fmt = sk_code_to_weight_fmt(ge.dn_code)?;
+            let wd_ptr = base + (ge.dev_offset + ge.dn_off) as u64;
+            let y_out = y_base + (p_off * HY4_D * 4) as u64;
+            self.launch_gemv_q8_prepared_at(
+                wd_ptr,
+                dn_fmt,
+                HY4_D,
+                HY4_D,
+                y_out,
+                1,
+                self.moe_hi,
+                p_off,
+            )?;
+        }
+        for &(eid, mg, p_off) in &self.scratch_m2_eids {
+            let ge = self.vram_experts[base_ml + eid]
+                .ok_or_else(|| format!("missing vram expert entry ml={ml} eid={eid}"))?;
+            let dn_fmt = sk_code_to_weight_fmt(ge.dn_code)?;
+            let wd_ptr = base + (ge.dev_offset + ge.dn_off) as u64;
+            let y_out = y_base + (p_off * HY4_D * 4) as u64;
+            self.launch_gemv_q8_prepared_at(
+                wd_ptr,
+                dn_fmt,
+                HY4_D,
+                HY4_D,
+                y_out,
+                mg,
+                self.moe_hi,
+                p_off,
             )?;
         }
         Ok(())

@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
+use ti_format::gguf::GgmlType;
+
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 
@@ -97,8 +99,6 @@ impl Dsv41Runtime {
             ));
         }
         let t_sv = Instant::now();
-        self.vcache.sync_copy_stream()?;
-        self.poll_vcache_and_repack()?;
         let res = if slot == 0 {
             self.kv.commit_spec_kv(start_pos, new_seq_len, &self.stream)
         } else {
@@ -109,6 +109,21 @@ impl Dsv41Runtime {
             .spec_verify_us
             .saturating_add(t_sv.elapsed().as_micros() as u64);
         res
+    }
+
+    #[inline]
+    pub fn output_weight_device_ptr(&self) -> u64 {
+        self.weight_bufs[self.output_weight.buf_idx].as_device_ptr()
+    }
+
+    #[inline]
+    pub fn output_weight_ty(&self) -> GgmlType {
+        self.output_weight.ty
+    }
+
+    #[inline]
+    pub fn output_weight_is_q8_0_soa(&self) -> bool {
+        self.output_weight.is_q8_0_soa
     }
 
     pub fn enable_dspark_main_hidden_capture(&mut self, enable: bool) -> Result<(), String> {

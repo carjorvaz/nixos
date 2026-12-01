@@ -16,8 +16,8 @@ use crate::weights::weight_fmt_to_sk;
 
 use super::telemetry::{classify_step_tokens, Hy4PhaseTelemetry};
 use super::{
-    BatchTokenStep, DecodeGraphSet, DflyGraphSet, DflyLayerGraphs, Hy4GpuRuntime, ATTN_SUBCHUNK,
-    MAX_LOGIT_ROWS,
+    choose_hy4_prefill_pcie_take, BatchTokenStep, DecodeGraphSet, DflyGraphSet, DflyLayerGraphs,
+    Hy4GpuRuntime, ATTN_SUBCHUNK, MAX_LOGIT_ROWS, PREFILL_D2D_MAX_SWAPS_PER_LAYER,
 };
 
 impl Hy4GpuRuntime {
@@ -256,6 +256,8 @@ impl Hy4GpuRuntime {
             .saturating_add((m * cfg.hidden) as u64);
 
         let has_graph_ready = is_graph_size && self.decode_graphs.contains_key(&m);
+        let allow_expert_fp16 = !self.moe_hi || m > ATTN_SUBCHUNK;
+        let mut step_d2d_swaps = 0usize;
         let mut prefetched_engram_layer: Option<usize> = None;
         let mut engram_upload_pending_sync = false;
 
@@ -469,6 +471,7 @@ impl Hy4GpuRuntime {
             let mut has_cpu = false;
             let mut total_gpu_pairs = 0usize;
             let mut active_mask = [0u64; 8];
+            let mut pf_vcache_cnt = [0u16; HY4_E];
             {
                 // SAFETY: ev_d2h_done synchronized; h_eids holds n_pairs valid i32s.
                 let eids_host = unsafe {
@@ -484,7 +487,7 @@ impl Hy4GpuRuntime {
                 self.scratch_layer_misses.clear();
 
                 let use_pcie_decode = !is_prefill && self.pcie_miss_frac > 0.0;
-                let use_pcie_prefill = m >= 64 && self.prefill_cpu_frac < 1.0;
+                let use_pcie_prefill = m >= ATTN_SUBCHUNK && self.prefill_cpu_frac < 1.0;
                 let record_prof = self.record_profile_path.is_some();
                 for q in 0..n_pairs {
                     let e = eids_host[q] as usize;
@@ -496,7 +499,11 @@ impl Hy4GpuRuntime {
                         self.expert_counts[base_ml + e] += 1;
                     }
                     if self.vcache.n_slots > 0 && e < HY4_E {
-                        self.vcache.record_access(ml, e, ew);
+                        if is_prefill {
+                            pf_vcache_cnt[e] = pf_vcache_cnt[e].saturating_add(1);
+                        } else {
+                            self.vcache.record_access(ml, e, ew);
+                        }
                     }
                     if self.vram_experts_loaded > 0
                         && e < HY4_E
@@ -532,15 +539,18 @@ impl Hy4GpuRuntime {
                     self.scratch_pcie_scores.clear();
                     if is_prefill {
                         let mut total_miss_bytes = 0usize;
+                        let mut total_miss_pairs = 0usize;
+                        let min_pcie_cnt = if m >= ATTN_SUBCHUNK { 8usize } else { 16usize };
                         for &e in &self.scratch_pcie_eids {
                             let body_bytes = self
                                 .weights
                                 .arena
                                 .expert(ml, e)
                                 .map_or(0, |(mt, _)| mt.body_bytes);
-                            total_miss_bytes = total_miss_bytes.saturating_add(body_bytes);
                             let cnt = self.scratch_miss_counts[e];
-                            if cnt >= 16 && body_bytes > 0 {
+                            total_miss_bytes = total_miss_bytes.saturating_add(body_bytes);
+                            total_miss_pairs = total_miss_pairs.saturating_add(cnt);
+                            if cnt >= min_pcie_cnt && body_bytes > 0 {
                                 self.scratch_pcie_scores
                                     .push((e, (cnt as f32) / (body_bytes as f32)));
                             } else {
@@ -549,25 +559,52 @@ impl Hy4GpuRuntime {
                         }
                         self.scratch_pcie_scores
                             .sort_by(|a, b| b.1.total_cmp(&a.1));
-                        let pcie_byte_budget = ((total_miss_bytes as f64)
-                            * (1.0 - self.prefill_cpu_frac as f64))
-                            .round() as usize;
                         self.scratch_pcie_eids.clear();
-                        let mut pcie_bytes = 0usize;
-                        for &(e, _) in &self.scratch_pcie_scores {
-                            let body_bytes = self
-                                .weights
-                                .arena
-                                .expert(ml, e)
-                                .map_or(0, |(mt, _)| mt.body_bytes);
-                            if body_bytes > 0
-                                && (pcie_bytes + body_bytes <= pcie_byte_budget
-                                    || (pcie_bytes == 0 && pcie_byte_budget > 0))
-                            {
+                        if m >= ATTN_SUBCHUNK {
+                            self.scratch_pcie_cands.clear();
+                            for &(e, _) in &self.scratch_pcie_scores {
+                                let body_bytes = self
+                                    .weights
+                                    .arena
+                                    .expert(ml, e)
+                                    .map_or(0, |(mt, _)| mt.body_bytes);
+                                self.scratch_pcie_cands
+                                    .push((body_bytes, self.scratch_miss_counts[e]));
+                            }
+                            let n_take = choose_hy4_prefill_pcie_take(
+                                self.prefill_cpu_frac,
+                                self.scratch_gpu_eids.len(),
+                                total_gpu_pairs,
+                                total_miss_bytes,
+                                total_miss_pairs,
+                                &self.scratch_pcie_cands,
+                            );
+                            for &(e, _) in self.scratch_pcie_scores.iter().take(n_take) {
                                 self.scratch_pcie_eids.push(e);
-                                pcie_bytes = pcie_bytes.saturating_add(body_bytes);
-                            } else {
+                            }
+                            for &(e, _) in self.scratch_pcie_scores.iter().skip(n_take) {
                                 self.scratch_miss_counts[e] = 0;
+                            }
+                        } else {
+                            let pcie_byte_budget = ((total_miss_bytes as f64)
+                                * (1.0 - self.prefill_cpu_frac as f64))
+                                .round() as usize;
+                            let mut pcie_bytes = 0usize;
+                            for &(e, _) in &self.scratch_pcie_scores {
+                                let body_bytes = self
+                                    .weights
+                                    .arena
+                                    .expert(ml, e)
+                                    .map_or(0, |(mt, _)| mt.body_bytes);
+                                if body_bytes > 0
+                                    && (pcie_bytes + body_bytes <= pcie_byte_budget
+                                        || (pcie_bytes == 0 && pcie_byte_budget > 0))
+                                {
+                                    self.scratch_pcie_eids.push(e);
+                                    pcie_bytes = pcie_bytes.saturating_add(body_bytes);
+                                } else {
+                                    self.scratch_miss_counts[e] = 0;
+                                }
                             }
                         }
                     } else {
@@ -655,6 +692,25 @@ impl Hy4GpuRuntime {
                 None
             };
 
+            if is_prefill && self.vcache.n_slots > 0 {
+                for (e, &cnt) in pf_vcache_cnt.iter().enumerate() {
+                    if cnt > 0 {
+                        let reps = if cnt >= 64 {
+                            4usize
+                        } else if cnt >= 16 {
+                            3usize
+                        } else if cnt >= 4 {
+                            2usize
+                        } else {
+                            1usize
+                        };
+                        for _ in 0..reps {
+                            self.vcache.record_access(ml, e, 0.0625);
+                        }
+                    }
+                }
+            }
+
             {
                 // SAFETY: ev_d2h_done synchronized; h_eids holds n_pairs valid i32s.
                 let eids_host = unsafe {
@@ -675,10 +731,28 @@ impl Hy4GpuRuntime {
                 if total_gpu_pairs > 0 {
                     self.scratch_gpu_eids.sort_unstable();
                     let mut off = 0usize;
-                    for &e in &self.scratch_gpu_eids {
-                        self.scratch_gpu_offsets[e] = off;
-                        self.scratch_gpu_cursors[e] = off;
-                        off += self.scratch_gpu_counts[e];
+                    if !is_prefill {
+                        for &e in &self.scratch_gpu_eids {
+                            if self.scratch_gpu_counts[e] == 1 {
+                                self.scratch_gpu_offsets[e] = off;
+                                self.scratch_gpu_cursors[e] = off;
+                                off += 1;
+                            }
+                        }
+                        for &e in &self.scratch_gpu_eids {
+                            let cnt = self.scratch_gpu_counts[e];
+                            if cnt > 1 {
+                                self.scratch_gpu_offsets[e] = off;
+                                self.scratch_gpu_cursors[e] = off;
+                                off += cnt;
+                            }
+                        }
+                    } else {
+                        for &e in &self.scratch_gpu_eids {
+                            self.scratch_gpu_offsets[e] = off;
+                            self.scratch_gpu_cursors[e] = off;
+                            off += self.scratch_gpu_counts[e];
+                        }
                     }
                     for &e in &self.scratch_pcie_eids {
                         self.scratch_gpu_offsets[e] = off;
@@ -708,12 +782,12 @@ impl Hy4GpuRuntime {
                         }
                         for &eid in &self.scratch_gpu_eids {
                             let mg = self.scratch_gpu_counts[eid];
+                            let p_off = self.scratch_gpu_offsets[eid];
                             if mg == 1 {
-                                let p_off = self.scratch_gpu_offsets[eid];
                                 let tok = self.scratch_gpu_tok_idx[p_off] as usize;
                                 self.scratch_m1_eids.push((eid, tok, p_off));
                             } else {
-                                self.scratch_m2_eids.push(eid);
+                                self.scratch_m2_eids.push((eid, mg, p_off));
                             }
                         }
                     }
@@ -856,6 +930,7 @@ impl Hy4GpuRuntime {
                                 p_off,
                                 y_base,
                                 cfg.swiglu_limit,
+                                allow_expert_fp16,
                             )?;
                             self.scatter_add_gpu_expert(mg, p_off)?;
                             gi += 1;
@@ -889,8 +964,38 @@ impl Hy4GpuRuntime {
                                 p_off,
                                 y_base,
                                 cfg.swiglu_limit,
+                                allow_expert_fp16,
                             )?;
                             self.scatter_add_gpu_expert(mg, p_off)?;
+                            if m >= ATTN_SUBCHUNK
+                                && self.vcache.n_slots > 0
+                                && d2d_swaps < PREFILL_D2D_MAX_SWAPS_PER_LAYER
+                            {
+                                if let Some(ref vram_buf) = self.d_vram_experts {
+                                    if let Some(cmd) = self.vcache.try_promote_eid_with_active(
+                                        ml,
+                                        eid,
+                                        &mut self.vram_experts,
+                                        body_bytes,
+                                        dn_off,
+                                        gu_code,
+                                        dn_code,
+                                        Some(&active_mask),
+                                    ) {
+                                        vram_buf.copy_from_dev_async(
+                                            cmd.dev_offset,
+                                            scratch_ptr,
+                                            body_bytes,
+                                            &self.stream,
+                                        )?;
+                                        step_telem.vram_bytes_moved = step_telem
+                                            .vram_bytes_moved
+                                            .saturating_add(body_bytes as u64);
+                                        self.pending_d2d_promotes.push(cmd);
+                                        d2d_swaps += 1;
+                                    }
+                                }
+                            }
                         }
                         self.ev_pcie_done[buf].record(&self.stream)?;
                         if pi + 2 < n_pcie {
@@ -924,6 +1029,7 @@ impl Hy4GpuRuntime {
                                     gp_off,
                                     y_base,
                                     cfg.swiglu_limit,
+                                    allow_expert_fp16,
                                 )?;
                                 self.scatter_add_gpu_expert(gmg, gp_off)?;
                                 gi += 1;
@@ -955,6 +1061,7 @@ impl Hy4GpuRuntime {
                                 gp_off,
                                 y_base,
                                 cfg.swiglu_limit,
+                                allow_expert_fp16,
                             )?;
                             self.scatter_add_gpu_expert(gmg, gp_off)?;
                             gi += 1;
@@ -989,6 +1096,7 @@ impl Hy4GpuRuntime {
                                 p_off,
                                 y_base,
                                 cfg.swiglu_limit,
+                                allow_expert_fp16,
                             )?;
                             self.scatter_add_gpu_expert(mg, p_off)?;
                         }
@@ -1021,6 +1129,8 @@ impl Hy4GpuRuntime {
                 if n_gp > 0 {
                     let t_vram_exp = Instant::now();
                     if let Some(base) = self.d_vram_experts.as_ref().map(|b| b.as_device_ptr()) {
+                        let mut total_res_pairs = self.scratch_m1_eids.len();
+                        let mut all_m2_le8 = true;
                         for &(eid, _, _) in &self.scratch_m1_eids {
                             self.scratch_gpu_counts[eid] = 0;
                             if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
@@ -1029,35 +1139,54 @@ impl Hy4GpuRuntime {
                                     .saturating_add(meta.body_bytes as u64);
                             }
                         }
-                        if !self.scratch_m1_eids.is_empty() {
-                            self.launch_m1_gpu_experts_batched(base, ml, m, cfg.swiglu_limit)?;
-                        }
-                        let y_base = self.d_y_pairs.as_device_ptr();
-                        for gi in 0..self.scratch_m2_eids.len() {
-                            let eid = self.scratch_m2_eids[gi];
-                            let mg = self.scratch_gpu_counts[eid];
-                            let p_off = self.scratch_gpu_offsets[eid];
+                        for &(eid, mg, _) in &self.scratch_m2_eids {
                             self.scratch_gpu_counts[eid] = 0;
-                            let ge = self.vram_experts[base_ml + eid].ok_or_else(|| {
-                                format!("missing vram expert entry ml={ml} eid={eid}")
-                            })?;
+                            total_res_pairs += mg;
+                            if mg > 8 {
+                                all_m2_le8 = false;
+                            }
                             if let Some((meta, _)) = self.weights.arena.expert(ml, eid) {
                                 step_telem.vram_bytes_moved = step_telem
                                     .vram_bytes_moved
                                     .saturating_add(meta.body_bytes as u64);
                             }
-                            let y_out = y_base + (p_off * HY4_D * 4) as u64;
-                            self.launch_one_gpu_expert(
+                        }
+                        if m <= 8 && all_m2_le8 && total_res_pairs <= ATTN_SUBCHUNK {
+                            self.launch_decode_gpu_experts_batched(
                                 base,
-                                ge.dev_offset,
-                                ge.dn_off,
-                                ge.gu_code,
-                                ge.dn_code,
-                                mg,
-                                p_off,
-                                y_out,
+                                ml,
+                                m,
                                 cfg.swiglu_limit,
                             )?;
+                        } else {
+                            if !self.scratch_m1_eids.is_empty() {
+                                self.launch_m1_gpu_experts_batched(
+                                    base,
+                                    ml,
+                                    m,
+                                    cfg.swiglu_limit,
+                                )?;
+                            }
+                            let y_base = self.d_y_pairs.as_device_ptr();
+                            for gi in 0..self.scratch_m2_eids.len() {
+                                let (eid, mg, p_off) = self.scratch_m2_eids[gi];
+                                let ge = self.vram_experts[base_ml + eid].ok_or_else(|| {
+                                    format!("missing vram expert entry ml={ml} eid={eid}")
+                                })?;
+                                let y_out = y_base + (p_off * HY4_D * 4) as u64;
+                                self.launch_one_gpu_expert(
+                                    base,
+                                    ge.dev_offset,
+                                    ge.dn_off,
+                                    ge.gu_code,
+                                    ge.dn_code,
+                                    mg,
+                                    p_off,
+                                    y_out,
+                                    cfg.swiglu_limit,
+                                    allow_expert_fp16,
+                                )?;
+                            }
                         }
                     } else {
                         for &eid in &self.scratch_gpu_eids {
@@ -1112,6 +1241,7 @@ impl Hy4GpuRuntime {
                                     p_off,
                                     y_out,
                                     cfg.swiglu_limit,
+                                    allow_expert_fp16,
                                 )?;
                             }
                             if self.vcache.n_slots > 0 && d2d_swaps < self.vcache_max_swaps {
@@ -1155,25 +1285,6 @@ impl Hy4GpuRuntime {
                 }
             }
             prof.gpu_moe_us += t_gpu_moe.elapsed().as_micros() as u64;
-
-            let rem_swaps = self.vcache_max_swaps.saturating_sub(d2d_swaps);
-            if self.vcache.n_slots > 0
-                && !is_prefill
-                && rem_swaps > 0
-                && !self.scratch_layer_misses.is_empty()
-            {
-                let t_vprom = Instant::now();
-                let prom_bytes = self.schedule_vcache_decode_promotes_with_active(
-                    ml,
-                    rem_swaps,
-                    &active_mask,
-                )?;
-                step_telem.pcie_bytes_moved =
-                    step_telem.pcie_bytes_moved.saturating_add(prom_bytes);
-                step_telem.pcie_dma_us = step_telem
-                    .pcie_dma_us
-                    .saturating_add(t_vprom.elapsed().as_micros() as u64);
-            }
 
             if let Some(g) = cpu_gen {
                 self.moe_pool.wait_layer(g);
@@ -1321,6 +1432,26 @@ impl Hy4GpuRuntime {
             let up_us = t_up.elapsed().as_micros() as u64;
             prof.up_post_us += up_us;
             step_telem.gpu_trunk_us = step_telem.gpu_trunk_us.saturating_add(up_us);
+
+            step_d2d_swaps = step_d2d_swaps.saturating_add(d2d_swaps);
+            let rem_swaps = self.vcache_max_swaps.saturating_sub(d2d_swaps);
+            if self.vcache.n_slots > 0
+                && !is_prefill
+                && rem_swaps > 0
+                && !self.scratch_layer_misses.is_empty()
+            {
+                let t_vprom = Instant::now();
+                let prom_bytes = self.schedule_vcache_decode_promotes_with_active(
+                    ml,
+                    rem_swaps,
+                    &active_mask,
+                )?;
+                step_telem.pcie_bytes_moved =
+                    step_telem.pcie_bytes_moved.saturating_add(prom_bytes);
+                step_telem.pcie_dma_us = step_telem
+                    .pcie_dma_us
+                    .saturating_add(t_vprom.elapsed().as_micros() as u64);
+            }
         }
 
         if let Some(cs) = capture_set {
@@ -1330,7 +1461,7 @@ impl Hy4GpuRuntime {
         if self.vcache.n_slots > 0 {
             self.poll_vcache_completions()?;
             self.vcache.advance_step();
-            if m >= 16 {
+            if m >= 16 && step_d2d_swaps < 64 {
                 let t_reb = Instant::now();
                 let reb_bytes = self.rebalance_vcache_prefill()?;
                 step_telem.pcie_bytes_moved =
@@ -1807,11 +1938,11 @@ impl Hy4GpuRuntime {
                 self.d_ctx.as_device_ptr(),
                 dl.kv_b.dev_ptr,
                 self.d_gate.as_device_ptr(),
-                self.d_o_buf.as_device_ptr(),
+                self.d_q_b.as_device_ptr(),
             );
             let (mut nh_i, mut m_i, mut fr, mut cid) =
                 (DFLY_NH as i32, b as i32, fp16_i, dl.kv_b_code);
-            // SAFETY: d_ctx, dl.kv_b, d_gate, and d_o_buf cover b x DFLY_NH outputs.
+            // SAFETY: d_ctx, dl.kv_b, d_gate, and d_q_b cover b x DFLY_NH outputs.
             unsafe {
                 let mut a: [*mut c_void; 8] = [
                     &mut pctx as *mut _ as *mut c_void,
@@ -1835,7 +1966,7 @@ impl Hy4GpuRuntime {
 
         self.desc_linear_t(
             &dl.o_proj,
-            self.d_o_buf.as_device_ptr(),
+            self.d_q_b.as_device_ptr(),
             self.d_o_proj.as_device_ptr(),
             b,
             hi,

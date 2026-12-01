@@ -12,7 +12,7 @@ use ti_cuda::{
 use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
 
 use crate::config::Dsv41RuntimeConfig;
-use crate::cpu_iq::repack_r4::{madvise_willneed, r4_n_groups, ThpArena};
+use crate::cpu_iq::repack_r4::{madvise_willneed, r4_n_groups, ThpArena, DEFAULT_R4_MAX_MIB};
 use crate::cpu_iq::{eval_routed_expert_mt, Dsv41CpuPool};
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::moe::LayerMoERef;
@@ -22,7 +22,7 @@ use crate::quants::{
 };
 use crate::runtime::Dsv41Runtime;
 use crate::suffix::{SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
-use crate::vcache::madvise_dontneed;
+use crate::vcache::{fadvise_dontneed_file, madvise_dontneed};
 
 pub const DSPARK_NUM_LAYERS: usize = 3;
 pub const DSPARK_BLOCK_SIZE: usize = 5;
@@ -710,8 +710,8 @@ impl Dspark1017Model {
 
         let use_q8_soa = dspark_use_q8_0_soa();
         let use_woa_f16 = dspark_use_woa_f16();
-        let mut soa_scratch: Vec<u8> = Vec::new();
-        let mut uploaded_mmap_ranges: Vec<(*const u8, usize)> = Vec::new();
+        let mut pending_staging: Vec<Vec<u8>> = Vec::new();
+        let mut uploaded_mmap_ranges: Vec<(*const u8, usize, String)> = Vec::new();
         let mut weight_bufs = Vec::new();
         let mut total_vram_bytes = 0usize;
         let mut upload_raw = |bytes: &[u8],
@@ -720,10 +720,11 @@ impl Dspark1017Model {
                               promote_f16: bool|
          -> Result<DsparkDevTensor, String> {
             if promote_f16 && ty == GgmlType::Q8_0 && bytes.len() % 34 == 0 {
-                repack_q8_0_to_f16_into(bytes, &mut soa_scratch);
-                let buf = ctx.alloc_bytes(soa_scratch.len())?;
-                buf.upload_at_async_raw(0, soa_scratch.as_ptr(), soa_scratch.len(), stream)?;
-                stream.synchronize()?;
+                let mut staged = Vec::new();
+                repack_q8_0_to_f16_into(bytes, &mut staged);
+                let buf = ctx.alloc_bytes(staged.len())?;
+                buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
+                pending_staging.push(staged);
                 let idx = weight_bufs.len();
                 let nbytes = buf.bytes();
                 total_vram_bytes += nbytes;
@@ -746,13 +747,14 @@ impl Dspark1017Model {
             };
             let buf = ctx.alloc_bytes(bytes.len())?;
             if can_soa {
+                let mut staged = Vec::new();
                 if soa_groups <= 1 {
-                    repack_q8_0_to_soa_into(bytes, &mut soa_scratch);
+                    repack_q8_0_to_soa_into(bytes, &mut staged);
                 } else {
-                    repack_q8_0_grouped_to_soa_into(bytes, soa_groups, &mut soa_scratch);
+                    repack_q8_0_grouped_to_soa_into(bytes, soa_groups, &mut staged);
                 }
-                buf.upload_at_async_raw(0, soa_scratch.as_ptr(), soa_scratch.len(), stream)?;
-                stream.synchronize()?;
+                buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
+                pending_staging.push(staged);
             } else {
                 buf.upload_at_async_raw(0, bytes.as_ptr(), bytes.len(), stream)?;
             }
@@ -773,7 +775,7 @@ impl Dspark1017Model {
             let bytes = gguf
                 .tensor_bytes(&spec.name)
                 .ok_or_else(|| format!("tensor '{}' not mmap'd in DSpark GGUF", spec.name))?;
-            uploaded_mmap_ranges.push((bytes.as_ptr(), bytes.len()));
+            uploaded_mmap_ranges.push((bytes.as_ptr(), bytes.len(), spec.name.clone()));
             upload_raw(bytes, spec.ggml_type, soa_groups, promote_f16)
         };
 
@@ -859,7 +861,7 @@ impl Dspark1017Model {
                         manifest.markov_w2.name
                     )
                 })?;
-            uploaded_mmap_ranges.push((raw.as_ptr(), raw.len()));
+            uploaded_mmap_ranges.push((raw.as_ptr(), raw.len(), manifest.markov_w2.name.clone()));
             let row_bytes = manifest
                 .markov_w2
                 .ggml_type
@@ -878,11 +880,10 @@ impl Dspark1017Model {
                         manifest.markov_w2.name
                     )
                 })?;
-            uploaded_mmap_ranges.push((raw.as_ptr(), raw.len()));
+            uploaded_mmap_ranges.push((raw.as_ptr(), raw.len(), manifest.markov_w2.name.clone()));
             upload_raw(raw, manifest.markov_w2.ggml_type, 1, false)?
         };
         drop(upload_raw);
-        drop(soa_scratch);
         let mtp_kv_rings = [
             ctx.alloc_bytes(ring_bytes)?,
             ctx.alloc_bytes(ring_bytes)?,
@@ -894,8 +895,12 @@ impl Dspark1017Model {
         total_vram_bytes += main_hidden_scratch.bytes();
 
         stream.synchronize()?;
-        for (ptr, len) in uploaded_mmap_ranges {
+        drop(pending_staging);
+        for (ptr, len, name) in uploaded_mmap_ranges {
             madvise_dontneed(ptr, len);
+            if let Some((f, off, nbytes)) = gguf.tensor_file_loc(&name) {
+                fadvise_dontneed_file(f, off, nbytes);
+            }
         }
         Ok(Self {
             cfg,
@@ -1187,7 +1192,37 @@ impl DsparkConfidenceScheduler {
         for i in 0..n {
             cal[i] = (raw_confs[i] * self.conf_calib).clamp(0.0, 1.0);
         }
-        self.cost_model.optimal_k(&cal[..n], 0.0, self.min_speedup)
+        let t1 = self.cost_model.cost_ms(1);
+        let draft_ms = self.draft_ms.max(0.0);
+        let mut best_k = 0usize;
+        let mut best_amort_tps = 0.0f32;
+        let mut best_sunk_sp = 1.0f32;
+        let mut expected = 1.0f32;
+        let mut survival = 1.0f32;
+        for k in 1..=n {
+            survival *= cal[k - 1];
+            expected += survival;
+            let v_ms = self.cost_model.cost_ms(k + 1);
+            let sunk_sp = (expected / v_ms) * t1;
+            if sunk_sp >= 1.0 {
+                let amort_tps = expected / (draft_ms + v_ms);
+                if amort_tps > best_amort_tps {
+                    best_amort_tps = amort_tps;
+                    best_k = k;
+                    best_sunk_sp = sunk_sp;
+                }
+            }
+        }
+        if best_k > 0 {
+            (best_k, best_sunk_sp)
+        } else if n >= 2 && cal[0] >= 0.65 && cal[1] >= 0.55 {
+            let exp = 1.0 + cal[0] + cal[0] * cal[1];
+            (2, exp * t1 / self.cost_model.cost_ms(3))
+        } else if cal[0] >= 0.55 {
+            (1, (1.0 + cal[0]) * t1 / self.cost_model.cost_ms(2))
+        } else {
+            (0, 1.0)
+        }
     }
 
     pub fn observe_step(
@@ -1399,6 +1434,135 @@ unsafe fn logits_entropy_nats_avx2(logits: &[f32], inv_t: f32) -> f32 {
         return 0.0;
     }
     (z.ln() - weighted_x / z).max(0.0) as f32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn collect_above_cutoff_avx2(logits: &[f32], inv_t: f32, out: &mut Vec<(usize, f32)>) -> bool {
+    use core::arch::x86_64::*;
+    let n = logits.len();
+    let ptr = logits.as_ptr();
+    let mut m0 = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut m1 = m0;
+    let mut m2 = m0;
+    let mut m3 = m0;
+    let mut i = 0usize;
+    while i + 32 <= n {
+        m0 = _mm256_max_ps(m0, _mm256_loadu_ps(ptr.add(i)));
+        m1 = _mm256_max_ps(m1, _mm256_loadu_ps(ptr.add(i + 8)));
+        m2 = _mm256_max_ps(m2, _mm256_loadu_ps(ptr.add(i + 16)));
+        m3 = _mm256_max_ps(m3, _mm256_loadu_ps(ptr.add(i + 24)));
+        i += 32;
+    }
+    let m_all = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+    let mut tmp = [0.0f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), m_all);
+    let mut max_l = tmp[0];
+    for &v in &tmp[1..] {
+        if v > max_l {
+            max_l = v;
+        }
+    }
+    while i < n {
+        let v = *ptr.add(i);
+        if v > max_l {
+            max_l = v;
+        }
+        i += 1;
+    }
+    if !max_l.is_finite() {
+        return false;
+    }
+    let cutoff = max_l - 20.0 / inv_t;
+    let cut_v = _mm256_set1_ps(cutoff);
+    let mut j = 0usize;
+    while j + 32 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(j));
+        let v1 = _mm256_loadu_ps(ptr.add(j + 8));
+        let v2 = _mm256_loadu_ps(ptr.add(j + 16));
+        let v3 = _mm256_loadu_ps(ptr.add(j + 24));
+        let b0 = _mm256_movemask_ps(_mm256_cmp_ps(v0, cut_v, _CMP_GE_OQ));
+        let b1 = _mm256_movemask_ps(_mm256_cmp_ps(v1, cut_v, _CMP_GE_OQ));
+        let b2 = _mm256_movemask_ps(_mm256_cmp_ps(v2, cut_v, _CMP_GE_OQ));
+        let b3 = _mm256_movemask_ps(_mm256_cmp_ps(v3, cut_v, _CMP_GE_OQ));
+        let any = b0 | b1 | b2 | b3;
+        if any != 0 {
+            let mut msk = (b0 as u32)
+                | ((b1 as u32) << 8)
+                | ((b2 as u32) << 16)
+                | ((b3 as u32) << 24);
+            while msk != 0 {
+                let bit = msk.trailing_zeros() as usize;
+                msk &= msk - 1;
+                let idx = j + bit;
+                out.push((idx, *ptr.add(idx)));
+            }
+        }
+        j += 32;
+    }
+    while j < n {
+        let v = *ptr.add(j);
+        if v >= cutoff {
+            out.push((j, v));
+        }
+        j += 1;
+    }
+    true
+}
+
+fn select_top_k_logits(
+    logits: &[f32],
+    k_keep: usize,
+    inv_t: f32,
+    strict_k: bool,
+) -> Vec<(usize, f32)> {
+    let mut pairs: Vec<(usize, f32)> = if logits.len() >= 1024 && k_keep < logits.len() {
+        let mut filtered = Vec::with_capacity(k_keep.saturating_mul(4).min(512));
+        let ok = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if has_avx2_cached() {
+                    // SAFETY: has_avx2_cached() verifies AVX2 support and logits bounds are checked.
+                    unsafe { collect_above_cutoff_avx2(logits, inv_t, &mut filtered) }
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let mut max_l = f32::NEG_INFINITY;
+                for &v in logits {
+                    if v > max_l {
+                        max_l = v;
+                    }
+                }
+                if max_l.is_finite() {
+                    let cutoff = max_l - 20.0 / inv_t;
+                    for (idx, &v) in logits.iter().enumerate() {
+                        if v >= cutoff {
+                            filtered.push((idx, v));
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if ok && !filtered.is_empty() && (!strict_k || filtered.len() >= k_keep) {
+            filtered
+        } else {
+            logits.iter().copied().enumerate().collect()
+        }
+    } else {
+        logits.iter().copied().enumerate().collect()
+    };
+    if k_keep < pairs.len() {
+        pairs.select_nth_unstable_by(k_keep - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k_keep);
+    }
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs
 }
 
 impl TargetEntropyGate {
@@ -1625,12 +1789,7 @@ impl PrunedDraftVocab {
         } else {
             top_n_qdist.max(1).min(pruned_logits.len())
         };
-        let mut pairs: Vec<(usize, f32)> = pruned_logits.iter().copied().enumerate().collect();
-        if k_keep < pairs.len() {
-            pairs.select_nth_unstable_by(k_keep - 1, |a, b| b.1.total_cmp(&a.1));
-            pairs.truncate(k_keep);
-        }
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let pairs = select_top_k_logits(pruned_logits, k_keep, inv_t, top_k > 0);
 
         let max_l = pairs[0].1;
         let mut probs = Vec::with_capacity(pairs.len());
@@ -2574,6 +2733,7 @@ impl DsparkQ2KR4Cache {
         ff: usize,
         pool: &Dsv41CpuPool,
         drop_raw_mmap: bool,
+        drop_gguf: Option<(&GgufModel, &DsparkGgufManifest)>,
     ) -> Option<Self> {
         if layers.is_empty()
             || !layers.iter().all(|l| {
@@ -2592,31 +2752,13 @@ impl DsparkQ2KR4Cache {
         let ng_ff = r4_n_groups(ff);
         let ng_d = r4_n_groups(d);
 
-        for lyr in layers {
-            let r = &lyr.routed_cpu;
-            madvise_willneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
-            madvise_willneed(r.up_ptr, r.up_mat_bytes * n_expert);
-            madvise_willneed(r.down_ptr, r.down_mat_bytes * n_expert);
-        }
-
         let arena = ThpArena::new();
         let total_exps = layers.len() * n_expert;
         let mut ptrs = Vec::with_capacity(total_exps);
-        for _ in 0..total_exps {
-            let g = arena.alloc_aligned64(gate_r4_bytes) as *const BlockQ2KR4;
-            let u = arena.alloc_aligned64(up_r4_bytes) as *const BlockQ2KR4;
-            let dn = arena.alloc_aligned64(down_r4_bytes) as *const BlockQ2KR4;
-            ptrs.push(DsparkR4ExpertPtrs {
-                gate_ptr: g,
-                up_ptr: u,
-                down_ptr: dn,
-            });
-        }
 
-        struct BuildCtx<'a> {
-            layers: &'a [DsparkDeviceLayer],
-            ptrs: &'a [DsparkR4ExpertPtrs],
-            n_expert: usize,
+        struct LayerBuildCtx<'a> {
+            routed: &'a LayerMoERef,
+            layer_ptrs: &'a [DsparkR4ExpertPtrs],
             d: usize,
             ff: usize,
             nb_d: usize,
@@ -2624,49 +2766,77 @@ impl DsparkQ2KR4Cache {
             ng_d: usize,
             ng_ff: usize,
         }
-        let bctx = BuildCtx {
-            layers,
-            ptrs: &ptrs,
-            n_expert,
-            d,
-            ff,
-            nb_d,
-            nb_ff,
-            ng_d,
-            ng_ff,
-        };
-        pool.parallel_for(total_exps, &bctx, |c, idx| unsafe {
-            let il = idx / c.n_expert;
-            let eid = idx - il * c.n_expert;
-            let r = &c.layers[il].routed_cpu;
-            let p = c.ptrs[idx];
-            let g_raw = core::slice::from_raw_parts(
-                r.gate_ptr.add(eid * r.gate_mat_bytes),
-                r.gate_mat_bytes,
-            );
-            let u_raw = core::slice::from_raw_parts(
-                r.up_ptr.add(eid * r.up_mat_bytes),
-                r.up_mat_bytes,
-            );
-            let d_raw = core::slice::from_raw_parts(
-                r.down_ptr.add(eid * r.down_mat_bytes),
-                r.down_mat_bytes,
-            );
-            repack_q2_k_r4_range(g_raw, c.ff, c.nb_d, p.gate_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
-            repack_q2_k_r4_range(u_raw, c.ff, c.nb_d, p.up_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
-            repack_q2_k_r4_range(d_raw, c.d, c.nb_ff, p.down_ptr as *mut BlockQ2KR4, 0, c.ng_d);
-        });
 
-        arena.finalize_hugepages();
+        for (il, lyr) in layers.iter().enumerate() {
+            let r = &lyr.routed_cpu;
+            madvise_willneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
+            madvise_willneed(r.up_ptr, r.up_mat_bytes * n_expert);
+            madvise_willneed(r.down_ptr, r.down_mat_bytes * n_expert);
 
-        if drop_raw_mmap {
-            for lyr in layers {
-                let r = &lyr.routed_cpu;
+            let base = ptrs.len();
+            for _ in 0..n_expert {
+                let g = arena.alloc_aligned64(gate_r4_bytes) as *const BlockQ2KR4;
+                let u = arena.alloc_aligned64(up_r4_bytes) as *const BlockQ2KR4;
+                let dn = arena.alloc_aligned64(down_r4_bytes) as *const BlockQ2KR4;
+                ptrs.push(DsparkR4ExpertPtrs {
+                    gate_ptr: g,
+                    up_ptr: u,
+                    down_ptr: dn,
+                });
+            }
+
+            let bctx = LayerBuildCtx {
+                routed: r,
+                layer_ptrs: &ptrs[base..base + n_expert],
+                d,
+                ff,
+                nb_d,
+                nb_ff,
+                ng_d,
+                ng_ff,
+            };
+            // SAFETY: each worker writes disjoint expert output slices allocated from arena and reads valid mmap slices.
+            pool.parallel_for(n_expert, &bctx, |c, eid| unsafe {
+                let rr = c.routed;
+                let p = c.layer_ptrs[eid];
+                let g_raw = core::slice::from_raw_parts(
+                    rr.gate_ptr.add(eid * rr.gate_mat_bytes),
+                    rr.gate_mat_bytes,
+                );
+                let u_raw = core::slice::from_raw_parts(
+                    rr.up_ptr.add(eid * rr.up_mat_bytes),
+                    rr.up_mat_bytes,
+                );
+                let d_raw = core::slice::from_raw_parts(
+                    rr.down_ptr.add(eid * rr.down_mat_bytes),
+                    rr.down_mat_bytes,
+                );
+                repack_q2_k_r4_range(g_raw, c.ff, c.nb_d, p.gate_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
+                repack_q2_k_r4_range(u_raw, c.ff, c.nb_d, p.up_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
+                repack_q2_k_r4_range(d_raw, c.d, c.nb_ff, p.down_ptr as *mut BlockQ2KR4, 0, c.ng_d);
+            });
+
+            if drop_raw_mmap {
                 madvise_dontneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
                 madvise_dontneed(r.up_ptr, r.up_mat_bytes * n_expert);
                 madvise_dontneed(r.down_ptr, r.down_mat_bytes * n_expert);
+                if let Some((gguf, man)) = drop_gguf {
+                    if let Some(lm) = man.layers.get(il) {
+                        for tname in [
+                            &lm.ffn_gate_exps.name,
+                            &lm.ffn_up_exps.name,
+                            &lm.ffn_down_exps.name,
+                        ] {
+                            if let Some((f, off, nbytes)) = gguf.tensor_file_loc(tname) {
+                                fadvise_dontneed_file(f, off, nbytes);
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        arena.finalize_hugepages();
 
         let total_bytes = arena.allocated_bytes();
         Some(Self {
@@ -3409,7 +3579,7 @@ pub fn eval_dspark_q2_k_layer_raw_and_r4(
             down_mat_bytes: routed.down_mat_bytes,
         },
     };
-    let r4_cache = DsparkQ2KR4Cache::build_all(&[layer], n_exp, d, ff, pool, false)
+    let r4_cache = DsparkQ2KR4Cache::build_all(&[layer], n_exp, d, ff, pool, false, None)
         .ok_or_else(|| "failed building DsparkQ2KR4Cache".to_string())?;
     let mut scratch = DsparkCpuMoeScratch::new(b, top_k, d, ff);
 
@@ -3465,15 +3635,12 @@ pub fn estimate_dspark_vram_reserve_mib(gguf_path: &Path, prune_vocab: usize) ->
     let cfg = Dspark1017Config::from_gguf(&gguf)?;
     let manifest = DsparkGgufManifest::from_gguf(&gguf, &cfg)?;
 
-    let eff_vocab = if prune_vocab > 0 && prune_vocab < cfg.vocab_size {
-        prune_vocab
-    } else {
-        cfg.vocab_size
-    };
+    let is_pruned = prune_vocab > 0 && prune_vocab < cfg.vocab_size;
+    let eff_vocab = if is_pruned { prune_vocab } else { cfg.vocab_size };
     let mw2_row_b = manifest.markov_w2.ggml_type.nbytes(cfg.markov_rank)?;
     let mw2_eff_bytes = eff_vocab * mw2_row_b;
     let out_row_b = GgmlType::Q5_K.nbytes(cfg.n_embd)?;
-    let out_eff_bytes = eff_vocab * out_row_b;
+    let out_eff_bytes = if is_pruned { eff_vocab * out_row_b } else { 0 };
 
     let dense_without_mw2 = manifest
         .vram_dense_bytes
@@ -3675,7 +3842,8 @@ pub struct Dspark1017Runner {
     pub stats: DsparkRunnerStats,
     profile: DsparkProfileAccum,
 
-    draft_output_weight: CudaBuffer,
+    _draft_output_weight_owned: Option<CudaBuffer>,
+    draft_output_weight_ptr: u64,
     draft_output_weight_ty: GgmlType,
     draft_output_weight_is_soa: bool,
 
@@ -3874,12 +4042,7 @@ fn sample_draft_logits_slice(
     } else {
         top_n_qdist.max(1).min(logits.len())
     };
-    let mut pairs: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    if k_keep < pairs.len() {
-        pairs.select_nth_unstable_by(k_keep - 1, |a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(k_keep);
-    }
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let pairs = select_top_k_logits(logits, k_keep, inv_t, top_k > 0);
 
     let max_l = pairs[0].1;
     let mut probs = Vec::with_capacity(pairs.len());
@@ -3965,22 +4128,26 @@ impl Dspark1017Runner {
             ));
         }
 
-        let out_info = rt
-            .model
-            .tensor_info("output.weight")
-            .ok_or("target GGUF missing output.weight")?;
-        let out_raw = rt
-            .model
-            .tensor_bytes("output.weight")
-            .ok_or("target GGUF missing output.weight bytes")?;
-        let draft_output_weight_ty = out_info.ggml_type;
-        let out_row_bytes = draft_output_weight_ty
-            .nbytes(cfg.n_embd)
-            .map_err(|e| e.to_string())?;
-        let use_q8_soa = dspark_use_q8_0_soa();
-        let (draft_output_weight, draft_output_weight_is_soa) = if let Some(ref pv) = pruned_vocab {
+        let (
+            _draft_output_weight_owned,
+            draft_output_weight_ptr,
+            draft_output_weight_ty,
+            draft_output_weight_is_soa,
+            draft_output_vram_bytes,
+        ) = if let Some(ref pv) = pruned_vocab {
+            let out_info = rt
+                .model
+                .tensor_info("output.weight")
+                .ok_or("target GGUF missing output.weight")?;
+            let out_raw = rt
+                .model
+                .tensor_bytes("output.weight")
+                .ok_or("target GGUF missing output.weight bytes")?;
+            let out_ty = out_info.ggml_type;
+            let out_row_bytes = out_ty.nbytes(cfg.n_embd).map_err(|e| e.to_string())?;
+            let use_q8_soa = dspark_use_q8_0_soa();
             let sub = pv.extract_pruned_rows(out_raw, out_row_bytes)?;
-            let can_soa = use_q8_soa && draft_output_weight_ty == GgmlType::Q8_0 && sub.len() % 34 == 0;
+            let can_soa = use_q8_soa && out_ty == GgmlType::Q8_0 && sub.len() % 34 == 0;
             let buf = rt.ctx.alloc_bytes(sub.len())?;
             if can_soa {
                 let mut soa = Vec::new();
@@ -3991,20 +4158,17 @@ impl Dspark1017Runner {
                 buf.upload_at_async_raw(0, sub.as_ptr(), sub.len(), &stream)?;
                 stream.synchronize()?;
             }
-            (buf, can_soa)
+            let ptr = buf.as_device_ptr();
+            let nbytes = buf.bytes();
+            (Some(buf), ptr, out_ty, can_soa, nbytes)
         } else {
-            let can_soa =
-                use_q8_soa && draft_output_weight_ty == GgmlType::Q8_0 && out_raw.len() % 34 == 0;
-            let buf = rt.ctx.alloc_bytes(out_raw.len())?;
-            if can_soa {
-                let mut soa = Vec::new();
-                repack_q8_0_to_soa_into(out_raw, &mut soa);
-                buf.upload_at_async_raw(0, soa.as_ptr(), soa.len(), &stream)?;
-                stream.synchronize()?;
-            } else {
-                buf.upload_at_async_raw(0, out_raw.as_ptr(), out_raw.len(), &stream)?;
-            }
-            (buf, can_soa)
+            (
+                None,
+                rt.output_weight_device_ptr(),
+                rt.output_weight_ty(),
+                rt.output_weight_is_q8_0_soa(),
+                0usize,
+            )
         };
 
         let mut mask_emb_row = vec![0.0f32; cfg.n_embd];
@@ -4121,7 +4285,7 @@ impl Dspark1017Runner {
             + dev_base_logits.bytes()
             + dev_markov_delta.bytes()
             + 3 * hist_ring_bytes;
-        let total_vram_bytes = model.total_vram_bytes + draft_output_weight.bytes() + scratch_bytes;
+        let total_vram_bytes = model.total_vram_bytes + draft_output_vram_bytes + scratch_bytes;
 
         stream.synchronize()?;
         let n_threads = Dsv41RuntimeConfig::from_env_or_default().dspark_cpu_threads;
@@ -4129,7 +4293,15 @@ impl Dspark1017Runner {
 
         let q2k_r4_cache = if dspark_use_q2_k_r4() {
             let t_rp = Instant::now();
-            let cache = DsparkQ2KR4Cache::build_all(&model.layers, cfg.n_expert, d, ff, pool, true);
+            let cache = DsparkQ2KR4Cache::build_all(
+                &model.layers,
+                cfg.n_expert,
+                d,
+                ff,
+                pool,
+                true,
+                Some((&model.gguf, &model.manifest)),
+            );
             if let Some(ref c) = cache {
                 eprintln!(
                     "[dspark] repacked {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP) in {:.0} ms",
@@ -4171,6 +4343,24 @@ impl Dspark1017Runner {
             None
         };
 
+        const DSPARK_HYBRID_TARGET_R4_MAX_MIB: usize = 10_240;
+        if rt.runtime_cfg.cpu_r4
+            && !rt.runtime_cfg.r4_eager
+            && rt.runtime_cfg.r4_max_mib == DEFAULT_R4_MAX_MIB
+        {
+            rt.moe.set_r4_limits_mode_ext(
+                DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024,
+                rt.runtime_cfg.r4_min_hits.max(1),
+                rt.runtime_cfg.r4_max_repack_nt,
+                rt.runtime_cfg.r4_async,
+                rt.runtime_cfg.r4_iq1m_nolut,
+            );
+            eprintln!(
+                "[dspark] capped target CPU R4 arena to {} MiB for hybrid host-RAM headroom",
+                DSPARK_HYBRID_TARGET_R4_MAX_MIB
+            );
+        }
+
         let moe_scratch = DsparkCpuMoeScratch::new(b, cfg.n_expert_used, d, ff);
         let markov_e_f32 = vec![0.0f32; cfg.markov_rank];
 
@@ -4182,7 +4372,8 @@ impl Dspark1017Runner {
             total_vram_bytes,
             stats: DsparkRunnerStats::default(),
             profile: DsparkProfileAccum::default(),
-            draft_output_weight,
+            _draft_output_weight_owned,
+            draft_output_weight_ptr,
             draft_output_weight_ty,
             draft_output_weight_is_soa,
             cublas,
@@ -5523,7 +5714,7 @@ impl Dspark1017Runner {
         let b = self.model.cfg.block_size;
         let d = self.model.cfg.n_embd;
         self.matmul_dev(
-            self.draft_output_weight.as_device_ptr(),
+            self.draft_output_weight_ptr,
             self.draft_output_weight_ty,
             self.draft_output_weight_is_soa,
             self.cur_f32.as_device_ptr(),
@@ -5539,7 +5730,7 @@ impl Dspark1017Runner {
     fn launch_head_q5k_row(&self, tok_idx: usize) -> Result<(), String> {
         let d = self.model.cfg.n_embd;
         let q8_row_bytes = (d >> 5) * BLOCK_Q8_1_BYTES;
-        let mut wp = self.draft_output_weight.as_device_ptr();
+        let mut wp = self.draft_output_weight_ptr;
         let mut xq = self.x_q8_1.as_device_ptr() + (tok_idx * q8_row_bytes) as u64;
         let mut yp = self.dev_base_logits.as_device_ptr()
             + (tok_idx * self.eff_vocab_size * 4) as u64;
@@ -6296,7 +6487,6 @@ impl Dspark1017Runner {
 
         let used_confs = &raw_confs[..tokens.len()];
         let (k_post, _) = scheduler.select_post_draft_k(used_confs);
-        let (k_ex_ante, _) = scheduler.select_optimal_k(&raw_confs);
         tokens.truncate(k_post);
 
         let dt_us = t_all.elapsed().as_micros() as u64;
@@ -6305,7 +6495,7 @@ impl Dspark1017Runner {
         Ok(DsparkBlockOutput {
             tokens,
             raw_confs,
-            low_roi_step: k_ex_ante == 0,
+            low_roi_step: k_post == 0,
             draft_elapsed_ms: (dt_us as f32) / 1000.0,
         })
     }

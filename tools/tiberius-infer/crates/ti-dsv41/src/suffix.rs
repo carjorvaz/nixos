@@ -41,32 +41,52 @@ impl VerifyCostModel {
     }
 
     pub fn observe_ms(&mut self, m: usize, elapsed_ms: f32) {
+        const PRIOR_RATIOS: [f32; DSV41_MAX_SPEC_M + 1] = [
+            0.0,
+            1.0,
+            54.92 / 33.79,
+            63.97 / 33.79,
+            73.76 / 33.79,
+            87.35 / 33.79,
+            100.94 / 33.79,
+            112.94 / 33.79,
+            124.94 / 33.79,
+        ];
         if m == 0 || m > DSV41_MAX_SPEC_M || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
             return;
         }
         let a = self.ema_alpha.clamp(0.01, 0.5);
         if m == 1 {
             let old_t1 = self.costs_ms[1].max(1e-3);
-            let new_t1 = (1.0 - a) * old_t1 + a * elapsed_ms;
+            let clamped = elapsed_ms.clamp(0.25 * old_t1, 3.0 * old_t1);
+            let new_t1 = (1.0 - a) * old_t1 + a * clamped;
             let scale = (new_t1 / old_t1).clamp(0.5, 2.0);
             self.costs_ms[1] = new_t1;
             for k in 2..=DSV41_MAX_SPEC_M {
-                self.costs_ms[k] = (self.costs_ms[k] * scale).max(new_t1 * (1.0 + 0.15 * (k - 1) as f32));
+                let floor_ms = new_t1 * (1.0 + 0.15 * (k - 1) as f32);
+                let ceil_ms = new_t1 * (1.0 + 0.65 * (k - 1) as f32);
+                let scaled = self.costs_ms[k] * scale;
+                let prior = new_t1 * PRIOR_RATIOS[k];
+                self.costs_ms[k] = (0.97 * scaled + 0.03 * prior).clamp(floor_ms, ceil_ms);
             }
         } else {
             let t1 = self.costs_ms[1].max(1e-3);
+            let prev = self.costs_ms[m].max(1e-3);
+            let clamped = elapsed_ms.clamp(0.35 * prev, 2.0 * prev);
             let floor_ms = t1 * (1.0 + 0.15 * (m - 1) as f32);
-            self.costs_ms[m] = ((1.0 - a) * self.costs_ms[m] + a * elapsed_ms).max(floor_ms);
+            let ceil_ms = t1 * (1.0 + 0.65 * (m - 1) as f32);
+            self.costs_ms[m] = ((1.0 - a) * prev + a * clamped).clamp(floor_ms, ceil_ms);
             let min_step = 0.12 * t1;
             for k in (m + 1)..=DSV41_MAX_SPEC_M {
+                let k_ceil = t1 * (1.0 + 0.65 * (k - 1) as f32);
                 if self.costs_ms[k] < self.costs_ms[k - 1] + min_step {
-                    self.costs_ms[k] = self.costs_ms[k - 1] + min_step;
+                    self.costs_ms[k] = (self.costs_ms[k - 1] + min_step).min(k_ceil);
                 }
             }
             for k in (2..m).rev() {
+                let k_floor = t1 * (1.0 + 0.15 * (k - 1) as f32);
                 if self.costs_ms[k] > self.costs_ms[k + 1] - min_step {
-                    self.costs_ms[k] = (self.costs_ms[k + 1] - min_step)
-                        .max(t1 * (1.0 + 0.15 * (k - 1) as f32));
+                    self.costs_ms[k] = (self.costs_ms[k + 1] - min_step).max(k_floor);
                 }
             }
         }

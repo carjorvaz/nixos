@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
-    r4_block_bytes_ext, r4_supported, use_cpu_r4, use_r4_eager, R4ExpertCache, R4ExpertPtrs,
-    RawLayerDesc,
+    madvise_willneed, r4_block_bytes_ext, r4_supported, use_cpu_r4, use_r4_eager, R4BgPrewarmHandle,
+    R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
 };
 use crate::cpu_iq::{
     fmadd_scaled_f32, matmul_r4_m1_slice_ext, matmul_r4_packed_ptr_ext, matmul_rows_m1_slice,
@@ -191,6 +192,7 @@ impl OwnedCpuMoe {
             n_expert: n_exp,
             use_r4,
             r4_cache,
+            r4_bg_prewarm: None,
             r4_reqs: Vec::new(),
             r4_ptrs: Vec::new(),
             r4_async_candidates: Vec::new(),
@@ -237,6 +239,7 @@ pub struct CpuMoeExperts {
     n_expert: usize,
     use_r4: bool,
     r4_cache: Option<R4ExpertCache>,
+    r4_bg_prewarm: Option<R4BgPrewarmHandle>,
     r4_reqs: Vec<(usize, usize)>,
     r4_ptrs: Vec<R4ExpertPtrs>,
     r4_async_candidates: Vec<usize>,
@@ -310,6 +313,7 @@ impl CpuMoeExperts {
             n_expert: cfg.n_expert,
             use_r4: r4_on,
             r4_cache,
+            r4_bg_prewarm: None,
             r4_reqs: Vec::with_capacity(max_slots),
             r4_ptrs: Vec::with_capacity(max_slots),
             r4_async_candidates: Vec::with_capacity(4),
@@ -376,6 +380,7 @@ impl CpuMoeExperts {
         async_repack: bool,
         iq1m_nolut: bool,
     ) {
+        self.stop_r4_prewarm();
         self.r4_cache = Some(R4ExpertCache::with_limits_mode_ext(
             self.layers.len(),
             self.n_expert,
@@ -387,6 +392,142 @@ impl CpuMoeExperts {
             async_repack,
             iq1m_nolut,
         ));
+    }
+
+    pub fn stop_r4_prewarm(&mut self) {
+        if let Some(handle) = self.r4_bg_prewarm.take() {
+            handle.stop();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_r4_from_profile(
+        &mut self,
+        profile: &[u64],
+        vram_resident_mask: &[bool],
+        sync_budget_bytes: usize,
+        sync_time_budget_ms: u64,
+        bg_budget_bytes: usize,
+        pool: &Dsv41CpuPool,
+    ) -> (usize, usize) {
+        self.stop_r4_prewarm();
+        let n_layers = self.layers.len();
+        let n_exp = self.n_expert;
+        if !self.use_r4
+            || profile.len() != n_layers * n_exp
+            || vram_resident_mask.len() != n_layers * n_exp
+        {
+            return (0, 0);
+        }
+        let Some(ref cache) = self.r4_cache else {
+            return (0, 0);
+        };
+
+        let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
+        for il in 0..n_layers {
+            if !self.layers[il].supports_r4() {
+                continue;
+            }
+            let row = &profile[il * n_exp..(il + 1) * n_exp];
+            let layer_tot = row.iter().copied().sum::<u64>();
+            if layer_tot == 0 {
+                continue;
+            }
+            let inv_tot = 1.0f64 / (layer_tot as f64);
+            for eid in 0..n_exp {
+                if vram_resident_mask[il * n_exp + eid] {
+                    continue;
+                }
+                let c = row[eid];
+                if c > 0 {
+                    ranked.push(((c as f64) * inv_tot, il, eid));
+                }
+            }
+        }
+        if ranked.is_empty() {
+            return (0, 0);
+        }
+        ranked.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let descs: Vec<RawLayerDesc> = self.layers.iter().map(LayerMoERef::as_raw_desc).collect();
+        let pairs: Vec<(usize, usize)> = ranked.iter().map(|&(_, il, eid)| (il, eid)).collect();
+
+        let sync_cap = sync_budget_bytes.min(cache.budget_bytes());
+        let bg_cap = bg_budget_bytes.min(cache.budget_bytes());
+        let mut cursor = 0usize;
+        let mut sync_repacked = 0usize;
+
+        if sync_cap > 0 && sync_time_budget_ms > 0 {
+            const PREWARM_BATCH: usize = 8;
+            let prefetch_slice = |sl: &[(usize, usize)]| {
+                for &(il, eid) in sl {
+                    let lr = &descs[il];
+                    // SAFETY: eid < n_expert and layer pointers span n_expert * mat_bytes in backing mmap.
+                    unsafe {
+                        madvise_willneed(lr.gate_ptr.add(eid * lr.gate_mat_bytes), lr.gate_mat_bytes);
+                        madvise_willneed(lr.up_ptr.add(eid * lr.up_mat_bytes), lr.up_mat_bytes);
+                        madvise_willneed(lr.down_ptr.add(eid * lr.down_mat_bytes), lr.down_mat_bytes);
+                    }
+                }
+            };
+            let t0 = Instant::now();
+            let deadline = Duration::from_millis(sync_time_budget_ms);
+            let first_end = PREWARM_BATCH.min(pairs.len());
+            prefetch_slice(&pairs[..first_end]);
+            while cursor < pairs.len() && cache.arena_bytes() < sync_cap && t0.elapsed() < deadline {
+                let end = (cursor + PREWARM_BATCH).min(pairs.len());
+                let next_end = (end + PREWARM_BATCH).min(pairs.len());
+                if end < next_end {
+                    prefetch_slice(&pairs[end..next_end]);
+                }
+                let batch = cache.claim_prewarm_pairs(&pairs[cursor..end], &descs, sync_cap);
+                let claimed_n = batch.claimed_len();
+                cursor = end;
+                if claimed_n == 0 {
+                    if cache.arena_bytes() >= sync_cap {
+                        break;
+                    }
+                    continue;
+                }
+                pool.parallel_for(batch.total_items(), &batch, |b, idx| {
+                    // SAFETY: each idx in 0..total_items targets a disjoint row-group range in ThpArena.
+                    unsafe {
+                        b.run_item(idx);
+                    }
+                });
+                cache.publish_prewarm_batch(batch);
+                sync_repacked += claimed_n;
+            }
+            if sync_repacked > 0 {
+                cache.finalize_hugepages();
+            }
+        }
+
+        let mut bg_queued = 0usize;
+        if bg_cap > cache.arena_bytes() && cursor < pairs.len() && pool.n_threads() > 1 {
+            let rem: Vec<(usize, usize)> = pairs[cursor..]
+                .iter()
+                .copied()
+                .filter(|&(il, eid)| !cache.is_ready(il, eid))
+                .take(4096)
+                .collect();
+            bg_queued = rem.len();
+            if !rem.is_empty() {
+                // SAFETY: self.stop_r4_prewarm() runs in Dsv41Runtime::drop and CpuMoeExperts::drop before mmap unmap.
+                self.r4_bg_prewarm = unsafe { cache.start_bg_prewarm(descs, rem, bg_cap) };
+                if self.r4_bg_prewarm.is_some() {
+                    pool.wake_idle_workers();
+                } else {
+                    bg_queued = 0;
+                }
+            }
+        }
+
+        (sync_repacked, bg_queued)
     }
 
     #[inline]
@@ -1736,5 +1877,11 @@ impl CpuMoeExperts {
         });
 
         self.stage_async_r4_candidates(il, exec_pool);
+    }
+}
+
+impl Drop for CpuMoeExperts {
+    fn drop(&mut self) {
+        self.stop_r4_prewarm();
     }
 }

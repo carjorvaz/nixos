@@ -168,7 +168,7 @@ impl AdaptiveVcache {
     pub fn record_access(&mut self, ml: usize, eid: usize, rw: f32) {
         let idx = ml * HY4_E + eid;
         if idx < self.vscore.len() {
-            let inc = ((0.5 + 4.0 * rw) as f64 * self.inv_scale) as f32;
+            let inc = ((1.0 + 0.5 * rw) as f64 * self.inv_scale) as f32;
             self.vscore[idx] += inc;
             self.access_hits[idx] = self.access_hits[idx].saturating_add(1);
         }
@@ -393,30 +393,105 @@ impl AdaptiveVcache {
         if self.deterministic || self.n_slots == 0 || max_cmds == 0 || layer_misses.is_empty() {
             return Vec::new();
         }
-        let mut cands: Vec<(usize, f32)> = layer_misses
-            .iter()
-            .filter_map(|&(eid, _)| {
-                let idx = ml * HY4_E + eid;
-                if idx < self.vscore.len()
-                    && resident[idx].is_none()
-                    && !self.promoting_mask[idx]
-                {
-                    Some((eid, self.vscore[idx]))
-                } else {
-                    None
+        let mut seen = [false; HY4_E];
+        let mut raw_cands: [(usize, f32); HY4_E] = [(0, 0.0); HY4_E];
+        let mut n_raw = 0usize;
+        let mut any_admitted = false;
+        for &(eid, _) in layer_misses {
+            if eid >= HY4_E || seen[eid] {
+                continue;
+            }
+            seen[eid] = true;
+            let idx = ml * HY4_E + eid;
+            if idx < self.vscore.len() && resident[idx].is_none() && !self.promoting_mask[idx] {
+                raw_cands[n_raw] = (eid, self.vscore[idx]);
+                n_raw += 1;
+                if self.access_hits[idx] >= self.admit_min_hits {
+                    any_admitted = true;
                 }
-            })
-            .collect();
-        cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+            }
+        }
+        if n_raw == 0 {
+            return Vec::new();
+        }
 
         let hyst = self.hyst_threshold();
-        let mut cmds = Vec::with_capacity(max_cmds);
+        let same_hyst = (hyst * 0.92).max(1.08);
+        let mut any_free = false;
+        let mut class_caps = [0usize; 8];
+        let mut class_free = [false; 8];
+        let mut class_min_other = [f32::INFINITY; 8];
+        let mut class_min_same = [f32::INFINITY; 8];
+        let mut n_classes = 0usize;
+        let mut class_overflow = false;
 
-        for (cand_eid, cand_score) in cands {
+        for (s_idx, &st) in self.slots.iter().enumerate() {
+            let cap = self.slot_caps[s_idx];
+            let mut ci = 0usize;
+            while ci < n_classes && class_caps[ci] != cap {
+                ci += 1;
+            }
+            if ci == n_classes {
+                if n_classes < 8 {
+                    class_caps[n_classes] = cap;
+                    n_classes += 1;
+                } else {
+                    class_overflow = true;
+                }
+            }
+            match st {
+                VcacheSlotState::Free => {
+                    any_free = true;
+                    if ci < n_classes {
+                        class_free[ci] = true;
+                    }
+                }
+                VcacheSlotState::Ready { ml: vml, eid: veid } => {
+                    if !any_admitted {
+                        continue;
+                    }
+                    if vml == ml {
+                        match active_mask {
+                            Some(mask) => {
+                                if veid < HY4_E && ((mask[veid >> 6] >> (veid & 63)) & 1) != 0 {
+                                    continue;
+                                }
+                            }
+                            None => continue,
+                        }
+                        if ci < n_classes {
+                            let vs = self.vscore[vml * HY4_E + veid];
+                            if vs < class_min_same[ci] {
+                                class_min_same[ci] = vs;
+                            }
+                        }
+                    } else if ci < n_classes {
+                        let vs = self.vscore[vml * HY4_E + veid];
+                        if vs < class_min_other[ci] {
+                            class_min_other[ci] = vs;
+                        }
+                    }
+                }
+                VcacheSlotState::Promoting { .. } => {}
+            }
+        }
+
+        if !any_free && !any_admitted {
+            return Vec::new();
+        }
+
+        raw_cands[..n_raw].sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut cmds = Vec::with_capacity(max_cmds);
+        for &(cand_eid, cand_score) in &raw_cands[..n_raw] {
             if cmds.len() >= max_cmds {
                 break;
             }
             let idx = ml * HY4_E + cand_eid;
+            let cand_admit = self.access_hits[idx] >= self.admit_min_hits;
+            if !any_free && !cand_admit {
+                continue;
+            }
             if idx >= self.promoting_mask.len()
                 || resident[idx].is_some()
                 || self.promoting_mask[idx]
@@ -426,6 +501,42 @@ impl AdaptiveVcache {
             let Some((body_bytes, dn_off, gu_code, dn_code)) = meta_of(ml, cand_eid) else {
                 continue;
             };
+            if body_bytes > self.slot_stride {
+                continue;
+            }
+            if !class_overflow {
+                let cand_cap = align4k(body_bytes);
+                let mut exact_ci = None;
+                for ci in 0..n_classes {
+                    if class_caps[ci] == cand_cap {
+                        exact_ci = Some(ci);
+                        break;
+                    }
+                }
+                let can_win = if let Some(ci) = exact_ci {
+                    class_free[ci]
+                        || (cand_admit
+                            && (cand_score > class_min_other[ci] * hyst
+                                || cand_score > class_min_same[ci] * same_hyst))
+                } else {
+                    let mut ok = false;
+                    for ci in 0..n_classes {
+                        if class_caps[ci] >= body_bytes
+                            && (class_free[ci]
+                                || (cand_admit
+                                    && (cand_score > class_min_other[ci] * hyst
+                                        || cand_score > class_min_same[ci] * same_hyst)))
+                        {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    ok
+                };
+                if !can_win {
+                    continue;
+                }
+            }
             if let Some(cmd) = self.reserve_victim_slot(
                 ml,
                 cand_eid,

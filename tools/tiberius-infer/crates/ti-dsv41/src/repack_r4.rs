@@ -1,6 +1,6 @@
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ti_format::gguf::GgmlType;
@@ -11,7 +11,7 @@ use crate::config::NumaNode0Policy;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
 use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 
-pub const DEFAULT_R4_MAX_MIB: usize = 20_480;
+pub const DEFAULT_R4_MAX_MIB: usize = 16_384;
 
 pub const DEFAULT_R4_MIN_HITS: u32 = 2;
 
@@ -1023,6 +1023,63 @@ impl Drop for R4RepackBatch<'_> {
     }
 }
 
+pub struct R4PrewarmBatch<'a> {
+    cache: &'a R4ExpertCache,
+    claimed: Vec<(usize, usize, R4ExpertPtrs)>,
+    chunks: Vec<RepackChunk>,
+    published: bool,
+}
+
+// SAFETY: R4PrewarmBatch holds immutable mmap pointers and disjoint ThpArena output chunks.
+unsafe impl Send for R4PrewarmBatch<'_> {}
+// SAFETY: R4PrewarmBatch chunks write to disjoint row-group ranges and can execute concurrently.
+unsafe impl Sync for R4PrewarmBatch<'_> {}
+
+impl R4PrewarmBatch<'_> {
+    #[inline]
+    pub fn total_items(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    pub fn claimed_len(&self) -> usize {
+        self.claimed.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.claimed.is_empty()
+    }
+
+    pub unsafe fn run_item(&self, item_idx: usize) {
+        let ch = self.chunks[item_idx];
+        let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
+        repack_matrix_r4_range_ext(
+            ch.ty,
+            raw,
+            ch.nrows,
+            ch.nb,
+            ch.dst_ptr as *mut u8,
+            ch.rg_start,
+            ch.rg_end,
+            ch.iq1m_nolut,
+        );
+    }
+}
+
+impl Drop for R4PrewarmBatch<'_> {
+    fn drop(&mut self) {
+        if !self.published && !self.claimed.is_empty() {
+            for &(il, eid, _) in &self.claimed {
+                let slot = self.cache.slot(il, eid);
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+            }
+            let _lk = self.cache.table.wait_mu.lock().unwrap();
+            self.cache.table.wait_cv.notify_all();
+        }
+    }
+}
+
 struct R4SlotTable {
     n_layers: usize,
     n_expert: usize,
@@ -1146,43 +1203,366 @@ impl Drop for AsyncRepackJob {
 }
 
 static IDLE_PENDING_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+static PROFILE_PREWARM_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 fn idle_queue() -> &'static Mutex<VecDeque<Arc<AsyncRepackJob>>> {
     static Q: OnceLock<Mutex<VecDeque<Arc<AsyncRepackJob>>>> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-#[inline]
-pub fn has_idle_repack_work() -> bool {
-    IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0
+struct DirectPrewarmJob {
+    il: usize,
+    eid: usize,
+    ptrs: R4ExpertPtrs,
+    chunks: Vec<RepackChunk>,
+    next_chunk: AtomicUsize,
+    remaining_chunks: AtomicUsize,
+    table: Arc<R4SlotTable>,
+    _arena: Arc<ThpArena>,
 }
 
-pub fn run_one_idle_repack_chunk() -> bool {
-    if IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) == 0 {
-        return false;
+// SAFETY: DirectPrewarmJob holds immutable mmap pointers guarded by ProfilePrewarmState::cancel and active_workers.
+unsafe impl Send for DirectPrewarmJob {}
+// SAFETY: DirectPrewarmJob coordinates chunk execution with atomics and disjoint output ranges in ThpArena.
+unsafe impl Sync for DirectPrewarmJob {}
+
+impl DirectPrewarmJob {
+    #[inline]
+    unsafe fn run_chunk(&self, idx: usize) {
+        let ch = self.chunks[idx];
+        let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
+        repack_matrix_r4_range_ext(
+            ch.ty,
+            raw,
+            ch.nrows,
+            ch.nb,
+            ch.dst_ptr as *mut u8,
+            ch.rg_start,
+            ch.rg_end,
+            ch.iq1m_nolut,
+        );
     }
-    let (job, idx) = {
-        let mut q = idle_queue().lock().unwrap();
-        loop {
-            let Some(front) = q.front() else {
-                return false;
-            };
-            let idx = front.next_chunk.fetch_add(1, Ordering::Relaxed);
-            if idx < front.chunks.len() {
-                let job = Arc::clone(front);
-                if idx + 1 >= front.chunks.len() {
-                    q.pop_front();
-                }
-                break (job, idx);
-            } else {
-                q.pop_front();
+
+    fn finish_if_last(&self) {
+        if self.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let slot = self.table.slot(self.il, self.eid);
+            // SAFETY: slot is in SLOT_BUILDING and this thread completed the final chunk before publishing SLOT_READY.
+            unsafe {
+                *slot.ptrs.get() = self.ptrs;
+            }
+            slot.state.store(SLOT_READY, Ordering::Release);
+            self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
+            let _lk = self.table.wait_mu.lock().unwrap();
+            self.table.wait_cv.notify_all();
+        }
+    }
+}
+
+impl Drop for DirectPrewarmJob {
+    fn drop(&mut self) {
+        if self.remaining_chunks.load(Ordering::Acquire) > 0 {
+            let slot = self.table.slot(self.il, self.eid);
+            if slot.state.load(Ordering::Acquire) == SLOT_BUILDING {
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+            }
+            let _lk = self.table.wait_mu.lock().unwrap();
+            self.table.wait_cv.notify_all();
+        }
+    }
+}
+
+struct ProfilePrewarmState {
+    layers: Vec<RawLayerDesc>,
+    pairs: Vec<(usize, usize)>,
+    next_pair: AtomicUsize,
+    max_arena_bytes: usize,
+    n_embd: usize,
+    n_ff_exp: usize,
+    iq1m_nolut: bool,
+    table: Arc<R4SlotTable>,
+    arena: Arc<ThpArena>,
+    cancel: AtomicBool,
+    active_workers: AtomicUsize,
+    cur: Mutex<Option<Arc<DirectPrewarmJob>>>,
+}
+
+// SAFETY: ProfilePrewarmState is explicitly cancelled and drained via active_workers before backing mmaps drop.
+unsafe impl Send for ProfilePrewarmState {}
+// SAFETY: ProfilePrewarmState shares read-only layer descriptors and atomic/mutex-guarded state across workers.
+unsafe impl Sync for ProfilePrewarmState {}
+
+impl ProfilePrewarmState {
+    fn clear_global_if_same(this: &Arc<Self>) {
+        let mut slot = profile_prewarm_slot().lock().unwrap();
+        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, this)) {
+            *slot = None;
+            PROFILE_PREWARM_ACTIVE.store(0, Ordering::Release);
+        }
+    }
+
+    fn alloc_expert(&self, lr: &RawLayerDesc) -> Option<R4ExpertPtrs> {
+        let nb_x = self.n_embd / 256;
+        let nb_ff = self.n_ff_exp / 256;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
+        let gate_stride = align_up(gate_bytes, 64);
+        let up_stride = align_up(up_bytes, 64);
+        let total = gate_stride + up_stride + align_up(down_bytes, 64);
+        if self.arena.allocated_bytes().saturating_add(total) > self.max_arena_bytes {
+            return None;
+        }
+        let base = self.arena.try_alloc_aligned64(total)?;
+        let gate_ptr = base as *const u8;
+        // SAFETY: base holds total >= gate_stride + up_stride + down_bytes in ThpArena.
+        let (up_ptr, down_ptr) = unsafe {
+            (
+                base.add(gate_stride) as *const u8,
+                base.add(gate_stride + up_stride) as *const u8,
+            )
+        };
+        Some(R4ExpertPtrs {
+            gate_ptr,
+            up_ptr,
+            down_ptr,
+            gate_bytes,
+            up_bytes,
+            down_bytes,
+        })
+    }
+
+    fn build_direct_job(
+        &self,
+        il: usize,
+        eid: usize,
+        lr: &RawLayerDesc,
+        ptrs: R4ExpertPtrs,
+    ) -> DirectPrewarmJob {
+        const BG_RG_CHUNK: usize = 4;
+        let nb_x = self.n_embd / 256;
+        let nb_ff = self.n_ff_exp / 256;
+        let ng_ff = r4_n_groups(self.n_ff_exp);
+        let ng_d = r4_n_groups(self.n_embd);
+        let mut chunks = Vec::with_capacity((ng_ff * 2 + ng_d) / BG_RG_CHUNK + 4);
+        // SAFETY: eid < n_expert and layer pointers span n_expert * mat_bytes in backing mmap.
+        let (g_raw, u_raw, d_raw) = unsafe {
+            (
+                lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+                lr.up_ptr.add(eid * lr.up_mat_bytes),
+                lr.down_ptr.add(eid * lr.down_mat_bytes),
+            )
+        };
+        let mats = [
+            (lr.gate_ty, g_raw, lr.gate_mat_bytes, self.n_ff_exp, nb_x, ptrs.gate_ptr, ng_ff),
+            (lr.up_ty, u_raw, lr.up_mat_bytes, self.n_ff_exp, nb_x, ptrs.up_ptr, ng_ff),
+            (lr.down_ty, d_raw, lr.down_mat_bytes, self.n_embd, nb_ff, ptrs.down_ptr, ng_d),
+        ];
+        for (ty, raw_p, raw_len, nrows, nb, dst_p, ng) in mats {
+            let mut rg = 0usize;
+            while rg < ng {
+                let rg_end = (rg + BG_RG_CHUNK).min(ng);
+                chunks.push(RepackChunk {
+                    ty,
+                    iq1m_nolut: self.iq1m_nolut,
+                    raw_ptr: raw_p as usize,
+                    raw_len,
+                    nrows,
+                    nb,
+                    dst_ptr: dst_p as usize,
+                    rg_start: rg,
+                    rg_end,
+                });
+                rg = rg_end;
             }
         }
+        let n_chunks = chunks.len();
+        DirectPrewarmJob {
+            il,
+            eid,
+            ptrs,
+            chunks,
+            next_chunk: AtomicUsize::new(0),
+            remaining_chunks: AtomicUsize::new(n_chunks),
+            table: Arc::clone(&self.table),
+            _arena: Arc::clone(&self.arena),
+        }
+    }
+
+    fn prefetch_pair(&self, p_idx: usize) {
+        if let Some(&(il, eid)) = self.pairs.get(p_idx) {
+            if let Some(lr) = self.layers.get(il) {
+                // SAFETY: eid < n_expert and layer pointers span n_expert * mat_bytes in backing mmap.
+                unsafe {
+                    madvise_willneed(lr.gate_ptr.add(eid * lr.gate_mat_bytes), lr.gate_mat_bytes);
+                    madvise_willneed(lr.up_ptr.add(eid * lr.up_mat_bytes), lr.up_mat_bytes);
+                    madvise_willneed(lr.down_ptr.add(eid * lr.down_mat_bytes), lr.down_mat_bytes);
+                }
+            }
+        }
+    }
+}
+
+fn profile_prewarm_slot() -> &'static Mutex<Option<Arc<ProfilePrewarmState>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<ProfilePrewarmState>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub struct R4BgPrewarmHandle {
+    state: Arc<ProfilePrewarmState>,
+}
+
+impl R4BgPrewarmHandle {
+    pub fn stop(&self) {
+        self.state.cancel.store(true, Ordering::SeqCst);
+        ProfilePrewarmState::clear_global_if_same(&self.state);
+        while self.state.active_workers.load(Ordering::Acquire) > 0 {
+            core::hint::spin_loop();
+        }
+        let _ = self.state.cur.lock().unwrap().take();
+    }
+}
+
+impl Drop for R4BgPrewarmHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn run_one_profile_prewarm_chunk() -> bool {
+    if PROFILE_PREWARM_ACTIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(state) = ({
+        let slot = profile_prewarm_slot().lock().unwrap();
+        slot.as_ref().map(Arc::clone)
+    }) else {
+        PROFILE_PREWARM_ACTIVE.store(0, Ordering::Release);
+        return false;
     };
-    IDLE_PENDING_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+
+    state.active_workers.fetch_add(1, Ordering::AcqRel);
+    let _guard = ActiveWorkerGuard(&state.active_workers);
+    if state.cancel.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let claimed = {
+        let mut cur_lk = state.cur.lock().unwrap();
+        loop {
+            if state.cancel.load(Ordering::Acquire) {
+                break None;
+            }
+            if let Some(ref job) = *cur_lk {
+                let idx = job.next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx < job.chunks.len() {
+                    let j = Arc::clone(job);
+                    if idx + 1 >= job.chunks.len() {
+                        *cur_lk = None;
+                    }
+                    break Some((j, idx));
+                }
+                *cur_lk = None;
+            }
+            let p_idx = state.next_pair.fetch_add(1, Ordering::Relaxed);
+            if p_idx >= state.pairs.len() {
+                drop(cur_lk);
+                state.arena.finalize_hugepages();
+                ProfilePrewarmState::clear_global_if_same(&state);
+                return false;
+            }
+            let (il, eid) = state.pairs[p_idx];
+            if il >= state.layers.len() || eid >= state.table.n_expert {
+                continue;
+            }
+            let lr = state.layers[il];
+            let slot = state.table.slot(il, eid);
+            if slot.state.load(Ordering::Acquire) != SLOT_EMPTY {
+                continue;
+            }
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_EMPTY,
+                    SLOT_BUILDING,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let Some(ptrs) = state.alloc_expert(&lr) else {
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+                {
+                    let _lk = state.table.wait_mu.lock().unwrap();
+                    state.table.wait_cv.notify_all();
+                }
+                drop(cur_lk);
+                state.arena.finalize_hugepages();
+                ProfilePrewarmState::clear_global_if_same(&state);
+                return false;
+            };
+            state.prefetch_pair(p_idx + 4);
+            let job = Arc::new(state.build_direct_job(il, eid, &lr, ptrs));
+            *cur_lk = Some(job);
+        }
+    };
+
+    let Some((job, idx)) = claimed else {
+        return false;
+    };
+    if state.cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    // SAFETY: ActiveWorkerGuard keeps state live until run_chunk completes before backing mmap drops.
     unsafe { job.run_chunk(idx) };
     job.finish_if_last();
     true
+}
+
+#[inline]
+pub fn has_idle_repack_work() -> bool {
+    IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0
+        || PROFILE_PREWARM_ACTIVE.load(Ordering::Relaxed) > 0
+}
+
+pub fn run_one_idle_repack_chunk() -> bool {
+    if IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0 {
+        let claimed = {
+            let mut q = idle_queue().lock().unwrap();
+            loop {
+                let Some(front) = q.front() else {
+                    break None;
+                };
+                let idx = front.next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx < front.chunks.len() {
+                    let job = Arc::clone(front);
+                    if idx + 1 >= front.chunks.len() {
+                        q.pop_front();
+                    }
+                    break Some((job, idx));
+                } else {
+                    q.pop_front();
+                }
+            }
+        };
+        if let Some((job, idx)) = claimed {
+            IDLE_PENDING_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+            // SAFETY: AsyncRepackJob owns raw_buf and disjoint ThpArena slices for all chunks.
+            unsafe { job.run_chunk(idx) };
+            job.finish_if_last();
+            return true;
+        }
+    }
+    run_one_profile_prewarm_chunk()
 }
 
 pub struct AsyncStagePlan {
@@ -2005,6 +2385,119 @@ impl R4ExpertCache {
         // SAFETY: All layer slice bounds were validated and slices outlive repack_all_eager's scoped threads.
         unsafe { self.repack_all_eager(&descs) };
         Ok(())
+    }
+
+    pub fn finalize_hugepages(&self) {
+        self.arena.finalize_hugepages();
+    }
+
+    pub fn claim_prewarm_pairs(
+        &self,
+        pairs: &[(usize, usize)],
+        layers: &[RawLayerDesc],
+        max_arena_bytes: usize,
+    ) -> R4PrewarmBatch<'_> {
+        let cap_bytes = max_arena_bytes.min(self.arena.max_bytes());
+        let mut claimed = Vec::new();
+        let mut chunks = Vec::new();
+        for &(il, eid) in pairs {
+            if il >= self.table.n_layers || il >= layers.len() || eid >= self.table.n_expert {
+                continue;
+            }
+            let lr = layers[il];
+            let Some(need_bytes) = self.expert_r4_bytes(&lr) else {
+                continue;
+            };
+            if self.arena.allocated_bytes().saturating_add(need_bytes) > cap_bytes {
+                break;
+            }
+            let slot = self.slot(il, eid);
+            if slot.state.load(Ordering::Acquire) != SLOT_EMPTY {
+                continue;
+            }
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_EMPTY,
+                    SLOT_BUILDING,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(ptrs) = self.try_alloc_expert(&lr) {
+                self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
+                claimed.push((il, eid, ptrs));
+            } else {
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+                let _lk = self.table.wait_mu.lock().unwrap();
+                self.table.wait_cv.notify_all();
+                break;
+            }
+        }
+        R4PrewarmBatch {
+            cache: self,
+            claimed,
+            chunks,
+            published: false,
+        }
+    }
+
+    pub fn publish_prewarm_batch(&self, mut batch: R4PrewarmBatch<'_>) {
+        if batch.claimed.is_empty() {
+            batch.published = true;
+            return;
+        }
+        let n = batch.claimed.len();
+        for &(il, eid, ptrs) in &batch.claimed {
+            let slot = self.slot(il, eid);
+            // SAFETY: slot is owned in SLOT_BUILDING and all chunks finished before publishing SLOT_READY.
+            unsafe {
+                *slot.ptrs.get() = ptrs;
+            }
+            slot.state.store(SLOT_READY, Ordering::Release);
+        }
+        self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
+        batch.published = true;
+        let _lk = self.table.wait_mu.lock().unwrap();
+        self.table.wait_cv.notify_all();
+    }
+
+    pub unsafe fn start_bg_prewarm(
+        &self,
+        layers: Vec<RawLayerDesc>,
+        pairs: Vec<(usize, usize)>,
+        max_arena_bytes: usize,
+    ) -> Option<R4BgPrewarmHandle> {
+        let cap_bytes = max_arena_bytes.min(self.arena.max_bytes());
+        if pairs.is_empty() || self.arena.allocated_bytes() >= cap_bytes {
+            return None;
+        }
+        let state = Arc::new(ProfilePrewarmState {
+            layers,
+            pairs,
+            next_pair: AtomicUsize::new(0),
+            max_arena_bytes: cap_bytes,
+            n_embd: self.n_embd,
+            n_ff_exp: self.n_ff_exp,
+            iq1m_nolut: self.iq1m_nolut,
+            table: Arc::clone(&self.table),
+            arena: Arc::clone(&self.arena),
+            cancel: AtomicBool::new(false),
+            active_workers: AtomicUsize::new(0),
+            cur: Mutex::new(None),
+        });
+        for p in 0..4 {
+            state.prefetch_pair(p);
+        }
+        {
+            let mut slot = profile_prewarm_slot().lock().unwrap();
+            *slot = Some(Arc::clone(&state));
+            PROFILE_PREWARM_ACTIVE.store(1, Ordering::Release);
+        }
+        Some(R4BgPrewarmHandle { state })
     }
 
     pub fn expert_r4_bytes_checked(&self, s: &RawLayerSlices<'_>) -> Option<usize> {

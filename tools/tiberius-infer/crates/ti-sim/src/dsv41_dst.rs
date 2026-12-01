@@ -7,22 +7,30 @@ use ti_dsv41::config::{Dsv41Config, Dsv41RuntimeConfig, NumaNode0Policy};
 use ti_dsv41::cpu_iq::repack_r4::{R4ExpertCache, RawLayerSlices, DEFAULT_R4_MAX_MIB};
 use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{
-    estimate_dspark_vram_reserve_mib, plan_dspark_prefill_chunks, CascadeDecision,
-    Dspark1017Config, DsparkConfidenceScheduler, DsparkGgufManifest, HybridDraftCascade,
-    PrunedDraftVocab, TargetEntropyGate, DSPARK_NOISE_TOKEN_ID,
+    build_dspark_block_inputs, estimate_dspark_vram_reserve_mib, plan_dspark_kv_injection,
+    plan_dspark_prefill_chunks, CascadeDecision, Dspark1017Config, DsparkConfidenceScheduler,
+    DsparkGgufManifest, HybridDraftCascade, PrunedDraftVocab, TargetEntropyGate,
+    DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_NOISE_TOKEN_ID,
+    DSPARK_SLIDING_WINDOW,
 };
 use ti_dsv41::kv::{
-    plan_spec_r2_commit, SpecR2CommitAction, DSV41_MAX_SPEC_M, DSV41_SPEC_R2_STASH_BYTES,
+    plan_spec_r2_commit, Dsv41KvCache, SpecR2CommitAction, DSV41_MAX_SPEC_M,
+    DSV41_SPEC_R2_STASH_BYTES,
 };
 use ti_dsv41::moe::CpuMoeExperts;
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
+use ti_dsv41::runtime::{
+    choose_prefill_pcie_take, Dsv41PhaseTelemetry, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
+    PCIE_ROOFLINE_BPS,
+};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel, SUFFIX_RING_CAP};
 use ti_dsv41::vcache::{
     align256, align_page_range, compute_global_slot_allocation, effective_hysteresis, Dsv41Vcache,
     NewlyResidentQueue, PinnedHostDmaRegistry, VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER,
 };
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
+use ti_server::dsv41_runner::Dsv41ModelRunner;
 
 use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, MoeRawWeights};
 use crate::harness::{
@@ -673,6 +681,7 @@ fn run_wtinylfu_vcache_chaos_dst(seed: u64, ticks: u64) -> Result<(u64, u64), Si
     Ok((checks + 2, trace_hash))
 }
 
+#[derive(Clone)]
 struct MockKvR2Model {
     raw_ring_size: usize,
     sliding_window: usize,
@@ -704,6 +713,41 @@ impl MockKvR2Model {
             seq_len: 0,
             dim,
         }
+    }
+
+    fn reset(&mut self) {
+        self.seq_len = 0;
+        self.stashed_nt = 0;
+        for v in &mut self.state_kv {
+            v.fill(0.0);
+        }
+        for v in &mut self.state_score {
+            v.fill(0.0);
+        }
+        for v in &mut self.stash_kv {
+            v.fill(0.0);
+        }
+        for v in &mut self.stash_score {
+            v.fill(0.0);
+        }
+    }
+
+    fn rewind_even(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if new_seq_len > self.seq_len || (new_seq_len & 1) != 0 {
+            return Err(format!(
+                "invalid rewind_even({new_seq_len}) for seq_len={}",
+                self.seq_len
+            ));
+        }
+        self.seq_len = new_seq_len;
+        self.stashed_nt = 0;
+        for v in &mut self.state_kv {
+            v.fill(0.0);
+        }
+        for v in &mut self.state_score {
+            v.fill(0.0);
+        }
+        Ok(())
     }
 
     fn synth_tok(token_id: i32, pos: usize, dim: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -2354,10 +2398,900 @@ fn run_r4_expert_cache_concurrent_dst(seed: u64) -> Result<u64, SimFailure> {
     Ok(6)
 }
 
+fn run_dsv41_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_phase_telemetry_property_dst";
+    let mut rng = SimRng::new(seed ^ 0xD541_0008);
+
+    let zero = Dsv41PhaseTelemetry::default();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        zero.total_us() == 0
+            && zero.vcache_hit_ratio() == 0.0
+            && zero.gddr6_roofline_util() == 0.0
+            && zero.ddr4_roofline_util() == 0.0
+            && zero.pcie_roofline_util() == 0.0,
+        "zero Dsv41PhaseTelemetry produces exact 0.0 ratios without NaN/div-by-zero",
+        || format!("{zero:?}"),
+    )?;
+
+    let bytes_only = Dsv41PhaseTelemetry {
+        vram_bytes_moved: u64::MAX,
+        ddr4_bytes_moved: u64::MAX,
+        pcie_bytes_moved: u64::MAX,
+        vcache_hits: 1,
+        vcache_misses: 0,
+        ..Dsv41PhaseTelemetry::default()
+    };
+    let time_only = Dsv41PhaseTelemetry {
+        gpu_trunk_us: 1,
+        cpu_moe_us: 1,
+        pcie_dma_us: 1,
+        kv_attn_us: 1,
+        spec_draft_us: 1,
+        spec_verify_us: 1,
+        vcache_hits: 0,
+        vcache_misses: 1,
+        ..Dsv41PhaseTelemetry::default()
+    };
+    let kv_only = Dsv41PhaseTelemetry {
+        kv_attn_us: 1_000_000,
+        vram_bytes_moved: GDDR6_ROOFLINE_BPS as u64,
+        ..Dsv41PhaseTelemetry::default()
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        bytes_only.gddr6_roofline_util() == 0.0
+            && bytes_only.ddr4_roofline_util() == 0.0
+            && bytes_only.pcie_roofline_util() == 0.0
+            && (bytes_only.vcache_hit_ratio() - 1.0).abs() < 1e-12
+            && time_only.gddr6_roofline_util() == 0.0
+            && time_only.ddr4_roofline_util() == 0.0
+            && time_only.pcie_roofline_util() == 0.0
+            && time_only.vcache_hit_ratio() == 0.0
+            && (kv_only.gddr6_roofline_util() - 1.0).abs() < 1e-6,
+        "Dsv41PhaseTelemetry zero-bytes/zero-time/kv-attn boundary ratios exact",
+        || format!("kv_util={}", kv_only.gddr6_roofline_util()),
+    )?;
+
+    let mut checks = 2u64;
+    let boundary_vals = [
+        0u64,
+        1,
+        2,
+        1_000,
+        u64::MAX / 4,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let pick_extreme = |r: &mut SimRng| -> Dsv41PhaseTelemetry {
+        let mut p = || boundary_vals[r.next_usize(boundary_vals.len())];
+        Dsv41PhaseTelemetry {
+            prefill_tokens: p(),
+            decode_tokens: p(),
+            steps: p(),
+            gpu_trunk_us: p(),
+            cpu_moe_us: p(),
+            pcie_dma_us: p(),
+            kv_attn_us: p(),
+            engram_us: p(),
+            spec_draft_us: p(),
+            spec_verify_us: p(),
+            other_us: p(),
+            vcache_hits: p(),
+            vcache_misses: p(),
+            vram_bytes_moved: p(),
+            ddr4_bytes_moved: p(),
+            pcie_bytes_moved: p(),
+        }
+    };
+
+    for step in 0..32u64 {
+        let a = pick_extreme(&mut rng);
+        let b = pick_extreme(&mut rng);
+        let mut ab = a;
+        ab.add_assign(&b);
+        let mut ba = b;
+        ba.add_assign(&a);
+
+        let exp_tot_a = a
+            .gpu_trunk_us
+            .saturating_add(a.cpu_moe_us)
+            .saturating_add(a.pcie_dma_us)
+            .saturating_add(a.kv_attn_us)
+            .saturating_add(a.engram_us)
+            .saturating_add(a.spec_draft_us)
+            .saturating_add(a.spec_verify_us)
+            .saturating_add(a.other_us);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step + 2,
+            a.total_us() == exp_tot_a
+                && ab == ba
+                && ab.gpu_trunk_us == a.gpu_trunk_us.saturating_add(b.gpu_trunk_us)
+                && ab.cpu_moe_us == a.cpu_moe_us.saturating_add(b.cpu_moe_us)
+                && ab.pcie_dma_us == a.pcie_dma_us.saturating_add(b.pcie_dma_us)
+                && ab.kv_attn_us == a.kv_attn_us.saturating_add(b.kv_attn_us)
+                && ab.engram_us == a.engram_us.saturating_add(b.engram_us)
+                && ab.spec_draft_us == a.spec_draft_us.saturating_add(b.spec_draft_us)
+                && ab.spec_verify_us == a.spec_verify_us.saturating_add(b.spec_verify_us)
+                && ab.other_us == a.other_us.saturating_add(b.other_us)
+                && ab.vcache_hits == a.vcache_hits.saturating_add(b.vcache_hits)
+                && ab.vcache_misses == a.vcache_misses.saturating_add(b.vcache_misses)
+                && ab.vram_bytes_moved == a.vram_bytes_moved.saturating_add(b.vram_bytes_moved)
+                && ab.ddr4_bytes_moved == a.ddr4_bytes_moved.saturating_add(b.ddr4_bytes_moved)
+                && ab.pcie_bytes_moved == a.pcie_bytes_moved.saturating_add(b.pcie_bytes_moved),
+            "Dsv41PhaseTelemetry extreme saturation add_assign and total_us never wrap",
+            || format!("a={a:?} b={b:?} ab={ab:?}"),
+        )?;
+
+        for t in [a, b, ab] {
+            let hr = t.vcache_hit_ratio();
+            let g = t.gddr6_roofline_util();
+            let d = t.ddr4_roofline_util();
+            let p = t.pcie_roofline_util();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                step + 2,
+                hr.is_finite()
+                    && (0.0..=1.0).contains(&hr)
+                    && g.is_finite()
+                    && g >= 0.0
+                    && d.is_finite()
+                    && d >= 0.0
+                    && p.is_finite()
+                    && p >= 0.0,
+                "Dsv41PhaseTelemetry ratios always finite and non-negative under extreme bounds",
+                || format!("hr={hr} g={g} d={d} p={p} t={t:?}"),
+            )?;
+        }
+        checks += 1;
+    }
+
+    for step in 0..32u64 {
+        let mask = (1u64 << 44) - 1;
+        let a = Dsv41PhaseTelemetry {
+            prefill_tokens: rng.next_u64() & mask,
+            decode_tokens: rng.next_u64() & mask,
+            steps: rng.next_u64() & mask,
+            gpu_trunk_us: rng.next_u64() & mask,
+            cpu_moe_us: rng.next_u64() & mask,
+            pcie_dma_us: rng.next_u64() & mask,
+            kv_attn_us: rng.next_u64() & mask,
+            engram_us: rng.next_u64() & mask,
+            spec_draft_us: rng.next_u64() & mask,
+            spec_verify_us: rng.next_u64() & mask,
+            other_us: rng.next_u64() & mask,
+            vcache_hits: rng.next_u64() & mask,
+            vcache_misses: rng.next_u64() & mask,
+            vram_bytes_moved: rng.next_u64() & mask,
+            ddr4_bytes_moved: rng.next_u64() & mask,
+            pcie_bytes_moved: rng.next_u64() & mask,
+        };
+        let b = Dsv41PhaseTelemetry {
+            prefill_tokens: rng.next_u64() & mask,
+            decode_tokens: rng.next_u64() & mask,
+            steps: rng.next_u64() & mask,
+            gpu_trunk_us: rng.next_u64() & mask,
+            cpu_moe_us: rng.next_u64() & mask,
+            pcie_dma_us: rng.next_u64() & mask,
+            kv_attn_us: rng.next_u64() & mask,
+            engram_us: rng.next_u64() & mask,
+            spec_draft_us: rng.next_u64() & mask,
+            spec_verify_us: rng.next_u64() & mask,
+            other_us: rng.next_u64() & mask,
+            vcache_hits: rng.next_u64() & mask,
+            vcache_misses: rng.next_u64() & mask,
+            vram_bytes_moved: rng.next_u64() & mask,
+            ddr4_bytes_moved: rng.next_u64() & mask,
+            pcie_bytes_moved: rng.next_u64() & mask,
+        };
+        let mut c = a;
+        c.add_assign(&b);
+        let mut id_check = a;
+        id_check.add_assign(&zero);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step + 40,
+            id_check == a && c.total_us() == a.total_us() + b.total_us(),
+            "Dsv41PhaseTelemetry exact non-overflowing additivity and zero identity",
+            || format!("c_tot={} a+b={}", c.total_us(), a.total_us() + b.total_us()),
+        )?;
+
+        let exp_hr = if c.vcache_hits + c.vcache_misses == 0 {
+            0.0
+        } else {
+            c.vcache_hits as f64 / (c.vcache_hits + c.vcache_misses) as f64
+        };
+        let gpu_us = c.gpu_trunk_us + c.kv_attn_us;
+        let exp_g = if gpu_us == 0 || c.vram_bytes_moved == 0 {
+            0.0
+        } else {
+            (c.vram_bytes_moved as f64) / ((gpu_us as f64) * 1e-6) / GDDR6_ROOFLINE_BPS
+        };
+        let exp_d = if c.cpu_moe_us == 0 || c.ddr4_bytes_moved == 0 {
+            0.0
+        } else {
+            (c.ddr4_bytes_moved as f64) / ((c.cpu_moe_us as f64) * 1e-6) / DDR4_ROOFLINE_BPS
+        };
+        let exp_p = if c.pcie_dma_us == 0 || c.pcie_bytes_moved == 0 {
+            0.0
+        } else {
+            (c.pcie_bytes_moved as f64) / ((c.pcie_dma_us as f64) * 1e-6) / PCIE_ROOFLINE_BPS
+        };
+        check_close_f64(SUITE, scenario, seed, step + 40, "dsv41 vcache_hit_ratio", c.vcache_hit_ratio(), exp_hr, 1e-12, 1e-12)?;
+        check_close_f64(SUITE, scenario, seed, step + 40, "dsv41 gddr6_roofline_util", c.gddr6_roofline_util(), exp_g, 1e-12, 1e-12)?;
+        check_close_f64(SUITE, scenario, seed, step + 40, "dsv41 ddr4_roofline_util", c.ddr4_roofline_util(), exp_d, 1e-12, 1e-12)?;
+        check_close_f64(SUITE, scenario, seed, step + 40, "dsv41 pcie_roofline_util", c.pcie_roofline_util(), exp_p, 1e-12, 1e-12)?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn run_prefill_pcie_cost_model_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_prefill_pcie_cost_model_property_dst";
+    let mut rng = SimRng::new(seed ^ 0x9C1E_0009);
+    let mut checks = 0u64;
+
+    let sample_gpu = [64usize, 48, 32];
+    let sample_miss = [256usize, 128, 64, 16, 4];
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        choose_prefill_pcie_take(0.0, &sample_gpu, &sample_miss, 4) == 0
+            && choose_prefill_pcie_take(-0.0, &sample_gpu, &sample_miss, 4) == 0
+            && choose_prefill_pcie_take(-0.5, &sample_gpu, &sample_miss, 4) == 0
+            && choose_prefill_pcie_take(f32::NAN, &sample_gpu, &sample_miss, 4) == 0
+            && choose_prefill_pcie_take(f32::INFINITY, &sample_gpu, &sample_miss, 4) == 0
+            && choose_prefill_pcie_take(f32::NEG_INFINITY, &sample_gpu, &sample_miss, 4) == 0
+            && choose_prefill_pcie_take(0.5, &sample_gpu, &[], 4) == 0
+            && choose_prefill_pcie_take(1.0, &sample_gpu, &[], 4) == 0
+            && choose_prefill_pcie_take(1.0, &sample_gpu, &sample_miss, 4) == sample_miss.len()
+            && choose_prefill_pcie_take(1.0, &sample_gpu, &sample_miss, 32) == 3,
+        "choose_prefill_pcie_take handles 0/neg/NaN/Inf/empty/1.0/min_toks boundaries cleanly",
+        || "boundary check failed".to_string(),
+    )?;
+    checks += 1;
+
+    let frac_grid: [f32; 15] = [
+        0.0, 0.02, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.75, 0.85, 0.92, 0.98, 0.9999, 1.0,
+    ];
+
+    for case_idx in 0..24u64 {
+        let mode = case_idx % 3;
+        let min_toks = [1usize, 4, 8][rng.next_usize(3)];
+        let mut gpu_lens: Vec<usize> = Vec::new();
+        let mut miss_lens: Vec<usize> = Vec::new();
+
+        match mode {
+            0 => {
+                let n_hot = rng.range_usize(12, 26);
+                let n_tail = rng.range_usize(40, 140);
+                for _ in 0..n_hot {
+                    let cnt = rng.range_usize(200, 900);
+                    if rng.chance(1, 3) {
+                        gpu_lens.push(cnt);
+                    } else {
+                        miss_lens.push(cnt);
+                    }
+                }
+                for _ in 0..n_tail {
+                    let cnt = rng.range_usize(1, 12);
+                    if rng.chance(1, 4) {
+                        gpu_lens.push(cnt);
+                    } else {
+                        miss_lens.push(cnt);
+                    }
+                }
+            }
+            1 => {
+                let n_exp = rng.range_usize(64, 320);
+                let base_toks = rng.range_usize(16, 80);
+                for _ in 0..n_exp {
+                    let cnt = base_toks + rng.range_usize(0, 12);
+                    if rng.chance(1, 5) {
+                        gpu_lens.push(cnt);
+                    } else {
+                        miss_lens.push(cnt);
+                    }
+                }
+            }
+            _ => {
+                let n_miss = rng.range_usize(8, 120);
+                let n_gpu = rng.range_usize(0, 48);
+                for _ in 0..n_gpu {
+                    gpu_lens.push(rng.range_usize(1, 400));
+                }
+                for _ in 0..n_miss {
+                    miss_lens.push(rng.range_usize(min_toks, 400));
+                }
+            }
+        }
+        miss_lens.sort_unstable_by(|a, b| b.cmp(a));
+        let n = miss_lens.len();
+        let eligible = miss_lens.iter().take_while(|&&m| m >= min_toks).count();
+
+        let t0 = choose_prefill_pcie_take(0.0, &gpu_lens, &miss_lens, min_toks);
+        let t1 = choose_prefill_pcie_take(1.0, &gpu_lens, &miss_lens, min_toks);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            case_idx + 1,
+            t0 == 0 && t1 == eligible && t1 <= n,
+            "choose_prefill_pcie_take maps frac=0.0 -> 0 and frac=1.0 -> exact eligible count",
+            || format!("mode={mode} n={n} eligible={eligible} t0={t0} t1={t1}"),
+        )?;
+        if eligible == n {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                case_idx + 1,
+                t1 == n,
+                "choose_prefill_pcie_take maps frac=1.0 -> n when all misses >= min_toks",
+                || format!("n={n} t1={t1}"),
+            )?;
+        }
+
+        let mut prev_take = 0usize;
+        for &f in &frac_grid {
+            let take_a = choose_prefill_pcie_take(f, &gpu_lens, &miss_lens, min_toks);
+            let take_b = choose_prefill_pcie_take(f, &gpu_lens, &miss_lens, min_toks);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                case_idx + 1,
+                take_a == take_b && take_a <= eligible && take_a <= n && take_a >= prev_take,
+                "choose_prefill_pcie_take is deterministic, bounded <= eligible <= n, and monotonic in frac",
+                || {
+                    format!(
+                        "mode={mode} f={f} prev={prev_take} take_a={take_a} take_b={take_b} eligible={eligible} n={n}"
+                    )
+                },
+            )?;
+            prev_take = take_a;
+        }
+
+        for _ in 0..8 {
+            let a = rng.next_f32();
+            let b = rng.next_f32();
+            let (f_lo, f_hi) = if a <= b { (a, b) } else { (b, a) };
+            let t_lo = choose_prefill_pcie_take(f_lo, &gpu_lens, &miss_lens, min_toks);
+            let t_hi = choose_prefill_pcie_take(f_hi, &gpu_lens, &miss_lens, min_toks);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                case_idx + 1,
+                t_lo <= t_hi && t_hi <= eligible && t_hi <= n,
+                "randomized frac pair monotonicity f_lo <= f_hi => take(f_lo) <= take(f_hi)",
+                || format!("f_lo={f_lo} f_hi={f_hi} t_lo={t_lo} t_hi={t_hi} eligible={eligible}"),
+            )?;
+        }
+
+        if mode == 0 && gpu_lens.is_empty() && eligible > 0 {
+            let t40 = choose_prefill_pcie_take(0.40, &gpu_lens, &miss_lens, min_toks);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                case_idx + 1,
+                t40 >= 1,
+                "skewed filler with zero VRAM hits activates PCIe offload at frac=0.40",
+                || format!("t40={t40} eligible={eligible}"),
+            )?;
+        }
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+#[derive(Clone)]
+struct MockDsparkKvRing {
+    sliding_window: usize,
+    mtp_kv_ring: Vec<[u32; 4]>,
+    kv_history_ring: Vec<[u32; 4]>,
+    kv_history_valid_from: usize,
+    committed_seq_len: usize,
+}
+
+impl MockDsparkKvRing {
+    fn new(sliding_window: usize) -> Self {
+        Self {
+            sliding_window,
+            mtp_kv_ring: vec![[0u32; 4]; sliding_window],
+            kv_history_ring: vec![[0u32; 4]; DSPARK_HISTORY_RING_SLOTS],
+            kv_history_valid_from: 0,
+            committed_seq_len: 0,
+        }
+    }
+
+    fn synth_row(tok: i32, pos: usize) -> [u32; 4] {
+        let base = ((tok as u32).wrapping_mul(0x9E37_79B1)) ^ ((pos as u32).wrapping_mul(0x85EB_CA77));
+        [
+            base,
+            base.rotate_left(7) ^ 0xA5A5_5A5A,
+            base.rotate_left(13) ^ 0x3C3C_C3C3,
+            base.rotate_left(21) ^ 0xF00D_1234,
+        ]
+    }
+
+    fn reset(&mut self) {
+        self.mtp_kv_ring.fill([0u32; 4]);
+        self.kv_history_ring.fill([0u32; 4]);
+        self.kv_history_valid_from = 0;
+        self.committed_seq_len = 0;
+    }
+
+    fn invalidate_kv(&mut self) {
+        self.committed_seq_len = 0;
+        self.kv_history_valid_from = usize::MAX;
+    }
+
+    fn can_rewind_kv(&self, new_seq_len: usize, slot_seq_len: usize) -> bool {
+        if self.committed_seq_len != slot_seq_len || new_seq_len > slot_seq_len {
+            return false;
+        }
+        if new_seq_len == slot_seq_len {
+            return true;
+        }
+        let need_start = new_seq_len.saturating_sub(self.sliding_window);
+        need_start >= self.kv_history_valid_from
+    }
+
+    fn inject_committed_kv(&mut self, tokens: &[i32], start_pos: usize) {
+        let n_committed = tokens.len();
+        if n_committed == 0 {
+            return;
+        }
+        let cap_n = n_committed.min(DSPARK_CAPTURE_MAX_M);
+        let cap_off = n_committed - cap_n;
+        let cap_start_pos = start_pos + cap_off;
+        let end_pos = start_pos + n_committed;
+        for j in 0..cap_n {
+            let pos = cap_start_pos + j;
+            let row = Self::synth_row(tokens[cap_off + j], pos);
+            self.mtp_kv_ring[pos % self.sliding_window] = row;
+            self.kv_history_ring[pos % DSPARK_HISTORY_RING_SLOTS] = row;
+        }
+        if cap_start_pos != self.committed_seq_len || self.kv_history_valid_from > cap_start_pos {
+            self.kv_history_valid_from = cap_start_pos;
+        }
+        self.kv_history_valid_from = self
+            .kv_history_valid_from
+            .max(end_pos.saturating_sub(DSPARK_HISTORY_RING_SLOTS));
+        self.committed_seq_len = end_pos;
+    }
+
+    fn rewind_kv(&mut self, new_seq_len: usize) -> Result<(), String> {
+        if new_seq_len == self.committed_seq_len {
+            return Ok(());
+        }
+        let swa = self.sliding_window;
+        let need_start = new_seq_len.saturating_sub(swa);
+        if new_seq_len > self.committed_seq_len || need_start < self.kv_history_valid_from {
+            return Err(format!(
+                "DSpark rewind_kv({new_seq_len}) out of history range [{}..={}]",
+                self.kv_history_valid_from, self.committed_seq_len
+            ));
+        }
+        if new_seq_len == 0 {
+            self.reset();
+            return Ok(());
+        }
+        let mut pos = need_start;
+        while pos < new_seq_len {
+            let dst_slot = pos % swa;
+            let src_slot = pos % DSPARK_HISTORY_RING_SLOTS;
+            let seg = (new_seq_len - pos)
+                .min(swa - dst_slot)
+                .min(DSPARK_HISTORY_RING_SLOTS - src_slot);
+            for k in 0..seg {
+                self.mtp_kv_ring[dst_slot + k] = self.kv_history_ring[src_slot + k];
+            }
+            pos += seg;
+        }
+        self.committed_seq_len = new_seq_len;
+        Ok(())
+    }
+
+    fn assert_live_swa_exact(
+        &self,
+        tokens: &[i32],
+        seed: u64,
+        tick: u64,
+    ) -> Result<(), SimFailure> {
+        let scenario = "dsv41_multislot_kv_and_dspark_rewind";
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            self.committed_seq_len == tokens.len(),
+            "DSpark committed_seq_len matches slot 0 token count",
+            || format!("committed={} tokens={}", self.committed_seq_len, tokens.len()),
+        )?;
+        let live_start = tokens.len().saturating_sub(self.sliding_window);
+        for p in live_start..tokens.len() {
+            let got = self.mtp_kv_ring[p % self.sliding_window];
+            let exp = Self::synth_row(tokens[p], p);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                got == exp,
+                "DSpark live SWA KV ring matches fresh oracle bit-for-bit after rewind/inject",
+                || format!("pos={p} len={} got={got:?} exp={exp:?}", tokens.len()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn run_dsv41_multislot_kv_and_dspark_rewind_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_multislot_kv_and_dspark_rewind";
+    let mut rng = SimRng::new(seed ^ 0x5107_000A);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0xD504_5107;
+
+    for lyr in 0..64usize {
+        let got = Dsv41KvCache::comp_slot_for_src_layer(lyr);
+        let exp = match lyr {
+            2 => Some(0),
+            8 => Some(1),
+            14 => Some(2),
+            20 => Some(3),
+            _ => None,
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            got == exp,
+            "Dsv41KvCache::comp_slot_for_src_layer maps exact source layers [2, 8, 14, 20]",
+            || format!("lyr={lyr} got={got:?} exp={exp:?}"),
+        )?;
+    }
+
+    let anchor_tok = rng.range_i32(0, 100_000);
+    let anchor_pos = rng.range_usize(0, 8192);
+    let (blk_ids, blk_pos) = build_dspark_block_inputs(anchor_tok, anchor_pos, DSPARK_NOISE_TOKEN_ID);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        blk_ids[0] == anchor_tok
+            && blk_ids[1..DSPARK_BLOCK_SIZE]
+                .iter()
+                .all(|&t| t == DSPARK_NOISE_TOKEN_ID)
+            && blk_pos
+                .iter()
+                .enumerate()
+                .all(|(i, &p)| p == (anchor_pos + i) as i32),
+        "build_dspark_block_inputs builds exact anchor + 4 noise tokens and contiguous positions",
+        || format!("ids={blk_ids:?} pos={blk_pos:?}"),
+    )?;
+
+    for step in 0..16u64 {
+        let sp = rng.range_usize(0, 4096);
+        let nc = rng.range_usize(0, 512);
+        let sw = [64usize, 128, 256][rng.next_usize(3)];
+        let (local_off, first_pos, take) = plan_dspark_kv_injection(sp, nc, sw);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2 + step,
+            take == nc.min(sw)
+                && local_off + take == nc
+                && first_pos == sp + local_off
+                && first_pos + take == sp + nc,
+            "plan_dspark_kv_injection exact tail window math",
+            || format!("sp={sp} nc={nc} sw={sw} off={local_off} first={first_pos} take={take}"),
+        )?;
+    }
+    checks += 3;
+
+    {
+        let mut ds = MockDsparkKvRing::new(DSPARK_SLIDING_WINDOW);
+        let mut toks = Vec::new();
+        let total_adv = DSPARK_HISTORY_RING_SLOTS + 64;
+        let mut pos = 0usize;
+        while pos < total_adv {
+            let chunk = rng.range_usize(1, 32).min(total_adv - pos);
+            let mut seg = Vec::with_capacity(chunk);
+            for j in 0..chunk {
+                seg.push(((pos + j) as i32 * 17 + 11) % 50_000);
+            }
+            ds.inject_committed_kv(&seg, pos);
+            toks.extend_from_slice(&seg);
+            pos += chunk;
+        }
+        let valid_from = ds.kv_history_valid_from;
+        let boundary_ok = valid_from + DSPARK_SLIDING_WINDOW;
+        let boundary_too_old = boundary_ok - 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20,
+            !ds.can_rewind_kv(boundary_too_old, toks.len())
+                && ds.rewind_kv(boundary_too_old).is_err()
+                && ds.can_rewind_kv(boundary_ok, toks.len())
+                && !ds.can_rewind_kv(toks.len() + 1, toks.len())
+                && !ds.can_rewind_kv(boundary_ok, toks.len() - 1),
+            "DSpark history ring exact boundary enforcement at 512-slot wraparound",
+            || format!("valid_from={valid_from} ok={boundary_ok} too_old={boundary_too_old}"),
+        )?;
+        ds.rewind_kv(boundary_ok).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 21, "DSpark exact boundary rewind", e)
+        })?;
+        toks.truncate(boundary_ok);
+        ds.assert_live_swa_exact(&toks, seed, 21)?;
+
+        ds.invalidate_kv();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            22,
+            !ds.can_rewind_kv(boundary_ok, toks.len())
+                && !ds.can_rewind_kv(10, toks.len())
+                && ds.rewind_kv(10).is_err(),
+            "DSpark invalidate_kv blocks all stale prefix rewinds until reset",
+            || "invalidate_kv failed to block rewind".to_string(),
+        )?;
+        checks += 3;
+    }
+
+    const N_SLOTS: usize = 4;
+    let dim = 4usize;
+    let max_ctx = 1024usize;
+    let swa = 128usize;
+    let ring_sz = 384usize;
+    let mut slots: Vec<MockKvR2Model> = (0..N_SLOTS)
+        .map(|_| MockKvR2Model::new(max_ctx, ring_sz, swa, dim))
+        .collect();
+    let mut slot_tokens: Vec<Vec<i32>> = vec![Vec::new(); N_SLOTS];
+    let mut slot_in_use = [false; N_SLOTS];
+    let mut dspark = MockDsparkKvRing::new(DSPARK_SLIDING_WINDOW);
+    let mut dspark_synced = true;
+
+    let rebuild_oracle = |toks: &[i32]| -> MockKvR2Model {
+        let mut o = MockKvR2Model::new(max_ctx, ring_sz, swa, dim);
+        if !toks.is_empty() {
+            o.forward_chunk(toks, false);
+        }
+        o
+    };
+
+    let sim_ticks = ticks.min(96);
+    for tick in 0..sim_ticks {
+        let op = rng.next_usize(100);
+        let has_free = slot_in_use.iter().any(|&u| !u);
+        let active_sids: Vec<usize> = (0..N_SLOTS).filter(|&s| slot_in_use[s]).collect();
+
+        if has_free && (active_sids.is_empty() || op < 38) {
+            let mut prompt: Vec<i32> = Vec::new();
+            let free_nonempty: Vec<usize> = (0..N_SLOTS)
+                .filter(|&s| !slot_in_use[s] && !slot_tokens[s].is_empty())
+                .collect();
+            if !free_nonempty.is_empty() && rng.chance(3, 4) {
+                let src = free_nonempty[rng.next_usize(free_nonempty.len())];
+                let max_p = slot_tokens[src].len();
+                let share = rng.range_usize(1, max_p);
+                prompt.extend_from_slice(&slot_tokens[src][..share]);
+                let add = rng.range_usize(1, 24).min(max_ctx - 32 - prompt.len().min(max_ctx - 33));
+                for _ in 0..add.max(1) {
+                    prompt.push(rng.range_i32(0, 65_535));
+                }
+            } else {
+                let plen = if rng.chance(1, 6) {
+                    rng.range_usize(260, 310)
+                } else {
+                    rng.range_usize(4, 48)
+                };
+                for _ in 0..plen {
+                    prompt.push(rng.range_i32(0, 65_535));
+                }
+            }
+            if prompt.len() >= max_ctx - 24 {
+                prompt.truncate(max_ctx - 24);
+            }
+
+            let mut chosen: Option<(usize, usize)> = None;
+            for sid in 0..N_SLOTS {
+                if slot_in_use[sid] {
+                    continue;
+                }
+                let mut reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(
+                    &slot_tokens[sid],
+                    &prompt,
+                    swa,
+                    ring_sz,
+                );
+                if sid == 0 && reuse > 0 && !dspark.can_rewind_kv(reuse, slot_tokens[0].len()) {
+                    reuse = 0;
+                }
+                if chosen.map_or(true, |(_, best_r)| reuse > best_r) {
+                    chosen = Some((sid, reuse));
+                }
+            }
+            let (sid, reuse) = chosen.unwrap();
+            let peer_snaps: Vec<(usize, MockKvR2Model)> = (0..N_SLOTS)
+                .filter(|&s| s != sid)
+                .map(|s| (s, slots[s].clone()))
+                .collect();
+
+            if reuse == 0 {
+                slots[sid].reset();
+                slot_tokens[sid].clear();
+                if sid == 0 {
+                    dspark.reset();
+                    dspark_synced = true;
+                }
+            } else if reuse < slot_tokens[sid].len() {
+                slots[sid].rewind_even(reuse).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, tick, "multi-slot rewind_even", e)
+                })?;
+                if sid == 0 {
+                    dspark.rewind_kv(reuse).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, tick, "DSpark rewind_kv", e)
+                    })?;
+                    dspark_synced = true;
+                }
+                slot_tokens[sid].truncate(reuse);
+            }
+
+            slot_in_use[sid] = true;
+            let suffix = &prompt[reuse..];
+            if sid == 0 && suffix.len() > DSPARK_CAPTURE_MAX_M {
+                let (bulk, chunks) =
+                    plan_dspark_prefill_chunks(suffix.len(), DSPARK_SLIDING_WINDOW, 64);
+                if bulk > 0 {
+                    slots[0].forward_chunk(&suffix[..bulk], false);
+                    dspark.inject_committed_kv(&suffix[..bulk], reuse);
+                }
+                for (a, b) in chunks {
+                    slots[0].forward_chunk(&suffix[a..b], false);
+                    dspark.inject_committed_kv(&suffix[a..b], reuse + a);
+                }
+            } else {
+                slots[sid].forward_chunk(suffix, false);
+                if sid == 0 && dspark_synced {
+                    dspark.inject_committed_kv(suffix, reuse);
+                }
+            }
+            slot_tokens[sid].extend_from_slice(suffix);
+
+            for (psid, snap) in &peer_snaps {
+                slots[*psid].assert_matches_bit_exact(snap, seed, tick)?;
+            }
+            let oracle = rebuild_oracle(&slot_tokens[sid]);
+            slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+            if sid == 0 && dspark_synced {
+                dspark.assert_live_swa_exact(&slot_tokens[0], seed, tick)?;
+            }
+            trace_hash = trace_hash.wrapping_mul(31).wrapping_add(
+                ((sid as u64) << 20) ^ ((reuse as u64) << 8) ^ (slot_tokens[sid].len() as u64),
+            );
+            checks += 1;
+        } else if !active_sids.is_empty() && op < 68 {
+            let sid = active_sids[rng.next_usize(active_sids.len())];
+            let start_pos = slots[sid].seq_len;
+            if start_pos + DSV41_MAX_SPEC_M < max_ctx {
+                let peer_snaps: Vec<(usize, MockKvR2Model)> = (0..N_SLOTS)
+                    .filter(|&s| s != sid)
+                    .map(|s| (s, slots[s].clone()))
+                    .collect();
+                let nt = rng.range_usize(1, DSV41_MAX_SPEC_M);
+                let accepted = rng.range_usize(0, nt);
+                let mut batch = Vec::with_capacity(nt);
+                for i in 0..nt {
+                    batch.push(if i < accepted {
+                        rng.range_i32(0, 65_535)
+                    } else {
+                        90_000 + i as i32
+                    });
+                }
+                slots[sid].forward_chunk(&batch, true);
+                slots[sid].commit_spec_kv(start_pos, start_pos + accepted, seed, tick)?;
+                slot_tokens[sid].extend_from_slice(&batch[..accepted]);
+                if sid == 0 && dspark_synced && accepted > 0 {
+                    dspark.inject_committed_kv(&batch[..accepted], start_pos);
+                }
+
+                for (psid, snap) in &peer_snaps {
+                    slots[*psid].assert_matches_bit_exact(snap, seed, tick)?;
+                }
+                let oracle = rebuild_oracle(&slot_tokens[sid]);
+                slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+                if sid == 0 && dspark_synced {
+                    dspark.assert_live_swa_exact(&slot_tokens[0], seed, tick)?;
+                }
+                trace_hash = trace_hash.wrapping_mul(131).wrapping_add(
+                    ((sid as u64) << 16) ^ ((nt as u64) << 8) ^ (accepted as u64),
+                );
+                checks += 1;
+            }
+        } else if active_sids.len() >= 2 && op < 85 {
+            let mut touched_slot0 = false;
+            for &sid in &active_sids {
+                if slots[sid].seq_len + 1 < max_ctx {
+                    let tok = rng.range_i32(0, 65_535);
+                    slots[sid].forward_chunk(&[tok], false);
+                    slot_tokens[sid].push(tok);
+                    if sid == 0 {
+                        touched_slot0 = true;
+                    }
+                }
+            }
+            if touched_slot0 {
+                dspark.invalidate_kv();
+                dspark_synced = false;
+                if !slot_tokens[0].is_empty() {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        tick,
+                        !dspark.can_rewind_kv(slot_tokens[0].len(), slot_tokens[0].len())
+                            && !dspark.can_rewind_kv(
+                                (slot_tokens[0].len() / 2) & !1,
+                                slot_tokens[0].len(),
+                            ),
+                        "multi-slot decode touching slot 0 invalidates DSpark KV cleanly",
+                        || format!("slot0_len={}", slot_tokens[0].len()),
+                    )?;
+                }
+            }
+            for &sid in &active_sids {
+                let oracle = rebuild_oracle(&slot_tokens[sid]);
+                slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+            }
+            trace_hash = trace_hash
+                .wrapping_mul(257)
+                .wrapping_add(active_sids.len() as u64);
+            checks += 1;
+        } else if !active_sids.is_empty() {
+            let sid = active_sids[rng.next_usize(active_sids.len())];
+            slot_in_use[sid] = false;
+            trace_hash = trace_hash.wrapping_mul(17).wrapping_add(sid as u64);
+        }
+    }
+
+    Ok((checks, trace_hash))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vcache_hash: Option<(u64, u64)> = None;
     let mut first_suffix_hash: Option<(u64, u64)> = None;
+    let mut first_multislot_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -2379,6 +3313,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
 
         checks += run_dspark_control_and_manifest_dst(seed, is_heavy)?;
         checks += run_profile_and_ptx_dst(seed, is_heavy)?;
+        checks += run_dsv41_phase_telemetry_dst(seed)?;
+        checks += run_prefill_pcie_cost_model_dst(seed)?;
+        let (ms_checks, ms_hash) = run_dsv41_multislot_kv_and_dspark_rewind_dst(seed, cfg.ticks)?;
+        checks += ms_checks;
+        if first_multislot_hash.is_none() {
+            first_multislot_hash = Some((seed, ms_hash));
+        }
 
         if is_heavy {
             checks += run_moe_r4_residency_and_async_dst(seed)?;
@@ -2386,7 +3327,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         }
 
         report.seeds_run += 1;
-        report.ticks_total += cfg.ticks + 100;
+        report.ticks_total += cfg.ticks + 100 + cfg.ticks.min(96);
         report.checks_passed += checks;
     }
 
@@ -2412,6 +3353,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             0,
             replay_hash == exp_hash,
             "identical seed produces bit-identical SuffixDrafter trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_multislot_hash {
+        let (_, replay_hash) = run_dsv41_multislot_kv_and_dspark_rewind_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "multislot_kv_dspark_deterministic_replay",
+            seed,
+            cfg.ticks.min(96),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical multi-slot KV + DSpark rewind trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

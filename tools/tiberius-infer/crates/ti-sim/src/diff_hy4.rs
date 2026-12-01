@@ -11,14 +11,20 @@ use ti_hy4::dfly2::{
     dfly_tensor_candidates, resolve_dfly_tensor, DraftMode, DFLY_BMAX, DFLY_KMAX, DFLY_MASK_ID,
     DFLY_TARGET_KV_LAYERS,
 };
-use ti_hy4::gpu_runtime::{audit_ptx, load_or_compile_ptx};
+use ti_hy4::gpu_runtime::{
+    audit_ptx, load_or_compile_ptx, Hy4PhaseTelemetry, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
+    PCIE_ROOFLINE_BPS,
+};
 use ti_hy4::mhc::{add_rms_post, hc_pre_mix_norm};
 use ti_hy4::moe_layer::route_topk;
 use ti_hy4::npy::{argmax_f32, compare_f32, parse_npy_f32};
 use ti_hy4::profile::{
     load_expert_profile, rank_experts_by_profile, save_expert_profile, HY4_MOE_LAYERS,
 };
-use ti_hy4::vcache::{AdaptiveVcache, GpuExpertEntry, VcacheSlotState, VPROM_MAX_PER_LAYER};
+use ti_hy4::vcache::{
+    align4k, AdaptiveVcache, GpuExpertEntry, VcachePromoteCmd, VcacheSlotState,
+    VCACHE_ADMIT_MIN_HITS, VPROM_MAX_PER_LAYER,
+};
 use ti_hy4::RowPool;
 
 use crate::diff_cpu::independent_dot_sk_f64;
@@ -813,9 +819,877 @@ fn run_hy4_vcache_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
     Ok((checks, trace_hash))
 }
 
+fn run_hy4_phase_telemetry_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_phase_telemetry_property_dst";
+    let mut rng = SimRng::new(seed ^ 0x4740_0006);
+
+    let zero = Hy4PhaseTelemetry::default();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        zero.total_us() == 0
+            && zero.vcache_hit_ratio() == 0.0
+            && zero.gddr6_roofline_util() == 0.0
+            && zero.ddr4_roofline_util() == 0.0
+            && zero.pcie_roofline_util() == 0.0,
+        "zero Hy4PhaseTelemetry produces exact 0.0 ratios without NaN/div-by-zero",
+        || format!("{zero:?}"),
+    )?;
+
+    let bytes_only = Hy4PhaseTelemetry {
+        vram_bytes_moved: u64::MAX,
+        ddr4_bytes_moved: u64::MAX,
+        pcie_bytes_moved: u64::MAX,
+        vcache_hits: 1,
+        vcache_misses: 0,
+        ..Hy4PhaseTelemetry::default()
+    };
+    let time_only = Hy4PhaseTelemetry {
+        gpu_trunk_us: 1,
+        cpu_moe_us: 1,
+        pcie_dma_us: 1,
+        kv_attn_us: 1,
+        dfly2_us: 1,
+        vcache_hits: 0,
+        vcache_misses: 1,
+        ..Hy4PhaseTelemetry::default()
+    };
+    let dfly_only = Hy4PhaseTelemetry {
+        dfly2_us: 1_000_000,
+        vram_bytes_moved: GDDR6_ROOFLINE_BPS as u64,
+        ..Hy4PhaseTelemetry::default()
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        bytes_only.gddr6_roofline_util() == 0.0
+            && bytes_only.ddr4_roofline_util() == 0.0
+            && bytes_only.pcie_roofline_util() == 0.0
+            && (bytes_only.vcache_hit_ratio() - 1.0).abs() < 1e-12
+            && time_only.gddr6_roofline_util() == 0.0
+            && time_only.ddr4_roofline_util() == 0.0
+            && time_only.pcie_roofline_util() == 0.0
+            && time_only.vcache_hit_ratio() == 0.0
+            && (dfly_only.gddr6_roofline_util() - 1.0).abs() < 1e-6,
+        "Hy4PhaseTelemetry zero-bytes/zero-time/dfly2 boundary ratios exact",
+        || format!("dfly_util={}", dfly_only.gddr6_roofline_util()),
+    )?;
+
+    let mut checks = 2u64;
+    let boundary_vals = [
+        0u64,
+        1,
+        2,
+        1_000,
+        u64::MAX / 4,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let pick_extreme = |r: &mut SimRng| -> Hy4PhaseTelemetry {
+        let mut p = || boundary_vals[r.next_usize(boundary_vals.len())];
+        Hy4PhaseTelemetry {
+            prefill_tokens: p(),
+            decode_tokens: p(),
+            steps: p(),
+            gpu_trunk_us: p(),
+            cpu_moe_us: p(),
+            pcie_dma_us: p(),
+            kv_attn_us: p(),
+            engram_us: p(),
+            dfly2_us: p(),
+            other_us: p(),
+            vcache_hits: p(),
+            vcache_misses: p(),
+            vram_bytes_moved: p(),
+            ddr4_bytes_moved: p(),
+            pcie_bytes_moved: p(),
+        }
+    };
+
+    for step in 0..32u64 {
+        let a = pick_extreme(&mut rng);
+        let b = pick_extreme(&mut rng);
+        let mut ab = a;
+        ab.add_assign(&b);
+        let mut ba = b;
+        ba.add_assign(&a);
+
+        let exp_tot_a = a
+            .gpu_trunk_us
+            .saturating_add(a.cpu_moe_us)
+            .saturating_add(a.pcie_dma_us)
+            .saturating_add(a.kv_attn_us)
+            .saturating_add(a.engram_us)
+            .saturating_add(a.dfly2_us)
+            .saturating_add(a.other_us);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step + 2,
+            a.total_us() == exp_tot_a
+                && ab == ba
+                && ab.gpu_trunk_us == a.gpu_trunk_us.saturating_add(b.gpu_trunk_us)
+                && ab.cpu_moe_us == a.cpu_moe_us.saturating_add(b.cpu_moe_us)
+                && ab.pcie_dma_us == a.pcie_dma_us.saturating_add(b.pcie_dma_us)
+                && ab.kv_attn_us == a.kv_attn_us.saturating_add(b.kv_attn_us)
+                && ab.engram_us == a.engram_us.saturating_add(b.engram_us)
+                && ab.dfly2_us == a.dfly2_us.saturating_add(b.dfly2_us)
+                && ab.other_us == a.other_us.saturating_add(b.other_us)
+                && ab.vcache_hits == a.vcache_hits.saturating_add(b.vcache_hits)
+                && ab.vcache_misses == a.vcache_misses.saturating_add(b.vcache_misses)
+                && ab.vram_bytes_moved == a.vram_bytes_moved.saturating_add(b.vram_bytes_moved)
+                && ab.ddr4_bytes_moved == a.ddr4_bytes_moved.saturating_add(b.ddr4_bytes_moved)
+                && ab.pcie_bytes_moved == a.pcie_bytes_moved.saturating_add(b.pcie_bytes_moved),
+            "Hy4PhaseTelemetry extreme saturation add_assign and total_us never wrap",
+            || format!("a={a:?} b={b:?} ab={ab:?}"),
+        )?;
+
+        for t in [a, b, ab] {
+            let hr = t.vcache_hit_ratio();
+            let g = t.gddr6_roofline_util();
+            let d = t.ddr4_roofline_util();
+            let p = t.pcie_roofline_util();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                step + 2,
+                hr.is_finite()
+                    && (0.0..=1.0).contains(&hr)
+                    && g.is_finite()
+                    && g >= 0.0
+                    && d.is_finite()
+                    && d >= 0.0
+                    && p.is_finite()
+                    && p >= 0.0,
+                "Hy4PhaseTelemetry ratios always finite and non-negative under extreme bounds",
+                || format!("hr={hr} g={g} d={d} p={p} t={t:?}"),
+            )?;
+        }
+        checks += 1;
+    }
+
+    for step in 0..32u64 {
+        let mask = (1u64 << 44) - 1;
+        let a = Hy4PhaseTelemetry {
+            prefill_tokens: rng.next_u64() & mask,
+            decode_tokens: rng.next_u64() & mask,
+            steps: rng.next_u64() & mask,
+            gpu_trunk_us: rng.next_u64() & mask,
+            cpu_moe_us: rng.next_u64() & mask,
+            pcie_dma_us: rng.next_u64() & mask,
+            kv_attn_us: rng.next_u64() & mask,
+            engram_us: rng.next_u64() & mask,
+            dfly2_us: rng.next_u64() & mask,
+            other_us: rng.next_u64() & mask,
+            vcache_hits: rng.next_u64() & mask,
+            vcache_misses: rng.next_u64() & mask,
+            vram_bytes_moved: rng.next_u64() & mask,
+            ddr4_bytes_moved: rng.next_u64() & mask,
+            pcie_bytes_moved: rng.next_u64() & mask,
+        };
+        let b = Hy4PhaseTelemetry {
+            prefill_tokens: rng.next_u64() & mask,
+            decode_tokens: rng.next_u64() & mask,
+            steps: rng.next_u64() & mask,
+            gpu_trunk_us: rng.next_u64() & mask,
+            cpu_moe_us: rng.next_u64() & mask,
+            pcie_dma_us: rng.next_u64() & mask,
+            kv_attn_us: rng.next_u64() & mask,
+            engram_us: rng.next_u64() & mask,
+            dfly2_us: rng.next_u64() & mask,
+            other_us: rng.next_u64() & mask,
+            vcache_hits: rng.next_u64() & mask,
+            vcache_misses: rng.next_u64() & mask,
+            vram_bytes_moved: rng.next_u64() & mask,
+            ddr4_bytes_moved: rng.next_u64() & mask,
+            pcie_bytes_moved: rng.next_u64() & mask,
+        };
+        let mut c = a;
+        c.add_assign(&b);
+        let mut id_check = a;
+        id_check.add_assign(&zero);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step + 40,
+            id_check == a && c.total_us() == a.total_us() + b.total_us(),
+            "Hy4PhaseTelemetry exact non-overflowing additivity and zero identity",
+            || format!("c_tot={} a+b={}", c.total_us(), a.total_us() + b.total_us()),
+        )?;
+
+        let exp_hr = if c.vcache_hits + c.vcache_misses == 0 {
+            0.0
+        } else {
+            c.vcache_hits as f64 / (c.vcache_hits + c.vcache_misses) as f64
+        };
+        let gpu_us = c.gpu_trunk_us + c.kv_attn_us + c.dfly2_us;
+        let exp_g = if gpu_us == 0 || c.vram_bytes_moved == 0 {
+            0.0
+        } else {
+            (c.vram_bytes_moved as f64) / ((gpu_us as f64) * 1e-6) / GDDR6_ROOFLINE_BPS
+        };
+        let exp_d = if c.cpu_moe_us == 0 || c.ddr4_bytes_moved == 0 {
+            0.0
+        } else {
+            (c.ddr4_bytes_moved as f64) / ((c.cpu_moe_us as f64) * 1e-6) / DDR4_ROOFLINE_BPS
+        };
+        let exp_p = if c.pcie_dma_us == 0 || c.pcie_bytes_moved == 0 {
+            0.0
+        } else {
+            (c.pcie_bytes_moved as f64) / ((c.pcie_dma_us as f64) * 1e-6) / PCIE_ROOFLINE_BPS
+        };
+        check_close_f64(SUITE, scenario, seed, step + 40, "hy4 vcache_hit_ratio", c.vcache_hit_ratio(), exp_hr, 1e-12, 1e-12)?;
+        check_close_f64(SUITE, scenario, seed, step + 40, "hy4 gddr6_roofline_util", c.gddr6_roofline_util(), exp_g, 1e-12, 1e-12)?;
+        check_close_f64(SUITE, scenario, seed, step + 40, "hy4 ddr4_roofline_util", c.ddr4_roofline_util(), exp_d, 1e-12, 1e-12)?;
+        check_close_f64(SUITE, scenario, seed, step + 40, "hy4 pcie_roofline_util", c.pcie_roofline_util(), exp_p, 1e-12, 1e-12)?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn hy4_active_mask_has(mask: &[u64; 8], eid: usize) -> bool {
+    eid < HY4_E && ((mask[eid >> 6] >> (eid & 63)) & 1) != 0
+}
+
+fn hy4_active_mask_set(mask: &mut [u64; 8], eid: usize) {
+    if eid < HY4_E {
+        mask[eid >> 6] |= 1u64 << (eid & 63);
+    }
+}
+
+fn run_hy4_size_class_vcache_chaos_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "hy4_size_class_vcache_wtinylfu_active_mask_dst";
+    let mut rng = SimRng::new(seed ^ 0x4740_0007);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x51C1_A551;
+
+    const SQ96_CLASSES: [usize; 3] = [3_121_152, 4_005_888, 4_890_624];
+    const SQ128_CLASSES: [usize; 3] = [4_005_888, 4_890_624, 6_070_272];
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        VCACHE_ADMIT_MIN_HITS == 2
+            && align4k(3_121_152) == 3_121_152
+            && align4k(4_005_888) == 4_005_888
+            && align4k(4_890_624) == 4_890_624
+            && align4k(6_070_272) == 6_070_272
+            && align4k(3_120_000) == 3_121_152,
+        "Hy4 size-class constants and 4 KiB alignment exact",
+        || "size-class alignment mismatch".to_string(),
+    )?;
+    checks += 1;
+
+    {
+        let mut cursor = 8192usize;
+        let mut offs = Vec::new();
+        let mut caps = Vec::new();
+        for &sz in &SQ96_CLASSES {
+            offs.push(cursor);
+            caps.push(sz);
+            cursor += sz;
+        }
+        let mut vc = AdaptiveVcache::new_with_slots(3, offs.clone(), caps.clone(), 8192);
+        let mut res = vec![None; 3 * HY4_E];
+        for s in 0..3usize {
+            let eid = 10 + s;
+            vc.slots[s] = VcacheSlotState::Ready { ml: 0, eid };
+            res[eid] = Some(GpuExpertEntry {
+                dev_offset: offs[s],
+                dn_off: 1024,
+                gu_code: SkCode::S4K,
+                dn_code: SkCode::S5K,
+                vcache_slot: s as i32,
+            });
+            vc.seed_expert(0, eid, 0.1, 2);
+        }
+
+        vc.record_access(1, 50, 1.0);
+        let one_hit_layer = vc.plan_layer_promotions_with_active(
+            1,
+            &[(50, 1.0)],
+            &mut res,
+            |_, _| Some((4_005_888, 1024, SkCode::S5K, SkCode::S5K)),
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        let one_hit_try = vc.try_promote_eid_with_active(
+            1,
+            50,
+            &mut res,
+            4_005_888,
+            1024,
+            SkCode::S5K,
+            SkCode::S5K,
+            None,
+        );
+        let one_hit_rebal = vc.plan_global_rebalance(
+            &mut res,
+            |_, _| Some((4_005_888, 1024, SkCode::S5K, SkCode::S5K)),
+            2,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            one_hit_layer.is_empty() && one_hit_try.is_none() && one_hit_rebal.is_empty(),
+            "2-hit admission filter blocks 1-hit wonder across layer/try/global promotion",
+            || format!("layer={one_hit_layer:?} try={one_hit_try:?} rebal={one_hit_rebal:?}"),
+        )?;
+
+        let over_cap = vc.try_promote_eid_with_active(
+            1,
+            50,
+            &mut res,
+            6_070_272,
+            1024,
+            SkCode::S8K,
+            SkCode::S8K,
+            None,
+        );
+        vc.record_access(1, 50, 1.0);
+        let over_cap_after_2hits = vc.try_promote_eid_with_active(
+            1,
+            50,
+            &mut res,
+            6_070_272,
+            1024,
+            SkCode::S8K,
+            SkCode::S8K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            over_cap.is_none() && over_cap_after_2hits.is_none(),
+            "oversized expert > max slot capacity is always rejected",
+            || format!("over={over_cap_after_2hits:?}"),
+        )?;
+
+        let two_hit_cmds = vc.plan_layer_promotions_with_active(
+            1,
+            &[(50, 1.0), (50, 1.0), (50, 0.9)],
+            &mut res,
+            |_, _| Some((4_005_888, 1024, SkCode::S5K, SkCode::S5K)),
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            two_hit_cmds.len() == 1
+                && two_hit_cmds[0].vslot == 1
+                && two_hit_cmds[0].dev_offset == offs[1]
+                && two_hit_cmds[0].evicted == Some((0, 11)),
+            "2nd hit admits exact size-class slot and deduplicates duplicate-eid misses",
+            || format!("cmds={two_hit_cmds:?}"),
+        )?;
+        vc.complete_promotion(&two_hit_cmds[0], &mut res);
+
+        vc.record_access(2, 77, 1.0);
+        for _ in 0..128 {
+            vc.advance_step();
+        }
+        vc.record_access(2, 77, 1.0);
+        let post_decay_one_hit = vc.try_promote_eid_with_active(
+            2,
+            77,
+            &mut res,
+            3_121_152,
+            1024,
+            SkCode::S4K,
+            SkCode::S4K,
+            None,
+        );
+        vc.record_access(2, 77, 1.0);
+        let post_decay_two_hits = vc.try_promote_eid_with_active(
+            2,
+            77,
+            &mut res,
+            3_121_152,
+            1024,
+            SkCode::S4K,
+            SkCode::S4K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            post_decay_one_hit.is_none()
+                && post_decay_two_hits
+                    .map_or(false, |c| c.vslot == 0 && c.evicted == Some((0, 10))),
+            "periodic access_hits halving decays 1-hit expert to 0 requiring 2 fresh hits",
+            || format!("one={post_decay_one_hit:?} two={post_decay_two_hits:?}"),
+        )?;
+        if let Some(cmd) = post_decay_two_hits {
+            vc.complete_promotion(&cmd, &mut res);
+        }
+
+        let mut same_vc = AdaptiveVcache::new_with_slots(
+            2,
+            vec![8192, 8192 + 4_005_888],
+            vec![4_005_888, 4_005_888],
+            8192,
+        );
+        let mut same_res = vec![None; 2 * HY4_E];
+        same_vc.slots[0] = VcacheSlotState::Ready { ml: 0, eid: 10 };
+        same_vc.slots[1] = VcacheSlotState::Ready { ml: 0, eid: 20 };
+        same_res[10] = Some(GpuExpertEntry {
+            dev_offset: 8192,
+            dn_off: 1024,
+            gu_code: SkCode::S5K,
+            dn_code: SkCode::S5K,
+            vcache_slot: 0,
+        });
+        same_res[20] = Some(GpuExpertEntry {
+            dev_offset: 8192 + 4_005_888,
+            dn_off: 1024,
+            gu_code: SkCode::S5K,
+            dn_code: SkCode::S5K,
+            vcache_slot: 1,
+        });
+        same_vc.seed_expert(0, 10, 0.05, 2);
+        same_vc.seed_expert(0, 20, 0.20, 2);
+        for _ in 0..4 {
+            same_vc.record_access(0, 30, 1.0);
+        }
+        let guard_none = same_vc.try_promote_eid_with_active(
+            0,
+            30,
+            &mut same_res,
+            4_005_888,
+            1024,
+            SkCode::S5K,
+            SkCode::S5K,
+            None,
+        );
+        let mut mask_both = [0u64; 8];
+        hy4_active_mask_set(&mut mask_both, 10);
+        hy4_active_mask_set(&mut mask_both, 20);
+        let guard_both = same_vc.try_promote_eid_with_active(
+            0,
+            30,
+            &mut same_res,
+            4_005_888,
+            1024,
+            SkCode::S5K,
+            SkCode::S5K,
+            Some(&mask_both),
+        );
+        let mut mask_only_10 = [0u64; 8];
+        hy4_active_mask_set(&mut mask_only_10, 10);
+        let guard_skip_10 = same_vc.try_promote_eid_with_active(
+            0,
+            30,
+            &mut same_res,
+            4_005_888,
+            1024,
+            SkCode::S5K,
+            SkCode::S5K,
+            Some(&mask_only_10),
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            guard_none.is_none()
+                && guard_both.is_none()
+                && guard_skip_10
+                    .map_or(false, |c| c.vslot == 1 && c.evicted == Some((0, 20)))
+                && same_res[10].is_some(),
+            "same-layer active_mask blocks evicting colder active eid=10 and evicts inactive eid=20",
+            || format!("none={guard_none:?} both={guard_both:?} skip10={guard_skip_10:?}"),
+        )?;
+
+        let mut fb_vc = AdaptiveVcache::new_with_slots(
+            1,
+            vec![8192, 8192 + 4_890_624],
+            vec![4_890_624, 3_121_152],
+            8192,
+        );
+        let mut fb_res = vec![None; HY4_E];
+        fb_vc.record_access(0, 5, 1.0);
+        let fb_cmd = fb_vc.try_promote_eid_with_active(
+            0,
+            5,
+            &mut fb_res,
+            2_000_000,
+            1024,
+            SkCode::S4K,
+            SkCode::S4K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            6,
+            fb_cmd.map_or(false, |c| c.vslot == 1 && c.dev_offset == 8192 + 4_890_624),
+            "fallback placement chooses smallest fitting free slot when no exact class exists",
+            || format!("fb_cmd={fb_cmd:?}"),
+        )?;
+        checks += 6;
+    }
+
+    let sim_ticks = ticks.min(96);
+    for (prof_idx, classes) in [SQ96_CLASSES, SQ128_CLASSES].iter().enumerate() {
+        let moe_layers = 4usize;
+        let slots_per_class = 6usize;
+        let n_slots = classes.len() * slots_per_class;
+        let mut slot_offsets = Vec::with_capacity(n_slots);
+        let mut slot_caps = Vec::with_capacity(n_slots);
+        let mut cursor = 16_384usize;
+        for &cap in classes {
+            for _ in 0..slots_per_class {
+                slot_offsets.push(cursor);
+                slot_caps.push(cap);
+                cursor += cap;
+            }
+        }
+        let max_cap = *classes.iter().max().unwrap_or(&0);
+
+        let mut exp_bytes = vec![0usize; moe_layers * HY4_E];
+        let mut exp_codes = vec![(SkCode::S4K, SkCode::S5K); moe_layers * HY4_E];
+        for ml in 0..moe_layers {
+            for eid in 0..HY4_E {
+                let idx = ml * HY4_E + eid;
+                let roll = rng.next_usize(100);
+                let (sz, gc, dc) = if roll < 5 {
+                    (max_cap + 4096, SkCode::S8K, SkCode::S8K)
+                } else if roll < 15 {
+                    (2_500_000, SkCode::S4K, SkCode::S4K)
+                } else {
+                    let cls = classes[rng.next_usize(classes.len())];
+                    let jitter = if rng.chance(1, 3) {
+                        rng.range_usize(1, 2048)
+                    } else {
+                        0
+                    };
+                    let code = match cls {
+                        3_121_152 => SkCode::S4K,
+                        4_005_888 => SkCode::S5K,
+                        4_890_624 => SkCode::S6K,
+                        _ => SkCode::S8K,
+                    };
+                    (cls - jitter, code, code)
+                };
+                exp_bytes[idx] = sz;
+                exp_codes[idx] = (gc, dc);
+            }
+        }
+
+        let mut vc =
+            AdaptiveVcache::new_with_slots(moe_layers, slot_offsets.clone(), slot_caps.clone(), 16_384);
+        let mut resident: Vec<Option<GpuExpertEntry>> = vec![None; moe_layers * HY4_E];
+        let mut shadow_hits = vec![0u16; moe_layers * HY4_E];
+
+        let mut next_seed_eid = [0usize; 4];
+        for s in 0..n_slots {
+            if s % 2 == 1 {
+                continue;
+            }
+            let cap = slot_caps[s];
+            let ml = s % moe_layers;
+            let mut found = None;
+            while next_seed_eid[ml] < HY4_E {
+                let eid = next_seed_eid[ml];
+                next_seed_eid[ml] += 1;
+                let idx = ml * HY4_E + eid;
+                if resident[idx].is_none() && align4k(exp_bytes[idx]) == cap {
+                    found = Some(eid);
+                    break;
+                }
+            }
+            if let Some(eid) = found {
+                let idx = ml * HY4_E + eid;
+                let (gc, dc) = exp_codes[idx];
+                vc.slots[s] = VcacheSlotState::Ready { ml, eid };
+                resident[idx] = Some(GpuExpertEntry {
+                    dev_offset: slot_offsets[s],
+                    dn_off: 2048,
+                    gu_code: gc,
+                    dn_code: dc,
+                    vcache_slot: s as i32,
+                });
+                let init_score = 0.25 + rng.next_f32() * 2.5;
+                let init_hits = if rng.chance(1, 2) { 2u16 } else { 1u16 };
+                vc.seed_expert(ml, eid, init_score, init_hits);
+                shadow_hits[idx] = init_hits;
+            }
+        }
+
+        let zipf = ZipfSampler::new(96, 1.15);
+        let mut pending: Vec<(u64, VcachePromoteCmd)> = Vec::new();
+
+        for tick in 0..sim_ticks {
+            let mut still_pending = Vec::new();
+            for (ready_tick, cmd) in pending.drain(..) {
+                if ready_tick <= tick {
+                    let prev_prom = vc.promotes_total;
+                    vc.complete_promotion(&cmd, &mut resident);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        tick,
+                        vc.promotes_total == prev_prom + 1,
+                        "complete_promotion increments promotes_total by exact 1",
+                        || format!("prev={prev_prom} cur={}", vc.promotes_total),
+                    )?;
+                } else {
+                    still_pending.push((ready_tick, cmd));
+                }
+            }
+            pending = still_pending;
+
+            let phase = ((tick / 24) as usize) * 24;
+            for ml in 0..moe_layers {
+                let n_routed = rng.range_usize(6, 12);
+                let mut active_mask = [0u64; 8];
+                let mut misses: Vec<(usize, f32)> = Vec::new();
+                for _ in 0..n_routed {
+                    let eid = (zipf.sample(&mut rng) + phase) % 192;
+                    let rw = 0.1 + rng.next_f32() * 0.9;
+                    hy4_active_mask_set(&mut active_mask, eid);
+                    vc.record_access(ml, eid, rw);
+                    let idx = ml * HY4_E + eid;
+                    shadow_hits[idx] = shadow_hits[idx].saturating_add(1);
+                    if resident[idx].is_none() {
+                        misses.push((eid, rw));
+                        if rng.chance(1, 3) {
+                            misses.push((eid, rw * 0.8));
+                        }
+                    }
+                }
+
+                let use_active = rng.chance(4, 5);
+                let active_arg = if use_active { Some(&active_mask) } else { None };
+                let cmds = if rng.chance(3, 4) {
+                    vc.plan_layer_promotions_with_active(
+                        ml,
+                        &misses,
+                        &mut resident,
+                        |l, e| {
+                            let idx = l * HY4_E + e;
+                            let (gc, dc) = exp_codes[idx];
+                            Some((exp_bytes[idx], 2048, gc, dc))
+                        },
+                        VPROM_MAX_PER_LAYER,
+                        active_arg,
+                    )
+                } else if let Some(&(eid, _)) = misses.first() {
+                    let idx = ml * HY4_E + eid;
+                    let (gc, dc) = exp_codes[idx];
+                    vc.try_promote_eid_with_active(
+                        ml,
+                        eid,
+                        &mut resident,
+                        exp_bytes[idx],
+                        2048,
+                        gc,
+                        dc,
+                        active_arg,
+                    )
+                    .into_iter()
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+
+                let mut cmd_eids = BTreeSet::new();
+                let mut cmd_slots = BTreeSet::new();
+                for cmd in cmds {
+                    let idx = cmd.ml * HY4_E + cmd.eid;
+                    let bsz = exp_bytes[idx];
+                    let cap = slot_caps[cmd.vslot];
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        tick,
+                        cmd_eids.insert((cmd.ml, cmd.eid))
+                            && cmd_slots.insert(cmd.vslot)
+                            && cmd.dev_offset == slot_offsets[cmd.vslot]
+                            && bsz <= cap,
+                        "promotion cmd enforces unique eid/slot, offset, and zero over-capacity placement",
+                        || format!("prof={prof_idx} cmd={cmd:?} bsz={bsz} cap={cap}"),
+                    )?;
+                    if let Some((eml, eeid)) = cmd.evicted {
+                        let active_violation = if use_active {
+                            eml == ml && hy4_active_mask_has(&active_mask, eeid)
+                        } else {
+                            eml == ml
+                        };
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            tick,
+                            !active_violation
+                                && resident[eml * HY4_E + eeid].is_none()
+                                && shadow_hits[idx] >= VCACHE_ADMIT_MIN_HITS,
+                            "eviction respects active_mask guard and 2-hit W-TinyLFU filter",
+                            || {
+                                format!(
+                                    "prof={prof_idx} ml={ml} use_active={use_active} ev=({eml},{eeid}) hits={}",
+                                    shadow_hits[idx]
+                                )
+                            },
+                        )?;
+                    }
+                    trace_hash = trace_hash.wrapping_mul(31).wrapping_add(
+                        ((prof_idx as u64) << 24)
+                            ^ ((cmd.vslot as u64) << 16)
+                            ^ ((cmd.ml as u64) << 10)
+                            ^ (cmd.eid as u64),
+                    );
+                    let delay = rng.range_usize(0, 2) as u64;
+                    if delay == 0 {
+                        vc.complete_promotion(&cmd, &mut resident);
+                    } else {
+                        pending.push((tick + delay, cmd));
+                    }
+                }
+            }
+
+            if tick > 0 && tick % 19 == 0 {
+                let rcmds = vc.plan_global_rebalance(
+                    &mut resident,
+                    |l, e| {
+                        let idx = l * HY4_E + e;
+                        let (gc, dc) = exp_codes[idx];
+                        Some((exp_bytes[idx], 2048, gc, dc))
+                    },
+                    3,
+                );
+                for cmd in rcmds {
+                    let idx = cmd.ml * HY4_E + cmd.eid;
+                    let bsz = exp_bytes[idx];
+                    let cap = slot_caps[cmd.vslot];
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        tick,
+                        cmd.dev_offset == slot_offsets[cmd.vslot]
+                            && bsz <= cap
+                            && shadow_hits[idx] >= VCACHE_ADMIT_MIN_HITS,
+                        "global rebalance enforces zero over-capacity placement and 2-hit filter",
+                        || format!("prof={prof_idx} rcmd={cmd:?} bsz={bsz} cap={cap} hits={}", shadow_hits[idx]),
+                    )?;
+                    trace_hash = trace_hash.wrapping_mul(131).wrapping_add(
+                        ((cmd.vslot as u64) << 12) ^ ((cmd.ml as u64) << 9) ^ (cmd.eid as u64),
+                    );
+                    pending.push((tick + 1, cmd));
+                }
+            }
+
+            vc.advance_step();
+
+            let mut seen_all = BTreeSet::new();
+            let mut ready_cnt = 0usize;
+            let mut prom_cnt = 0usize;
+            let mut free_cnt = 0usize;
+            for (s, &st) in vc.slots.iter().enumerate() {
+                match st {
+                    VcacheSlotState::Free => {
+                        free_cnt += 1;
+                    }
+                    VcacheSlotState::Ready { ml, eid } => {
+                        ready_cnt += 1;
+                        let idx = ml * HY4_E + eid;
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            tick,
+                            seen_all.insert((ml, eid))
+                                && exp_bytes[idx] <= slot_caps[s]
+                                && !vc.promoting_mask[idx]
+                                && resident[idx].map_or(false, |e| {
+                                    e.vcache_slot as usize == s && e.dev_offset == slot_offsets[s]
+                                }),
+                            "every Ready slot has exact bijection, offset, non-promoting, and capacity fit",
+                            || format!("prof={prof_idx} slot={s} ml={ml} eid={eid} bsz={} cap={}", exp_bytes[idx], slot_caps[s]),
+                        )?;
+                    }
+                    VcacheSlotState::Promoting { ml, eid } => {
+                        prom_cnt += 1;
+                        let idx = ml * HY4_E + eid;
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            tick,
+                            seen_all.insert((ml, eid))
+                                && exp_bytes[idx] <= slot_caps[s]
+                                && vc.promoting_mask[idx]
+                                && resident[idx].is_none(),
+                            "every Promoting slot has exact promoting_mask, hidden resident, and capacity fit",
+                            || format!("prof={prof_idx} slot={s} ml={ml} eid={eid}"),
+                        )?;
+                    }
+                }
+            }
+            let res_cnt = resident.iter().filter(|e| e.is_some()).count();
+            let mask_cnt = vc.promoting_mask.iter().filter(|&&m| m).count();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                free_cnt + ready_cnt + prom_cnt == n_slots
+                    && ready_cnt == res_cnt
+                    && prom_cnt == mask_cnt,
+                "exact slot conservation and resident/promoting_mask bijection every tick",
+                || format!("free={free_cnt} ready={ready_cnt} res={res_cnt} prom={prom_cnt} mask={mask_cnt} n={n_slots}"),
+            )?;
+            checks += 1;
+        }
+
+        for (_, cmd) in pending.drain(..) {
+            vc.complete_promotion(&cmd, &mut resident);
+        }
+        let final_prom = vc.promoting_mask.iter().filter(|&&m| m).count();
+        let final_res = resident.iter().filter(|e| e.is_some()).count();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            sim_ticks,
+            final_prom == 0 && final_res <= n_slots,
+            "all in-flight promotions drain cleanly at end of simulation",
+            || format!("final_prom={final_prom} final_res={final_res}"),
+        )?;
+        checks += 1;
+    }
+
+    Ok((checks, trace_hash))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vc_hash: Option<(u64, u64)> = None;
+    let mut first_sc_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -823,16 +1697,22 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_mhc_diff(seed)?;
         checks += run_router_and_rope_and_fp16_diff(seed)?;
         checks += run_dfly2_ptx_npy_profile_checks(seed, is_heavy)?;
+        checks += run_hy4_phase_telemetry_dst(seed)?;
         let (vc_checks, vc_hash) = run_hy4_vcache_dst(seed)?;
         checks += vc_checks;
         if first_vc_hash.is_none() {
             first_vc_hash = Some((seed, vc_hash));
         }
+        let (sc_checks, sc_hash) = run_hy4_size_class_vcache_chaos_dst(seed, cfg.ticks)?;
+        checks += sc_checks;
+        if first_sc_hash.is_none() {
+            first_sc_hash = Some((seed, sc_hash));
+        }
         if is_heavy {
             checks += run_dyn_act_and_row_pool_diff(seed)?;
         }
         report.seeds_run += 1;
-        report.ticks_total += 80;
+        report.ticks_total += 80 + cfg.ticks.min(96) * 2;
         report.checks_passed += checks;
     }
 
@@ -845,6 +1725,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             80,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Hy4 AdaptiveVcache trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_sc_hash {
+        let (_, replay_hash) = run_hy4_size_class_vcache_chaos_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "hy4_size_class_vcache_deterministic_replay",
+            seed,
+            cfg.ticks.min(96),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Hy4 size-class AdaptiveVcache trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

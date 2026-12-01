@@ -3176,53 +3176,41 @@ impl Dsv41Runtime {
     }
 
     fn choose_prefill_pcie_take(&self, min_toks_pcie: usize) -> usize {
-        const C_VRAM: f32 = 0.16;
-        const C_PCIE: f32 = 0.72;
-        const C_GPU_TOK: f32 = 0.0012;
-        const C_CPU: f32 = 0.33;
-        const C_CPU_TOK: f32 = 0.0465;
-
-        let frac = self.prefill_pcie_frac;
-        if frac <= 0.0 || self.pcie_misses.is_empty() {
-            return 0;
-        }
-        if frac >= 0.9999 {
-            return self
+        let n_gpu = self.gpu_hits.len();
+        let n_miss = self.pcie_misses.len();
+        if n_gpu <= 512 && n_miss <= 512 {
+            let mut gpu_lens = [0usize; 512];
+            let mut miss_lens = [0usize; 512];
+            for (i, &(_, eid)) in self.gpu_hits.iter().enumerate() {
+                gpu_lens[i] = self.exp_pairs[eid].len();
+            }
+            for (i, &eid) in self.pcie_misses.iter().enumerate() {
+                miss_lens[i] = self.exp_pairs[eid].len();
+            }
+            choose_prefill_pcie_take(
+                self.prefill_pcie_frac,
+                &gpu_lens[..n_gpu],
+                &miss_lens[..n_miss],
+                min_toks_pcie,
+            )
+        } else {
+            let gpu_lens: Vec<usize> = self
+                .gpu_hits
+                .iter()
+                .map(|&(_, eid)| self.exp_pairs[eid].len())
+                .collect();
+            let miss_lens: Vec<usize> = self
                 .pcie_misses
                 .iter()
-                .take_while(|&&eid| self.exp_pairs[eid].len() >= min_toks_pcie)
-                .count();
+                .map(|&eid| self.exp_pairs[eid].len())
+                .collect();
+            choose_prefill_pcie_take(
+                self.prefill_pcie_frac,
+                &gpu_lens,
+                &miss_lens,
+                min_toks_pcie,
+            )
         }
-        let scale = (1.5 * frac) / (1.0 - frac);
-        let mut gpu_load = 0.0f32;
-        for &(_, eid) in &self.gpu_hits {
-            gpu_load += C_VRAM + C_GPU_TOK * (self.exp_pairs[eid].len() as f32);
-        }
-        let mut cpu_load = 0.0f32;
-        for &eid in &self.pcie_misses {
-            cpu_load += C_CPU + C_CPU_TOK * (self.exp_pairs[eid].len() as f32);
-        }
-        let mut take_pcie = 0usize;
-        for &eid in &self.pcie_misses {
-            let m = self.exp_pairs[eid].len();
-            if m < min_toks_pcie {
-                break;
-            }
-            let mf = m as f32;
-            let dg = C_PCIE + C_GPU_TOK * mf;
-            let dc = C_CPU + C_CPU_TOK * mf;
-            let cur_max = gpu_load.max(scale * cpu_load);
-            let nxt_cpu = (cpu_load - dc).max(0.0);
-            let nxt_max = (gpu_load + dg).max(scale * nxt_cpu);
-            if nxt_max < cur_max {
-                gpu_load += dg;
-                cpu_load = nxt_cpu;
-                take_pcie += 1;
-            } else {
-                break;
-            }
-        }
-        take_pcie
     }
 
     pub fn forward_chunk(
@@ -3389,17 +3377,31 @@ impl Dsv41Runtime {
         let mut cand_sub_max = vec![0usize; n_subchunks];
         let mut pf_prof = PrefillProfileState::new(&self.ctx, nt >= 64 && self.prefill_profile, n_subchunks)?;
         let hoist_shexp = nt > ATTN_SUBCHUNK && align256(ff_exp * d * 2) * 3 <= FP16_STAGE_BYTES;
+        let can_hoist_all = !use_dg
+            && !spec_mode
+            && !debug_stats
+            && !do_gpu_prof
+            && (0..self.cfg.block_count).all(|il| self.can_hoist_prefill_layer(il, nt));
         let allow_merge_graphs =
             use_dg && self.opt_r2_hc && self.gpu_breakdown.is_none() && !pf_prof.is_enabled() && !debug_stats;
 
-        let trunk_step_bytes = self
-            .trunk_non_shexp_vram_bytes
-            .saturating_mul(n_subchunks as u64)
-            .saturating_add(if hoist_shexp {
-                self.trunk_shexp_vram_bytes
-            } else {
-                self.trunk_shexp_vram_bytes.saturating_mul(n_subchunks as u64)
-            });
+        let trunk_step_bytes = if can_hoist_all {
+            let macro_passes = div_ceil(n_subchunks, 4) as u64;
+            let n_layers = self.cfg.block_count as u64;
+            let approx_wqb_woa = n_layers.saturating_mul(144 * 1024 * 1024);
+            let hoisted_once = self.trunk_non_shexp_vram_bytes.saturating_sub(approx_wqb_woa);
+            hoisted_once
+                .saturating_add(approx_wqb_woa.saturating_mul(macro_passes))
+                .saturating_add(self.trunk_shexp_vram_bytes)
+        } else {
+            self.trunk_non_shexp_vram_bytes
+                .saturating_mul(n_subchunks as u64)
+                .saturating_add(if hoist_shexp {
+                    self.trunk_shexp_vram_bytes
+                } else {
+                    self.trunk_shexp_vram_bytes.saturating_mul(n_subchunks as u64)
+                })
+        };
         self.phase_telemetry.vram_bytes_moved = self
             .phase_telemetry
             .vram_bytes_moved
@@ -3411,231 +3413,244 @@ impl Dsv41Runtime {
         for il in 0..self.cfg.block_count {
             let ratio = self.cfg.compress_ratios[il] as usize;
 
-            let mut sub0 = 0usize;
-            while sub0 < nt {
-                let sub_idx = sub0 / ATTN_SUBCHUNK;
-                let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
-                let sub_pos = start_pos + sub0;
+            if !use_dg && !spec_mode && !debug_stats && !do_gpu_prof && self.can_hoist_prefill_layer(il, nt) {
+                self.run_hoisted_prefill_layer(
+                    il,
+                    kv_slot_idx,
+                    nt,
+                    history,
+                    start_pos,
+                    dspark_active,
+                    &mut cand_sub_max,
+                    &mut pf_prof,
+                )?;
+            } else {
+                let mut sub0 = 0usize;
+                while sub0 < nt {
+                    let sub_idx = sub0 / ATTN_SUBCHUNK;
+                    let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
+                    let sub_pos = start_pos + sub0;
 
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][0].record(&self.stream)?;
-                }
-                if async_engram {
-                    if let Some(ei) = self.cfg.engram_index(il) {
-                        self.stream.wait_event(&self.ev_engram_ready[ei])?;
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][0].record(&self.stream)?;
                     }
-                } else if let Some(ei) = self.cfg.engram_index(il) {
-                    if self.layers[il].engram_kv.is_some() && self.layers[il].engram_gate.is_some() {
-                        let te = Instant::now();
-                        let n_cols = self.cfg.ple_n_heads;
-                        let h_dim = self.cfg.ple_head_dim;
-                        engram_hash_sequence(
-                            &self.cfg,
-                            ei,
-                            &history[..sub_pos + sub_m],
-                            sub_pos,
-                            &mut self.host_engram_ids[..sub_m * n_cols],
-                        );
-                        {
-                            let eng_out = unsafe {
-                                pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], sub_m * n_cols * h_dim)
-                            };
-                            if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
-                                gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..sub_m * n_cols], eng_out);
-                            } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
-                                gather_engram_rows_pread(
-                                    file,
-                                    base_off,
-                                    h_dim,
-                                    &self.host_engram_ids[..sub_m * n_cols],
-                                    eng_out,
-                                    if sub_m >= 64 { Some(self.pool) } else { None },
-                                )
-                                .map_err(|e| format!("engram pread failed: {e}"))?;
+                    if async_engram {
+                        if let Some(ei) = self.cfg.engram_index(il) {
+                            self.stream.wait_event(&self.ev_engram_ready[ei])?;
+                        }
+                    } else if let Some(ei) = self.cfg.engram_index(il) {
+                        if self.layers[il].engram_kv.is_some() && self.layers[il].engram_gate.is_some() {
+                            let te = Instant::now();
+                            let n_cols = self.cfg.ple_n_heads;
+                            let h_dim = self.cfg.ple_head_dim;
+                            engram_hash_sequence(
+                                &self.cfg,
+                                ei,
+                                &history[..sub_pos + sub_m],
+                                sub_pos,
+                                &mut self.host_engram_ids[..sub_m * n_cols],
+                            );
+                            {
+                                let eng_out = unsafe {
+                                    pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], sub_m * n_cols * h_dim)
+                                };
+                                if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
+                                    gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..sub_m * n_cols], eng_out);
+                                } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
+                                    gather_engram_rows_pread(
+                                        file,
+                                        base_off,
+                                        h_dim,
+                                        &self.host_engram_ids[..sub_m * n_cols],
+                                        eng_out,
+                                        if sub_m >= 64 { Some(self.pool) } else { None },
+                                    )
+                                    .map_err(|e| format!("engram pread failed: {e}"))?;
+                                }
+                                self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream)?;
+                                self.phase_telemetry.pcie_bytes_moved = self
+                                    .phase_telemetry
+                                    .pcie_bytes_moved
+                                    .saturating_add((sub_m * n_cols * h_dim * 4) as u64);
                             }
-                            self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream)?;
-                            self.phase_telemetry.pcie_bytes_moved = self
-                                .phase_telemetry
-                                .pcie_bytes_moved
-                                .saturating_add((sub_m * n_cols * h_dim * 4) as u64);
+                            self.launch_engram_gpu(il, ei, sub0, sub_m)?;
+                            let eng_us = te.elapsed().as_micros() as u64;
+                            if self.profile_phases {
+                                self.stats.engram_us += eng_us;
+                            }
+                            self.phase_telemetry.engram_us = self.phase_telemetry.engram_us.saturating_add(eng_us);
                         }
-                        self.launch_engram_gpu(il, ei, sub0, sub_m)?;
-                        let eng_us = te.elapsed().as_micros() as u64;
-                        if self.profile_phases {
-                            self.stats.engram_us += eng_us;
-                        }
-                        self.phase_telemetry.engram_us = self.phase_telemetry.engram_us.saturating_add(eng_us);
                     }
+
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][1].record(&self.stream)?;
+                    }
+                    pf_prof.record_sub(sub_idx, 0, &self.stream)?;
+
+                    let t_tr = Instant::now();
+                    if dspark_active && sub0 == 0 && (37..=39).contains(&il) {
+                        let cap_n = nt.min(DSPARK_CAPTURE_MAX_M);
+                        let cap_off = nt - cap_n;
+                        self.launch_pool_mhc_mean(
+                            self.inp_buf.as_device_ptr() + (cap_off * hc * d * 4) as u64,
+                            self.dspark_main_hidden.as_ref().unwrap().as_device_ptr(),
+                            cap_n,
+                            il - 37,
+                        )?;
+                    }
+                    if skip_next_pre_attn {
+                        skip_next_pre_attn = false;
+                        cap.push_skipped_pre();
+                    } else if kv_slot_idx == 0 {
+                        self.run_or_capture_pre_attn(nt, il, sub0, sub_m, async_engram, use_dg, &mut cap)?;
+                    } else {
+                        self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)?;
+                        self.launch_layer_rope_kv_write_slot(il, kv_slot_idx, sub0, 0, sub_m)?;
+                    }
+                    let tr_us = t_tr.elapsed().as_micros() as u64;
+                    if self.profile_phases {
+                        self.stats.trunk_us += tr_us;
+                    }
+                    self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(tr_us);
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][2].record(&self.stream)?;
+                    }
+                    pf_prof.record_sub(sub_idx, 1, &self.stream)?;
+
+                    let t_attn = Instant::now();
+                    let (active_comp_cache, active_topk, active_n_vis, k_sel_layer) = self
+                        .run_layer_comp_and_indexer(
+                            il,
+                            kv_slot_idx,
+                            sub0,
+                            0,
+                            sub_m,
+                            sub_pos,
+                            sub_idx,
+                            ratio,
+                            n_nope,
+                            spec_mode,
+                            &mut cand_sub_max,
+                            self.use_trunk_q8_1 && sub_m <= 8,
+                        )?;
+
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][3].record(&self.stream)?;
+                    }
+                    pf_prof.record_sub(sub_idx, 2, &self.stream)?;
+
+                    if sub_m >= 32 {
+                        self.run_layer_attn_prefill_tc(
+                            il,
+                            kv_slot_idx,
+                            sub0,
+                            0,
+                            sub_m,
+                            sub_pos,
+                            active_comp_cache,
+                            active_topk,
+                            active_n_vis,
+                            k_sel_layer,
+                            kq_scale,
+                        )?;
+                    } else if self.opt_attn && sub_m <= 8 {
+                        self.launch_attn_mqa(
+                            il,
+                            kv_slot_idx,
+                            sub0,
+                            0,
+                            sub_m,
+                            sub_pos,
+                            active_comp_cache,
+                            active_topk,
+                            active_n_vis,
+                            k_sel_layer,
+                            self.use_trunk_q8_1,
+                        )?;
+                    } else {
+                        self.run_layer_attn_f16_fallback(
+                            il,
+                            kv_slot_idx,
+                            sub0,
+                            0,
+                            sub_m,
+                            sub_pos,
+                            active_comp_cache,
+                            active_topk,
+                            active_n_vis,
+                            k_sel_layer,
+                            kq_scale,
+                        )?;
+                    }
+                    let raw_kv_rows = (sub_pos + sub_m).min(self.cfg.sliding_window) as u64;
+                    let kv_read_bytes = raw_kv_rows
+                        .saturating_mul((DSV41_HEAD_DIM * 2) as u64)
+                        .saturating_add((k_sel_layer as u64).saturating_mul((DSV41_COMP_STRIDE * 2) as u64));
+                    self.phase_telemetry.vram_bytes_moved = self
+                        .phase_telemetry
+                        .vram_bytes_moved
+                        .saturating_add(kv_read_bytes);
+                    let attn_us = t_attn.elapsed().as_micros() as u64;
+                    if self.profile_phases {
+                        self.stats.attn_us += attn_us;
+                    }
+                    self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(attn_us);
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][4].record(&self.stream)?;
+                    }
+                    pf_prof.record_sub(sub_idx, 3, &self.stream)?;
+
+                    let t_post = Instant::now();
+                    self.run_or_capture_post_attn(nt, il, sub0, sub_m, defer_hc_ffn, use_dg, &mut cap)?;
+
+                    self.ev_router_ready.record(&self.stream)?;
+                    self.stream_d2h.wait_event(&self.ev_router_ready)?;
+                    let ids_off = sub0 * self.cfg.n_expert_used;
+                    let ids_n = sub_m * self.cfg.n_expert_used;
+                    let cur_off = sub0 * d;
+                    let cur_n = sub_m * d;
+                    unsafe {
+                        let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
+                        let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
+                        let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
+                        self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
+                        self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
+                        self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
+                    }
+                    self.phase_telemetry.pcie_bytes_moved = self
+                        .phase_telemetry
+                        .pcie_bytes_moved
+                        .saturating_add((ids_n * 8 + cur_n * 4) as u64);
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][5].record(&self.stream)?;
+                    }
+                    pf_prof.record_sub(sub_idx, 4, &self.stream)?;
+
+                    if !hoist_shexp {
+                        self.run_or_capture_shexp(nt, il, sub0, sub_m, use_dg, &mut cap)?;
+                    }
+                    let post_us = t_post.elapsed().as_micros() as u64;
+                    if self.profile_phases {
+                        self.stats.trunk_us += post_us;
+                    }
+                    self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(post_us);
+                    if do_gpu_prof {
+                        self.gpu_breakdown.as_ref().unwrap().ev_layers[il][6].record(&self.stream)?;
+                    }
+                    pf_prof.record_sub(sub_idx, 5, &self.stream)?;
+
+                    sub0 += sub_m;
                 }
 
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][1].record(&self.stream)?;
+                if hoist_shexp {
+                    let t_sh = Instant::now();
+                    self.launch_layer_shexp_batched(il, nt)?;
+                    let sh_us = t_sh.elapsed().as_micros() as u64;
+                    if self.profile_phases {
+                        self.stats.trunk_us += sh_us;
+                    }
+                    self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sh_us);
                 }
-                pf_prof.record_sub(sub_idx, 0, &self.stream)?;
-
-                let t_tr = Instant::now();
-                if dspark_active && sub0 == 0 && (37..=39).contains(&il) {
-                    let cap_n = nt.min(DSPARK_CAPTURE_MAX_M);
-                    let cap_off = nt - cap_n;
-                    self.launch_pool_mhc_mean(
-                        self.inp_buf.as_device_ptr() + (cap_off * hc * d * 4) as u64,
-                        self.dspark_main_hidden.as_ref().unwrap().as_device_ptr(),
-                        cap_n,
-                        il - 37,
-                    )?;
-                }
-                if skip_next_pre_attn {
-                    skip_next_pre_attn = false;
-                    cap.push_skipped_pre();
-                } else if kv_slot_idx == 0 {
-                    self.run_or_capture_pre_attn(nt, il, sub0, sub_m, async_engram, use_dg, &mut cap)?;
-                } else {
-                    self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)?;
-                    self.launch_layer_rope_kv_write_slot(il, kv_slot_idx, sub0, 0, sub_m)?;
-                }
-                let tr_us = t_tr.elapsed().as_micros() as u64;
-                if self.profile_phases {
-                    self.stats.trunk_us += tr_us;
-                }
-                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(tr_us);
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][2].record(&self.stream)?;
-                }
-                pf_prof.record_sub(sub_idx, 1, &self.stream)?;
-
-                let t_attn = Instant::now();
-                let (active_comp_cache, active_topk, active_n_vis, k_sel_layer) = self
-                    .run_layer_comp_and_indexer(
-                        il,
-                        kv_slot_idx,
-                        sub0,
-                        0,
-                        sub_m,
-                        sub_pos,
-                        sub_idx,
-                        ratio,
-                        n_nope,
-                        spec_mode,
-                        &mut cand_sub_max,
-                        self.use_trunk_q8_1 && sub_m <= 8,
-                    )?;
-
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][3].record(&self.stream)?;
-                }
-                pf_prof.record_sub(sub_idx, 2, &self.stream)?;
-
-                if sub_m >= 32 {
-                    self.run_layer_attn_prefill_tc(
-                        il,
-                        kv_slot_idx,
-                        sub0,
-                        0,
-                        sub_m,
-                        sub_pos,
-                        active_comp_cache,
-                        active_topk,
-                        active_n_vis,
-                        k_sel_layer,
-                        kq_scale,
-                    )?;
-                } else if self.opt_attn && sub_m <= 8 {
-                    self.launch_attn_mqa(
-                        il,
-                        kv_slot_idx,
-                        sub0,
-                        0,
-                        sub_m,
-                        sub_pos,
-                        active_comp_cache,
-                        active_topk,
-                        active_n_vis,
-                        k_sel_layer,
-                        self.use_trunk_q8_1,
-                    )?;
-                } else {
-                    self.run_layer_attn_f16_fallback(
-                        il,
-                        kv_slot_idx,
-                        sub0,
-                        0,
-                        sub_m,
-                        sub_pos,
-                        active_comp_cache,
-                        active_topk,
-                        active_n_vis,
-                        k_sel_layer,
-                        kq_scale,
-                    )?;
-                }
-                let raw_kv_rows = (sub_pos + sub_m).min(self.cfg.sliding_window) as u64;
-                let kv_read_bytes = raw_kv_rows
-                    .saturating_mul((DSV41_HEAD_DIM * 2) as u64)
-                    .saturating_add((k_sel_layer as u64).saturating_mul((DSV41_COMP_STRIDE * 2) as u64));
-                self.phase_telemetry.vram_bytes_moved = self
-                    .phase_telemetry
-                    .vram_bytes_moved
-                    .saturating_add(kv_read_bytes);
-                let attn_us = t_attn.elapsed().as_micros() as u64;
-                if self.profile_phases {
-                    self.stats.attn_us += attn_us;
-                }
-                self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(attn_us);
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][4].record(&self.stream)?;
-                }
-                pf_prof.record_sub(sub_idx, 3, &self.stream)?;
-
-                let t_post = Instant::now();
-                self.run_or_capture_post_attn(nt, il, sub0, sub_m, defer_hc_ffn, use_dg, &mut cap)?;
-
-                self.ev_router_ready.record(&self.stream)?;
-                self.stream_d2h.wait_event(&self.ev_router_ready)?;
-                let ids_off = sub0 * self.cfg.n_expert_used;
-                let ids_n = sub_m * self.cfg.n_expert_used;
-                let cur_off = sub0 * d;
-                let cur_n = sub_m * d;
-                unsafe {
-                    let id_sl = core::slice::from_raw_parts_mut((self.pin_ids.as_mut_ptr() as *mut u32).add(ids_off), ids_n);
-                    let w_sl = core::slice::from_raw_parts_mut((self.pin_weights.as_mut_ptr() as *mut f32).add(ids_off), ids_n);
-                    let c_sl = core::slice::from_raw_parts_mut((self.pin_cur.as_mut_ptr() as *mut f32).add(cur_off), cur_n);
-                    self.dev_topk_ids.download_at_async(ids_off * 4, id_sl, &self.stream_d2h)?;
-                    self.dev_topk_weights.download_at_async(ids_off * 4, w_sl, &self.stream_d2h)?;
-                    self.cur_f32.download_at_async(cur_off * 4, c_sl, &self.stream_d2h)?;
-                }
-                self.phase_telemetry.pcie_bytes_moved = self
-                    .phase_telemetry
-                    .pcie_bytes_moved
-                    .saturating_add((ids_n * 8 + cur_n * 4) as u64);
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][5].record(&self.stream)?;
-                }
-                pf_prof.record_sub(sub_idx, 4, &self.stream)?;
-
-                if !hoist_shexp {
-                    self.run_or_capture_shexp(nt, il, sub0, sub_m, use_dg, &mut cap)?;
-                }
-                let post_us = t_post.elapsed().as_micros() as u64;
-                if self.profile_phases {
-                    self.stats.trunk_us += post_us;
-                }
-                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(post_us);
-                if do_gpu_prof {
-                    self.gpu_breakdown.as_ref().unwrap().ev_layers[il][6].record(&self.stream)?;
-                }
-                pf_prof.record_sub(sub_idx, 5, &self.stream)?;
-
-                sub0 += sub_m;
-            }
-
-            if hoist_shexp {
-                let t_sh = Instant::now();
-                self.launch_layer_shexp_batched(il, nt)?;
-                let sh_us = t_sh.elapsed().as_micros() as u64;
-                if self.profile_phases {
-                    self.stats.trunk_us += sh_us;
-                }
-                self.phase_telemetry.gpu_trunk_us = self.phase_telemetry.gpu_trunk_us.saturating_add(sh_us);
             }
             pf_prof.record_tail(0, &self.stream)?;
 
@@ -4633,4 +4648,56 @@ impl Dsv41Runtime {
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
         Ok(out_vec)
     }
+}
+
+pub fn choose_prefill_pcie_take(
+    frac: f32,
+    gpu_hit_lens: &[usize],
+    pcie_miss_lens: &[usize],
+    min_toks_pcie: usize,
+) -> usize {
+    const C_VRAM: f32 = 0.16;
+    const C_PCIE: f32 = 0.72;
+    const C_GPU_TOK: f32 = 0.0012;
+    const C_CPU: f32 = 0.33;
+    const C_CPU_TOK: f32 = 0.0465;
+
+    if !frac.is_finite() || frac <= 0.0 || pcie_miss_lens.is_empty() {
+        return 0;
+    }
+    if frac >= 0.9999 {
+        return pcie_miss_lens
+            .iter()
+            .take_while(|&&m| m >= min_toks_pcie)
+            .count();
+    }
+    let scale = (1.5 * frac) / (1.0 - frac);
+    let mut gpu_load = 0.0f32;
+    for &m in gpu_hit_lens {
+        gpu_load += C_VRAM + C_GPU_TOK * (m as f32);
+    }
+    let mut cpu_load = 0.0f32;
+    for &m in pcie_miss_lens {
+        cpu_load += C_CPU + C_CPU_TOK * (m as f32);
+    }
+    let mut take_pcie = 0usize;
+    for &m in pcie_miss_lens {
+        if m < min_toks_pcie {
+            break;
+        }
+        let mf = m as f32;
+        let dg = C_PCIE + C_GPU_TOK * mf;
+        let dc = C_CPU + C_CPU_TOK * mf;
+        let cur_max = gpu_load.max(scale * cpu_load);
+        let nxt_cpu = (cpu_load - dc).max(0.0);
+        let nxt_max = (gpu_load + dg).max(scale * nxt_cpu);
+        if nxt_max < cur_max {
+            gpu_load += dg;
+            cpu_load = nxt_cpu;
+            take_pcie += 1;
+        } else {
+            break;
+        }
+    }
+    take_pcie
 }

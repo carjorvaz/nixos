@@ -38,14 +38,16 @@ pub const ATTN_SUBCHUNK: usize = MAX_BATCH;
 pub const MAX_PREFILL_CHUNK: usize = 2048;
 pub const MAX_LOGIT_ROWS: usize = 16;
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
-pub const PREFILL_K_BLK: usize = 512;
+pub const PREFILL_K_BLK: usize = 2048;
+pub const PREFILL_S_TILE_ELEMS: usize = 32 * MAX_BATCH * 512;
+pub const PREFILL_D2D_MAX_SWAPS_PER_LAYER: usize = 20;
 pub const VRAM_HARD_CAP_BYTES: usize = 21_018usize * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct PrefillAttnLayout {
     pub(super) hc: usize,
+    pub(super) s_tile_cap_elems: usize,
     pub(super) q_f16_off: usize,
-    pub(super) qb_f16_off: usize,
     pub(super) k_tile_off: usize,
     pub(super) s_tile_off: usize,
     pub(super) p_tile_off: usize,
@@ -54,32 +56,31 @@ pub(super) struct PrefillAttnLayout {
     pub(super) l_state_off: usize,
     pub(super) tile_corr_off: usize,
     pub(super) total_bytes: usize,
+    pub(super) qa_scratch_bytes: usize,
 }
 
 impl PrefillAttnLayout {
     pub(super) fn new(max_nh: usize) -> Self {
         let align256 = |n: usize| (n + 255) & !255;
-        let hc = max_nh.min(32).max(1);
+        let hc = max_nh.min(16).max(1);
+        let s_tile_cap_elems = PREFILL_S_TILE_ELEMS;
         let q_f16_off = 0usize;
         let q_f16_sz = align256(MAX_BATCH * max_nh * 576 * 2);
-        let tail_base = q_f16_off + q_f16_sz;
-        let qb_f16_off = tail_base;
-        let qb_f16_sz = align256(MAX_BATCH * max_nh * 256 * 2);
+        let k_tile_off = q_f16_off + q_f16_sz;
+        let total_bytes = k_tile_off + align256(PREFILL_K_BLK * 576 * 2);
 
-        let k_tile_off = tail_base;
-        let s_tile_off = k_tile_off + align256(PREFILL_K_BLK * 576 * 2);
-        let p_tile_off = s_tile_off + align256(hc * MAX_BATCH * PREFILL_K_BLK * 4);
-        let ctx_tile_off = p_tile_off + align256(hc * MAX_BATCH * PREFILL_K_BLK * 2);
+        let s_tile_off = 0usize;
+        let p_tile_off = s_tile_off + align256(s_tile_cap_elems * 4);
+        let ctx_tile_off = p_tile_off + align256(s_tile_cap_elems * 2);
         let m_state_off = ctx_tile_off + align256(hc * MAX_BATCH * 512 * 4);
         let ml_sz = align256(max_nh * MAX_BATCH * 4);
         let l_state_off = m_state_off + ml_sz;
         let tile_corr_off = l_state_off + ml_sz;
-        let attn_tail_end = tile_corr_off + ml_sz;
-        let total_bytes = (tail_base + qb_f16_sz).max(attn_tail_end);
+        let qa_scratch_bytes = tile_corr_off + ml_sz;
         Self {
             hc,
+            s_tile_cap_elems,
             q_f16_off,
-            qb_f16_off,
             k_tile_off,
             s_tile_off,
             p_tile_off,
@@ -88,8 +89,66 @@ impl PrefillAttnLayout {
             l_state_off,
             tile_corr_off,
             total_bytes,
+            qa_scratch_bytes,
         }
     }
+}
+
+pub fn choose_hy4_prefill_pcie_take(
+    prefill_cpu_frac: f32,
+    gpu_res_experts: usize,
+    gpu_res_pairs: usize,
+    miss_total_bytes: usize,
+    miss_total_pairs: usize,
+    pcie_cands: &[(usize, usize)],
+) -> usize {
+    if pcie_cands.is_empty() || !prefill_cpu_frac.is_finite() || prefill_cpu_frac >= 1.0 {
+        return 0;
+    }
+    if prefill_cpu_frac <= 0.0 {
+        return pcie_cands.len();
+    }
+    let scale = ((1.0 - prefill_cpu_frac as f64) / 0.35).clamp(0.0, 4.0);
+    const GPU_BASE_MS: f64 = 0.4;
+    const GPU_PER_EXP_MS: f64 = 0.045;
+    const GPU_PER_PAIR_MS: f64 = 0.00016;
+    const PCIE_PIPE_MS: f64 = 0.35;
+    const PCIE_BPS_MS: f64 = 11.2e6;
+    const CPU_BASE_MS: f64 = 1.0;
+    const CPU_DDR4_BPS_MS: f64 = 34.0e6;
+    const CPU_PER_PAIR_MS: f64 = 0.0016;
+
+    let mut best_k = 0usize;
+    let mut best_cost = f64::INFINITY;
+    let mut pcie_bytes = 0usize;
+    let mut pcie_pairs = 0usize;
+    for k in 0..=pcie_cands.len() {
+        if k > 0 {
+            let (bb, cnt) = pcie_cands[k - 1];
+            pcie_bytes = pcie_bytes.saturating_add(bb);
+            pcie_pairs = pcie_pairs.saturating_add(cnt);
+        }
+        let rem_bytes = miss_total_bytes.saturating_sub(pcie_bytes);
+        let rem_pairs = miss_total_pairs.saturating_sub(pcie_pairs);
+        let t_cpu = (CPU_BASE_MS
+            + (rem_bytes as f64) / CPU_DDR4_BPS_MS
+            + CPU_PER_PAIR_MS * (rem_pairs as f64))
+            * scale;
+        let t_gpu_exec = GPU_BASE_MS
+            + GPU_PER_EXP_MS * ((gpu_res_experts + k) as f64)
+            + GPU_PER_PAIR_MS * ((gpu_res_pairs + pcie_pairs) as f64);
+        let t_pcie = if k == 0 {
+            0.0
+        } else {
+            PCIE_PIPE_MS + (pcie_bytes as f64) / PCIE_BPS_MS
+        };
+        let cost = t_gpu_exec.max(t_pcie).max(t_cpu);
+        if cost < best_cost {
+            best_cost = cost;
+            best_k = k;
+        }
+    }
+    best_k
 }
 
 #[derive(Clone, Debug)]
@@ -335,7 +394,6 @@ pub struct Hy4GpuRuntime {
     pub(super) d_kv_b_f32: CudaBuffer,
     pub(super) d_qa: CudaBuffer,
     pub(super) d_ctx: CudaBuffer,
-    pub(super) d_o_buf: CudaBuffer,
     pub(super) d_o_proj: CudaBuffer,
 
     pub(super) d_qs1: CudaBuffer,
@@ -348,7 +406,6 @@ pub struct Hy4GpuRuntime {
     pub(super) d_eng_raw: CudaBuffer,
     pub(super) d_eng_valid: CudaBuffer,
     pub(super) d_eng_er: CudaBuffer,
-    pub(super) d_eng_kv: CudaBuffer,
 
     pub(super) d_mlp_g: CudaBuffer,
     pub(super) d_mlp_u: CudaBuffer,
@@ -399,11 +456,12 @@ pub struct Hy4GpuRuntime {
     pub(super) scratch_pcie_eids: Vec<usize>,
     pub(super) scratch_miss_counts: [usize; HY4_E],
     pub(super) scratch_pcie_scores: Vec<(usize, f32)>,
+    pub(super) scratch_pcie_cands: Vec<(usize, usize)>,
     pub(super) scratch_row_ids: [u64; ENGRAM_COLS],
     pub(super) scratch_cpu_seen: [u8; HY4_E],
     pub(super) scratch_cpu_unique_eids: Vec<usize>,
     pub(super) scratch_m1_eids: Vec<(usize, usize, usize)>,
-    pub(super) scratch_m2_eids: Vec<usize>,
+    pub(super) scratch_m2_eids: Vec<(usize, usize, usize)>,
     pub(super) dfly_cand_ids: Vec<i32>,
     pub(super) dfly_cand_scores: Vec<f32>,
 

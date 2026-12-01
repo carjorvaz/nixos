@@ -125,6 +125,8 @@ impl Kernels {
             indexer_topk_sort: m.function("k_indexer_topk_sort")?,
             gather_attn_kv_f16: m.function("k_gather_attn_kv_f16")?,
             attn_softmax_sinks_f16: m.function("k_attn_softmax_sinks_f16")?,
+            gather_raw_span_f16: m.function("k_gather_raw_span_f16")?,
+            attn_softmax_sinks_swa_f16: m.function("k_attn_softmax_sinks_swa_f16")?,
             dsv41_attn_f16: m.function("k_dsv41_attn_f16")?,
 
             dequant_q8_0_soa_f16: m.function("k_dequant_q8_0_soa_f16")?,
@@ -244,7 +246,7 @@ impl Dsv41Runtime {
         let cublas = CublasHandle::new()?;
 
         let max_chunk = DEFAULT_MAX_CHUNK;
-        let moe = CpuMoeExperts::from_gguf(&model, &cfg, max_chunk)
+        let mut moe = CpuMoeExperts::from_gguf(&model, &cfg, max_chunk)
             .map_err(|e| format!("failed initializing CpuMoeExperts: {e}"))?;
         let cpu_threads = rt_cfg.cpu_threads;
         let pool = Dsv41CpuPool::global(cpu_threads);
@@ -441,9 +443,9 @@ impl Dsv41Runtime {
         let cur_f32 = ctx.alloc_bytes((max_chunk * d * 4).max(ATTN_SUBCHUNK * q8_max_cols * 4))?;
         let hc_flat = ctx.alloc_bytes(ATTN_SUBCHUNK * hc * d * 4)?;
         let hc_mixes = ctx.alloc_bytes((ATTN_SUBCHUNK * (2 + hc) * hc * 4).max(8 * 25 * 8 * 4 + 256))?;
-        let attn_pre = ctx.alloc_bytes(ATTN_SUBCHUNK * hc * 4)?;
-        let attn_post = ctx.alloc_bytes(ATTN_SUBCHUNK * hc * 4)?;
-        let attn_comb = ctx.alloc_bytes(ATTN_SUBCHUNK * hc * hc * 4)?;
+        let attn_pre = ctx.alloc_bytes(max_chunk * hc * 4)?;
+        let attn_post = ctx.alloc_bytes(max_chunk * hc * 4)?;
+        let attn_comb = ctx.alloc_bytes(max_chunk * hc * hc * 4)?;
         let pre_prev = ctx.alloc_bytes(max_chunk * hc * 4)?;
         let ffn_post = ctx.alloc_bytes(max_chunk * hc * 4)?;
         let ffn_comb = ctx.alloc_bytes(max_chunk * hc * hc * 4)?;
@@ -493,7 +495,7 @@ impl Dsv41Runtime {
         let mut ev_engram_ready = Vec::with_capacity(n_ple);
         for _ in 0..n_ple {
             engram_rows_dev.push(ctx.alloc_bytes(ATTN_SUBCHUNK * n_eng_cols.max(1) * 4)?);
-            pin_engram_rows.push(ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * n_eng_cols.max(1) * 4)?);
+            pin_engram_rows.push(ctx.alloc_pinned_bytes(max_chunk * n_eng_cols.max(1) * 4)?);
             let ev = ctx.new_event()?;
             ev.record(&stream_pcie)?;
             ev_engram_ready.push(ev);
@@ -566,6 +568,42 @@ impl Dsv41Runtime {
                 vcache_soa_repacks,
                 t_soa.elapsed().as_secs_f64() * 1000.0
             );
+        }
+        if !rt_cfg.deterministic
+            && rt_cfg.cpu_r4
+            && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0)
+        {
+            if let Some(ref prof) = initial_profile {
+                let t_pw = Instant::now();
+                let mut vram_mask = vec![false; cfg.block_count * cfg.n_expert];
+                if vcache.enabled {
+                    for il in 0..cfg.block_count {
+                        for eid in vcache.first_resident_eids(il, cfg.n_expert) {
+                            vram_mask[il * cfg.n_expert + eid] = true;
+                        }
+                    }
+                }
+                let sync_bytes = rt_cfg.r4_prewarm_mib.saturating_mul(1024 * 1024);
+                let bg_bytes = rt_cfg.r4_bg_prewarm_mib.saturating_mul(1024 * 1024);
+                let (sync_n, bg_n) = moe.prewarm_r4_from_profile(
+                    prof,
+                    &vram_mask,
+                    sync_bytes,
+                    rt_cfg.r4_prewarm_ms,
+                    bg_bytes,
+                    pool,
+                );
+                if sync_n > 0 || bg_n > 0 {
+                    eprintln!(
+                        "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB Zone-A THP) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB)",
+                        sync_n,
+                        (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0),
+                        t_pw.elapsed().as_secs_f64() * 1000.0,
+                        bg_n,
+                        rt_cfg.r4_bg_prewarm_mib,
+                    );
+                }
+            }
         }
         let profile_counts = if opts.record_profile_path.is_some() {
             Some(vec![0u64; cfg.block_count * cfg.n_expert])
@@ -798,6 +836,9 @@ impl Dsv41Runtime {
     pub fn set_deterministic(&mut self, deterministic: bool) {
         self.deterministic = deterministic;
         self.vcache.set_deterministic(deterministic);
+        if deterministic {
+            self.moe.stop_r4_prewarm();
+        }
     }
 
     pub(super) fn launch_repack_iq_soa(

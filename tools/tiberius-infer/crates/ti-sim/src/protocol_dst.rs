@@ -1,11 +1,16 @@
+use std::collections::BTreeSet;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use ti_dsv41::dspark::{DsparkBlockOutput, DsparkDraftToken, PrunedDraftVocab};
+use ti_dsv41::runtime::Dsv41PhaseTelemetry;
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_format::gguf::{resolve_split_shards, GgufModel, GGUF_MAGIC};
 use ti_format::json::parse_json;
@@ -15,11 +20,20 @@ use ti_format::{
     parse_hy4_manifest_json, StrataFile, StrataProfile, STRATA_MAGIC, STRATA_NUM_SECTIONS,
     STRATA_PAGE_SIZE,
 };
-use ti_sched::{specinfer_verify_step, MockModelRunner, SamplingParams, SchedulerConfig};
+use ti_hy4::gpu_runtime::Hy4PhaseTelemetry;
+use ti_kv::SeqKvState;
+use ti_sched::{
+    specinfer_verify_step, MockModelRunner, ModelRunner, Priority, RunnerStepMetrics,
+    SamplingParams, SchedulerConfig,
+};
 use ti_server::dsv41_runner::{Dsv41ModelRunner, Dsv41SpecMode};
 use ti_server::http::{
-    bind_and_run_background, read_http_request, read_http_request_with_limits, EngineHandle,
-    HttpParseError, ServerConfig,
+    bind_and_run_background, bind_and_run_background_with_limit, read_http_request,
+    read_http_request_with_limits, EngineHandle, HttpParseError, ServerConfig, SubmitError,
+};
+use ti_server::telemetry::{
+    append_prometheus_roofline, sanitize_ratio, AtomicPhaseTelemetry, EngineKind,
+    PhaseMetricsSnapshot, PhaseTelemetryData,
 };
 use ti_server::tokenizer::{
     format_dsv41_prompt, format_hy4_prompt, jval_to_json, parse_assistant_completion,
@@ -977,10 +991,10 @@ fn run_dsv41_server_runner_invariants(seed: u64, run_mc: bool) -> Result<u64, Si
         || "exact prefix reuse edge rule failed".to_string(),
     )?;
 
-    for step in 0..32u64 {
-        let kv_len = rng.range_usize(0, 2600);
-        let swa = 512usize;
-        let ring = 800usize;
+    for step in 0..48u64 {
+        let swa = [64usize, 128, 256, 512][rng.next_usize(4)];
+        let ring = swa + rng.range_usize(16, 600);
+        let kv_len = rng.range_usize(0, ring + swa + 400);
         let kv: Vec<i32> = (0..kv_len as i32).collect();
         let share = if kv_len == 0 { 0 } else { rng.range_usize(0, kv_len) };
         let tail = rng.range_usize(0, 20);
@@ -1003,24 +1017,69 @@ fn run_dsv41_server_runner_invariants(seed: u64, run_mc: bool) -> Result<u64, Si
             "safe prefix reuse <= lcp and always leaves >= 1 trailing token",
             || format!("kv_len={kv_len} prompt_len={} lcp={lcp} reuse={reuse}", prompt.len()),
         )?;
-        if reuse < kv_len {
+        if prompt.len() <= 1 || kv.is_empty() {
             check_invariant(
                 SUITE,
                 scenario,
                 seed,
                 step + 1,
-                reuse % 2 == 0,
-                "any rewind prefix reuse must be even to preserve r=2 state",
-                || format!("kv_len={kv_len} reuse={reuse}"),
+                reuse == 0,
+                "empty kv or <=1 token prompt forces reuse == 0",
+                || format!("kv_len={kv_len} prompt_len={} reuse={reuse}", prompt.len()),
+            )?;
+        }
+        if reuse > 0 && reuse < kv_len {
+            let q_min = reuse.saturating_sub(swa + 2);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                step + 1,
+                reuse % 2 == 0 && reuse >= 2 && kv_len <= q_min + ring,
+                "rewind prefix reuse must be even >= 2 and within un-overwritten SWA ring",
+                || format!("kv_len={kv_len} reuse={reuse} swa={swa} ring={ring} q_min={q_min}"),
+            )?;
+        }
+        if lcp == kv_len && kv_len > 0 && prompt.len() > kv_len {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                step + 1,
+                reuse == kv_len,
+                "pure prefix extension preserves full kv_len even when odd",
+                || format!("kv_len={kv_len} prompt_len={} reuse={reuse}", prompt.len()),
             )?;
         }
     }
+
+    let b_swa = [128usize, 256, 512][rng.next_usize(3)];
+    let b_ring = b_swa + rng.range_usize(64, 512);
+    let target_even = (b_swa + rng.range_usize(10, 200)) & !1;
+    let q_min_exact = target_even.saturating_sub(b_swa + 2);
+    let exact_ok_len = q_min_exact + b_ring;
+    let exact_fail_len = exact_ok_len + 1;
+    let kv_ok: Vec<i32> = (0..exact_ok_len as i32).collect();
+    let kv_fail: Vec<i32> = (0..exact_fail_len as i32).collect();
+    let mut p_bound: Vec<i32> = (0..target_even as i32).collect();
+    p_bound.push(9_999_999);
+    let r_ok = Dsv41ModelRunner::compute_safe_prefix_reuse(&kv_ok, &p_bound, b_swa, b_ring);
+    let r_fail = Dsv41ModelRunner::compute_safe_prefix_reuse(&kv_fail, &p_bound, b_swa, b_ring);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        49,
+        r_ok == target_even && r_fail == 0,
+        "compute_safe_prefix_reuse exact wraparound boundary (q_min + ring vs +1)",
+        || format!("target_even={target_even} r_ok={r_ok} r_fail={r_fail} swa={b_swa} ring={b_ring}"),
+    )?;
 
     check_invariant(
         SUITE,
         scenario,
         seed,
-        40,
+        50,
         Dsv41SpecMode::parse("off") == Some(Dsv41SpecMode::Off)
             && Dsv41SpecMode::parse("suffix") == Some(Dsv41SpecMode::Suffix)
             && Dsv41SpecMode::parse("dspark") == Some(Dsv41SpecMode::Dspark)
@@ -1034,25 +1093,111 @@ fn run_dsv41_server_runner_invariants(seed: u64, run_mc: bool) -> Result<u64, Si
         cost_model: VerifyCostModel::tiberius_regime_b(),
         ..Default::default()
     });
-    let seq: Vec<i32> = (0..20).collect();
+    let base_tok = rng.range_i32(0, 200);
+    let seq: Vec<i32> = (0..24).map(|i| base_tok + i).collect();
     drafter.extend_tokens(&seq);
     drafter.extend_tokens(&seq);
-    let plan = drafter.draft(&[1, 2, 3, 4, 5], 6, 5, 0.8, 16);
-    let cands = Dsv41ModelRunner::suffix_plan_to_candidates(&plan);
+    let ctx: Vec<i32> = (1..6).map(|i| base_tok + i).collect();
+    let plan_stoch = drafter.draft(&ctx, base_tok + 6, 5, 0.8, 16);
+    let cands_stoch = Dsv41ModelRunner::suffix_plan_to_candidates(&plan_stoch);
     check_invariant(
         SUITE,
         scenario,
         seed,
-        41,
-        !cands.is_empty() && cands[0].token_id == 7 && cands[0].q_dist == vec![(7, 1.0)],
-        "suffix_plan_to_candidates preserves 1-hot q_dist",
-        || format!("cands={cands:?}"),
+        51,
+        cands_stoch.len() == plan_stoch.tokens.len()
+            && !cands_stoch.is_empty()
+            && cands_stoch[0].token_id == base_tok + 7
+            && cands_stoch[0].q_dist == vec![(base_tok + 7, 1.0)],
+        "suffix_plan_to_candidates preserves 1-hot q_dist for stochastic plans",
+        || format!("cands={cands_stoch:?}"),
+    )?;
+    let plan_greedy = drafter.draft(&ctx, base_tok + 6, 5, 0.0, 0);
+    let cands_greedy = Dsv41ModelRunner::suffix_plan_to_candidates(&plan_greedy);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        52,
+        cands_greedy.len() == plan_greedy.tokens.len()
+            && !cands_greedy.is_empty()
+            && cands_greedy
+                .iter()
+                .zip(&plan_greedy.tokens)
+                .all(|(c, t)| c.token_id == t.token_id && c.q_dist.is_empty()),
+        "suffix_plan_to_candidates preserves exact token_ids and empty q_dist for greedy plans",
+        || format!("cands={cands_greedy:?}"),
+    )?;
+
+    let empty_ds = DsparkBlockOutput::default();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        53,
+        Dsv41ModelRunner::dspark_output_to_candidates(&empty_ds).is_empty(),
+        "dspark_output_to_candidates handles empty block cleanly",
+        || "expected empty candidates".to_string(),
+    )?;
+
+    let pruned = PrunedDraftVocab::build(64, 16, &[0, 1, 2], None);
+    let n_ds = rng.range_usize(1, 5);
+    let mut ds_tokens = Vec::with_capacity(n_ds);
+    let mut raw_confs = Vec::with_capacity(n_ds);
+    for pos in 0..n_ds {
+        let mut draft_logits = vec![-25.0f32; 16];
+        let a = rng.next_usize(16);
+        let b = (a + 1 + rng.next_usize(15)) % 16;
+        draft_logits[a] = 0.5 + rng.next_f32() * 2.0;
+        draft_logits[b] = 0.5 + rng.next_f32() * 2.0;
+        let (tok_id, q_dist) = if pos % 2 == 0 {
+            pruned.sample_pruned_draft(&draft_logits, 1.0, 0, 8, rng.next_f64())
+        } else {
+            (pruned.to_full_id(a), Vec::new())
+        };
+        let conf = rng.next_f32();
+        raw_confs.push(conf);
+        ds_tokens.push(DsparkDraftToken {
+            token_id: tok_id,
+            raw_conf: conf,
+            q_dist,
+        });
+    }
+    let ds_out = DsparkBlockOutput {
+        tokens: ds_tokens.clone(),
+        raw_confs,
+        low_roi_step: rng.chance(1, 2),
+        draft_elapsed_ms: 1.5,
+    };
+    let ds_cands = Dsv41ModelRunner::dspark_output_to_candidates(&ds_out);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        54,
+        ds_cands.len() == ds_tokens.len()
+            && ds_cands.iter().zip(&ds_tokens).all(|(c, t)| {
+                c.token_id == t.token_id
+                    && c.q_dist.len() == t.q_dist.len()
+                    && c.q_dist
+                        .iter()
+                        .zip(&t.q_dist)
+                        .all(|((id1, p1), (id2, p2))| id1 == id2 && p1.to_bits() == p2.to_bits())
+            }),
+        "dspark_output_to_candidates preserves exact token_id and bit-identical sparse q_dist",
+        || format!("ds_cands={ds_cands:?}"),
     )?;
 
     if run_mc {
         let mut logits = vec![-20.0f32; 16];
-        logits[7] = 0.0;
-        logits[9] = 0.0;
+        let tok_a = (base_tok + 7) as usize % 16;
+        let tok_b = (tok_a + 2) % 16;
+        logits[tok_a] = 0.0;
+        logits[tok_b] = 0.0;
+        let cand_1hot = ti_sched::DraftCandidate {
+            token_id: tok_a as i32,
+            q_dist: vec![(tok_a as i32, 1.0)],
+        };
         let params = SamplingParams {
             temperature: 1.0,
             top_p: 1.0,
@@ -1062,22 +1207,63 @@ fn run_dsv41_server_runner_invariants(seed: u64, run_mc: bool) -> Result<u64, Si
             stop_tokens: Vec::new(),
         };
         let mut verify_rng = rng.next_u64() | 1;
-        let mut c7 = 0usize;
-        let mut c9 = 0usize;
+        let mut ca = 0usize;
+        let mut cb = 0usize;
         let trials = 4000usize;
         for _ in 0..trials {
-            let (_, tok) = specinfer_verify_step(&logits, &cands[0], &params, &mut verify_rng);
-            if tok == 7 {
-                c7 += 1;
-            } else if tok == 9 {
-                c9 += 1;
+            let (_, tok) = specinfer_verify_step(&logits, &cand_1hot, &params, &mut verify_rng);
+            if tok == tok_a as i32 {
+                ca += 1;
+            } else if tok == tok_b as i32 {
+                cb += 1;
             }
         }
-        check_close_f64(SUITE, scenario, seed, 42, "1-hot suffix SpecInfer p(7)", c7 as f64 / trials as f64, 0.5, 0.035, 0.0)?;
-        check_close_f64(SUITE, scenario, seed, 42, "1-hot suffix SpecInfer p(9)", c9 as f64 / trials as f64, 0.5, 0.035, 0.0)?;
+        check_close_f64(SUITE, scenario, seed, 55, "1-hot suffix SpecInfer p(a)", ca as f64 / trials as f64, 0.5, 0.035, 0.0)?;
+        check_close_f64(SUITE, scenario, seed, 55, "1-hot suffix SpecInfer p(b)", cb as f64 / trials as f64, 0.5, 0.035, 0.0)?;
+
+        let mut target_logits = vec![-30.0f32; 64];
+        let id0 = pruned.to_full_id(0) as usize;
+        let id1 = pruned.to_full_id(1) as usize;
+        let id_out = (0..64i32)
+            .find(|&id| pruned.to_active_idx(id).is_none())
+            .unwrap_or(63) as usize;
+        target_logits[id0] = 0.0;
+        target_logits[id1] = 0.0;
+        target_logits[id_out] = 0.0;
+        let mut dlogits = vec![-40.0f32; 16];
+        dlogits[0] = 1.0;
+        dlogits[1] = 0.0;
+        let mut ds_c0 = 0usize;
+        let mut ds_c1 = 0usize;
+        let mut ds_cout = 0usize;
+        for _ in 0..trials {
+            let (tid, qd) = pruned.sample_pruned_draft(&dlogits, 1.0, 0, 8, rng.next_f64());
+            let blk = DsparkBlockOutput {
+                tokens: vec![DsparkDraftToken {
+                    token_id: tid,
+                    raw_conf: 0.9,
+                    q_dist: qd,
+                }],
+                raw_confs: vec![0.9],
+                low_roi_step: false,
+                draft_elapsed_ms: 1.0,
+            };
+            let converted = Dsv41ModelRunner::dspark_output_to_candidates(&blk);
+            let (_, tok) = specinfer_verify_step(&target_logits, &converted[0], &params, &mut verify_rng);
+            if tok == id0 as i32 {
+                ds_c0 += 1;
+            } else if tok == id1 as i32 {
+                ds_c1 += 1;
+            } else if tok == id_out as i32 {
+                ds_cout += 1;
+            }
+        }
+        check_close_f64(SUITE, scenario, seed, 56, "dspark_output_to_candidates SpecInfer p(id0)", ds_c0 as f64 / trials as f64, 1.0 / 3.0, 0.035, 0.0)?;
+        check_close_f64(SUITE, scenario, seed, 56, "dspark_output_to_candidates SpecInfer p(id1)", ds_c1 as f64 / trials as f64, 1.0 / 3.0, 0.035, 0.0)?;
+        check_close_f64(SUITE, scenario, seed, 56, "dspark_output_to_candidates SpecInfer p(out)", ds_cout as f64 / trials as f64, 1.0 / 3.0, 0.035, 0.0)?;
     }
 
-    Ok(36)
+    Ok(56)
 }
 
 struct ChunkedSliceReader<'a> {
@@ -1224,18 +1410,1027 @@ fn run_http_framing_chunk_split_dst(seed: u64) -> Result<u64, SimFailure> {
 
 fn http_send_raw(addr: std::net::SocketAddr, req: &[u8], split_one_byte: bool) -> Result<String, String> {
     let mut s = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     if split_one_byte {
         for b in req {
             s.write_all(std::slice::from_ref(b))
                 .map_err(|e| format!("write 1b: {e}"))?;
         }
-    } else {
+    } else if !req.is_empty() {
         s.write_all(req).map_err(|e| format!("write: {e}"))?;
     }
-    let mut resp = String::new();
-    s.read_to_string(&mut resp)
-        .map_err(|e| format!("read: {e}"))?;
-    Ok(resp)
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset && !raw.is_empty() => break,
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
+    String::from_utf8(raw).map_err(|e| format!("utf8: {e}"))
+}
+
+struct StepGate {
+    state: Mutex<(bool, usize)>,
+    cv: Condvar,
+}
+
+impl StepGate {
+    fn new(released: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((released, 0)),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn on_step_enter(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = g.1.saturating_add(1);
+        self.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !g.0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (ng, _) = self
+                .cv
+                .wait_timeout(g, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+    }
+
+    fn wait_entered(&self, min_entered: usize) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while g.1 < min_entered {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (ng, _) = self
+                .cv
+                .wait_timeout(g, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        self.cv.notify_all();
+    }
+}
+
+struct GatedMockRunner {
+    inner: MockModelRunner,
+    gate: Arc<StepGate>,
+    kind: EngineKind,
+    telemetry: PhaseTelemetryData,
+}
+
+impl ModelRunner for GatedMockRunner {
+    fn on_worker_start(&mut self) -> Result<(), String> {
+        self.inner.on_worker_start()
+    }
+
+    fn kv_window(&self) -> usize {
+        self.inner.kv_window()
+    }
+
+    fn take_step_metrics(&mut self) -> RunnerStepMetrics {
+        self.inner.take_step_metrics()
+    }
+
+    fn flush_profile(&self) {
+        self.inner.flush_profile();
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.inner.allocate_seq(prompt_tokens)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.inner.reserve_positions(seq, add_tokens)
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.inner.commit_prefix(seq, full_tokens);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.inner.free_seq(seq);
+    }
+
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        self.gate.on_step_enter();
+        self.inner
+            .step_batch(tokens, positions, tok_histories, seq_states, phys_slots, logit_rows)
+    }
+}
+
+impl PhaseMetricsSnapshot for GatedMockRunner {
+    fn engine_kind(&self) -> EngineKind {
+        self.kind
+    }
+
+    fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
+        self.telemetry
+    }
+}
+
+fn validate_prometheus_roofline_body(
+    scenario: &'static str,
+    seed: u64,
+    tick: u64,
+    body: &str,
+    engine_kind: EngineKind,
+    exp_cap: usize,
+    exp_rej: u64,
+    exp_depth: Option<usize>,
+) -> Result<u64, SimFailure> {
+    let eng = engine_kind.as_str();
+    let mut required: Vec<String> = vec![
+        format!("tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"gpu_trunk\"}} "),
+        format!("tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"cpu_moe\"}} "),
+        format!("tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"pcie_dma\"}} "),
+        format!("tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"kv_attn\"}} "),
+        format!("tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"engram\"}} "),
+        format!("tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"other\"}} "),
+        format!("tiberius_infer_vcache_hit_ratio{{engine=\"{eng}\"}} "),
+        format!("tiberius_infer_roofline_util_ratio{{engine=\"{eng}\",resource=\"gddr6\"}} "),
+        format!("tiberius_infer_roofline_util_ratio{{engine=\"{eng}\",resource=\"ddr4\"}} "),
+        format!("tiberius_infer_roofline_util_ratio{{engine=\"{eng}\",resource=\"pcie\"}} "),
+        format!("tiberius_infer_bytes_moved_total{{engine=\"{eng}\",resource=\"gddr6\"}} "),
+        format!("tiberius_infer_bytes_moved_total{{engine=\"{eng}\",resource=\"ddr4\"}} "),
+        format!("tiberius_infer_bytes_moved_total{{engine=\"{eng}\",resource=\"pcie\"}} "),
+        "tiberius_infer_actor_queue_depth ".to_string(),
+        format!("tiberius_infer_actor_queue_capacity {exp_cap}"),
+        format!("tiberius_infer_actor_rejected_total {exp_rej}"),
+    ];
+    match engine_kind {
+        EngineKind::Hy4 => {
+            required.push(format!(
+                "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"dfly2\"}} "
+            ));
+        }
+        EngineKind::Dsv41 => {
+            required.push(format!(
+                "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} "
+            ));
+            required.push(format!(
+                "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_verify\"}} "
+            ));
+        }
+        EngineKind::Mock => {}
+    }
+    if let Some(d) = exp_depth {
+        required.push(format!("tiberius_infer_actor_queue_depth {d}"));
+    }
+
+    for needle in &required {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            body.contains(needle.as_str()),
+            "Prometheus /metrics contains required Phase-2 roofline series",
+            || format!("missing={needle} body={body}"),
+        )?;
+    }
+
+    let mut parsed_samples = 0u64;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let val_str = line.split_whitespace().last().unwrap_or("");
+        let parsed = val_str.parse::<f64>();
+        let ok = matches!(parsed, Ok(v) if v.is_finite() && v >= 0.0)
+            && !val_str.eq_ignore_ascii_case("nan")
+            && !val_str.eq_ignore_ascii_case("inf")
+            && !val_str.eq_ignore_ascii_case("+inf")
+            && !val_str.eq_ignore_ascii_case("-inf");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            ok,
+            "every Prometheus sample value is finite non-negative with zero NaN/Inf",
+            || format!("bad line={line}"),
+        )?;
+        parsed_samples += 1;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        tick,
+        parsed_samples >= 16,
+        "Prometheus /metrics emits full roofline sample set",
+        || format!("parsed_samples={parsed_samples}"),
+    )?;
+
+    Ok(2)
+}
+
+fn run_atomic_phase_telemetry_and_prometheus_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "atomic_phase_telemetry_and_prometheus_roofline";
+    let mut rng = SimRng::new(seed ^ 0xAE0F_0007);
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        sanitize_ratio(0.0) == 0.0
+            && sanitize_ratio(-0.0) == 0.0
+            && sanitize_ratio(-1.5) == 0.0
+            && sanitize_ratio(f64::NAN) == 0.0
+            && sanitize_ratio(f64::INFINITY) == 0.0
+            && sanitize_ratio(f64::NEG_INFINITY) == 0.0
+            && (sanitize_ratio(0.75) - 0.75).abs() < 1e-12
+            && EngineKind::from_u64(EngineKind::Mock.as_u64()) == EngineKind::Mock
+            && EngineKind::from_u64(EngineKind::Hy4.as_u64()) == EngineKind::Hy4
+            && EngineKind::from_u64(EngineKind::Dsv41.as_u64()) == EngineKind::Dsv41
+            && EngineKind::from_u64(99) == EngineKind::Mock,
+        "sanitize_ratio strips NaN/Inf/negatives and EngineKind u64 roundtrip exact",
+        || "sanitize_ratio or EngineKind invariant failed".to_string(),
+    )?;
+
+    let hy4_t = Hy4PhaseTelemetry {
+        prefill_tokens: rng.range_usize(1, 4096) as u64,
+        decode_tokens: rng.range_usize(1, 512) as u64,
+        steps: rng.range_usize(1, 256) as u64,
+        gpu_trunk_us: rng.range_usize(10, 500_000) as u64,
+        cpu_moe_us: rng.range_usize(10, 500_000) as u64,
+        pcie_dma_us: rng.range_usize(10, 200_000) as u64,
+        kv_attn_us: rng.range_usize(10, 400_000) as u64,
+        engram_us: rng.range_usize(0, 50_000) as u64,
+        dfly2_us: rng.range_usize(0, 100_000) as u64,
+        other_us: rng.range_usize(0, 50_000) as u64,
+        vcache_hits: rng.range_usize(0, 10_000) as u64,
+        vcache_misses: rng.range_usize(0, 10_000) as u64,
+        vram_bytes_moved: rng.next_u64() & 0x00FF_FFFF_FFFF,
+        ddr4_bytes_moved: rng.next_u64() & 0x000F_FFFF_FFFF,
+        pcie_bytes_moved: rng.next_u64() & 0x0003_FFFF_FFFF,
+    };
+    let dsv_t = Dsv41PhaseTelemetry {
+        prefill_tokens: rng.range_usize(1, 4096) as u64,
+        decode_tokens: rng.range_usize(1, 512) as u64,
+        steps: rng.range_usize(1, 256) as u64,
+        gpu_trunk_us: rng.range_usize(10, 500_000) as u64,
+        cpu_moe_us: rng.range_usize(10, 500_000) as u64,
+        pcie_dma_us: rng.range_usize(10, 200_000) as u64,
+        kv_attn_us: rng.range_usize(10, 400_000) as u64,
+        engram_us: rng.range_usize(0, 50_000) as u64,
+        spec_draft_us: rng.range_usize(0, 100_000) as u64,
+        spec_verify_us: rng.range_usize(0, 100_000) as u64,
+        other_us: rng.range_usize(0, 50_000) as u64,
+        vcache_hits: rng.range_usize(0, 10_000) as u64,
+        vcache_misses: rng.range_usize(0, 10_000) as u64,
+        vram_bytes_moved: rng.next_u64() & 0x00FF_FFFF_FFFF,
+        ddr4_bytes_moved: rng.next_u64() & 0x000F_FFFF_FFFF,
+        pcie_bytes_moved: rng.next_u64() & 0x0003_FFFF_FFFF,
+    };
+
+    let toxic_mock = PhaseTelemetryData {
+        engine: EngineKind::Mock,
+        steps: 7,
+        other_us: 1234,
+        vcache_hit_ratio: f64::NAN,
+        gddr6_roofline_util: f64::INFINITY,
+        ddr4_roofline_util: f64::NEG_INFINITY,
+        pcie_roofline_util: -3.25,
+        ..PhaseTelemetryData::default()
+    };
+    let atom_mock = AtomicPhaseTelemetry::new(EngineKind::Mock);
+    atom_mock.publish(&toxic_mock);
+    let loaded_mock = atom_mock.load();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        loaded_mock.engine == EngineKind::Mock
+            && loaded_mock.steps == 7
+            && loaded_mock.other_us == 1234
+            && loaded_mock.vcache_hit_ratio == 0.0
+            && loaded_mock.gddr6_roofline_util == 0.0
+            && loaded_mock.ddr4_roofline_util == 0.0
+            && loaded_mock.pcie_roofline_util == 0.0,
+        "AtomicPhaseTelemetry sanitizes NaN/Inf/negative ratios on publish/load",
+        || format!("loaded_mock={loaded_mock:?}"),
+    )?;
+
+    let mut checks = 2u64;
+    for (i, snap) in [
+        loaded_mock,
+        PhaseTelemetryData::from_hy4(hy4_t),
+        PhaseTelemetryData::from_dsv41(dsv_t),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let atom = AtomicPhaseTelemetry::new(snap.engine);
+        atom.publish(snap);
+        let got = atom.load();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2 + i as u64,
+            got == *snap,
+            "AtomicPhaseTelemetry seqlock publish/load roundtrips exact snapshot",
+            || format!("got={got:?} exp={snap:?}"),
+        )?;
+        let cap = rng.range_usize(1, 128);
+        let depth = rng.range_usize(0, cap);
+        let rej = rng.range_usize(0, 500) as u64;
+        let mut prom = String::new();
+        append_prometheus_roofline(&mut prom, &got, depth, cap, rej);
+        checks += validate_prometheus_roofline_body(
+            scenario,
+            seed,
+            2 + i as u64,
+            &prom,
+            snap.engine,
+            cap,
+            rej,
+            Some(depth),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, SimFailure> {
+    let scenario = "ti_server_bounded_actor_concurrent_burst";
+    let mut rng = SimRng::new(seed ^ 0xAC70_0008 ^ (cap as u64));
+
+    let tok_zero = Hy4Tokenizer::mock_tokenizer();
+    let zero_runner = MockModelRunner::new(tok_zero.vocab_size(), vec![b'x' as i32], HY4_EOS_ID);
+    let zero_res = EngineHandle::try_spawn_with_queue_cap(
+        zero_runner,
+        SchedulerConfig::default(),
+        tok_zero,
+        ServerConfig {
+            model_id: "mock-cap0".to_string(),
+            max_context: 1024,
+            vram_experts_loaded: 0,
+            total_vram_bytes: 0,
+        },
+        0,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        zero_res.is_err(),
+        "try_spawn_with_queue_cap(0) returns Err",
+        || "expected Err for max_queue == 0".to_string(),
+    )?;
+
+    let gate = StepGate::new(false);
+    let tok = Hy4Tokenizer::mock_tokenizer();
+    let reply = vec![b'o' as i32, b'k' as i32];
+    let inner = MockModelRunner::new(tok.vocab_size(), reply, HY4_EOS_ID);
+    let runner = GatedMockRunner {
+        inner,
+        gate: Arc::clone(&gate),
+        kind: EngineKind::Dsv41,
+        telemetry: PhaseTelemetryData::from_dsv41(Dsv41PhaseTelemetry {
+            prefill_tokens: 16,
+            decode_tokens: 4,
+            steps: 2,
+            gpu_trunk_us: 1200,
+            cpu_moe_us: 800,
+            pcie_dma_us: 300,
+            kv_attn_us: 400,
+            engram_us: 100,
+            spec_draft_us: 50,
+            spec_verify_us: 75,
+            other_us: 25,
+            vcache_hits: 90,
+            vcache_misses: 10,
+            vram_bytes_moved: 100_000_000,
+            ddr4_bytes_moved: 20_000_000,
+            pcie_bytes_moved: 1_000_000,
+        }),
+    };
+    let sched_cfg = SchedulerConfig {
+        max_slots: 1,
+        max_batch_tokens: 64,
+        ..SchedulerConfig::default()
+    };
+    let engine = EngineHandle::try_spawn_with_queue_cap(
+        runner,
+        sched_cfg,
+        tok,
+        ServerConfig {
+            model_id: "dsv41-burst".to_string(),
+            max_context: 2048,
+            vram_experts_loaded: 0,
+            total_vram_bytes: 0,
+        },
+        cap,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "try_spawn_with_queue_cap", e))?;
+
+    let sampling = SamplingParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        max_tokens: 4,
+        seed,
+        stop_tokens: vec![HY4_EOS_ID],
+    };
+
+    let (first_id, first_rx) = engine
+        .try_submit(Priority::Interactive, vec![10, 11, 12], sampling.clone())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "submit trigger req", e.to_string()))?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        gate.wait_entered(1),
+        "worker entered gated step_batch for trigger request",
+        || format!("cap={cap}"),
+    )?;
+
+    let n_threads = rng.range_usize(2, 5);
+    let per_thread = (cap / n_threads) + rng.range_usize(2, 5);
+    let total_burst = n_threads * per_thread;
+    let exp_accepted = cap - 1;
+    let exp_rejected = total_burst - exp_accepted;
+
+    let mut thread_results = Vec::with_capacity(n_threads);
+    thread::scope(|s| {
+        let mut hs = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let eng = Arc::clone(&engine);
+            let samp = sampling.clone();
+            hs.push(s.spawn(move || {
+                let mut ok_list = Vec::new();
+                let mut qfull = 0usize;
+                let mut other_err = 0usize;
+                for j in 0..per_thread {
+                    let prio = if (tid + j) % 2 == 0 {
+                        Priority::Interactive
+                    } else {
+                        Priority::Batch
+                    };
+                    let prompt = vec![20 + tid as i32, 30 + j as i32, 40];
+                    match eng.try_submit(prio, prompt, samp.clone()) {
+                        Ok(pair) => ok_list.push(pair),
+                        Err(SubmitError::QueueFull) => qfull += 1,
+                        Err(SubmitError::Shutdown) => other_err += 1,
+                    }
+                }
+                (ok_list, qfull, other_err)
+            }));
+        }
+        for h in hs {
+            thread_results.push(h.join().unwrap());
+        }
+    });
+
+    let mut accepted_rxs = Vec::with_capacity(cap);
+    let mut seen_ids = BTreeSet::new();
+    seen_ids.insert(first_id);
+    accepted_rxs.push(first_rx);
+    let mut burst_accepted = 0usize;
+    let mut burst_qfull = 0usize;
+    let mut burst_other = 0usize;
+    for (oks, qf, oe) in thread_results {
+        burst_accepted += oks.len();
+        burst_qfull += qf;
+        burst_other += oe;
+        for (rid, rx) in oks {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                3,
+                seen_ids.insert(rid),
+                "every accepted try_submit receives a unique req_id",
+                || format!("duplicate req_id={rid}"),
+            )?;
+            accepted_rxs.push(rx);
+        }
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        burst_accepted == exp_accepted
+            && burst_qfull == exp_rejected
+            && burst_other == 0
+            && engine.actor_rejected_total() == exp_rejected as u64
+            && engine.actor_queue_depth() == cap
+            && engine.actor_queue_capacity() == cap,
+        "exact QueueFull accounting and bounded queue depth under concurrent burst",
+        || {
+            format!(
+                "cap={cap} burst={total_burst} acc={burst_accepted}/{exp_accepted} qf={burst_qfull}/{exp_rejected} other={burst_other} rej_tot={} depth={}",
+                engine.actor_rejected_total(),
+                engine.actor_queue_depth()
+            )
+        },
+    )?;
+
+    gate.release();
+
+    for (idx, rx) in accepted_rxs.into_iter().enumerate() {
+        let mut finished = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(3)) {
+            if ev.finished {
+                finished = true;
+                break;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            finished,
+            "every accepted request drains to finished=true after gate release",
+            || format!("cap={cap} idx={idx} did not finish"),
+        )?;
+    }
+
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while engine.actor_queue_depth() != 0 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        engine.actor_queue_depth() == 0 && engine.actor_rejected_total() == exp_rejected as u64,
+        "zero leaked QueuePermits after full drain (actor_queue_depth == 0)",
+        || {
+            format!(
+                "cap={cap} depth={} rej={}",
+                engine.actor_queue_depth(),
+                engine.actor_rejected_total()
+            )
+        },
+    )?;
+
+    let (_post_id, post_rx) = engine
+        .try_submit(Priority::Interactive, vec![50, 51], sampling.clone())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "post-drain submit", e.to_string()))?;
+    let mut post_done = false;
+    while let Ok(ev) = post_rx.recv_timeout(Duration::from_secs(3)) {
+        if ev.finished {
+            post_done = true;
+            break;
+        }
+    }
+    let post_deadline = Instant::now() + Duration::from_secs(2);
+    while engine.actor_queue_depth() != 0 && Instant::now() < post_deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        post_done && engine.actor_queue_depth() == 0,
+        "queue recovers full usability and drains back to depth 0 after saturation",
+        || format!("post_done={post_done} depth={}", engine.actor_queue_depth()),
+    )?;
+
+    let prom_rendered = engine.render_metrics();
+    validate_prometheus_roofline_body(
+        scenario,
+        seed,
+        7,
+        &prom_rendered,
+        EngineKind::Dsv41,
+        cap,
+        exp_rejected as u64,
+        Some(0),
+    )?;
+
+    engine.shutdown();
+    let shut_err = engine.try_submit(Priority::Interactive, vec![60, 61], sampling);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        engine.is_shutting_down()
+            && matches!(shut_err, Err(SubmitError::Shutdown))
+            && engine.actor_queue_depth() == 0
+            && engine.actor_rejected_total() == exp_rejected as u64,
+        "clean shutdown returns SubmitError::Shutdown without leaking permits or mutating rejected_total",
+        || format!("is_shut={} err_is_shut={} depth={}", engine.is_shutting_down(), matches!(shut_err, Err(SubmitError::Shutdown)), engine.actor_queue_depth()),
+    )?;
+
+    Ok(10)
+}
+
+fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "ti_server_http_503_saturation_and_roofline_metrics";
+    let mut rng = SimRng::new(seed ^ 0x5030_0009);
+    let mut checks = 0u64;
+
+    let hy4_telem = Hy4PhaseTelemetry {
+        prefill_tokens: 512,
+        decode_tokens: 64,
+        steps: 16,
+        gpu_trunk_us: 15_000 + rng.range_usize(1, 5000) as u64,
+        cpu_moe_us: 12_000 + rng.range_usize(1, 5000) as u64,
+        pcie_dma_us: 2_500 + rng.range_usize(1, 1000) as u64,
+        kv_attn_us: 8_000 + rng.range_usize(1, 2000) as u64,
+        engram_us: 900,
+        dfly2_us: 1_200,
+        other_us: 400,
+        vcache_hits: 750,
+        vcache_misses: 250,
+        vram_bytes_moved: 4_000_000_000,
+        ddr4_bytes_moved: 400_000_000,
+        pcie_bytes_moved: 16_000_000,
+    };
+    let gate_a = StepGate::new(false);
+    let tok_a = Hy4Tokenizer::mock_tokenizer();
+    let runner_a = GatedMockRunner {
+        inner: MockModelRunner::new(tok_a.vocab_size(), vec![b'h' as i32, b'i' as i32], HY4_EOS_ID),
+        gate: Arc::clone(&gate_a),
+        kind: EngineKind::Hy4,
+        telemetry: PhaseTelemetryData::from_hy4(hy4_telem),
+    };
+    let eng_a = EngineHandle::try_spawn_with_queue_cap(
+        runner_a,
+        SchedulerConfig {
+            max_slots: 1,
+            max_batch_tokens: 64,
+            ..SchedulerConfig::default()
+        },
+        tok_a,
+        ServerConfig {
+            model_id: "hy4-sat".to_string(),
+            max_context: 4096,
+            vram_experts_loaded: 128,
+            total_vram_bytes: 1024 * 1024,
+        },
+        4,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "spawn conn-limit engine", e))?;
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let (addr_a, handle_a) =
+        bind_and_run_background_with_limit("127.0.0.1:0", Arc::clone(&eng_a), Arc::clone(&stop_a), 2)
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 0, "bind_and_run_background_with_limit(2)", e)
+            })?;
+
+    let chat_body = r#"{"model":"hy4-sat","messages":[{"role":"user","content":"Hi"}],"stream":false}"#;
+    let chat_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chat_body}",
+        chat_body.len()
+    );
+    let req_bytes_a1 = chat_req.as_bytes().to_vec();
+    let req_bytes_a2 = chat_req.as_bytes().to_vec();
+
+    let res_a = (|| -> Result<u64, SimFailure> {
+        let t1 = thread::spawn(move || http_send_raw(addr_a, &req_bytes_a1, false));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            gate_a.wait_entered(1),
+            "first HTTP client entered gated runner",
+            || "timeout waiting for client 1".to_string(),
+        )?;
+        let t2 = thread::spawn(move || http_send_raw(addr_a, &req_bytes_a2, false));
+        let sat_deadline = Instant::now() + Duration::from_secs(2);
+        while eng_a.actor_queue_depth() < 2 && Instant::now() < sat_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            eng_a.actor_queue_depth() == 2,
+            "two concurrent HTTP connections occupy ConnectionLimiter(2)",
+            || format!("depth={}", eng_a.actor_queue_depth()),
+        )?;
+
+        let r503 = http_send_raw(addr_a, b"", false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "GET /health under conn saturation", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            r503.starts_with("HTTP/1.1 503 Service Unavailable")
+                && r503.contains("max concurrent connections reached"),
+            "ConnectionLimiter saturation returns live HTTP 503 Service Unavailable",
+            || r503.clone(),
+        )?;
+
+        gate_a.release();
+        let resp1 = t1
+            .join()
+            .map_err(|_| SimFailure::new(SUITE, scenario, seed, 3, "join client 1", "panic".to_string()))?
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "client 1 http", e))?;
+        let resp2 = t2
+            .join()
+            .map_err(|_| SimFailure::new(SUITE, scenario, seed, 3, "join client 2", "panic".to_string()))?
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "client 2 http", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            resp1.starts_with("HTTP/1.1 200 OK") && resp2.starts_with("HTTP/1.1 200 OK"),
+            "held connections complete with 200 OK after release",
+            || format!("r1={resp1} r2={resp2}"),
+        )?;
+
+        let rec_deadline = Instant::now() + Duration::from_secs(2);
+        let mut recovered = false;
+        while Instant::now() < rec_deadline {
+            if let Ok(h) = http_send_raw(
+                addr_a,
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                false,
+            ) {
+                if h.starts_with("HTTP/1.1 200 OK") && eng_a.actor_queue_depth() == 0 {
+                    recovered = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            recovered,
+            "ConnectionLimiter permits release cleanly and /health returns 200 OK",
+            || format!("depth={}", eng_a.actor_queue_depth()),
+        )?;
+
+        let met_a = http_send_raw(
+            addr_a,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            false,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "GET /metrics hy4", e))?;
+        let body_a = met_a.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        validate_prometheus_roofline_body(scenario, seed, 5, body_a, EngineKind::Hy4, 4, 0, Some(0))?;
+        Ok(6)
+    })();
+    gate_a.release();
+    stop_a.store(true, Ordering::SeqCst);
+    let _ = handle_a.join();
+    checks += res_a?;
+
+    let dsv_telem = Dsv41PhaseTelemetry {
+        prefill_tokens: 1024,
+        decode_tokens: 96,
+        steps: 24,
+        gpu_trunk_us: 22_000 + rng.range_usize(1, 5000) as u64,
+        cpu_moe_us: 18_000 + rng.range_usize(1, 5000) as u64,
+        pcie_dma_us: 4_000 + rng.range_usize(1, 1000) as u64,
+        kv_attn_us: 9_000 + rng.range_usize(1, 2000) as u64,
+        engram_us: 1_500,
+        spec_draft_us: 2_000,
+        spec_verify_us: 3_000,
+        other_us: 600,
+        vcache_hits: 820,
+        vcache_misses: 180,
+        vram_bytes_moved: 6_000_000_000,
+        ddr4_bytes_moved: 550_000_000,
+        pcie_bytes_moved: 24_000_000,
+    };
+    let gate_b = StepGate::new(false);
+    let tok_b = Hy4Tokenizer::mock_tokenizer();
+    let runner_b = GatedMockRunner {
+        inner: MockModelRunner::new(tok_b.vocab_size(), vec![b'o' as i32, b'k' as i32], HY4_EOS_ID),
+        gate: Arc::clone(&gate_b),
+        kind: EngineKind::Dsv41,
+        telemetry: PhaseTelemetryData::from_dsv41(dsv_telem),
+    };
+    let eng_b = EngineHandle::try_spawn_with_queue_cap(
+        runner_b,
+        SchedulerConfig {
+            max_slots: 1,
+            max_batch_tokens: 64,
+            ..SchedulerConfig::default()
+        },
+        tok_b,
+        ServerConfig {
+            model_id: "dsv41-sat".to_string(),
+            max_context: 4096,
+            vram_experts_loaded: 64,
+            total_vram_bytes: 2 * 1024 * 1024,
+        },
+        2,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "spawn queue-limit engine", e))?;
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let (addr_b, handle_b) =
+        bind_and_run_background_with_limit("127.0.0.1:0", Arc::clone(&eng_b), Arc::clone(&stop_b), 8)
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 6, "bind_and_run_background_with_limit(8)", e)
+            })?;
+
+    let oai_body = r#"{"model":"dsv41-sat","messages":[{"role":"user","content":"Hi"}],"stream":false}"#;
+    let oai_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oai_body}",
+        oai_body.len()
+    );
+    let anth_body = r#"{"model":"dsv41-sat","max_tokens":16,"messages":[{"role":"user","content":"Hi"}],"stream":false}"#;
+    let anth_req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{anth_body}",
+        anth_body.len()
+    );
+    let b1 = oai_req.as_bytes().to_vec();
+    let b2 = oai_req.as_bytes().to_vec();
+
+    let res_b = (|| -> Result<u64, SimFailure> {
+        let t1 = thread::spawn(move || http_send_raw(addr_b, &b1, false));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            gate_b.wait_entered(1),
+            "first queue-sat client entered gated runner",
+            || "timeout waiting for queue-sat client 1".to_string(),
+        )?;
+        let t2 = thread::spawn(move || http_send_raw(addr_b, &b2, false));
+        let sat_deadline = Instant::now() + Duration::from_secs(2);
+        while eng_b.actor_queue_depth() < 2 && Instant::now() < sat_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            eng_b.actor_queue_depth() == 2,
+            "two HTTP requests saturate max_queue=2 while ConnectionLimiter(8) stays open",
+            || format!("depth={}", eng_b.actor_queue_depth()),
+        )?;
+
+        let q503_oai = http_send_raw(addr_b, oai_req.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "OpenAI queue 503", e))?;
+        let q503_anth = http_send_raw(addr_b, anth_req.as_bytes(), false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "Anthropic queue 503", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            8,
+            q503_oai.starts_with("HTTP/1.1 503 Service Unavailable")
+                && q503_oai.contains("engine queue saturated")
+                && q503_anth.starts_with("HTTP/1.1 503 Service Unavailable")
+                && q503_anth.contains("engine queue saturated"),
+            "both OpenAI and Anthropic endpoints return live HTTP 503 on queue saturation",
+            || format!("oai={q503_oai} anth={q503_anth}"),
+        )?;
+
+        let met_sat = http_send_raw(
+            addr_b,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            false,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "GET /metrics while saturated", e))?;
+        let body_sat = met_sat.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            9,
+            met_sat.starts_with("HTTP/1.1 200 OK"),
+            "/metrics stays 200 OK during actor queue saturation",
+            || met_sat.clone(),
+        )?;
+        validate_prometheus_roofline_body(
+            scenario,
+            seed,
+            9,
+            body_sat,
+            EngineKind::Dsv41,
+            2,
+            2,
+            Some(2),
+        )?;
+
+        gate_b.release();
+        let resp1 = t1
+            .join()
+            .map_err(|_| SimFailure::new(SUITE, scenario, seed, 10, "join q1", "panic".to_string()))?
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "q1 http", e))?;
+        let resp2 = t2
+            .join()
+            .map_err(|_| SimFailure::new(SUITE, scenario, seed, 10, "join q2", "panic".to_string()))?
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "q2 http", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            resp1.starts_with("HTTP/1.1 200 OK") && resp2.starts_with("HTTP/1.1 200 OK"),
+            "queued HTTP requests finish 200 OK after release",
+            || format!("r1={resp1} r2={resp2}"),
+        )?;
+
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while eng_b.actor_queue_depth() != 0 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let met_post = http_send_raw(
+            addr_b,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            false,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "GET /metrics post-drain", e))?;
+        let body_post = met_post.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        validate_prometheus_roofline_body(
+            scenario,
+            seed,
+            11,
+            body_post,
+            EngineKind::Dsv41,
+            2,
+            2,
+            Some(0),
+        )?;
+        Ok(7)
+    })();
+    gate_b.release();
+    stop_b.store(true, Ordering::SeqCst);
+    let _ = handle_b.join();
+    checks += res_b?;
+
+    let post_stop_err = eng_b.try_submit(
+        Priority::Interactive,
+        vec![1, 2],
+        SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_tokens: 4,
+            seed,
+            stop_tokens: vec![HY4_EOS_ID],
+        },
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        eng_b.is_shutting_down() && matches!(post_stop_err, Err(SubmitError::Shutdown)),
+        "server exit cleanly shuts down EngineHandle so subsequent try_submit yields Shutdown",
+        || format!("is_shut={}", eng_b.is_shutting_down()),
+    )?;
+    checks += 1;
+
+    Ok(checks)
 }
 
 fn run_mock_server_e2e_dst(seed: u64) -> Result<u64, SimFailure> {
@@ -1381,8 +2576,19 @@ fn run_mock_server_e2e_dst(seed: u64) -> Result<u64, SimFailure> {
             "/metrics reports exact request count after 3 valid completions",
             || met.clone(),
         )?;
+        let met_body = met.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        validate_prometheus_roofline_body(
+            scenario,
+            seed,
+            7,
+            met_body,
+            EngineKind::Mock,
+            engine.actor_queue_capacity(),
+            0,
+            None,
+        )?;
 
-        Ok(7)
+        Ok(9)
     };
 
     let res = run_checks();
@@ -1403,8 +2609,16 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_tokenizer_and_chat_parser_dst(seed)?;
         checks += run_dsv41_server_runner_invariants(seed, is_heavy)?;
         checks += run_http_framing_chunk_split_dst(seed)?;
+        checks += run_atomic_phase_telemetry_and_prometheus_dst(seed)?;
+        if idx < 16 || is_heavy {
+            let cap = (idx % 8) + 1;
+            checks += run_bounded_actor_burst_dst(seed, cap)?;
+        }
         if idx == 0 {
             checks += run_mock_server_e2e_dst(seed)?;
+        }
+        if is_heavy {
+            checks += run_server_saturation_and_roofline_metrics_dst(seed)?;
         }
         report.seeds_run += 1;
         report.ticks_total += 64;
