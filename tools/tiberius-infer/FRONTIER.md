@@ -13,11 +13,11 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 
 | Track | Best Run | Commit | Score | % Ceiling | c=1 (tok/s) | c=4 agg | c=8 agg | 4K prefill | 32K prefill | VRAM (MiB) | SysRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `hy4-sq128-off` | `qual-nix-sq128-off` | `7a870a9` | **19.149** | 44.8% | 14.41 | 21.08 | 25.04 | 518.9 | 451.3 | 21152 | 139.22 |
+| `hy4-sq128-off` | `cand-p3r2-sq128-off` | `aec5280` | **20.974** | 49.0% | 15.64 | 21.84 | 26.21 | 646.4 | 565.4 | 21204 | 108.89 |
 | `hy4-sq128-dfly2` | `qual-nix-sq128-dfly2` | `7a870a9` | **18.943** | 44.3% | 14.65 | 20.17 | 24.80 | 512.4 | 444.5 | 21164 | 134.18 |
-| `hy4-sq96-off` | `qual-nix-sq96-off` | `7a870a9` | **21.830** | 40.0% | 16.04 | 25.71 | 30.15 | 520.2 | 456.3 | 21110 | 108.89 |
-| `hy4-sq96-dfly2` | `qual-nix-sq96-dfly2` | `7a870a9` | **22.022** | 40.3% | 17.19 | 24.80 | 29.53 | 519.9 | 455.4 | 21124 | 102.22 |
-| `dsv41-iq2xxs` | `ti-dsv41-r4-round2-gen134` | `6bdc4ee` | **35.834** | 65.8% | 29.59 | 54.23 | 64.03 | 494.4 | 459.6 | - | - |
+| `hy4-sq96-off` | `cand-p3r2-sq96-off` | `aec5280` | **24.814** | 45.5% | 18.12 | 27.69 | 32.70 | 688.2 | 600.4 | 21186 | 103.39 |
+| `hy4-sq96-dfly2` | `cand-p3r2-sq96-dfly2` | `aec5280` | **24.957** | 45.7% | 19.05 | 26.82 | 32.49 | 685.1 | 596.6 | 21186 | 103.03 |
+| `dsv41-iq2xxs` | `cand-r4c-dsv41-full` | `aec5280` | **39.133** | 71.8% | 31.61 | 53.13 | 60.36 | 727.0 | 750.9 | 20748 | 30.06 |
 
 ## Track History
 
@@ -34,6 +34,7 @@ Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (RTX
 | 6 | 2026-11-27 | `phase3d-b2-l6l7` | `6501758` | `accepted` | 14.159 | +1.230 | 12.04 | 16.95 | 19.33 | 205.3 | 222.5 | PASS | L6+L7 full GPU dense trunk + expanded VRAM expert pool |
 | 7 | 2026-11-27 | `l9d2-off` | `21e2686` | `accepted` | 19.034 | +4.875 | 14.34 | 20.60 | 25.29 | 517.8 | 452.3 | PASS | L9d2 fused GPU trunk + PCIe prefill pipelining |
 | 8 | 2026-11-28 | `qual-nix-sq128-off` | `7a870a9` | `accepted` | 19.149 | +0.115 | 14.41 | 21.08 | 25.04 | 518.9 | 451.3 | PASS | Clean Nix build; all 6 gates + 32K 3/3 needles + exact greedy repeat PASS |
+| 9 | 2026-12-01 | `cand-p3r2-sq128-off` | `aec5280` | `accepted` | 20.974 | +1.825 | 15.64 | 21.84 | 26.21 | 646.4 | 565.4 | PASS | Phase 3 Hy4 R2 SQ-128 draft=off (+9.5% vs 19.149); 1031 vcache slots (74.3% hit), 4K needle 763.9 / 32K needle 613.8; all 6 gates + 3/3 4K/32K needles + radix + tools PASS |
 
 ### `hy4-sq128-dfly2` — Hy4-Flash SQ-128 (dfly2 spec)
 Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (base ceiling; spec lifts c1))
@@ -54,6 +55,8 @@ Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (RTX
 | 1 | 2026-11-28 | `sq96-c0-off` | `b37a34e` | `baseline` | 21.559 | base | 16.18 | 25.05 | 29.86 | 518.0 | 425.0 | PASS | SQ-96 initial qualification baseline (draft=off) |
 | 2 | 2026-11-28 | `best-sq96-off-tools-fail` | `b37a34e` | `rejected` | 21.814 | +0.255 | 16.07 | 25.65 | 30.06 | 519.8 | 456.4 | FAIL | Rejected: GATE_TOOLS_FAIL before tool-call parser normalization |
 | 3 | 2026-11-28 | `qual-nix-sq96-off` | `7a870a9` | `accepted` | 21.830 | +0.271 | 16.04 | 25.71 | 30.15 | 520.2 | 456.3 | PASS | Clean Nix build; 1338 vcache slots; all 6 gates PASS |
+| 4 | 2026-11-30 | `qual-p2-sq96-off` | `abfb0ae` | `accepted` | 22.950 | +1.120 | 17.21 | 26.50 | 30.93 | 553.7 | 497.3 | PASS | Phase 2 live qual on infer-tuned (NVML 8000/+150, bounded actor, E2E telemetry); +5.1% vs qual-nix-sq96-off; all 6 gates + 3/3 4K/32K needles + greedy 1.0 PASS |
+| 5 | 2026-12-01 | `cand-p3r2-sq96-off` | `aec5280` | `accepted` | 24.814 | +1.864 | 18.12 | 27.69 | 32.70 | 688.2 | 600.4 | PASS | Phase 3 Hy4 R2 formal A->Cand->B ACCEPTED (+8.0% score, +5.1% c1 vs CTL A/B, 0 regressions); hoisted Part-A dequant, 1597 size-class vcache slots (63.7% hit), m=1..8+part_c CUDA graphs; 4K needle 785.8 / 32K needle 632.0; all gates + greedy 1.0 PASS |
 
 ### `hy4-sq96-dfly2` — Hy4-Flash SQ-96 (dfly2 spec)
 Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (base ceiling; spec lifts c1))
@@ -62,6 +65,7 @@ Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (bas
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-11-28 | `sq96-c0-dfly2` | `b37a34e` | `baseline` | 21.619 | base | 16.54 | 24.94 | 29.46 | 515.8 | 423.3 | PASS | SQ-96 initial dfly2 baseline |
 | 2 | 2026-11-28 | `qual-nix-sq96-dfly2` | `7a870a9` | `accepted` | 22.022 | +0.403 | 17.19 | 24.80 | 29.53 | 519.9 | 455.4 | PASS | Clean Nix build; 1297 vcache slots; all 6 gates PASS |
+| 3 | 2026-12-01 | `cand-p3r2-sq96-dfly2` | `aec5280` | `accepted` | 24.957 | +2.935 | 19.05 | 26.82 | 32.49 | 685.1 | 596.6 | PASS | Phase 3 Hy4 R2 SQ-96 dfly2 (+13.3% vs 22.022); c1=19.05 tok/s, 64.2% spec accept, 1549 vcache slots (62.9% hit), 4K needle 780.5 / 32K needle 629.6; all 6 gates + 3/3 needles + greedy 1.0 PASS |
 
 ### `dsv41-iq2xxs` — DeepSeek-V4.1-Flash IQ2_XXS (763B)
 Physical ceiling score: **54.500** (c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane))
@@ -74,3 +78,4 @@ Physical ceiling score: **54.500** (c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 20
 | 4 | 2026-11-28 | `ti-dsv41-vpgather-4way` | `2273529` | `accepted` | 28.209 | +1.915 | 24.83 | 36.59 | - | 500.5 | 462.9 | PASS | 4-way AVX-512 vpgatherdd IQ1_M/IQ2_XXS/IQ2_XS LUT decode |
 | 5 | 2026-11-28 | `ti-dsv41-infer-tuned-gen133` | `fc271c5` | `accepted` | 30.726 | +2.517 | 29.94 | 36.62 | - | 494.4 | 459.6 | PASS | Regime A tuned ti-dsv41 + CUDA Graph + Q8_1 trunk + fused attn/MoE |
 | 6 | 2026-11-29 | `ti-dsv41-r4-round2-gen134` | `6bdc4ee` | `accepted` | 35.834 | +5.108 | 29.59 | 54.23 | 64.03 | 494.4 | 459.6 | PASS | Regime B _R4 4-row interleaved CPU MoE + Round-2 sm_75 + global W-TinyLFU vcache + lossless suffix/dspark spec |
+| 7 | 2026-12-01 | `cand-r4c-dsv41-full` | `aec5280` | `accepted` | 39.133 | +3.299 | 31.61 | 53.13 | 60.36 | 727.0 | 750.9 | PASS | Phase 3 R4c formal A->Cand->B ACCEPTED (+9.2% vs 35.834, 0 regressions); combines ti-dsv41-bench M-curve (M=1 warm 31.61, M=4 53.13, M=8 60.36) with live bench_dsv41 off-ms4 (4K=727.0, 32K=750.9, VRAM=20748 MiB, SysRAM=30.06 GiB, Optane=71C); live HTTP all-gates + greedy 1.0 + 3/3 needles PASS: off-ms4 c1=18.57 c4=21.49 (23.122), off-ms1 c1=17.96 sust=25.20 (16.327), suffix c1=18.62 spec=74.4% (16.675), hybrid 32K=717.9 spec=86.8% radix-fixed (9.595) |
