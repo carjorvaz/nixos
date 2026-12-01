@@ -893,7 +893,7 @@ impl Hy4GpuRuntime {
         Ok(bytes)
     }
 
-    pub(super) fn rebalance_vcache_prefill(&mut self) -> Result<u64, String> {
+    pub(super) fn rebalance_vcache_prefill(&mut self, for_prefill: bool) -> Result<u64, String> {
         self.poll_vcache_completions()?;
         let avail = self.free_vprom_slots();
         if avail == 0 {
@@ -901,15 +901,18 @@ impl Hy4GpuRuntime {
         }
         let cmds = {
             let arena = &self.weights.arena;
-            self.vcache.plan_global_rebalance(
-                &mut self.vram_experts,
-                |l, e| {
-                    arena
-                        .expert(l, e)
-                        .map(|(m, _)| (m.body_bytes, m.dn_off, m.gu_code, m.dn_code))
-                },
-                avail,
-            )
+            let meta_fn = |l: usize, e: usize| {
+                arena
+                    .expert(l, e)
+                    .map(|(m, _)| (m.body_bytes, m.dn_off, m.gu_code, m.dn_code))
+            };
+            if for_prefill {
+                self.vcache
+                    .plan_prefill_global_rebalance(&mut self.vram_experts, meta_fn, avail)
+            } else {
+                self.vcache
+                    .plan_global_rebalance(&mut self.vram_experts, meta_fn, avail)
+            }
         };
         let mut bytes = 0u64;
         for cmd in cmds {

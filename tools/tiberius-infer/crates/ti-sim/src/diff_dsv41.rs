@@ -14,19 +14,22 @@ use ti_dsv41::dspark::{
     eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16,
     matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection,
     pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into,
-    repack_q8_0_to_soa_into, BlockQ2KR4, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES,
-    DSPARK_NOISE_TOKEN_ID,
+    repack_q8_0_to_soa_into, BlockQ2KR4, DsparkConfidenceScheduler, TargetEntropyGate,
+    BLOCK_Q2_K_BYTES, DSPARK_BLOCK_SIZE, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID,
 };
 use ti_dsv41::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
+use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::moe::{CpuMoeExperts, OwnedCpuMoe};
 use ti_dsv41::quants::{
     dequantize_row_iq1_m, dequantize_row_iq2_xs, dequantize_row_iq2_xxs, dequantize_row_iq4_nl,
     dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
     f16_to_f32, quantize_row_q8_k, quantize_row_q8_k_scalar, BlockQ8K, IQ1M_DELTA, QK_K,
 };
+use ti_dsv41::suffix::{VerifyCostModel, SUFFIX_MAX_K};
 use ti_dsv41::tables::{
     IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
+use ti_dsv41::vcache::align_page_range;
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 
 use crate::harness::{
@@ -2218,6 +2221,735 @@ fn run_dspark_q2k_r4_and_q8_soa_diff(seed: u64, exhaustive: bool, is_heavy: bool
     Ok(checks)
 }
 
+pub(crate) fn inward_align_4k_range(offset: u64, len: usize) -> Option<(u64, u64)> {
+    const PAGE: u64 = 4096;
+    let raw_end = offset.checked_add(len as u64)?;
+    let start = offset.checked_add(PAGE - 1)? & !(PAGE - 1);
+    let end = raw_end & !(PAGE - 1);
+    if end > start {
+        Some((start, end - start))
+    } else {
+        None
+    }
+}
+
+fn oracle_inward_4k_pages(offset: u64, len: usize) -> Option<(u64, u64)> {
+    const PAGE: u64 = 4096;
+    let raw_end = offset.checked_add(len as u64)?;
+    let first_page = offset / PAGE;
+    let mut start_page: Option<u64> = None;
+    let mut end_page: u64 = 0;
+    let max_pages = (len as u64) / PAGE + 2;
+    for step in 0..=max_pages {
+        let Some(p) = first_page.checked_add(step) else {
+            break;
+        };
+        let Some(p_start) = p.checked_mul(PAGE) else {
+            break;
+        };
+        let Some(p_end) = p_start.checked_add(PAGE) else {
+            break;
+        };
+        if p_start >= raw_end {
+            break;
+        }
+        if p_start >= offset && p_end <= raw_end {
+            if start_page.is_none() {
+                start_page = Some(p_start);
+            }
+            end_page = p_end;
+        }
+    }
+    start_page.map(|s| (s, end_page - s))
+}
+
+fn oracle_expected_tokens_f64(p_hats: &[f32], k: usize) -> f64 {
+    let mut expected = 1.0f64;
+    let mut survival = 1.0f64;
+    for &p in p_hats.iter().take(k) {
+        survival *= (p.clamp(0.0, 1.0)) as f64;
+        expected += survival;
+    }
+    expected
+}
+
+fn oracle_optimal_k_f64(
+    cm: &VerifyCostModel,
+    p_hats: &[f32],
+    draft_overhead_ms: f32,
+    min_speedup: f32,
+) -> (usize, f64, f64) {
+    let t1 = cm.cost_ms(1) as f64;
+    let max_k = p_hats.len().min(SUFFIX_MAX_K);
+    if max_k == 0 {
+        return (0, 1.0, 1.0);
+    }
+    let mut best_k = 0usize;
+    let mut best_sp = 1.0f64;
+    let mut second_sp = 1.0f64;
+    let mut expected = 1.0f64;
+    let mut survival = 1.0f64;
+    let d_ms = draft_overhead_ms.max(0.0) as f64;
+    for k in 1..=max_k {
+        survival *= (p_hats[k - 1].clamp(0.0, 1.0)) as f64;
+        expected += survival;
+        let total_ms = d_ms + cm.cost_ms(k + 1) as f64;
+        let sp = (expected / total_ms) * t1;
+        if sp > best_sp {
+            second_sp = best_sp;
+            best_sp = sp;
+            best_k = k;
+        } else if sp > second_sp {
+            second_sp = sp;
+        }
+    }
+    let margin = (best_sp - second_sp).abs().min((best_sp - min_speedup as f64).abs());
+    if best_sp >= min_speedup as f64 {
+        (best_k, best_sp, margin)
+    } else {
+        (0, 1.0, margin)
+    }
+}
+
+fn oracle_select_post_draft_k_f64(
+    sched: &DsparkConfidenceScheduler,
+    raw_confs: &[f32],
+) -> (usize, f64, f64) {
+    let n = raw_confs.len().min(DSPARK_BLOCK_SIZE);
+    if n == 0 {
+        return (0, 1.0, 1.0);
+    }
+    let mut cal = [0.0f64; DSPARK_BLOCK_SIZE];
+    for i in 0..n {
+        cal[i] = ((raw_confs[i] * sched.conf_calib).clamp(0.0, 1.0)) as f64;
+    }
+    let t1 = sched.cost_model.cost_ms(1) as f64;
+    let draft_ms = sched.draft_ms.max(0.0) as f64;
+    let mut best_k = 0usize;
+    let mut best_amort = 0.0f64;
+    let mut second_amort = 0.0f64;
+    let mut best_sunk = 1.0f64;
+    let mut min_gate_margin = 1.0f64;
+    let mut expected = 1.0f64;
+    let mut survival = 1.0f64;
+    for k in 1..=n {
+        survival *= cal[k - 1];
+        expected += survival;
+        let v_ms = sched.cost_model.cost_ms(k + 1) as f64;
+        let sunk_sp = (expected / v_ms) * t1;
+        min_gate_margin = min_gate_margin.min((sunk_sp - 1.0).abs());
+        if sunk_sp >= 1.0 {
+            let amort = expected / (draft_ms + v_ms);
+            if amort > best_amort {
+                second_amort = best_amort;
+                best_amort = amort;
+                best_k = k;
+                best_sunk = sunk_sp;
+            } else if amort > second_amort {
+                second_amort = amort;
+            }
+        }
+    }
+    if best_k > 0 {
+        let margin = min_gate_margin.min((best_amort - second_amort).abs());
+        (best_k, best_sunk, margin)
+    } else if n >= 2 && cal[0] >= (0.65f32 as f64) && cal[1] >= (0.55f32 as f64) {
+        let exp = 1.0 + cal[0] + cal[0] * cal[1];
+        let fb_margin = min_gate_margin
+            .min((cal[0] - 0.65f32 as f64).abs())
+            .min((cal[1] - 0.55f32 as f64).abs());
+        (2, exp * t1 / sched.cost_model.cost_ms(3) as f64, fb_margin)
+    } else if cal[0] >= (0.55f32 as f64) {
+        let fb_margin = min_gate_margin
+            .min((cal[0] - 0.65f32 as f64).abs())
+            .min((cal[0] - 0.55f32 as f64).abs());
+        (1, (1.0 + cal[0]) * t1 / sched.cost_model.cost_ms(2) as f64, fb_margin)
+    } else {
+        let fb_margin = min_gate_margin.min((cal[0] - 0.55f32 as f64).abs());
+        (0, 1.0, fb_margin)
+    }
+}
+
+fn run_dsv41_spec_k_selection_and_page_align_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_spec_k_selection_and_page_align_diff";
+    let mut rng = SimRng::new(seed ^ 0xD541_0007);
+    let mut checks = 0u64;
+
+    let mut spiked_cm = VerifyCostModel::tiberius_regime_b();
+    for m in 2..=DSV41_MAX_SPEC_M {
+        for _ in 0..8 {
+            spiked_cm.observe_ms(m, 521.0);
+        }
+    }
+    let models = [
+        VerifyCostModel::tiberius_regime_a(),
+        VerifyCostModel::tiberius_regime_b(),
+        spiked_cm,
+        VerifyCostModel {
+            costs_ms: [0.0, 20.0, 25.0, 30.0, 36.0, 42.0, 49.0, 56.0, 64.0],
+            ema_alpha: 0.10,
+        },
+        VerifyCostModel {
+            costs_ms: [0.0, 120.0, 198.0, 276.0, 354.0, 432.0, 510.0, 588.0, 666.0],
+            ema_alpha: 0.10,
+        },
+    ];
+
+    let extreme_inputs: [&[f32]; 7] = [
+        &[],
+        &[0.0, 0.0, 0.0, 0.0, 0.0],
+        &[-1.0, -0.5, 0.0, 2.5, 100.0],
+        &[f32::NAN, 0.9, 0.9, 0.9, 0.9],
+        &[0.8, f32::NAN, 0.9, 0.9, 0.9],
+        &[f32::INFINITY, f32::NEG_INFINITY, 0.8, 0.7],
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    ];
+    let extreme_drafts: [f32; 7] = [0.0, -5.0, 8.5, 521.0, 1.0e5, f32::NAN, f32::INFINITY];
+
+    for (mi, cm) in models.iter().enumerate() {
+        for &d_ms in &extreme_drafts {
+            let sched = DsparkConfidenceScheduler {
+                cost_model: cm.clone(),
+                draft_ms: d_ms,
+                min_speedup: 1.02,
+                p_min_early_stop: 0.30,
+                conf_calib: 1.0,
+            };
+            for (ei, &confs) in extreme_inputs.iter().enumerate() {
+                let (k_post, sp_post) = sched.select_post_draft_k(confs);
+                let max_k = confs.len().min(DSPARK_BLOCK_SIZE);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (mi * 64 + ei) as u64,
+                    k_post <= max_k && sp_post.is_finite() && sp_post > 0.0,
+                    "select_post_draft_k never produces NaN/Inf/out-of-bounds under extreme inputs",
+                    || format!("mi={mi} d_ms={d_ms} ei={ei} k={k_post}/{max_k} sp={sp_post}"),
+                )?;
+                if confs.is_empty() || confs.iter().all(|&c| c == 0.0) {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (mi * 64 + ei) as u64,
+                        k_post == 0 && (sp_post - 1.0).abs() < 1e-6,
+                        "empty or zero-confidence input returns (0, 1.0)",
+                        || format!("k={k_post} sp={sp_post}"),
+                    )?;
+                }
+                let (k_opt, sp_opt) = cm.optimal_k(confs, d_ms, 1.02);
+                let max_opt = confs.len().min(SUFFIX_MAX_K);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (mi * 64 + ei) as u64,
+                    k_opt <= max_opt && sp_opt.is_finite() && sp_opt >= 1.0,
+                    "VerifyCostModel::optimal_k stays bounded and finite >= 1.0 under extreme inputs",
+                    || format!("mi={mi} d_ms={d_ms} ei={ei} k_opt={k_opt}/{max_opt} sp_opt={sp_opt}"),
+                )?;
+            }
+        }
+    }
+    checks += 1;
+
+    let probe_sched = DsparkConfidenceScheduler {
+        cost_model: VerifyCostModel {
+            costs_ms: [0.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
+            ema_alpha: 0.10,
+        },
+        draft_ms: 12.0,
+        min_speedup: 1.02,
+        p_min_early_stop: 0.30,
+        conf_calib: 1.0,
+    };
+    let (kp2, sp2) = probe_sched.select_post_draft_k(&[0.68, 0.60, 0.20, 0.10]);
+    let (kp1, sp1) = probe_sched.select_post_draft_k(&[0.58, 0.20, 0.10, 0.10]);
+    let (kp0, sp0) = probe_sched.select_post_draft_k(&[0.54, 0.99, 0.99, 0.99]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        kp2 == 2
+            && sp2.is_finite()
+            && sp2 > 0.0
+            && kp1 == 1
+            && sp1.is_finite()
+            && sp1 > 0.0
+            && kp0 == 0
+            && (sp0 - 1.0).abs() < 1e-6,
+        "select_post_draft_k probe fallback prevents 0-verify deadlock at high conf and gates low conf",
+        || format!("kp2=({kp2},{sp2}) kp1=({kp1},{sp1}) kp0=({kp0},{sp0})"),
+    )?;
+    checks += 1;
+
+    const DRAFT_GRID: [f32; 8] = [0.0, 1.0, 4.0, 8.5, 12.5, 25.0, 60.0, 200.0];
+    for case_idx in 0..32u64 {
+        let cm = &models[rng.next_usize(models.len())];
+        let n_confs = rng.range_usize(1, 7);
+        let mut confs: Vec<f32> = (0..n_confs).map(|_| rng.next_f32()).collect();
+        if rng.chance(1, 2) {
+            confs.sort_by(|a, b| b.total_cmp(a));
+        }
+        let conf_calib = 0.65 + rng.next_f32() * 0.50;
+        let draft_ms = DRAFT_GRID[rng.next_usize(DRAFT_GRID.len())];
+        let min_sp = 1.0 + rng.next_f32() * 0.35;
+
+        let (k_opt, sp_opt) = cm.optimal_k(&confs, draft_ms, min_sp);
+        let (ok_ref, osp_ref, omargin) = oracle_optimal_k_f64(cm, &confs, draft_ms, min_sp);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + case_idx,
+            k_opt <= confs.len().min(SUFFIX_MAX_K)
+                && sp_opt.is_finite()
+                && sp_opt >= 1.0
+                && (k_opt == 0 || sp_opt + 1e-6 >= min_sp),
+            "optimal_k output satisfies range and min_speedup contract",
+            || format!("k={k_opt} sp={sp_opt} min_sp={min_sp}"),
+        )?;
+        if omargin > 1e-4 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + case_idx,
+                k_opt == ok_ref && ((sp_opt as f64) - osp_ref).abs() <= 1e-4,
+                "optimal_k matches independent f64 oracle",
+                || format!("got=({k_opt},{sp_opt}) ref=({ok_ref},{osp_ref}) margin={omargin}"),
+            )?;
+        }
+
+        let confs_hi: Vec<f32> = confs
+            .iter()
+            .map(|&c| (c + rng.next_f32() * 0.35).min(1.0))
+            .collect();
+        let (_, sp_hi) = cm.optimal_k(&confs_hi, draft_ms, min_sp);
+        let (k_hi_draft, sp_hi_draft) = cm.optimal_k(&confs, draft_ms + 25.0, min_sp);
+        let (k_hi_minsp, _) = cm.optimal_k(&confs, draft_ms, min_sp + 0.25);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + case_idx,
+            sp_hi + 1e-5 >= sp_opt
+                && sp_hi_draft <= sp_opt + 1e-5
+                && (k_opt > 0 || k_hi_draft == 0)
+                && (k_hi_minsp == 0 || k_hi_minsp == k_opt),
+            "optimal_k monotonicity in confidences, draft_ms, and min_speedup",
+            || {
+                format!(
+                    "sp_opt={sp_opt} sp_hi={sp_hi} sp_hi_draft={sp_hi_draft} k_opt={k_opt} k_hi_draft={k_hi_draft} k_hi_minsp={k_hi_minsp}"
+                )
+            },
+        )?;
+
+        let mut prev_k = 0usize;
+        let mut prev_had_main = false;
+        for &dm in &DRAFT_GRID {
+            let sched = DsparkConfidenceScheduler {
+                cost_model: cm.clone(),
+                draft_ms: dm,
+                min_speedup: min_sp,
+                p_min_early_stop: 0.30,
+                conf_calib,
+            };
+            let (kp, sp) = sched.select_post_draft_k(&confs);
+            let (ko, _) = sched.select_optimal_k(&confs);
+            let (pk_ref, psp_ref, pmargin) = oracle_select_post_draft_k_f64(&sched, &confs);
+            let n_eff = confs.len().min(DSPARK_BLOCK_SIZE);
+            let cal_f32: Vec<f32> = confs
+                .iter()
+                .take(n_eff)
+                .map(|&c| (c * conf_calib).clamp(0.0, 1.0))
+                .collect();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + case_idx,
+                kp <= n_eff && sp.is_finite() && sp > 0.0 && (ko == 0 || kp >= 1),
+                "select_post_draft_k stays in 0..=max_k, finite > 0, and dominates select_optimal_k activation",
+                || format!("dm={dm} kp={kp} sp={sp} ko={ko} n_eff={n_eff}"),
+            )?;
+            if kp >= 1 {
+                let exp_tok = oracle_expected_tokens_f64(&cal_f32, kp);
+                let amort_tps = exp_tok / (dm as f64 + cm.cost_ms(kp + 1) as f64);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    20 + case_idx,
+                    amort_tps.is_finite() && amort_tps > 0.0 && exp_tok >= 1.0,
+                    "select_post_draft_k yields strictly positive finite amortized throughput when k >= 1",
+                    || format!("dm={dm} kp={kp} exp_tok={exp_tok} amort_tps={amort_tps}"),
+                )?;
+            }
+            if pmargin > 1e-4 {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    20 + case_idx,
+                    kp == pk_ref && ((sp as f64) - psp_ref).abs() <= 1e-4,
+                    "select_post_draft_k matches independent f64 oracle",
+                    || format!("dm={dm} got=({kp},{sp}) ref=({pk_ref},{psp_ref}) margin={pmargin}"),
+                )?;
+            }
+            let in_main = kp >= 1 && sp >= 1.0 - 1e-6;
+            if in_main && prev_had_main {
+                let amort_cur =
+                    oracle_expected_tokens_f64(&cal_f32, kp) / (dm as f64 + cm.cost_ms(kp + 1) as f64);
+                let amort_prev = oracle_expected_tokens_f64(&cal_f32, prev_k)
+                    / (dm as f64 + cm.cost_ms(prev_k + 1) as f64);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    20 + case_idx,
+                    kp >= prev_k || (amort_cur - amort_prev).abs() <= 1e-6,
+                    "select_post_draft_k k is monotonically non-decreasing in draft_ms amortization",
+                    || format!("dm={dm} prev_k={prev_k} kp={kp} amort_prev={amort_prev} amort_cur={amort_cur}"),
+                )?;
+            }
+            if in_main {
+                prev_k = kp;
+                prev_had_main = true;
+            }
+        }
+        checks += 1;
+    }
+
+    let boundary_cases: [(u64, usize, Option<(u64, u64)>); 14] = [
+        (0, 0, None),
+        (0, 1, None),
+        (0, 4095, None),
+        (0, 4096, Some((0, 4096))),
+        (1, 4095, None),
+        (1, 4096, None),
+        (4095, 4096, None),
+        (1, 8190, None),
+        (1, 8191, Some((4096, 4096))),
+        (4096, 8192, Some((4096, 8192))),
+        (4097, 8192, Some((8192, 4096))),
+        (u64::MAX - 100, 200, None),
+        (u64::MAX - 10, 5, None),
+        (u64::MAX, 0, None),
+    ];
+    for (bi, &(off, len, exp)) in boundary_cases.iter().enumerate() {
+        let got = inward_align_4k_range(off, len);
+        let ore = oracle_inward_4k_pages(off, len);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + bi as u64,
+            got == exp && got == ore,
+            "inward 4 KiB page-cache range exact boundary cases",
+            || format!("off={off} len={len} got={got:?} exp={exp:?} oracle={ore:?}"),
+        )?;
+    }
+
+    for i in 0..256u64 {
+        let off = if i < 64 {
+            rng.range_usize(0, 16_384) as u64
+        } else if i < 128 {
+            ((rng.range_usize(0, 64) as u64) << 30) + rng.range_usize(0, 8192) as u64
+        } else {
+            (rng.range_usize(1, 1024) as u64) * 4096 + rng.range_usize(0, 4095) as u64
+        };
+        let len = if i % 4 == 0 {
+            rng.range_usize(0, 4095)
+        } else if i % 4 == 1 {
+            rng.range_usize(4096, 12_288)
+        } else {
+            rng.range_usize(0, 262_144)
+        };
+        let got = inward_align_4k_range(off, len);
+        let ore = oracle_inward_4k_pages(off, len);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + i,
+            got == ore,
+            "inward 4 KiB alignment matches brute-force page-set oracle",
+            || format!("off={off} len={len} got={got:?} oracle={ore:?}"),
+        )?;
+        if len < 4096 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                200 + i,
+                got.is_none(),
+                "spans < 4096 bytes always produce empty inward 4 KiB drop range",
+                || format!("off={off} len={len} got={got:?}"),
+            )?;
+        }
+        if let Some((start, alen)) = got {
+            let end = start + alen;
+            let raw_end = off + len as u64;
+            let prev_ok = start < 4096 || (start - 4096) < off;
+            let next_ok = end.saturating_add(4096) > raw_end;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                200 + i,
+                (start & 4095) == 0
+                    && (alen & 4095) == 0
+                    && alen >= 4096
+                    && start >= off
+                    && end <= raw_end
+                    && prev_ok
+                    && next_ok,
+                "inward 4 KiB drop range is strictly aligned, contained inside [off, off+len), and maximal",
+                || format!("off={off} len={len} start={start} alen={alen} raw_end={raw_end}"),
+            )?;
+            if off > 0 && off <= (usize::MAX / 2) as u64 {
+                let out_rng = align_page_range(off as usize, len);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    200 + i,
+                    out_rng.map_or(false, |(os, olen)| {
+                        (os as u64) <= off
+                            && ((os + olen) as u64) >= raw_end
+                            && (os as u64) <= start
+                            && ((os + olen) as u64) >= end
+                    }),
+                    "inward fadvise range is strictly nested inside [off, off+len) inside outward align_page_range",
+                    || format!("off={off} len={len} in=({start},{alen}) out={out_rng:?}"),
+                )?;
+            }
+        }
+    }
+    checks += 2;
+
+    Ok(checks)
+}
+
+fn oracle_repack_q2_k_r4(raw: &[u8], nrows: usize, nb: usize) -> Vec<BlockQ2KR4> {
+    let row_bytes = nb * BLOCK_Q2_K_BYTES;
+    let n_groups = (nrows + 3) / 4;
+    let mut out = vec![BlockQ2KR4::default(); n_groups * nb];
+    for rg in 0..n_groups {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        for i in 0..nb {
+            let mut b = BlockQ2KR4::default();
+            for k in 0..valid_k {
+                let off = (r_base + k) * row_bytes + i * BLOCK_Q2_K_BYTES;
+                b.scales[k].copy_from_slice(&raw[off..off + 16]);
+                let qs = &raw[off + 16..off + 80];
+                for l in 0..32 {
+                    let a = qs[l];
+                    let c = qs[32 + l];
+                    b.q2[k][l] =
+                        (a & 0x03) | ((a & 0x30) >> 2) | ((c & 0x03) << 4) | ((c & 0x30) << 2);
+                    b.q2[k][32 + l] =
+                        ((a & 0x0C) >> 2) | ((a & 0xC0) >> 4) | ((c & 0x0C) << 2) | (c & 0xC0);
+                }
+                b.d[k] = u16::from_le_bytes([raw[off + 80], raw[off + 81]]);
+                b.dmin[k] = u16::from_le_bytes([raw[off + 82], raw[off + 83]]);
+            }
+            out[rg * nb + i] = b;
+        }
+    }
+    out
+}
+
+fn run_dsv41_w3_fused_2row_and_q2k_r4_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w3_fused_2row_and_q2k_r4_avx2_diff";
+    let mut rng = SimRng::new(seed ^ 0xD543_000B);
+    let mut checks = 0u64;
+
+    let q2_nrows_list: &[usize] = if exhaustive {
+        &[1, 3, 4, 5, 7, 8, 12, 16]
+    } else {
+        &[1, 3, 5, 8]
+    };
+    let q2_nb_list: &[usize] = if exhaustive { &[1, 2, 4, 8] } else { &[1, 4] };
+    for &nrows in q2_nrows_list {
+        for &nb in q2_nb_list {
+            let raw = make_random_q2_k_bytes(nrows, nb, &mut rng);
+            let got = repack_q2_k_r4_safe(&raw, nrows, nb);
+            let exp = oracle_repack_q2_k_r4(&raw, nrows, nb);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                ((nrows << 8) | nb) as u64,
+                got.len() == exp.len()
+                    && got.iter().zip(&exp).all(|(g, e)| {
+                        g.q2 == e.q2 && g.scales == e.scales && g.d == e.d && g.dmin == e.dmin
+                    }),
+                "AVX2 repack_q2_k_r4_safe matches independent scalar BlockQ2KR4 oracle bit-for-bit including zeroed tail lanes",
+                || format!("nrows={nrows} nb={nb} got_len={} exp_len={}", got.len(), exp.len()),
+            )?;
+        }
+    }
+    checks += 1;
+
+    if is_heavy {
+        for &nb in &[1usize, 2, 8] {
+            let k = nb * QK_K;
+            let mut ys = vec![vec![BlockQ8K::default(); nb]; 5];
+            for t in 0..5 {
+                let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(2.1)).collect();
+                quantize_row_q8_k(&x, &mut ys[t]);
+            }
+            let y_refs: Vec<&[BlockQ8K]> = ys.iter().map(|v| v.as_slice()).collect();
+            let mut y_packed = vec![BlockQ8K::default(); nb * 5];
+            for i in 0..nb {
+                for t in 0..5 {
+                    y_packed[i * 5 + t] = ys[t][i];
+                }
+            }
+            for &nrows in &[1usize, 4, 7] {
+                let row_bytes = nb * BLOCK_Q2_K_BYTES;
+                let raw = make_random_q2_k_bytes(nrows, nb, &mut rng);
+                let r4 = repack_q2_k_r4_safe(&raw, nrows, nb);
+                let mut out_r4 = vec![0.0f32; 5 * nrows];
+                matmul_q2_k_r4_packed_safe(&r4, nb, 0, nrows, &y_packed, 5, &mut out_r4, nrows);
+                for r in 0..nrows {
+                    let mut ref_row = [0.0f32; 5];
+                    dot_q2_k_q8_k_mt_scalar(
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &y_refs,
+                        &mut ref_row,
+                    );
+                    for t in 0..5 {
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((nb << 12) | (nrows << 6) | (t * nrows + r)) as u64,
+                            "Q2_K_R4 AVX2-repacked matmul vs scalar across short and long nb",
+                            out_r4[t * nrows + r] as f64,
+                            ref_row[t] as f64,
+                            1e-4,
+                            1e-4,
+                        )?;
+                    }
+                }
+            }
+        }
+        checks += 1;
+
+        let nb = 4usize;
+        let n = nb * QK_K;
+        let max_m = 12usize;
+        let mut y_vecs = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.4)).collect();
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_vecs.push(q);
+        }
+
+        let nrows = 9usize;
+        let m_list: &[usize] = if exhaustive {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12]
+        } else {
+            &[1, 2, 3, 5, 8, 9]
+        };
+        let ranges: [(usize, usize); 7] = [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 4),
+            (1, 6),
+            (2, 9),
+            (0, 9),
+        ];
+
+        for ty in [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M] {
+            let (mat, rb) = make_random_iq_mat(ty, nrows, nb, &mut rng);
+            let mut scalar_ref = vec![0.0f32; max_m * nrows];
+            for t in 0..max_m {
+                for r in 0..nrows {
+                    let row = &mat[r * rb..(r + 1) * rb];
+                    scalar_ref[t * nrows + r] = match ty {
+                        GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
+                        GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
+                        GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
+                        _ => unreachable!(),
+                    };
+                }
+            }
+
+            for &m in m_list {
+                let mut packed = vec![BlockQ8K::default(); nb * m];
+                for i in 0..nb {
+                    for t in 0..m {
+                        packed[i * m + t] = y_vecs[t][i];
+                    }
+                }
+                let y_refs: Vec<&[BlockQ8K]> = y_vecs[..m].iter().map(|v| v.as_slice()).collect();
+                let mut out_mt = vec![0.0f32; m * nrows];
+                matmul_rows_mt(ty, &mat, rb, 0, nrows, &y_refs, &mut out_mt, nrows);
+
+                for &(r0, r1) in &ranges {
+                    let mut out_pack = vec![-777.0f32; m * nrows];
+                    matmul_rows_packed(ty, &mat, rb, r0, r1, &packed, nb, m, &mut out_pack, nrows);
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let idx = t * nrows + r;
+                            if (r0..r1).contains(&r) {
+                                check_close_f64(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    ((m << 10) | (r0 << 6) | (r1 << 3) | r) as u64,
+                                    &format!("{ty:?} 2-row fused matmul_rows_packed vs scalar"),
+                                    out_pack[idx] as f64,
+                                    scalar_ref[idx] as f64,
+                                    1e-4,
+                                    1e-4,
+                                )?;
+                                check_close_f64(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    ((m << 10) | (r0 << 6) | (r1 << 3) | r) as u64,
+                                    &format!("{ty:?} 2-row fused matmul_rows_packed vs matmul_rows_mt"),
+                                    out_pack[idx] as f64,
+                                    out_mt[idx] as f64,
+                                    1e-4,
+                                    1e-4,
+                                )?;
+                            } else {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    ((m << 10) | idx) as u64,
+                                    out_pack[idx] == -777.0,
+                                    "2-row fused matmul_rows_packed never clobbers rows outside [row_start..row_end)",
+                                    || format!("{ty:?} m={m} range={r0}..{r1} t={t} r={r} got={}", out_pack[idx]),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            checks += 2;
+        }
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
@@ -2230,6 +2962,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_dspark_math_and_q2_k_diff(seed, is_heavy)?;
         checks += run_dspark_q2k_r4_and_q8_soa_diff(seed, exhaustive, is_heavy)?;
         checks += run_dsv41_engram_diff(seed, is_heavy)?;
+        checks += run_dsv41_spec_k_selection_and_page_align_diff(seed)?;
+        checks += run_dsv41_w3_fused_2row_and_q2k_r4_diff(seed, exhaustive, is_heavy)?;
         if is_heavy {
             checks += run_moe_r4_batch_and_f64_oracle_diff(seed)?;
             checks += run_moe_fused_m1_and_nolut_diff(seed)?;

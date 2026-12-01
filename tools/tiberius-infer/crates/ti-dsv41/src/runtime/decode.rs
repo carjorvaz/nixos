@@ -1250,6 +1250,85 @@ impl Dsv41Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_rope_to_f16(
+        &self,
+        src_dev: u64,
+        dst_f16_dev: u64,
+        pos_dev: u64,
+        nt: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_nope: usize,
+        comp_rope: bool,
+        sin_sign: f32,
+    ) -> Result<(), String> {
+        if (head_dim & 3) != 0 || (n_nope & 3) != 0 || (self.cfg.n_rot & 3) != 0 {
+            self.apply_rope(src_dev, pos_dev, nt, n_heads, head_dim, n_nope, comp_rope, sin_sign)?;
+            return self.f32_to_f16(src_dev, dst_f16_dev, nt * n_heads * head_dim);
+        }
+        let freq_base = if comp_rope {
+            self.cfg.compress_rope_freq_base
+        } else {
+            self.cfg.rope_freq_base
+        };
+        let freq_scale = if comp_rope {
+            self.cfg.rope_freq_scale
+        } else {
+            1.0
+        };
+        let ext_factor = if comp_rope { 1.0 } else { 0.0 };
+        let attn_factor = dsv4_rope_attn_factor(freq_scale, ext_factor);
+        let n_ctx_orig = if comp_rope { self.cfg.rope_orig_ctx as i32 } else { 0 };
+        let beta_fast = if comp_rope { self.cfg.yarn_beta_fast } else { 0.0 };
+        let beta_slow = if comp_rope { self.cfg.yarn_beta_slow } else { 0.0 };
+
+        let mut src = src_dev;
+        let mut dst = dst_f16_dev;
+        let mut pos = pos_dev;
+        let mut nt_i = nt as i32;
+        let mut nh_i = n_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut nn_i = n_nope as i32;
+        let mut nr_i = self.cfg.n_rot as i32;
+        let mut fb = freq_base;
+        let mut fs = freq_scale;
+        let mut ef = ext_factor;
+        let mut af = attn_factor;
+        let mut co = n_ctx_orig;
+        let mut bf = beta_fast;
+        let mut bs = beta_slow;
+        let mut ss = sin_sign;
+
+        // SAFETY: src_dev holds nt * n_heads * head_dim f32s and dst_f16_dev holds equal f16s.
+        unsafe {
+            self.kernels.rope_dsv41_to_f16.launch(
+                (n_heads as u32, nt as u32, 1),
+                (128, 1, 1),
+                0,
+                &self.stream,
+                &mut [
+                    &mut src as *mut _ as *mut c_void,
+                    &mut dst as *mut _ as *mut c_void,
+                    &mut pos as *mut _ as *mut c_void,
+                    &mut nt_i as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void,
+                    &mut hd_i as *mut _ as *mut c_void,
+                    &mut nn_i as *mut _ as *mut c_void,
+                    &mut nr_i as *mut _ as *mut c_void,
+                    &mut fb as *mut _ as *mut c_void,
+                    &mut fs as *mut _ as *mut c_void,
+                    &mut ef as *mut _ as *mut c_void,
+                    &mut af as *mut _ as *mut c_void,
+                    &mut co as *mut _ as *mut c_void,
+                    &mut bf as *mut _ as *mut c_void,
+                    &mut bs as *mut _ as *mut c_void,
+                    &mut ss as *mut _ as *mut c_void,
+                ],
+            )
+        }
+    }
+
     pub(super) fn launch_f32_gemv_splitk_rmsnorm(
         &self,
         w: DevWeight,
@@ -2972,8 +3051,9 @@ impl Dsv41Runtime {
         let expert_bytes = (self.moe.layers[il].gate_mat_bytes
             + self.moe.layers[il].up_mat_bytes
             + self.moe.layers[il].down_mat_bytes) as u64;
+        let run_cpu_bg = n_cpu > 0 && !self.pcie_misses.is_empty();
         let t_cpu = Instant::now();
-        if n_cpu > 0 {
+        if run_cpu_bg {
             let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
             let moe_out_sl = unsafe {
                 core::slice::from_raw_parts_mut(self.pin_moe_out.as_mut_ptr() as *mut f32, cur_len)
@@ -3141,8 +3221,31 @@ impl Dsv41Runtime {
         }
 
         if n_cpu > 0 {
-            self.moe.wait_cpu_jobs_bg(self.pool);
-            let cpu_us = t_cpu.elapsed().as_micros() as u64;
+            let cpu_us = if run_cpu_bg {
+                self.moe.wait_cpu_jobs_bg(self.pool);
+                t_cpu.elapsed().as_micros() as u64
+            } else {
+                let t_fg = Instant::now();
+                // SAFETY: pin_cur and pin_moe_out hold >= cur_len f32s and are disjoint pinned host buffers.
+                let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
+                // SAFETY: pin_moe_out holds >= cur_len f32s and is uniquely borrowed here.
+                let moe_out_sl = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.pin_moe_out.as_mut_ptr() as *mut f32,
+                        cur_len,
+                    )
+                };
+                self.moe.eval_cpu_jobs(
+                    il,
+                    cur_sl,
+                    nt,
+                    &self.cpu_misses[..n_cpu],
+                    self.cfg.swiglu_clamp_exp[il],
+                    moe_out_sl,
+                    self.pool,
+                );
+                t_fg.elapsed().as_micros() as u64
+            };
             if self.profile_phases {
                 self.stats.cpu_moe_us += cpu_us;
             }
@@ -3727,13 +3830,13 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_hits = self.phase_telemetry.vcache_hits.saturating_add(layer_vcache_hits);
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
-            let allow_pcie_split = ((nt >= 64 && self.prefill_pcie_frac > 0.0)
+            let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
                 || (nt >= 2 && nt <= 8 && self.opt_mt && self.decode_mt_pcie_frac > 0.0))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
                 let exp_pairs = &self.exp_pairs;
                 self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
-                let take_pcie = if nt >= 64 {
+                let take_pcie = if nt >= 16 {
                     self.choose_prefill_pcie_take(4)
                 } else {
                     let want_pcie =
@@ -4454,13 +4557,13 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_hits = self.phase_telemetry.vcache_hits.saturating_add(layer_vcache_hits);
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
-            let allow_pcie_split = ((nt >= 64 && self.prefill_pcie_frac > 0.0)
+            let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
                 || (nt >= 2 && nt <= 8 && self.opt_mt && self.decode_mt_pcie_frac > 0.0))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
                 let exp_pairs = &self.exp_pairs;
                 self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
-                let take_pcie = if nt >= 64 {
+                let take_pcie = if nt >= 16 {
                     self.choose_prefill_pcie_take(4)
                 } else {
                     let want_pcie =

@@ -136,6 +136,7 @@ struct Kernels {
     dequant_iq2_xs_f16: CudaFunction,
     dequant_iq1_m_f16: CudaFunction,
     gather_rows_f32: CudaFunction,
+    gather_rows_f16: CudaFunction,
     weighted_add_rows: CudaFunction,
 
     gemv_q5_k_f32: CudaFunction,
@@ -157,6 +158,7 @@ struct Kernels {
     f32_to_f16: CudaFunction,
     rms_norm_f32: CudaFunction,
     rope_dsv41: CudaFunction,
+    rope_dsv41_to_f16: CudaFunction,
     hc_init: CudaFunction,
     hc_take0: CudaFunction,
     hc_mix_sinkhorn: CudaFunction,
@@ -165,6 +167,7 @@ struct Kernels {
     hc_post_inplace: CudaFunction,
     engram_apply: CudaFunction,
     swiglu_clamp: CudaFunction,
+    swiglu_clamp_f16: CudaFunction,
     add_inplace: CudaFunction,
     scale_inplace: CudaFunction,
     moe_route: CudaFunction,

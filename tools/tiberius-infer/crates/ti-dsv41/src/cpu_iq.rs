@@ -2022,13 +2022,129 @@ mod avx512 {
     ) {
         let zero = _mm512_setzero_si512();
         let zero_ps = _mm256_setzero_ps();
-        let mut sumf = [0.0f32; MAX_PACKED_M];
+        let mut sum0 = [0.0f32; MAX_PACKED_M];
+        let mut sum1 = [0.0f32; MAX_PACKED_M];
         let zero_end = (m_tok + 7) & !7;
-        for r in row_start..row_end {
+        let mut r = row_start;
+        while r + 1 < row_end {
+            let wa_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let wb_ptr = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+            let mut z = 0usize;
+            while z < zero_end {
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
+                _mm256_storeu_ps(sum1.as_mut_ptr().add(z), zero_ps);
+                z += 8;
+            }
+            for i in 0..nb {
+                let blka = wa_ptr.add(i * 66);
+                let blkb = wb_ptr.add(i * 66);
+                if i + 4 < nb {
+                    _mm_prefetch(wa_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
+                }
+                let wd_a = f16_to_f32_hw((blka as *const u16).read_unaligned()) * 0.125f32;
+                let (wa0, ma0, sa0) = decode_iq2_xxs_pair::<GATHER>(blka.add(2));
+                let (wa1, ma1, sa1) = decode_iq2_xxs_pair::<GATHER>(blka.add(18));
+                let (wa2, ma2, sa2) = decode_iq2_xxs_pair::<GATHER>(blka.add(34));
+                let (wa3, ma3, sa3) = decode_iq2_xxs_pair::<GATHER>(blka.add(50));
+                let sca_z01 = _mm512_packs_epi32(sa0, sa1);
+                let sca_z23 = _mm512_packs_epi32(sa2, sa3);
+
+                let wd_b = f16_to_f32_hw((blkb as *const u16).read_unaligned()) * 0.125f32;
+                let (wb0, mb0, sb0) = decode_iq2_xxs_pair::<GATHER>(blkb.add(2));
+                let (wb1, mb1, sb1) = decode_iq2_xxs_pair::<GATHER>(blkb.add(18));
+                let (wb2, mb2, sb2) = decode_iq2_xxs_pair::<GATHER>(blkb.add(34));
+                let (wb3, mb3, sb3) = decode_iq2_xxs_pair::<GATHER>(blkb.add(50));
+                let scb_z01 = _mm512_packs_epi32(sb0, sb1);
+                let scb_z23 = _mm512_packs_epi32(sb2, sb3);
+
+                let y_blk = packed.add(i * m_tok);
+                let wda4 = _mm_set1_ps(wd_a);
+                let wdb4 = _mm_set1_ps(wd_b);
+                let eval_pair = |yb: &BlockQ8K| -> (__m256i, __m256i) {
+                    let p0 = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let acc_a = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
+                    );
+                    let acc_b = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb0, dpb1), scb_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb2, dpb3), scb_z23),
+                    );
+                    (fold512_to_256(acc_a), fold512_to_256(acc_b))
+                };
+                let mut t = 0usize;
+                while t + 4 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let (a2, b2) = eval_pair(y2);
+                    let (a3, b3) = eval_pair(y3);
+                    let sa4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                    let sb4 = hsum256_4x_epi32(b0, b1, b2, b3);
+                    let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                    let cura = _mm_loadu_ps(sum0.as_ptr().add(t));
+                    let curb = _mm_loadu_ps(sum1.as_ptr().add(t));
+                    _mm_storeu_ps(
+                        sum0.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wda4, d4), _mm_cvtepi32_ps(sa4), cura),
+                    );
+                    _mm_storeu_ps(
+                        sum1.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wdb4, d4), _mm_cvtepi32_ps(sb4), curb),
+                    );
+                    t += 4;
+                }
+                while t + 2 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let s4 = _mm_cvtepi32_ps(hsum256_4x_epi32(a0, a1, b0, b1));
+                    let mut sv = [0.0f32; 4];
+                    _mm_storeu_ps(sv.as_mut_ptr(), s4);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(sv[0], *sum0.get_unchecked(t));
+                    *sum0.get_unchecked_mut(t + 1) = (wd_a * y1.d).mul_add(sv[1], *sum0.get_unchecked(t + 1));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(sv[2], *sum1.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t + 1) = (wd_b * y1.d).mul_add(sv[3], *sum1.get_unchecked(t + 1));
+                    t += 2;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let (a0, b0) = eval_pair(y0);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(hsum256_epi32(a0) as f32, *sum0.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(hsum256_epi32(b0) as f32, *sum1.get_unchecked(t));
+                    t += 1;
+                }
+            }
+            let ro = r - out_row_base;
+            for t in 0..m_tok {
+                let dst = out_ptr.add(t * out_stride + ro);
+                *dst = *sum0.get_unchecked(t);
+                *dst.add(1) = *sum1.get_unchecked(t);
+            }
+            r += 2;
+        }
+        while r < row_end {
             let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
             let mut z = 0usize;
             while z < zero_end {
-                _mm256_storeu_ps(sumf.as_mut_ptr().add(z), zero_ps);
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
                 z += 8;
             }
             for i in 0..nb {
@@ -2070,24 +2186,25 @@ mod avx512 {
                     let y3 = &*y_blk.add(t + 3);
                     let s4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
                     let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
-                    let cur = _mm_loadu_ps(sumf.as_ptr().add(t));
+                    let cur = _mm_loadu_ps(sum0.as_ptr().add(t));
                     _mm_storeu_ps(
-                        sumf.as_mut_ptr().add(t),
+                        sum0.as_mut_ptr().add(t),
                         _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
                     );
                     t += 4;
                 }
                 while t < m_tok {
                     let y0 = &*y_blk.add(t);
-                    let cur = *sumf.get_unchecked(t);
-                    *sumf.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum256_epi32(eval1(y0)) as f32, cur);
+                    let cur = *sum0.get_unchecked(t);
+                    *sum0.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum256_epi32(eval1(y0)) as f32, cur);
                     t += 1;
                 }
             }
             let ro = r - out_row_base;
             for t in 0..m_tok {
-                *out_ptr.add(t * out_stride + ro) = *sumf.get_unchecked(t);
+                *out_ptr.add(t * out_stride + ro) = *sum0.get_unchecked(t);
             }
+            r += 1;
         }
     }
 
@@ -2108,13 +2225,129 @@ mod avx512 {
     ) {
         let zero = _mm512_setzero_si512();
         let zero_ps = _mm256_setzero_ps();
-        let mut sumf = [0.0f32; MAX_PACKED_M];
+        let mut sum0 = [0.0f32; MAX_PACKED_M];
+        let mut sum1 = [0.0f32; MAX_PACKED_M];
         let zero_end = (m_tok + 7) & !7;
-        for r in row_start..row_end {
+        let mut r = row_start;
+        while r + 1 < row_end {
+            let wa_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let wb_ptr = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+            let mut z = 0usize;
+            while z < zero_end {
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
+                _mm256_storeu_ps(sum1.as_mut_ptr().add(z), zero_ps);
+                z += 8;
+            }
+            for i in 0..nb {
+                let blka = wa_ptr.add(i * 74);
+                let blkb = wb_ptr.add(i * 74);
+                if i + 4 < nb {
+                    _mm_prefetch(wa_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
+                }
+                let wd_a = f16_to_f32_hw((blka as *const u16).read_unaligned()) * 0.125f32;
+                let (wa0, ma0, sa0) = decode_iq2_xs_pair::<GATHER>(blka.add(2) as *const u16, (blka.add(66) as *const u16).read_unaligned());
+                let (wa1, ma1, sa1) = decode_iq2_xs_pair::<GATHER>(blka.add(18) as *const u16, (blka.add(68) as *const u16).read_unaligned());
+                let (wa2, ma2, sa2) = decode_iq2_xs_pair::<GATHER>(blka.add(34) as *const u16, (blka.add(70) as *const u16).read_unaligned());
+                let (wa3, ma3, sa3) = decode_iq2_xs_pair::<GATHER>(blka.add(50) as *const u16, (blka.add(72) as *const u16).read_unaligned());
+                let sca_z01 = _mm512_packs_epi32(sa0, sa1);
+                let sca_z23 = _mm512_packs_epi32(sa2, sa3);
+
+                let wd_b = f16_to_f32_hw((blkb as *const u16).read_unaligned()) * 0.125f32;
+                let (wb0, mb0, sb0) = decode_iq2_xs_pair::<GATHER>(blkb.add(2) as *const u16, (blkb.add(66) as *const u16).read_unaligned());
+                let (wb1, mb1, sb1) = decode_iq2_xs_pair::<GATHER>(blkb.add(18) as *const u16, (blkb.add(68) as *const u16).read_unaligned());
+                let (wb2, mb2, sb2) = decode_iq2_xs_pair::<GATHER>(blkb.add(34) as *const u16, (blkb.add(70) as *const u16).read_unaligned());
+                let (wb3, mb3, sb3) = decode_iq2_xs_pair::<GATHER>(blkb.add(50) as *const u16, (blkb.add(72) as *const u16).read_unaligned());
+                let scb_z01 = _mm512_packs_epi32(sb0, sb1);
+                let scb_z23 = _mm512_packs_epi32(sb2, sb3);
+
+                let y_blk = packed.add(i * m_tok);
+                let wda4 = _mm_set1_ps(wd_a);
+                let wdb4 = _mm_set1_ps(wd_b);
+                let eval_pair = |yb: &BlockQ8K| -> (__m256i, __m256i) {
+                    let p0 = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let acc_a = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
+                    );
+                    let acc_b = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb0, dpb1), scb_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb2, dpb3), scb_z23),
+                    );
+                    (fold512_to_256(acc_a), fold512_to_256(acc_b))
+                };
+                let mut t = 0usize;
+                while t + 4 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let (a2, b2) = eval_pair(y2);
+                    let (a3, b3) = eval_pair(y3);
+                    let sa4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                    let sb4 = hsum256_4x_epi32(b0, b1, b2, b3);
+                    let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                    let cura = _mm_loadu_ps(sum0.as_ptr().add(t));
+                    let curb = _mm_loadu_ps(sum1.as_ptr().add(t));
+                    _mm_storeu_ps(
+                        sum0.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wda4, d4), _mm_cvtepi32_ps(sa4), cura),
+                    );
+                    _mm_storeu_ps(
+                        sum1.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wdb4, d4), _mm_cvtepi32_ps(sb4), curb),
+                    );
+                    t += 4;
+                }
+                while t + 2 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let s4 = _mm_cvtepi32_ps(hsum256_4x_epi32(a0, a1, b0, b1));
+                    let mut sv = [0.0f32; 4];
+                    _mm_storeu_ps(sv.as_mut_ptr(), s4);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(sv[0], *sum0.get_unchecked(t));
+                    *sum0.get_unchecked_mut(t + 1) = (wd_a * y1.d).mul_add(sv[1], *sum0.get_unchecked(t + 1));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(sv[2], *sum1.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t + 1) = (wd_b * y1.d).mul_add(sv[3], *sum1.get_unchecked(t + 1));
+                    t += 2;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let (a0, b0) = eval_pair(y0);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(hsum256_epi32(a0) as f32, *sum0.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(hsum256_epi32(b0) as f32, *sum1.get_unchecked(t));
+                    t += 1;
+                }
+            }
+            let ro = r - out_row_base;
+            for t in 0..m_tok {
+                let dst = out_ptr.add(t * out_stride + ro);
+                *dst = *sum0.get_unchecked(t);
+                *dst.add(1) = *sum1.get_unchecked(t);
+            }
+            r += 2;
+        }
+        while r < row_end {
             let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
             let mut z = 0usize;
             while z < zero_end {
-                _mm256_storeu_ps(sumf.as_mut_ptr().add(z), zero_ps);
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
                 z += 8;
             }
             for i in 0..nb {
@@ -2156,24 +2389,25 @@ mod avx512 {
                     let y3 = &*y_blk.add(t + 3);
                     let s4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
                     let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
-                    let cur = _mm_loadu_ps(sumf.as_ptr().add(t));
+                    let cur = _mm_loadu_ps(sum0.as_ptr().add(t));
                     _mm_storeu_ps(
-                        sumf.as_mut_ptr().add(t),
+                        sum0.as_mut_ptr().add(t),
                         _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
                     );
                     t += 4;
                 }
                 while t < m_tok {
                     let y0 = &*y_blk.add(t);
-                    let cur = *sumf.get_unchecked(t);
-                    *sumf.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum256_epi32(eval1(y0)) as f32, cur);
+                    let cur = *sum0.get_unchecked(t);
+                    *sum0.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum256_epi32(eval1(y0)) as f32, cur);
                     t += 1;
                 }
             }
             let ro = r - out_row_base;
             for t in 0..m_tok {
-                *out_ptr.add(t * out_stride + ro) = *sumf.get_unchecked(t);
+                *out_ptr.add(t * out_stride + ro) = *sum0.get_unchecked(t);
             }
+            r += 1;
         }
     }
 

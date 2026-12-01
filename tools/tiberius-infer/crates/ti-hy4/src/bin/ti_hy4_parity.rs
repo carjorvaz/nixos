@@ -1,8 +1,13 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use ti_cpu::{
+    expert_forward_f64_oracle, fp16_to_fp32, fp32_to_fp16_bits, Hy4ExpertArena, MoePool, SkCode,
+    HY4_D, HY4_TOPK,
+};
 use ti_hy4::attn::AttnPrecision;
 use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
+use ti_hy4::fast_moe::{has_fast_avx512, FastMoePool};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::{argmax_f32, compare_f32, read_npy_f32, BatchTokenStep, Hy4GpuRuntime, Hy4Runtime};
 use ti_kv::KvDtype;
@@ -88,6 +93,7 @@ fn run() -> Result<(), String> {
     let mut gen_steps = 8usize;
     let mut threads = 12usize;
     let mut swa_wrap_check = false;
+    let mut self_test_fast_moe = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -163,6 +169,7 @@ fn run() -> Result<(), String> {
                 threads = parse_arg(&args, &mut i, "--threads")?;
             }
             "--swa-wrap-check" => swa_wrap_check = true,
+            "--self-test-fast-moe" => self_test_fast_moe = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ti-hy4-parity --strata PATH --engram PATH --oracle DIR [--gpu] [--no-cuda-graphs] [--prefill-chunk 256] [--prefill-cpu-frac 0.70] [--vcache-frac 0.35] [--moe-act hi|q8] [--draft off|dfly2] [--dfly-max-k 3] [--dfly-conf 0.30] [--expert-profile PATH] [--record-expert-profile PATH] [--vram-experts-mib 0] [--max-kv-tokens 8192] [--mmap-experts] [--kv-q8] [--fp16-act] [--gen 8] [--threads 12]"
@@ -174,6 +181,10 @@ fn run() -> Result<(), String> {
             }
         }
         i += 1;
+    }
+
+    if self_test_fast_moe {
+        return run_fast_moe_self_test(threads);
     }
 
     let strata_path = strata.ok_or_else(|| "--strata is required".to_string())?;
@@ -553,5 +564,263 @@ fn run() -> Result<(), String> {
     if !ref_gen_ids.is_empty() && matches != ref_gen_ids.len().min(gen_ids.len()) {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+fn rel_l2(got: &[f32], expected: &[f32]) -> f64 {
+    assert_eq!(got.len(), expected.len());
+    let mut diff_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&a, &b) in got.iter().zip(expected.iter()) {
+        let d = (a as f64) - (b as f64);
+        diff_sq += d * d;
+        ref_sq += (b as f64) * (b as f64);
+    }
+    (diff_sq / (ref_sq + 1e-12)).sqrt()
+}
+
+fn run_fast_moe_self_test(threads: usize) -> Result<(), String> {
+    println!(
+        "FastMoePool self-test: threads={} avx512={}",
+        threads.max(1),
+        has_fast_avx512()
+    );
+
+    let combos = [
+        (SkCode::S1_25, SkCode::S1_5),
+        (SkCode::S2K, SkCode::S3K),
+        (SkCode::S3K, SkCode::S4K),
+        (SkCode::S4K, SkCode::S5K),
+        (SkCode::S5K, SkCode::S6K),
+        (SkCode::S6K, SkCode::S8K),
+        (SkCode::S8K, SkCode::S8K),
+    ];
+
+    let mut prng = 0x5EED_CAFE_1234_5678u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((prng >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+
+    {
+        let fast_pool = FastMoePool::new(threads);
+        let ref_pool = MoePool::new(threads);
+        for (ci, &(gu, dn)) in combos.iter().enumerate() {
+            let pop = 24usize;
+            let arena = Hy4ExpertArena::from_synthetic_limit(1, pop, gu, dn, 0x1000 + ci as u64)?;
+            for &m in &[1usize, 4, 8, 16, 48, 300] {
+                let hi = m <= 256;
+                let mut z = vec![0.0f32; m * HY4_D];
+                for v in &mut z {
+                    *v = next_f32(1.2);
+                }
+                let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                let mut eids = vec![-1i32; m * HY4_TOPK];
+                let mut ew = vec![0.0f32; m * HY4_TOPK];
+                for t in 0..m {
+                    for s in 0..HY4_TOPK {
+                        let e = if m == 16 || m == 48 {
+                            ((t + s * 2 + ci) % pop) as i32
+                        } else {
+                            ((t * 5 + s * 3 + ci) % (pop + 4)) as i32
+                        };
+                        eids[t * HY4_TOPK + s] = if (e as usize) < pop { e } else { -1 };
+                        ew[t * HY4_TOPK + s] = 0.05 + (s as f32) * 0.02;
+                    }
+                }
+                let mut out_fast = vec![0.0f32; m * HY4_D];
+                let mut out_fast2 = vec![0.0f32; m * HY4_D];
+                let mut out_ref = vec![0.0f32; m * HY4_D];
+
+                fast_pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_fast, hi, 2);
+                fast_pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_fast2, hi, 2);
+                ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, hi, 2);
+
+                let diff_ref = rel_l2(&out_fast, &out_ref);
+                let tol_ref = if hi { 1e-6 } else { 5e-4 };
+                if diff_ref > tol_ref {
+                    return Err(format!(
+                        "FastMoePool vs MoePool mismatch {gu:?}/{dn:?} m={m} hi={hi}: rel_l2={diff_ref:.3e} > {tol_ref:.3e}"
+                    ));
+                }
+                if m <= 256 && out_fast != out_fast2 {
+                    return Err(format!(
+                        "FastMoePool decode not bit-deterministic for {gu:?}/{dn:?} m={m}"
+                    ));
+                }
+                if m <= 256 && has_fast_avx512() && out_fast != out_ref {
+                    return Err(format!(
+                        "FastMoePool decode not bit-identical to MoePool for {gu:?}/{dn:?} m={m} rel_l2={diff_ref:.3e}"
+                    ));
+                }
+
+                if m == 1 {
+                    let mut oracle_sum = vec![0.0f32; HY4_D];
+                    for s in 0..HY4_TOPK {
+                        let e = eids[s];
+                        if e >= 0 {
+                            let (meta, body) = arena.expert(0, e as usize).unwrap();
+                            let y = expert_forward_f64_oracle(body, meta, &z);
+                            for d in 0..HY4_D {
+                                oracle_sum[d] += ew[s] * y[d];
+                            }
+                        }
+                    }
+                    let diff_oracle = rel_l2(&out_fast, &oracle_sum);
+                    if diff_oracle > 1e-3 {
+                        return Err(format!(
+                            "FastMoePool vs f64 oracle mismatch {gu:?}/{dn:?} m=1: rel_l2={diff_oracle:.3e}"
+                        ));
+                    }
+                }
+
+                if m > 256 {
+                    let mut out_f16 = vec![0.0f32; m * HY4_D];
+                    fast_pool.forward_layer_f16(
+                        &arena,
+                        0,
+                        m,
+                        &z_f16,
+                        &eids,
+                        &ew,
+                        &mut out_f16,
+                        false,
+                        2,
+                    );
+                    let diff_f16 = rel_l2(&out_f16, &out_ref);
+                    if diff_f16 > 1.5e-2 {
+                        return Err(format!(
+                            "FastMoePool f16 vs MoePool mismatch {gu:?}/{dn:?} m={m}: rel_l2={diff_f16:.3e}"
+                        ));
+                    }
+                } else if m == 16 || m == 48 {
+                    let z_f16_dec: Vec<f32> = z_f16.iter().map(|&h| fp16_to_fp32(h)).collect();
+                    let mut eids_masked = eids.clone();
+                    for t in 0..m {
+                        if t % 5 == 0 {
+                            for s in 0..HY4_TOPK {
+                                eids_masked[t * HY4_TOPK + s] = -1;
+                            }
+                        } else {
+                            for s in 0..HY4_TOPK {
+                                if (t + s) % 3 == 0 {
+                                    eids_masked[t * HY4_TOPK + s] = -1;
+                                }
+                            }
+                        }
+                    }
+                    for &hi_m in &[false, true] {
+                        let mut of = vec![99.0f32; m * HY4_D];
+                        let mut or = vec![-99.0f32; m * HY4_D];
+                        fast_pool.forward_layer_f16(
+                            &arena,
+                            0,
+                            m,
+                            &z_f16,
+                            &eids_masked,
+                            &ew,
+                            &mut of,
+                            hi_m,
+                            2,
+                        );
+                        ref_pool.forward_layer(
+                            &arena,
+                            0,
+                            m,
+                            &z_f16_dec,
+                            &eids_masked,
+                            &ew,
+                            &mut or,
+                            hi_m,
+                            2,
+                        );
+                        if has_fast_avx512() && of != or {
+                            return Err(format!(
+                                "FastMoePool masked f16 mismatch {gu:?}/{dn:?} m={m} hi={hi_m}"
+                            ));
+                        }
+                    }
+                }
+            }
+            println!("  PASS {gu:?}/{dn:?} (m=1,4,8,16,48,300 bit-exact decode + masked/hi=false/f16 + oracle)");
+        }
+    }
+
+    for &code in &[SkCode::S2K, SkCode::S5K] {
+        let bench_arena =
+            Hy4ExpertArena::from_synthetic_limit(1, 32, code, code, 0xBEEF)?;
+        let cases = [
+            (1usize, 120usize, true),
+            (4, 60, true),
+            (8, 35, true),
+            (16, 20, true),
+            (48, 12, true),
+            (300, 6, false),
+        ];
+        let mut inputs = Vec::with_capacity(cases.len());
+        for &(m, iters, hi) in &cases {
+            let mut z = vec![0.0f32; m * HY4_D];
+            for v in &mut z {
+                *v = next_f32(1.0);
+            }
+            let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+            let mut eids = vec![-1i32; m * HY4_TOPK];
+            let mut ew = vec![0.1f32; m * HY4_TOPK];
+            for t in 0..m {
+                for s in 0..HY4_TOPK {
+                    eids[t * HY4_TOPK + s] = ((t * 7 + s) % 32) as i32;
+                    ew[t * HY4_TOPK + s] = 0.25;
+                }
+            }
+            inputs.push((m, iters, hi, z, z_f16, eids, ew));
+        }
+
+        let mut ref_times = Vec::with_capacity(cases.len());
+        {
+            let ref_pool = MoePool::new(threads);
+            for (m, iters, _hi, z, _z_f16, eids, ew) in &inputs {
+                let mut out = vec![0.0f32; m * HY4_D];
+                ref_pool.forward_layer(&bench_arena, 0, *m, z, eids, ew, &mut out, true, 2);
+                let t_ref = Instant::now();
+                for _ in 0..*iters {
+                    ref_pool.forward_layer(&bench_arena, 0, *m, z, eids, ew, &mut out, true, 2);
+                }
+                ref_times.push(t_ref.elapsed().as_secs_f64() * 1000.0 / (*iters as f64));
+            }
+        }
+
+        let mut fast_times = Vec::with_capacity(cases.len());
+        {
+            let fast_pool = FastMoePool::new(threads);
+            for (m, iters, hi, z, z_f16, eids, ew) in &inputs {
+                let mut out = vec![0.0f32; m * HY4_D];
+                if *m > 256 {
+                    fast_pool.forward_layer_f16(&bench_arena, 0, *m, z_f16, eids, ew, &mut out, *hi, 2);
+                } else {
+                    fast_pool.forward_layer_f32(&bench_arena, 0, *m, z, eids, ew, &mut out, *hi, 2);
+                }
+                let t_fast = Instant::now();
+                for _ in 0..*iters {
+                    if *m > 256 {
+                        fast_pool.forward_layer_f16(&bench_arena, 0, *m, z_f16, eids, ew, &mut out, *hi, 2);
+                    } else {
+                        fast_pool.forward_layer_f32(&bench_arena, 0, *m, z, eids, ew, &mut out, *hi, 2);
+                    }
+                }
+                fast_times.push(t_fast.elapsed().as_secs_f64() * 1000.0 / (*iters as f64));
+            }
+        }
+
+        for (idx, (m, _iters, hi, _, _, _, _)) in inputs.iter().enumerate() {
+            let ref_ms = ref_times[idx];
+            let fast_ms = fast_times[idx];
+            println!(
+                "  BENCH {code:?} m={m:>3} (ref hi=true vs fast hi={hi}): ref={ref_ms:.3}ms fast={fast_ms:.3}ms speedup={:.2}x",
+                ref_ms / fast_ms.max(1e-6)
+            );
+        }
+    }
+    println!("FAST_MOE_SELF_TEST_OK");
     Ok(())
 }

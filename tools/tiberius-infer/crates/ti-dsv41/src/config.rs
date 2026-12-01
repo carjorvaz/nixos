@@ -430,7 +430,7 @@ impl Default for Dsv41RuntimeConfig {
             use_trunk_q8_1: true,
             use_f32_splitk: true,
             prefill_pcie_frac: 0.40,
-            decode_pcie_min: 4,
+            decode_pcie_min: usize::MAX,
             decode_mt_pcie_frac: 0.0,
             opt_moe6: 1,
             opt_mt: true,

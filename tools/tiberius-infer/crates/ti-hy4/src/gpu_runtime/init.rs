@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-use ti_cpu::{MoePool, SkCode, HY4_D, HY4_E, HY4_TOPK};
+use ti_cpu::{SkCode, HY4_D, HY4_E, HY4_TOPK};
 use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaHostRegistration, CudaStream};
 use ti_engram::{ENGRAM_COLS, ENGRAM_ROW_BYTES};
 use ti_format::{Hy4Config, WeightFormat};
@@ -15,6 +15,7 @@ use crate::dfly2::{
     DFLY_TOPN_CANDS,
 };
 use crate::engram_layer::EngramRuntime;
+use crate::fast_moe::FastMoePool;
 use crate::profile::{load_expert_profile, StepProfile, HY4_MOE_LAYERS};
 use crate::vcache::{
     align4k, AdaptiveVcache, GpuExpertEntry, VcacheSlotState, VPROM_MAX_PER_LAYER, VPROM_RING,
@@ -673,7 +674,7 @@ impl Hy4GpuRuntime {
             Some(ep) => Some(EngramRuntime::open(ep, &weights.sf)?),
             None => None,
         };
-        let moe_pool = MoePool::new(opts.threads);
+        let moe_pool = FastMoePool::new(opts.threads);
         let cfg = weights.cfg().clone();
 
         let ctx = CudaContext::new(0)?;

@@ -27,10 +27,10 @@
     "--moe-act", "hi",
     "--max-kv-tokens", "36864",
     "--prefill-chunk", "2048",
-    "--prefill-cpu-frac", "0.65",
+    "--prefill-cpu-frac", "0.75",
     "--draft", "dfly2",
-    "--dfly-max-k", "2",
-    "--dfly-conf", "0.30",
+    "--dfly-max-k", "3",
+    "--dfly-conf", "0.40",
     "--port", "8080"
   ]
 }

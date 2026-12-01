@@ -22,7 +22,7 @@ use crate::quants::{
 };
 use crate::runtime::Dsv41Runtime;
 use crate::suffix::{SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
-use crate::vcache::{fadvise_dontneed_file, madvise_dontneed};
+use crate::vcache::{fadvise_dontneed_file, fadvise_sequential_file, madvise_dontneed};
 
 pub const DSPARK_NUM_LAYERS: usize = 3;
 pub const DSPARK_BLOCK_SIZE: usize = 5;
@@ -619,6 +619,165 @@ pub fn repack_q8_0_grouped_to_soa_into(raw: &[u8], n_groups: usize, out: &mut Ve
     }
 }
 
+fn repack_q8_0_to_f16_into_par(raw: &[u8], out: &mut Vec<u8>, pool: &Dsv41CpuPool) {
+    debug_assert_eq!(raw.len() % 34, 0);
+    let n_blks = raw.len() / 34;
+    if n_blks < 2048 {
+        repack_q8_0_to_f16_into(raw, out);
+        return;
+    }
+    out.resize(n_blks * 64, 0);
+    const CHUNK_BLKS: usize = 512;
+    let n_chunks = (n_blks + CHUNK_BLKS - 1) / CHUNK_BLKS;
+    struct Ctx {
+        src: usize,
+        dst: usize,
+        n_blks: usize,
+    }
+    let ctx = Ctx {
+        src: raw.as_ptr() as usize,
+        dst: out.as_mut_ptr() as usize,
+        n_blks,
+    };
+    pool.parallel_for(n_chunks, &ctx, |c, ci| {
+        let b0 = ci * CHUNK_BLKS;
+        let b1 = (b0 + CHUNK_BLKS).min(c.n_blks);
+        // SAFETY: each chunk owns disjoint 34-byte input blocks and 64-byte output blocks.
+        unsafe {
+            let sp = c.src as *const u8;
+            let dp = c.dst as *mut u8;
+            for b in b0..b1 {
+                let src = core::slice::from_raw_parts(sp.add(b * 34), 34);
+                let d = f16_to_f32(u16::from_le_bytes([src[0], src[1]]));
+                let dst = core::slice::from_raw_parts_mut(dp.add(b * 64), 64);
+                for i in 0..32 {
+                    let h = f32_to_f16(d * ((src[2 + i] as i8) as f32));
+                    let hb = h.to_le_bytes();
+                    dst[2 * i] = hb[0];
+                    dst[2 * i + 1] = hb[1];
+                }
+            }
+        }
+    });
+}
+
+fn repack_q8_0_to_soa_into_par(raw: &[u8], out: &mut Vec<u8>, pool: &Dsv41CpuPool) {
+    debug_assert_eq!(raw.len() % 34, 0);
+    let n_blks = raw.len() / 34;
+    if n_blks < 4096 {
+        repack_q8_0_to_soa_into(raw, out);
+        return;
+    }
+    out.resize(raw.len(), 0);
+    const CHUNK_BLKS: usize = 2048;
+    let n_chunks = (n_blks + CHUNK_BLKS - 1) / CHUNK_BLKS;
+    struct Ctx {
+        src: usize,
+        qs_dst: usize,
+        d_dst: usize,
+        n_blks: usize,
+    }
+    let ctx = Ctx {
+        src: raw.as_ptr() as usize,
+        qs_dst: out.as_mut_ptr() as usize,
+        d_dst: (out.as_mut_ptr() as usize) + n_blks * 32,
+        n_blks,
+    };
+    pool.parallel_for(n_chunks, &ctx, |c, ci| {
+        let b0 = ci * CHUNK_BLKS;
+        let b1 = (b0 + CHUNK_BLKS).min(c.n_blks);
+        // SAFETY: each chunk writes disjoint qs and d ranges within out.
+        unsafe {
+            let sp = c.src as *const u8;
+            let qp = c.qs_dst as *mut u8;
+            let dp = c.d_dst as *mut u8;
+            for b in b0..b1 {
+                let s = sp.add(b * 34);
+                core::ptr::copy_nonoverlapping(s, dp.add(b * 2), 2);
+                core::ptr::copy_nonoverlapping(s.add(2), qp.add(b * 32), 32);
+            }
+        }
+    });
+}
+
+fn repack_q8_0_grouped_to_soa_into_par(
+    raw: &[u8],
+    n_groups: usize,
+    out: &mut Vec<u8>,
+    pool: &Dsv41CpuPool,
+) {
+    if raw.len() < 256 * 1024 || n_groups <= 1 {
+        repack_q8_0_grouped_to_soa_into(raw, n_groups, out);
+        return;
+    }
+    debug_assert!(raw.len() % n_groups == 0);
+    let grp_bytes = raw.len() / n_groups;
+    debug_assert_eq!(grp_bytes % 34, 0);
+    let n_blks_g = grp_bytes / 34;
+    out.resize(raw.len(), 0);
+    struct Ctx {
+        src: usize,
+        dst: usize,
+        grp_bytes: usize,
+        n_blks_g: usize,
+    }
+    let ctx = Ctx {
+        src: raw.as_ptr() as usize,
+        dst: out.as_mut_ptr() as usize,
+        grp_bytes,
+        n_blks_g,
+    };
+    pool.parallel_for(n_groups, &ctx, |c, g| {
+        // SAFETY: each group owns a disjoint grp_bytes span in raw and out.
+        unsafe {
+            let sp = (c.src as *const u8).add(g * c.grp_bytes);
+            let qp = (c.dst as *mut u8).add(g * c.grp_bytes);
+            let dp = qp.add(c.n_blks_g * 32);
+            for b in 0..c.n_blks_g {
+                let s = sp.add(b * 34);
+                core::ptr::copy_nonoverlapping(s, dp.add(b * 2), 2);
+                core::ptr::copy_nonoverlapping(s.add(2), qp.add(b * 32), 32);
+            }
+        }
+    });
+}
+
+fn prefault_slice_pages_par(slice: &[u8], pool: &Dsv41CpuPool) -> u64 {
+    if slice.len() < 2 * 1024 * 1024 {
+        return prefault_slice_pages(slice);
+    }
+    madvise_willneed(slice.as_ptr(), slice.len());
+    const STRIPE: usize = 4 * 1024 * 1024;
+    let n_chunks = (slice.len() + STRIPE - 1) / STRIPE;
+    struct Ctx {
+        ptr: usize,
+        len: usize,
+    }
+    let ctx = Ctx {
+        ptr: slice.as_ptr() as usize,
+        len: slice.len(),
+    };
+    pool.parallel_for(n_chunks, &ctx, |c, ci| {
+        let start = ci * STRIPE;
+        let end = (start + STRIPE).min(c.len);
+        // SAFETY: slice remains live across parallel_for and read_volatile stays within [start, end).
+        unsafe {
+            let p = c.ptr as *const u8;
+            let mut sum = 0u64;
+            let mut off = start;
+            while off < end {
+                sum = sum.wrapping_add(core::ptr::read_volatile(p.add(off)) as u64);
+                off += 4096;
+            }
+            if end > start {
+                sum = sum.wrapping_add(core::ptr::read_volatile(p.add(end - 1)) as u64);
+            }
+            std::hint::black_box(sum);
+        }
+    });
+    0
+}
+
 #[inline(never)]
 fn prefault_slice_pages(slice: &[u8]) -> u64 {
     if slice.is_empty() {
@@ -707,9 +866,16 @@ impl Dspark1017Model {
         let gguf = GgufModel::open(gguf_path).map_err(|e| e.to_string())?;
         let cfg = Dspark1017Config::from_gguf(&gguf).map_err(|e| e.to_string())?;
         let manifest = DsparkGgufManifest::from_gguf(&gguf, &cfg).map_err(|e| e.to_string())?;
+        if let Some((f, _, _)) = gguf.tensor_file_loc(&manifest.fc.name) {
+            if let Ok(meta) = f.metadata() {
+                fadvise_sequential_file(f, 0, meta.len() as usize);
+            }
+        }
 
         let use_q8_soa = dspark_use_q8_0_soa();
         let use_woa_f16 = dspark_use_woa_f16();
+        let n_threads = Dsv41RuntimeConfig::from_env_or_default().dspark_cpu_threads;
+        let load_pool = Dsv41CpuPool::global(n_threads);
         let mut pending_staging: Vec<Vec<u8>> = Vec::new();
         let mut uploaded_mmap_ranges: Vec<(*const u8, usize, String)> = Vec::new();
         let mut weight_bufs = Vec::new();
@@ -721,7 +887,7 @@ impl Dspark1017Model {
          -> Result<DsparkDevTensor, String> {
             if promote_f16 && ty == GgmlType::Q8_0 && bytes.len() % 34 == 0 {
                 let mut staged = Vec::new();
-                repack_q8_0_to_f16_into(bytes, &mut staged);
+                repack_q8_0_to_f16_into_par(bytes, &mut staged, load_pool);
                 let buf = ctx.alloc_bytes(staged.len())?;
                 buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
                 pending_staging.push(staged);
@@ -749,9 +915,9 @@ impl Dspark1017Model {
             if can_soa {
                 let mut staged = Vec::new();
                 if soa_groups <= 1 {
-                    repack_q8_0_to_soa_into(bytes, &mut staged);
+                    repack_q8_0_to_soa_into_par(bytes, &mut staged, load_pool);
                 } else {
-                    repack_q8_0_grouped_to_soa_into(bytes, soa_groups, &mut staged);
+                    repack_q8_0_grouped_to_soa_into_par(bytes, soa_groups, &mut staged, load_pool);
                 }
                 buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
                 pending_staging.push(staged);
@@ -796,7 +962,7 @@ impl Dspark1017Model {
             .tensor_bytes(&manifest.markov_w1.name)
             .ok_or("missing markov_w1 bytes in host RAM")?;
         if dspark_prefault_mmap() {
-            let _ = prefault_slice_pages(mw1_bytes);
+            let _ = prefault_slice_pages_par(mw1_bytes, load_pool);
         }
         let markov_w1_ty = manifest.markov_w1.ggml_type;
 
@@ -2139,6 +2305,75 @@ pub const fn q2_k_r4_matrix_bytes(nrows: usize, nb: usize) -> usize {
     r4_n_groups(nrows) * nb * core::mem::size_of::<BlockQ2KR4>()
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn repack_q2_k_r4_range_avx2(
+    raw_ptr: *const u8,
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockQ2KR4,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    use core::arch::x86_64::*;
+    let row_bytes = nb * BLOCK_Q2_K_BYTES;
+    let m03 = _mm256_set1_epi8(0x03u8 as i8);
+    let m0c = _mm256_set1_epi8(0x0Cu8 as i8);
+    let m30 = _mm256_set1_epi8(0x30u8 as i8);
+    let mc0 = _mm256_set1_epi8(0xC0u8 as i8);
+    let zero256 = _mm256_setzero_si256();
+    let zero128 = _mm_setzero_si128();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        let group_dst = dst.add(rg * nb);
+        for i in 0..nb {
+            let blk = group_dst.add(i);
+            let q2_ptr = core::ptr::addr_of_mut!((*blk).q2) as *mut [u8; 64];
+            let sc_ptr = core::ptr::addr_of_mut!((*blk).scales) as *mut [u8; 16];
+            let d_ptr = core::ptr::addr_of_mut!((*blk).d) as *mut u16;
+            let dm_ptr = core::ptr::addr_of_mut!((*blk).dmin) as *mut u16;
+            for k in 0..valid_k {
+                let p = raw_ptr.add((r_base + k) * row_bytes + i * BLOCK_Q2_K_BYTES);
+                if i + 4 < nb {
+                    _mm_prefetch(p.add(4 * BLOCK_Q2_K_BYTES) as *const i8, _MM_HINT_T0);
+                }
+                let sc = _mm_loadu_si128(p as *const __m128i);
+                _mm_storeu_si128(sc_ptr.add(k) as *mut __m128i, sc);
+                let qs = p.add(16);
+                let va = _mm256_loadu_si256(qs as *const __m256i);
+                let vc = _mm256_loadu_si256(qs.add(32) as *const __m256i);
+                let va_s2 = _mm256_srli_epi16(va, 2);
+                let va_s4 = _mm256_srli_epi16(va, 4);
+                let vc_l2 = _mm256_slli_epi16(vc, 2);
+                let vc_l4 = _mm256_slli_epi16(vc, 4);
+                let lo = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(va, m03), _mm256_and_si256(va_s2, m0c)),
+                    _mm256_or_si256(_mm256_and_si256(vc_l4, m30), _mm256_and_si256(vc_l2, mc0)),
+                );
+                let hi = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_and_si256(va_s2, m03), _mm256_and_si256(va_s4, m0c)),
+                    _mm256_or_si256(_mm256_and_si256(vc_l2, m30), _mm256_and_si256(vc, mc0)),
+                );
+                let qdst = q2_ptr.add(k) as *mut u8;
+                _mm256_storeu_si256(qdst as *mut __m256i, lo);
+                _mm256_storeu_si256(qdst.add(32) as *mut __m256i, hi);
+                *d_ptr.add(k) = (p.add(80) as *const u16).read_unaligned();
+                *dm_ptr.add(k) = (p.add(82) as *const u16).read_unaligned();
+            }
+            for k in valid_k..4 {
+                let qdst = q2_ptr.add(k) as *mut u8;
+                _mm256_storeu_si256(qdst as *mut __m256i, zero256);
+                _mm256_storeu_si256(qdst.add(32) as *mut __m256i, zero256);
+                _mm_storeu_si128(sc_ptr.add(k) as *mut __m128i, zero128);
+                *d_ptr.add(k) = 0;
+                *dm_ptr.add(k) = 0;
+            }
+        }
+    }
+}
+
 pub unsafe fn repack_q2_k_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -2150,6 +2385,12 @@ pub unsafe fn repack_q2_k_r4_range(
     let row_bytes = nb * BLOCK_Q2_K_BYTES;
     debug_assert!(raw.len() >= nrows * row_bytes);
     let raw_ptr = raw.as_ptr();
+
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_cached() {
+        repack_q2_k_r4_range_avx2(raw_ptr, nrows, nb, dst, rg_start, rg_end);
+        return;
+    }
 
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
@@ -2755,80 +2996,112 @@ impl DsparkQ2KR4Cache {
         let arena = ThpArena::new();
         let total_exps = layers.len() * n_expert;
         let mut ptrs = Vec::with_capacity(total_exps);
-
-        struct LayerBuildCtx<'a> {
-            routed: &'a LayerMoERef,
-            layer_ptrs: &'a [DsparkR4ExpertPtrs],
-            d: usize,
-            ff: usize,
-            nb_d: usize,
-            nb_ff: usize,
-            ng_d: usize,
-            ng_ff: usize,
+        for _ in 0..total_exps {
+            let g = arena.alloc_aligned64(gate_r4_bytes) as *const BlockQ2KR4;
+            let u = arena.alloc_aligned64(up_r4_bytes) as *const BlockQ2KR4;
+            let dn = arena.alloc_aligned64(down_r4_bytes) as *const BlockQ2KR4;
+            ptrs.push(DsparkR4ExpertPtrs {
+                gate_ptr: g,
+                up_ptr: u,
+                down_ptr: dn,
+            });
         }
 
-        for (il, lyr) in layers.iter().enumerate() {
-            let r = &lyr.routed_cpu;
-            madvise_willneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
-            madvise_willneed(r.up_ptr, r.up_mat_bytes * n_expert);
-            madvise_willneed(r.down_ptr, r.down_mat_bytes * n_expert);
-
-            let base = ptrs.len();
-            for _ in 0..n_expert {
-                let g = arena.alloc_aligned64(gate_r4_bytes) as *const BlockQ2KR4;
-                let u = arena.alloc_aligned64(up_r4_bytes) as *const BlockQ2KR4;
-                let dn = arena.alloc_aligned64(down_r4_bytes) as *const BlockQ2KR4;
-                ptrs.push(DsparkR4ExpertPtrs {
-                    gate_ptr: g,
-                    up_ptr: u,
-                    down_ptr: dn,
-                });
-            }
-
-            let bctx = LayerBuildCtx {
-                routed: r,
-                layer_ptrs: &ptrs[base..base + n_expert],
+        #[cfg(target_os = "linux")]
+        let done_via_pread = if let Some((gguf, man)) = drop_gguf {
+            Self::try_repack_all_pread(
+                layers,
+                &ptrs,
+                n_expert,
                 d,
                 ff,
                 nb_d,
                 nb_ff,
                 ng_d,
                 ng_ff,
-            };
-            // SAFETY: each worker writes disjoint expert output slices allocated from arena and reads valid mmap slices.
-            pool.parallel_for(n_expert, &bctx, |c, eid| unsafe {
-                let rr = c.routed;
-                let p = c.layer_ptrs[eid];
-                let g_raw = core::slice::from_raw_parts(
-                    rr.gate_ptr.add(eid * rr.gate_mat_bytes),
-                    rr.gate_mat_bytes,
-                );
-                let u_raw = core::slice::from_raw_parts(
-                    rr.up_ptr.add(eid * rr.up_mat_bytes),
-                    rr.up_mat_bytes,
-                );
-                let d_raw = core::slice::from_raw_parts(
-                    rr.down_ptr.add(eid * rr.down_mat_bytes),
-                    rr.down_mat_bytes,
-                );
-                repack_q2_k_r4_range(g_raw, c.ff, c.nb_d, p.gate_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
-                repack_q2_k_r4_range(u_raw, c.ff, c.nb_d, p.up_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
-                repack_q2_k_r4_range(d_raw, c.d, c.nb_ff, p.down_ptr as *mut BlockQ2KR4, 0, c.ng_d);
-            });
+                pool,
+                drop_raw_mmap,
+                gguf,
+                man,
+            )
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let done_via_pread = false;
 
-            if drop_raw_mmap {
-                madvise_dontneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
-                madvise_dontneed(r.up_ptr, r.up_mat_bytes * n_expert);
-                madvise_dontneed(r.down_ptr, r.down_mat_bytes * n_expert);
-                if let Some((gguf, man)) = drop_gguf {
-                    if let Some(lm) = man.layers.get(il) {
-                        for tname in [
-                            &lm.ffn_gate_exps.name,
-                            &lm.ffn_up_exps.name,
-                            &lm.ffn_down_exps.name,
-                        ] {
-                            if let Some((f, off, nbytes)) = gguf.tensor_file_loc(tname) {
-                                fadvise_dontneed_file(f, off, nbytes);
+        if !done_via_pread {
+            struct LayerBuildCtx<'a> {
+                routed: &'a LayerMoERef,
+                layer_ptrs: &'a [DsparkR4ExpertPtrs],
+                d: usize,
+                ff: usize,
+                nb_d: usize,
+                nb_ff: usize,
+                ng_d: usize,
+                ng_ff: usize,
+            }
+
+            for (il, lyr) in layers.iter().enumerate() {
+                let r = &lyr.routed_cpu;
+                if il == 0 {
+                    madvise_willneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
+                    madvise_willneed(r.up_ptr, r.up_mat_bytes * n_expert);
+                    madvise_willneed(r.down_ptr, r.down_mat_bytes * n_expert);
+                }
+                if let Some(next_lyr) = layers.get(il + 1) {
+                    let nr = &next_lyr.routed_cpu;
+                    madvise_willneed(nr.gate_ptr, nr.gate_mat_bytes * n_expert);
+                    madvise_willneed(nr.up_ptr, nr.up_mat_bytes * n_expert);
+                    madvise_willneed(nr.down_ptr, nr.down_mat_bytes * n_expert);
+                }
+
+                let base = il * n_expert;
+                let bctx = LayerBuildCtx {
+                    routed: r,
+                    layer_ptrs: &ptrs[base..base + n_expert],
+                    d,
+                    ff,
+                    nb_d,
+                    nb_ff,
+                    ng_d,
+                    ng_ff,
+                };
+                // SAFETY: each worker writes disjoint expert output slices allocated from arena and reads valid mmap slices.
+                pool.parallel_for(n_expert, &bctx, |c, eid| unsafe {
+                    let rr = c.routed;
+                    let p = c.layer_ptrs[eid];
+                    let g_raw = core::slice::from_raw_parts(
+                        rr.gate_ptr.add(eid * rr.gate_mat_bytes),
+                        rr.gate_mat_bytes,
+                    );
+                    let u_raw = core::slice::from_raw_parts(
+                        rr.up_ptr.add(eid * rr.up_mat_bytes),
+                        rr.up_mat_bytes,
+                    );
+                    let d_raw = core::slice::from_raw_parts(
+                        rr.down_ptr.add(eid * rr.down_mat_bytes),
+                        rr.down_mat_bytes,
+                    );
+                    repack_q2_k_r4_range(g_raw, c.ff, c.nb_d, p.gate_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
+                    repack_q2_k_r4_range(u_raw, c.ff, c.nb_d, p.up_ptr as *mut BlockQ2KR4, 0, c.ng_ff);
+                    repack_q2_k_r4_range(d_raw, c.d, c.nb_ff, p.down_ptr as *mut BlockQ2KR4, 0, c.ng_d);
+                });
+
+                if drop_raw_mmap {
+                    madvise_dontneed(r.gate_ptr, r.gate_mat_bytes * n_expert);
+                    madvise_dontneed(r.up_ptr, r.up_mat_bytes * n_expert);
+                    madvise_dontneed(r.down_ptr, r.down_mat_bytes * n_expert);
+                    if let Some((gguf, man)) = drop_gguf {
+                        if let Some(lm) = man.layers.get(il) {
+                            for tname in [
+                                &lm.ffn_gate_exps.name,
+                                &lm.ffn_up_exps.name,
+                                &lm.ffn_down_exps.name,
+                            ] {
+                                if let Some((f, off, nbytes)) = gguf.tensor_file_loc(tname) {
+                                    fadvise_dontneed_file(f, off, nbytes);
+                                }
                             }
                         }
                     }
@@ -2845,6 +3118,156 @@ impl DsparkQ2KR4Cache {
             ptrs,
             total_bytes,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_repack_all_pread(
+        layers: &[DsparkDeviceLayer],
+        ptrs: &[DsparkR4ExpertPtrs],
+        n_expert: usize,
+        d: usize,
+        ff: usize,
+        nb_d: usize,
+        nb_ff: usize,
+        ng_d: usize,
+        ng_ff: usize,
+        pool: &Dsv41CpuPool,
+        drop_raw_mmap: bool,
+        gguf: &GgufModel,
+        man: &DsparkGgufManifest,
+    ) -> bool {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        if n_expert == 0 || layers.len() != man.layers.len() {
+            return false;
+        }
+        struct PreadTask<'a> {
+            file: &'a std::fs::File,
+            file_off: u64,
+            nbytes: usize,
+            raw_ptr: usize,
+            mat_bytes: usize,
+            il: usize,
+            kind: u8,
+        }
+        let mut tasks = Vec::with_capacity(layers.len() * 3);
+        for (il, (lyr, lm)) in layers.iter().zip(man.layers.iter()).enumerate() {
+            let r = &lyr.routed_cpu;
+            let specs = [
+                (0u8, &lm.ffn_gate_exps.name, r.gate_ptr as usize, r.gate_mat_bytes),
+                (1u8, &lm.ffn_up_exps.name, r.up_ptr as usize, r.up_mat_bytes),
+                (2u8, &lm.ffn_down_exps.name, r.down_ptr as usize, r.down_mat_bytes),
+            ];
+            for (kind, tname, raw_ptr, mat_bytes) in specs {
+                let Some((file, file_off, nbytes)) = gguf.tensor_file_loc(tname) else {
+                    return false;
+                };
+                if mat_bytes == 0 || nbytes < n_expert.saturating_mul(mat_bytes) {
+                    return false;
+                }
+                tasks.push(PreadTask {
+                    file,
+                    file_off,
+                    nbytes,
+                    raw_ptr,
+                    mat_bytes,
+                    il,
+                    kind,
+                });
+            }
+        }
+        tasks.sort_unstable_by_key(|t| t.file_off);
+        for t in &tasks {
+            fadvise_sequential_file(t.file, t.file_off, t.nbytes);
+        }
+
+        let total_items = tasks.len().saturating_mul(n_expert);
+        let max_mat = tasks.iter().map(|t| t.mat_bytes).max().unwrap_or(0);
+        if total_items == 0 || max_mat == 0 {
+            return false;
+        }
+
+        const BATCH: usize = 2;
+        let n_workers = pool.n_threads().clamp(1, 8).min(total_items);
+        let ok = AtomicBool::new(true);
+        let tasks_ref = &tasks;
+        std::thread::scope(|scope| {
+            for wid in 0..n_workers {
+                let item_start = wid * total_items / n_workers;
+                let item_end = (wid + 1) * total_items / n_workers;
+                let ok_ref = &ok;
+                scope.spawn(move || {
+                    let mut buf = vec![0u8; BATCH * max_mat];
+                    let mut pos = item_start;
+                    while pos < item_end {
+                        if !ok_ref.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let tidx = pos / n_expert;
+                        let eid0 = pos % n_expert;
+                        let rem_in_task = n_expert - eid0;
+                        let rem_in_worker = item_end - pos;
+                        let cnt = rem_in_task.min(rem_in_worker).min(BATCH);
+                        let task = &tasks_ref[tidx];
+                        let len = cnt * task.mat_bytes;
+                        let off = task.file_off + (eid0 * task.mat_bytes) as u64;
+                        if task.file.read_exact_at(&mut buf[..len], off).is_err() {
+                            ok_ref.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                        if drop_raw_mmap {
+                            fadvise_dontneed_file(task.file, off, len);
+                        }
+                        let layer_ptrs = &ptrs[task.il * n_expert..(task.il + 1) * n_expert];
+                        for li in 0..cnt {
+                            let eid = eid0 + li;
+                            let p = layer_ptrs[eid];
+                            let src = &buf[li * task.mat_bytes..(li + 1) * task.mat_bytes];
+                            // SAFETY: each worker owns a disjoint [item_start, item_end) range in ThpArena.
+                            unsafe {
+                                match task.kind {
+                                    0 => repack_q2_k_r4_range(
+                                        src,
+                                        ff,
+                                        nb_d,
+                                        p.gate_ptr as *mut BlockQ2KR4,
+                                        0,
+                                        ng_ff,
+                                    ),
+                                    1 => repack_q2_k_r4_range(
+                                        src,
+                                        ff,
+                                        nb_d,
+                                        p.up_ptr as *mut BlockQ2KR4,
+                                        0,
+                                        ng_ff,
+                                    ),
+                                    _ => repack_q2_k_r4_range(
+                                        src,
+                                        d,
+                                        nb_ff,
+                                        p.down_ptr as *mut BlockQ2KR4,
+                                        0,
+                                        ng_d,
+                                    ),
+                                }
+                            }
+                        }
+                        pos += cnt;
+                    }
+                });
+            }
+        });
+
+        if drop_raw_mmap {
+            for t in &tasks {
+                madvise_dontneed(t.raw_ptr as *const u8, t.nbytes);
+                fadvise_dontneed_file(t.file, t.file_off, t.nbytes);
+            }
+        }
+        ok.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -3762,6 +4185,7 @@ struct DsparkKernels {
     grouped_gemv_q5_k_q8_1: CudaFunction,
     gemv_q8_0_q8_1: CudaFunction,
     gemv_q8_0_q8_1_splitk: CudaFunction,
+    dequant_q8_0_soa_f16: CudaFunction,
     gemv_q8_0_soa_q8_1_mt: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_sk2: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_2rows: CudaFunction,
@@ -3797,6 +4221,7 @@ impl DsparkKernels {
             grouped_gemv_q5_k_q8_1: m.function("k_grouped_gemv_q5_k_q8_1")?,
             gemv_q8_0_q8_1: m.function("k_gemv_q8_0_q8_1")?,
             gemv_q8_0_q8_1_splitk: m.function("k_gemv_q8_0_q8_1_splitk")?,
+            dequant_q8_0_soa_f16: m.function("k_dequant_q8_0_soa_f16")?,
             gemv_q8_0_soa_q8_1_mt: m.function("k_gemv_q8_0_soa_q8_1_mt")?,
             gemv_q8_0_soa_q8_1_m1_sk2: m.function("k_gemv_q8_0_soa_q8_1_m1_sk2")?,
             gemv_q8_0_soa_q8_1_m1_2rows: m.function("k_gemv_q8_0_soa_q8_1_m1_2rows")?,
@@ -5829,73 +6254,171 @@ impl Dspark1017Runner {
         }
 
         let fc_ptr = self.model.weight_bufs[self.model.fc.buf_idx].as_device_ptr();
-        let mut off = 0usize;
-        while off < cap_n {
-            let chunk = (cap_n - off).min(DSV41_MAX_SPEC_M);
-            let chunk_hidden_ptr =
-                main_hidden_ptr + (off * DSPARK_MAIN_HIDDEN_DIM * 4) as u64;
-            let chunk_pos_ptr = self.dev_pos.as_device_ptr() + (off * 4) as u64;
+        let (wf_ptr, wf_bytes, xf_ptr, xf_bytes, cur_all_ptr, cur_all_bytes, kv_all_ptr, kv_all_bytes) =
+            rt.dspark_inject_scratch();
+        let can_gemm_batch = cap_n > DSV41_MAX_SPEC_M
+            && self.model.fc.ty == GgmlType::Q8_0
+            && self.model.fc.is_q8_0_soa
+            && self
+                .model
+                .layers
+                .iter()
+                .all(|l| l.wkv.ty == GgmlType::Q8_0 && l.wkv.is_q8_0_soa)
+            && wf_bytes >= 64 * DSPARK_MAIN_HIDDEN_DIM * 2
+            && wf_bytes >= hd * d * 2
+            && xf_bytes >= cap_n * DSPARK_MAIN_HIDDEN_DIM * 2
+            && cur_all_bytes >= cap_n * d * 4
+            && kv_all_bytes >= cap_n * hd * 4;
 
-            self.matmul_dev(
-                fc_ptr,
-                self.model.fc.ty,
-                self.model.fc.is_q8_0_soa,
-                chunk_hidden_ptr,
-                self.x_q8_1.as_device_ptr(),
-                self.cur_f32.as_device_ptr(),
-                chunk,
-                d,
-                DSPARK_MAIN_HIDDEN_DIM,
-                false,
-            )?;
+        if can_gemm_batch {
+            {
+                let n_elems = cap_n * DSPARK_MAIN_HIDDEN_DIM;
+                let mut src_p = main_hidden_ptr;
+                let mut dst_p = xf_ptr;
+                let mut n_i = n_elems as i32;
+                // SAFETY: main_hidden_ptr holds cap_n * DSPARK_MAIN_HIDDEN_DIM f32s and xf_ptr holds equal f16s.
+                unsafe {
+                    self.kernels.f32_to_f16.launch(
+                        (div_ceil((n_elems + 3) / 4, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut src_p as *mut _ as *mut c_void,
+                            &mut dst_p as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            let tile_n = ((wf_bytes / (DSPARK_MAIN_HIDDEN_DIM * 2)) & !63)
+                .max(64)
+                .min(d);
+            let mut row_off = 0usize;
+            while row_off < d {
+                let n_sub = (d - row_off).min(tile_n);
+                let mut wp = fc_ptr;
+                let mut dst_wf = wf_ptr;
+                let mut ro_i = row_off as i32;
+                let mut ntot_i = d as i32;
+                let mut nsub_i = n_sub as i32;
+                let mut k_i = DSPARK_MAIN_HIDDEN_DIM as i32;
+                // SAFETY: fc_ptr is Q8_0 SoA (d x DSPARK_MAIN_HIDDEN_DIM) and wf_ptr holds n_sub * K f16s.
+                unsafe {
+                    self.kernels.dequant_q8_0_soa_f16.launch(
+                        (div_ceil(n_sub * (DSPARK_MAIN_HIDDEN_DIM >> 5), 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut dst_wf as *mut _ as *mut c_void,
+                            &mut ro_i as *mut _ as *mut c_void,
+                            &mut ntot_i as *mut _ as *mut c_void,
+                            &mut nsub_i as *mut _ as *mut c_void,
+                            &mut k_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                self.cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    n_sub,
+                    cap_n,
+                    DSPARK_MAIN_HIDDEN_DIM,
+                    1.0,
+                    wf_ptr,
+                    DSPARK_MAIN_HIDDEN_DIM,
+                    0,
+                    xf_ptr,
+                    DSPARK_MAIN_HIDDEN_DIM,
+                    0,
+                    0.0,
+                    cur_all_ptr + (row_off * 4) as u64,
+                    CUDA_R_32F,
+                    d,
+                    0,
+                    1,
+                    &self.stream,
+                )?;
+                row_off += n_sub;
+            }
+
             self.rms_norm(
-                self.cur_f32.as_device_ptr(),
+                cur_all_ptr,
                 self.model.weight_bufs[self.model.enc_output_norm.buf_idx].as_device_ptr(),
-                self.cur_f32.as_device_ptr(),
-                chunk,
+                cur_all_ptr,
+                cap_n,
                 d,
             )?;
-            self.quantize_q8_1(
-                self.cur_f32.as_device_ptr(),
-                self.x_q8_1.as_device_ptr(),
-                chunk,
-                d,
-            )?;
+            {
+                let n_elems = cap_n * d;
+                let mut src_p = cur_all_ptr;
+                let mut dst_p = xf_ptr;
+                let mut n_i = n_elems as i32;
+                // SAFETY: cur_all_ptr holds cap_n * d f32s and xf_ptr holds >= cap_n * d f16s.
+                unsafe {
+                    self.kernels.f32_to_f16.launch(
+                        (div_ceil((n_elems + 3) / 4, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut src_p as *mut _ as *mut c_void,
+                            &mut dst_p as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
 
+            let pos_all_ptr = self.dev_pos.as_device_ptr();
             for il in 0..self.model.cfg.block_count {
                 let lyr = &self.model.layers[il];
-                let wkv_ptr = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
-                self.matmul_dev(
-                    wkv_ptr,
-                    lyr.wkv.ty,
-                    lyr.wkv.is_q8_0_soa,
-                    self.cur_f32.as_device_ptr(),
-                    self.x_q8_1.as_device_ptr(),
-                    self.kv_blk.as_device_ptr(),
-                    chunk,
-                    hd,
-                    d,
-                    true,
-                )?;
+                let mut wkv_p = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
+                let mut dst_wf = wf_ptr;
+                let mut ro_i = 0i32;
+                let mut ntot_i = hd as i32;
+                let mut nsub_i = hd as i32;
+                let mut k_i = d as i32;
+                // SAFETY: wkv is Q8_0 SoA (hd x d) and wf_ptr holds >= hd * d f16s.
+                unsafe {
+                    self.kernels.dequant_q8_0_soa_f16.launch(
+                        (div_ceil(hd * (d >> 5), 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wkv_p as *mut _ as *mut c_void,
+                            &mut dst_wf as *mut _ as *mut c_void,
+                            &mut ro_i as *mut _ as *mut c_void,
+                            &mut ntot_i as *mut _ as *mut c_void,
+                            &mut nsub_i as *mut _ as *mut c_void,
+                            &mut k_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                self.cublas
+                    .gemm_f16_tn_f32(wf_ptr, xf_ptr, kv_all_ptr, cap_n, hd, d, &self.stream)?;
                 self.rms_norm(
-                    self.kv_blk.as_device_ptr(),
+                    kv_all_ptr,
                     self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
-                    self.kv_blk.as_device_ptr(),
-                    chunk,
+                    kv_all_ptr,
+                    cap_n,
                     hd,
                 )?;
-                self.apply_rope_at(self.kv_blk.as_device_ptr(), chunk_pos_ptr, chunk, 1, 1.0)?;
+                self.apply_rope_at(kv_all_ptr, pos_all_ptr, cap_n, 1, 1.0)?;
 
-                let mut kvp = self.kv_blk.as_device_ptr();
+                let mut kvp = kv_all_ptr;
                 let mut ringp = self.model.mtp_kv_rings[il].as_device_ptr();
-                let mut posp = chunk_pos_ptr;
-                let mut nt_i = chunk as i32;
+                let mut posp = pos_all_ptr;
+                let mut nt_i = cap_n as i32;
                 let mut hd_i = hd as i32;
                 let mut rs_i = swa as i32;
-                // SAFETY: device pointers and ring size match k_kv_write_raw_f16 ABI.
+                // SAFETY: kv_all_ptr holds cap_n * hd f32s and mtp_kv_rings holds swa * hd f16s.
                 unsafe {
                     self.kernels.kv_write_raw_f16.launch(
-                        (div_ceil(chunk * hd, 256), 1, 1),
+                        (div_ceil(cap_n * hd, 256), 1, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -5912,10 +6435,10 @@ impl Dspark1017Runner {
 
                 let mut hringp = self.kv_history_rings[il].as_device_ptr();
                 let mut hrs_i = DSPARK_HISTORY_RING_SLOTS as i32;
-                // SAFETY: kv_history_rings holds DSPARK_HISTORY_RING_SLOTS rows of hd f16 elements.
+                // SAFETY: kv_history_rings holds DSPARK_HISTORY_RING_SLOTS * hd f16s.
                 unsafe {
                     self.kernels.kv_write_raw_f16.launch(
-                        (div_ceil(chunk * hd, 256), 1, 1),
+                        (div_ceil(cap_n * hd, 256), 1, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
@@ -5930,7 +6453,110 @@ impl Dspark1017Runner {
                     )?;
                 }
             }
-            off += chunk;
+        } else {
+            let mut off = 0usize;
+            while off < cap_n {
+                let chunk = (cap_n - off).min(DSV41_MAX_SPEC_M);
+                let chunk_hidden_ptr =
+                    main_hidden_ptr + (off * DSPARK_MAIN_HIDDEN_DIM * 4) as u64;
+                let chunk_pos_ptr = self.dev_pos.as_device_ptr() + (off * 4) as u64;
+
+                self.matmul_dev(
+                    fc_ptr,
+                    self.model.fc.ty,
+                    self.model.fc.is_q8_0_soa,
+                    chunk_hidden_ptr,
+                    self.x_q8_1.as_device_ptr(),
+                    self.cur_f32.as_device_ptr(),
+                    chunk,
+                    d,
+                    DSPARK_MAIN_HIDDEN_DIM,
+                    false,
+                )?;
+                self.rms_norm(
+                    self.cur_f32.as_device_ptr(),
+                    self.model.weight_bufs[self.model.enc_output_norm.buf_idx].as_device_ptr(),
+                    self.cur_f32.as_device_ptr(),
+                    chunk,
+                    d,
+                )?;
+                self.quantize_q8_1(
+                    self.cur_f32.as_device_ptr(),
+                    self.x_q8_1.as_device_ptr(),
+                    chunk,
+                    d,
+                )?;
+
+                for il in 0..self.model.cfg.block_count {
+                    let lyr = &self.model.layers[il];
+                    let wkv_ptr = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
+                    self.matmul_dev(
+                        wkv_ptr,
+                        lyr.wkv.ty,
+                        lyr.wkv.is_q8_0_soa,
+                        self.cur_f32.as_device_ptr(),
+                        self.x_q8_1.as_device_ptr(),
+                        self.kv_blk.as_device_ptr(),
+                        chunk,
+                        hd,
+                        d,
+                        true,
+                    )?;
+                    self.rms_norm(
+                        self.kv_blk.as_device_ptr(),
+                        self.model.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
+                        self.kv_blk.as_device_ptr(),
+                        chunk,
+                        hd,
+                    )?;
+                    self.apply_rope_at(self.kv_blk.as_device_ptr(), chunk_pos_ptr, chunk, 1, 1.0)?;
+
+                    let mut kvp = self.kv_blk.as_device_ptr();
+                    let mut ringp = self.model.mtp_kv_rings[il].as_device_ptr();
+                    let mut posp = chunk_pos_ptr;
+                    let mut nt_i = chunk as i32;
+                    let mut hd_i = hd as i32;
+                    let mut rs_i = swa as i32;
+                    // SAFETY: device pointers and ring size match k_kv_write_raw_f16 ABI.
+                    unsafe {
+                        self.kernels.kv_write_raw_f16.launch(
+                            (div_ceil(chunk * hd, 256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut kvp as *mut _ as *mut c_void,
+                                &mut ringp as *mut _ as *mut c_void,
+                                &mut posp as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut hd_i as *mut _ as *mut c_void,
+                                &mut rs_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+
+                    let mut hringp = self.kv_history_rings[il].as_device_ptr();
+                    let mut hrs_i = DSPARK_HISTORY_RING_SLOTS as i32;
+                    // SAFETY: kv_history_rings holds DSPARK_HISTORY_RING_SLOTS rows of hd f16 elements.
+                    unsafe {
+                        self.kernels.kv_write_raw_f16.launch(
+                            (div_ceil(chunk * hd, 256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut kvp as *mut _ as *mut c_void,
+                                &mut hringp as *mut _ as *mut c_void,
+                                &mut posp as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut hd_i as *mut _ as *mut c_void,
+                                &mut hrs_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                off += chunk;
+            }
         }
         self.stream.synchronize()?;
         if cap_start_pos != self.model.committed_seq_len

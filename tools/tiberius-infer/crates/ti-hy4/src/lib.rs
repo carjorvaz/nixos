@@ -1,6 +1,7 @@
 pub mod attn;
 pub mod dfly2;
 pub mod engram_layer;
+pub mod fast_moe;
 pub mod gpu_runtime;
 pub mod mhc;
 pub mod model;

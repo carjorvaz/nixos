@@ -79,6 +79,7 @@ impl Kernels {
             dequant_iq2_xs_f16: m.function("k_dequant_iq2_xs_f16")?,
             dequant_iq1_m_f16: m.function("k_dequant_iq1_m_f16")?,
             gather_rows_f32: m.function("k_gather_rows_f32")?,
+            gather_rows_f16: m.function("k_gather_rows_f16")?,
             weighted_add_rows: m.function("k_weighted_add_rows")?,
 
             gemv_q5_k_f32: m.function("k_gemv_q5_k_f32")?,
@@ -100,6 +101,7 @@ impl Kernels {
             f32_to_f16: m.function("k_f32_to_f16")?,
             rms_norm_f32: m.function("k_rms_norm_f32")?,
             rope_dsv41: m.function("k_rope_dsv41")?,
+            rope_dsv41_to_f16: m.function("k_rope_dsv41_to_f16")?,
             hc_init: m.function("k_hc_init")?,
             hc_take0: m.function("k_hc_take0")?,
             hc_mix_sinkhorn: m.function("k_hc_mix_sinkhorn")?,
@@ -108,6 +110,7 @@ impl Kernels {
             hc_post_inplace: m.function("k_hc_post_inplace")?,
             engram_apply: m.function("k_engram_apply")?,
             swiglu_clamp: m.function("k_swiglu_clamp")?,
+            swiglu_clamp_f16: m.function("k_swiglu_clamp_f16")?,
             add_inplace: m.function("k_add_inplace")?,
             scale_inplace: m.function("k_scale_inplace")?,
             moe_route: m.function("k_moe_route")?,

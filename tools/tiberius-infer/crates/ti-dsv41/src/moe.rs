@@ -585,6 +585,9 @@ impl CpuMoeExperts {
         };
 
         let allow_repack = nt <= cache.max_repack_nt();
+        if allow_repack {
+            cache.advance_epoch();
+        }
         if !allow_repack && cache.repacked_experts() == 0 {
             cache.record_stats(0, self.r4_reqs.len(), 0);
             return false;
@@ -615,7 +618,8 @@ impl CpuMoeExperts {
         }
 
         let need_bytes = cache.expert_r4_bytes(&desc).unwrap_or(usize::MAX);
-        let max_stage = if nt == 1 { 1usize } else { 2usize };
+        let in_evict_mode = cache.arena_bytes().saturating_add(need_bytes) > cache.budget_bytes();
+        let max_stage = if nt == 1 || in_evict_mode { 1usize } else { 2usize };
 
         self.r4_ptrs.clear();
         let mut any_r4 = false;

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ti_cpu::{ExpertMeta, MoePool, SkCode, HY4_E};
+use ti_cpu::{ExpertMeta, SkCode, HY4_E};
 use ti_cuda::{
     CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaGraphExec, CudaHostRegistration,
     CudaPinnedBuffer, CudaStream,
@@ -22,6 +22,7 @@ use ti_sched::{DraftCandidate, SamplingParams};
 use crate::attn::AttnPrecision;
 use crate::dfly2::{DflyDevState, DraftMode, DFLY_DEFAULT_MAX_K};
 use crate::engram_layer::EngramRuntime;
+use crate::fast_moe::FastMoePool;
 use crate::profile::{save_expert_profile, StepProfile};
 use crate::vcache::{AdaptiveVcache, GpuExpertEntry, VcachePromoteCmd};
 use crate::weights::Hy4Weights;
@@ -302,8 +303,11 @@ pub(super) struct DflyLayerGraphs {
 }
 
 pub(super) struct DflyGraphSet {
+    pub(super) mtp_fuse: CudaGraphExec,
     pub(super) layers: Vec<DflyLayerGraphs>,
     pub(super) final_lm_topn: CudaGraphExec,
+    pub(super) hc_conf_enabled: bool,
+    pub(super) hc_steps: Vec<Option<CudaGraphExec>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,7 +320,7 @@ pub(super) enum PreparedLinearInput {
 pub struct Hy4GpuRuntime {
     pub weights: Hy4Weights,
     pub engram: Option<EngramRuntime>,
-    pub moe_pool: MoePool,
+    pub moe_pool: FastMoePool,
     pub kv_pool: PagedKvPool,
     pub prec: AttnPrecision,
     pub use_cuda_graphs: bool,

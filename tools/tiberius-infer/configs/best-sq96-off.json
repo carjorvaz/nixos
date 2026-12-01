@@ -27,7 +27,7 @@
     "--moe-act", "hi",
     "--max-kv-tokens", "36864",
     "--prefill-chunk", "2048",
-    "--prefill-cpu-frac", "0.65",
+    "--prefill-cpu-frac", "0.75",
     "--draft", "off",
     "--port", "8080"
   ]

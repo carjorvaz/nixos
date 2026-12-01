@@ -580,7 +580,10 @@ unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
     let rbytes = n_sb * sk_sb_bytes_c(CODE);
     let c = load_unpack_consts::<CODE>();
     let inner_pf = pf_rows == 0;
-    let use_2r = matches!(CODE, CODE_S3K | CODE_S4K | CODE_S5K | CODE_S6K | CODE_S8K);
+    let use_2r = matches!(
+        CODE,
+        CODE_S2K | CODE_S3K | CODE_S4K | CODE_S5K | CODE_S6K | CODE_S8K
+    );
 
     let mut r = 0usize;
     if use_2r {

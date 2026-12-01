@@ -282,6 +282,10 @@ extern "C" {
     #[cfg(target_os = "linux")]
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     #[cfg(target_os = "linux")]
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn syscall(num: isize, ...) -> isize;
+    #[cfg(target_os = "linux")]
     fn mremap(
         old_address: *mut c_void,
         old_size: usize,
@@ -428,6 +432,174 @@ fn bench_2m_pages_gbps(pages: &[usize], cpus: &[usize]) -> f64 {
         }
     }
     best_gbps
+}
+
+#[cfg(target_os = "linux")]
+fn linux_node0_avail_bytes() -> Option<(usize, usize)> {
+    let s = std::fs::read_to_string("/sys/devices/system/node/node0/meminfo").ok()?;
+    let mut mem_total = 0usize;
+    let mut mem_free = 0usize;
+    let mut active_file = 0usize;
+    let mut inactive_file = 0usize;
+    let mut file_pages = 0usize;
+    let mut sreclaim = 0usize;
+    let mut has_split_file = false;
+    for line in s.lines() {
+        let parse_kb = |rest: &str| -> Option<usize> {
+            rest.split_whitespace().next()?.parse::<usize>().ok().map(|v| v * 1024)
+        };
+        if let Some((_, rest)) = line.split_once("MemTotal:") {
+            mem_total = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("MemFree:") {
+            mem_free = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("Active(file):") {
+            active_file = parse_kb(rest).unwrap_or(0);
+            has_split_file = true;
+        } else if let Some((_, rest)) = line.split_once("Inactive(file):") {
+            inactive_file = parse_kb(rest).unwrap_or(0);
+            has_split_file = true;
+        } else if let Some((_, rest)) = line.split_once("FilePages:") {
+            file_pages = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("SReclaimable:") {
+            sreclaim = parse_kb(rest).unwrap_or(0);
+        }
+    }
+    if mem_total == 0 {
+        return None;
+    }
+    let reclaim_file = if has_split_file {
+        active_file.saturating_add(inactive_file)
+    } else {
+        file_pages
+    };
+    let avail = mem_free
+        .saturating_add(reclaim_file)
+        .saturating_add(sreclaim)
+        .min(mem_total);
+    Some((mem_total, avail))
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn alloc_zone_a_numa0_arena(need_bytes: usize) -> Option<ArenaSlab> {
+    const HP: usize = 2usize << 20;
+    const MADV_HUGEPAGE: i32 = 14;
+    const MPOL_PREFERRED: i32 = 1;
+    const MPOL_BIND: i32 = 2;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MBIND: isize = 237;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MBIND: isize = 235;
+
+    if need_bytes < (64usize << 20) || !Path::new("/sys/devices/system/node/node1").exists() {
+        return None;
+    }
+    if let Ok(v) = std::env::var("TI_CPU_NUMA_NODE0") {
+        let low = v.trim().to_ascii_lowercase();
+        if low == "0" || low == "off" || low == "false" {
+            return None;
+        }
+    }
+
+    let need_2m = ((need_bytes + HP - 1) & !(HP - 1)).max(HP);
+    let (node0_total, node0_avail) = linux_node0_avail_bytes().unwrap_or((0, 0));
+    let want_bind = node0_avail >= need_2m.saturating_add(6usize << 30);
+    let mut mode = if want_bind { MPOL_BIND } else { MPOL_PREFERRED };
+
+    let map_size = need_2m + HP;
+    // SAFETY: anonymous private mmap with valid length and protection flags.
+    let p = unsafe { mmap(core::ptr::null_mut(), map_size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
+    if p == MAP_FAILED {
+        return None;
+    }
+    let aligned = ((p as usize + HP - 1) & !(HP - 1)) as *mut u8;
+    let nodemask: usize = 1usize;
+    // SAFETY: aligned..aligned+need_2m is a valid 2 MiB-aligned anonymous mapping.
+    let mut rc = unsafe {
+        syscall(
+            SYS_MBIND,
+            aligned as *mut c_void,
+            need_2m,
+            mode,
+            &nodemask as *const usize,
+            64usize,
+            0u32,
+        )
+    };
+    if rc != 0 && mode == MPOL_BIND {
+        mode = MPOL_PREFERRED;
+        // SAFETY: retry mbind with MPOL_PREFERRED on the same valid mapping.
+        rc = unsafe {
+            syscall(
+                SYS_MBIND,
+                aligned as *mut c_void,
+                need_2m,
+                mode,
+                &nodemask as *const usize,
+                64usize,
+                0u32,
+            )
+        };
+    }
+    if rc != 0 {
+        // SAFETY: p and map_size came directly from mmap above.
+        unsafe {
+            munmap(p, map_size);
+        }
+        return None;
+    }
+    // SAFETY: aligned..aligned+need_2m is valid and MADV_HUGEPAGE is advisory.
+    unsafe {
+        let _ = madvise(aligned as *mut c_void, need_2m, MADV_HUGEPAGE);
+    }
+
+    let t_fault = Instant::now();
+    let n_pg = need_2m / HP;
+    let cpus = detect_physical_cores();
+    let n_thr = cpus.len().clamp(1, 4).min(n_pg.max(1));
+    let base_addr = aligned as usize;
+    thread::scope(|s| {
+        let per = n_pg.div_ceil(n_thr);
+        for tid in 0..n_thr {
+            let start_pg = tid * per;
+            let end_pg = (start_pg + per).min(n_pg);
+            if start_pg >= end_pg {
+                continue;
+            }
+            let pin_cpu = cpus.get(tid).copied();
+            s.spawn(move || {
+                if let Some(c) = pin_cpu {
+                    pin_current_thread_linux(c);
+                }
+                for pg in start_pg..end_pg {
+                    // SAFETY: pg < n_pg implies base_addr + pg * HP < aligned + need_2m.
+                    unsafe {
+                        core::ptr::write_volatile((base_addr + pg * HP) as *mut u8, 0u8);
+                    }
+                }
+            });
+        }
+    });
+    let fault_ms = t_fault.elapsed().as_secs_f64() * 1000.0;
+    let mode_str = if mode == MPOL_BIND {
+        "MPOL_BIND"
+    } else {
+        "MPOL_PREFERRED"
+    };
+    eprintln!(
+        "[ti-cpu] zone-a node0 {mode_str} THP arena: {:.2} GiB (node0_total={:.1} GiB, node0_avail={:.1} GiB, fault={:.1} ms)",
+        need_2m as f64 / (1024.0 * 1024.0 * 1024.0),
+        node0_total as f64 / (1024.0 * 1024.0 * 1024.0),
+        node0_avail as f64 / (1024.0 * 1024.0 * 1024.0),
+        fault_ms
+    );
+
+    Some(ArenaSlab {
+        base_ptr: p,
+        map_size,
+        data_ptr: aligned,
+        len: need_2m,
+        owned_mmap: true,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -839,7 +1011,13 @@ impl Hy4ExpertArena {
         }
         drop(sf);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let slab = if let Some(s) = alloc_zone_a_numa0_arena(cursor) {
+            s
+        } else {
+            alloc_fast_mremap_arena(cursor)?
+        };
+        #[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
         let slab = alloc_fast_mremap_arena(cursor)?;
         #[cfg(not(target_os = "linux"))]
         let slab = ArenaSlab::alloc_huge(cursor)?;
@@ -852,10 +1030,12 @@ impl Hy4ExpertArena {
 
         let next_run = AtomicUsize::new(0);
         let io_err: Mutex<Option<String>> = Mutex::new(None);
-        let n_readers = runs.len().clamp(1, 4);
+        let n_readers = runs.len().clamp(1, 8);
         thread::scope(|s| {
             for _ in 0..n_readers {
                 s.spawn(|| {
+                    #[cfg(target_os = "linux")]
+                    use std::os::unix::io::AsRawFd;
                     let mut f = match File::open(path) {
                         Ok(f) => f,
                         Err(e) => {
@@ -885,6 +1065,17 @@ impl Hy4ExpertArena {
                             if let Err(e) = f.read_exact(dst) {
                                 *io_err.lock().unwrap() = Some(format!("read_exact at {fo}: {e}"));
                                 return;
+                            }
+                            #[cfg(target_os = "linux")]
+                            // SAFETY: f is an open file descriptor and POSIX_FADV_DONTNEED is advisory.
+                            unsafe {
+                                const POSIX_FADV_DONTNEED: i32 = 4;
+                                let _ = posix_fadvise(
+                                    f.as_raw_fd(),
+                                    fo as i64,
+                                    to_read as i64,
+                                    POSIX_FADV_DONTNEED,
+                                );
                             }
                         }
                     }

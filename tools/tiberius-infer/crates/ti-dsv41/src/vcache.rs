@@ -25,6 +25,28 @@ extern "C" {
 }
 
 #[inline]
+pub(crate) fn fadvise_sequential_file(file: &std::fs::File, offset: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const POSIX_FADV_SEQUENTIAL: i32 = 2;
+        if len > 0 {
+            // SAFETY: posix_fadvise operates on an open read-only GGUF file descriptor and valid byte range.
+            unsafe {
+                let _ = posix_fadvise(
+                    file.as_raw_fd(),
+                    offset as i64,
+                    len as i64,
+                    POSIX_FADV_SEQUENTIAL,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
+#[inline]
 pub(crate) fn fadvise_dontneed_file(file: &std::fs::File, offset: u64, len: usize) {
     #[cfg(target_os = "linux")]
     {

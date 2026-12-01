@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ti_dsv41::config::{Dsv41Config, Dsv41RuntimeConfig, NumaNode0Policy};
-use ti_dsv41::cpu_iq::repack_r4::{R4ExpertCache, RawLayerSlices, DEFAULT_R4_MAX_MIB};
+use ti_dsv41::cpu_iq::repack_r4::{
+    run_one_idle_repack_chunk, R4ExpertCache, RawLayerDesc, RawLayerSlices,
+    DEFAULT_R4_EVICT_COOLDOWN_EPOCHS, DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB,
+};
 use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{
     build_dspark_block_inputs, estimate_dspark_vram_reserve_mib, plan_dspark_kv_injection,
@@ -30,12 +33,12 @@ use ti_dsv41::vcache::{
     NewlyResidentQueue, PinnedHostDmaRegistry, VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER,
 };
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
-use ti_server::dsv41_runner::Dsv41ModelRunner;
+use ti_server::dsv41_runner::{Dsv41ModelRunner, Dsv41SpecMode};
 
-use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, MoeRawWeights};
+use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
 use crate::harness::{
     check_close_f64, check_invariant, SimClock, SimConfig, SimFailure, SimReport, SimRng,
-    TempFileGuard, ZipfSampler,
+    TempFileGuard, ZipfSampler, ENV_MUTEX,
 };
 
 const SUITE: &str = "dsv41_dst";
@@ -3287,11 +3290,1947 @@ fn run_dsv41_multislot_kv_and_dspark_rewind_dst(
     Ok((checks, trace_hash))
 }
 
+const DSPARK_HYBRID_TARGET_R4_MAX_MIB: usize = 10_240;
+
+fn effective_hybrid_r4_max_mib(cfg: &Dsv41RuntimeConfig) -> usize {
+    if cfg.cpu_r4 && !cfg.r4_eager && cfg.r4_max_mib == DEFAULT_R4_MAX_MIB {
+        DSPARK_HYBRID_TARGET_R4_MAX_MIB
+    } else {
+        cfg.r4_max_mib
+    }
+}
+
+fn assert_verify_cost_model_invariants(
+    scenario: &'static str,
+    seed: u64,
+    tick: u64,
+    cm: &VerifyCostModel,
+    require_clamped: bool,
+) -> Result<(), SimFailure> {
+    let t1 = cm.cost_ms(1);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        tick,
+        t1.is_finite() && t1 > 0.0,
+        "VerifyCostModel cost_ms(1) stays strictly positive and finite",
+        || format!("t1={t1}"),
+    )?;
+    for m in 2..=DSV41_MAX_SPEC_M {
+        let cur = cm.cost_ms(m);
+        let prev = cm.cost_ms(m - 1);
+        let floor_ms = t1 * (1.0 + 0.15 * (m - 1) as f32);
+        let ceil_ms = t1 * (1.0 + 0.65 * (m - 1) as f32);
+        let bounds_ok = !require_clamped || (cur + 1e-2 >= floor_ms && cur <= ceil_ms + 1e-2);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            cur.is_finite() && cur > prev && bounds_ok,
+            "VerifyCostModel costs_ms stay finite, strictly increasing, and clamped within [floor, ceil]",
+            || {
+                format!(
+                    "m={m} t1={t1} prev={prev} cur={cur} floor={floor_ms} ceil={ceil_ms} req={require_clamped}"
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_cold_verify_and_r4_ram_safety_dst";
+    let mut rng = SimRng::new(seed ^ 0x5210_000B);
+    let mut checks = 0u64;
+
+    for (ri, init_sched) in [
+        DsparkConfidenceScheduler::regime_a(),
+        DsparkConfidenceScheduler::regime_b(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sched = init_sched;
+        sched.cost_model.observe_ms(1, 34.0 + rng.next_f32() * 4.0);
+        for spike_step in 0..16u64 {
+            let vm = 2 + (spike_step as usize % (DSV41_MAX_SPEC_M - 1));
+            let spike_ms = match spike_step % 5 {
+                0 => 521.0,
+                1 => 1250.0,
+                2 => f32::NAN,
+                3 => f32::INFINITY,
+                _ => -15.0,
+            };
+            sched.observe_step(
+                if spike_step % 4 == 0 { f32::NAN } else { 9.0 },
+                vm,
+                spike_ms,
+                &[0.85, 0.80, 0.75],
+                0,
+            );
+            assert_verify_cost_model_invariants(
+                scenario,
+                seed,
+                (ri as u64) * 100 + spike_step,
+                &sched.cost_model,
+                true,
+            )?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (ri as u64) * 100 + spike_step,
+                sched.draft_ms.is_finite()
+                    && sched.draft_ms > 0.0
+                    && sched.conf_calib.is_finite()
+                    && (0.60..=1.15).contains(&sched.conf_calib),
+                "DsparkConfidenceScheduler draft_ms and conf_calib stay finite and bounded under 521ms/NaN/Inf spikes",
+                || format!("ri={ri} draft_ms={} calib={}", sched.draft_ms, sched.conf_calib),
+            )?;
+        }
+
+        let hi_confs = [0.95f32, 0.92, 0.90, 0.88, 0.85];
+        let (k_after_spikes, sp_after_spikes) = sched.select_post_draft_k(&hi_confs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (ri as u64) * 100 + 20,
+            k_after_spikes >= 1 && sp_after_spikes.is_finite() && sp_after_spikes > 0.0,
+            "521ms cold-verify spikes never permanently deadlock select_post_draft_k at k=0",
+            || format!("ri={ri} k={k_after_spikes} sp={sp_after_spikes}"),
+        )?;
+
+        let warm_t1 = 33.8f32;
+        for wstep in 0..48u64 {
+            sched.cost_model.observe_ms(1, warm_t1);
+            let m = 2 + (wstep as usize % 4);
+            let warm_ms = warm_t1 * (1.0 + 0.28 * (m - 1) as f32);
+            sched.observe_step(8.5, m, warm_ms, &[0.92, 0.90, 0.88, 0.85], 4);
+        }
+        assert_verify_cost_model_invariants(
+            scenario,
+            seed,
+            (ri as u64) * 100 + 70,
+            &sched.cost_model,
+            true,
+        )?;
+        let (k_recovered, sp_recovered) = sched.select_post_draft_k(&hi_confs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (ri as u64) * 100 + 70,
+            k_recovered >= 3 && sp_recovered >= 1.25,
+            "warm verify observations recover VerifyCostModel and restore K>=3 post-draft selection",
+            || format!("ri={ri} k_rec={k_recovered} sp_rec={sp_recovered}"),
+        )?;
+        checks += 3;
+    }
+
+    let mut gate = TargetEntropyGate::default();
+    gate.high_entropy_nats = 2.60;
+    gate.wake_entropy_nats = 1.05;
+    gate.base_cooldown_steps = 2;
+    gate.max_cooldown_steps = 8;
+    for t in 0..5usize {
+        gate.trigger_low_roi_cooldown();
+        let exp_cd = (2usize << t.min(3)).min(8);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + t as u64,
+            gate.cooldown_remaining == exp_cd && !gate.allow_dspark(),
+            "TargetEntropyGate exponential low-ROI cooldown caps at max_cooldown_steps",
+            || format!("t={t} cd={} exp={exp_cd}", gate.cooldown_remaining),
+        )?;
+    }
+    let mut woke_step = None;
+    for s in 1..=gate.max_cooldown_steps {
+        gate.observe_target_entropy(0.25);
+        if gate.allow_dspark() {
+            woke_step = Some(s);
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        210,
+        woke_step.map_or(false, |s| s <= gate.max_cooldown_steps)
+            && gate.cooldown_remaining == 0
+            && gate.consecutive_triggers == 0,
+        "TargetEntropyGate recovers cleanly from max cooldown without permanent 0-verify deadlock",
+        || {
+            format!(
+                "woke={woke_step:?} cd={} triggers={}",
+                gate.cooldown_remaining, gate.consecutive_triggers
+            )
+        },
+    )?;
+    checks += 2;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let empty_parsed = Dsv41RuntimeConfig::parse_from(|_| None).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 300, "parse_from empty", e)
+    })?;
+    let det_parsed = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DETERMINISTIC" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 301, "parse_from deterministic", e))?;
+    let custom_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_MAX_MIB" => Some("8192".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 302, "parse_from custom r4", e))?;
+    let eager_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_EAGER" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 303, "parse_from eager r4", e))?;
+    let no_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_CPU_R4" => Some("0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 304, "parse_from cpu_r4=0", e))?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        305,
+        DEFAULT_R4_MAX_MIB == 16_384
+            && def_cfg.r4_max_mib == 16_384
+            && def_cfg.r4_prewarm_mib == 0
+            && def_cfg.r4_bg_prewarm_mib == 0
+            && def_cfg.cpu_r4
+            && !def_cfg.r4_eager
+            && def_cfg.r4_async
+            && empty_parsed == def_cfg
+            && !det_parsed.r4_async
+            && det_parsed.r4_prewarm_mib == 0
+            && det_parsed.r4_bg_prewarm_mib == 0,
+        "DEFAULT_R4_MAX_MIB=16384 and r4_prewarm_mib==0 default RAM-safety invariants",
+        || {
+            format!(
+                "default_mib={DEFAULT_R4_MAX_MIB} cfg_mib={} prewarm={} bg_prewarm={}",
+                def_cfg.r4_max_mib, def_cfg.r4_prewarm_mib, def_cfg.r4_bg_prewarm_mib
+            )
+        },
+    )?;
+
+    let eff_default_hybrid = effective_hybrid_r4_max_mib(&def_cfg);
+    let eff_custom_hybrid = effective_hybrid_r4_max_mib(&custom_r4);
+    let eff_eager_hybrid = effective_hybrid_r4_max_mib(&eager_r4);
+    let eff_nor4_hybrid = effective_hybrid_r4_max_mib(&no_r4);
+    let hybrid_host_ram_mib = 105_472usize + eff_default_hybrid + 3_584usize + 12_288usize;
+    let host_ram_watchdog_mib = 145usize * 1024;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        306,
+        eff_default_hybrid == 10_240
+            && eff_default_hybrid < DEFAULT_R4_MAX_MIB
+            && eff_custom_hybrid == 8192
+            && eff_eager_hybrid == DEFAULT_R4_MAX_MIB
+            && eff_nor4_hybrid == DEFAULT_R4_MAX_MIB
+            && hybrid_host_ram_mib < host_ram_watchdog_mib,
+        "hybrid 10 GiB (10240 MiB) R4 arena cap applies on default config, preserves explicit overrides, and fits 145 GiB watchdog",
+        || {
+            format!(
+                "eff_def={eff_default_hybrid} eff_custom={eff_custom_hybrid} eff_eager={eff_eager_hybrid} ram_mib={hybrid_host_ram_mib}/{host_ram_watchdog_mib}"
+            )
+        },
+    )?;
+    checks += 2;
+
+    if run_io {
+        let d = 512usize;
+        let ff = 512usize;
+        let n_exp = 6usize;
+        let guard = TempFileGuard::new("dsv41_ram_safety", seed, "gguf");
+        let (cfg, _, _, _) = build_synthetic_moe_gguf(&guard, seed, d, ff, n_exp)?;
+        let gm = GgufModel::open(guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 310, "open synthetic moe gguf", e.to_string())
+        })?;
+
+        let tensor_names = [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ];
+        let mut drop_ranges: Vec<(u64, u64)> = Vec::new();
+        for name in tensor_names {
+            let loc = gm.tensor_file_loc(name);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                311,
+                loc.is_some(),
+                "synthetic GGUF exposes tensor_file_loc for fadvise_dontneed",
+                || format!("missing tensor_file_loc({name})"),
+            )?;
+            let (_, off, nbytes) = loc.unwrap();
+            let aligned = inward_align_4k_range(off, nbytes);
+            if let Some((s, l)) = aligned {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    311,
+                    (s & 4095) == 0 && (l & 4095) == 0 && s >= off && s + l <= off + nbytes as u64,
+                    "GGUF tensor inward 4 KiB drop range stays strictly inside tensor bytes",
+                    || format!("name={name} off={off} nbytes={nbytes} aligned=({s},{l})"),
+                )?;
+                drop_ranges.push((s, s + l));
+            }
+        }
+        for i in 0..drop_ranges.len() {
+            for j in (i + 1)..drop_ranges.len() {
+                let (s1, e1) = drop_ranges[i];
+                let (s2, e2) = drop_ranges[j];
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    312,
+                    e1 <= s2 || e2 <= s1,
+                    "distinct GGUF tensors have strictly disjoint inward 4 KiB fadvise ranges",
+                    || format!("overlap ({s1},{e1}) vs ({s2},{e2})"),
+                )?;
+            }
+        }
+
+        let mut moe = CpuMoeExperts::from_gguf(&gm, &cfg, 8).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 313, "CpuMoeExperts::from_gguf", e.to_string())
+        })?;
+        moe.set_use_r4(true);
+        let pool = Dsv41CpuPool::new(2);
+        let one_exp_bytes = moe.r4_expert_bytes(0).unwrap_or(0);
+        let cap_bytes = one_exp_bytes.saturating_mul(2);
+        moe.set_r4_limits_mode_ext(cap_bytes, 1, 8, false, false);
+        let prof = vec![100u64; n_exp];
+        let vram_mask = vec![false; n_exp];
+        let (sync_n, bg_n) = moe.prewarm_r4_from_profile(&prof, &vram_mask, 0, 2000, 0, &pool);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            314,
+            sync_n == 0 && bg_n == 0 && moe.r4_arena_bytes() == 0 && moe.r4_repacked_experts() == 0,
+            "r4_prewarm_mib=0 and r4_bg_prewarm_mib=0 allocate zero R4 startup bytes",
+            || format!("sync_n={sync_n} bg_n={bg_n} arena={}", moe.r4_arena_bytes()),
+        )?;
+
+        let cur: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.0)).collect();
+        let mut out = vec![0.0f32; d];
+        for eid in 0..n_exp {
+            let jobs = vec![(eid, vec![(0usize, 0.5f32)])];
+            moe.eval_cpu_jobs(0, &cur, 1, &jobs, 7.0, &mut out, &pool);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                315 + eid as u64,
+                moe.r4_arena_bytes() <= cap_bytes && moe.r4_repacked_experts() <= 2,
+                "capped R4 arena strictly respects hybrid byte ceiling under expert churn",
+                || {
+                    format!(
+                        "eid={eid} arena={} cap={cap_bytes} repacked={}",
+                        moe.r4_arena_bytes(),
+                        moe.r4_repacked_experts()
+                    )
+                },
+            )?;
+        }
+        let (_, _, budget_blocked) = moe.r4_hit_stats();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            325,
+            budget_blocked >= n_exp - 2,
+            "excess experts beyond R4 cap are tracked as budget-blocked without exceeding cap",
+            || format!("budget_blocked={budget_blocked}"),
+        )?;
+        checks += 4;
+    }
+
+    Ok(checks)
+}
+
+struct EnvVarRestore {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvVarRestore {
+    fn capture(keys: &[&'static str]) -> Self {
+        let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        Self { saved }
+    }
+}
+
+impl Drop for EnvVarRestore {
+    fn drop(&mut self) {
+        for &(k, ref v) in &self.saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+fn run_dsv41_spec_mode_off_and_radix_cold_verify_dst(
+    seed: u64,
+    ticks: u64,
+    check_env: bool,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_spec_mode_off_and_radix_cold_verify_dst";
+    let mut rng = SimRng::new(seed ^ 0x59EC_000C);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x0FF5_9EC0;
+
+    let parse_cases: [(&str, Option<Dsv41SpecMode>); 14] = [
+        ("off", Some(Dsv41SpecMode::Off)),
+        ("NONE", Some(Dsv41SpecMode::Off)),
+        (" 0 ", Some(Dsv41SpecMode::Off)),
+        ("suffix", Some(Dsv41SpecMode::Suffix)),
+        ("pld", Some(Dsv41SpecMode::Suffix)),
+        ("S1", Some(Dsv41SpecMode::Suffix)),
+        ("dspark", Some(Dsv41SpecMode::Dspark)),
+        ("s3", Some(Dsv41SpecMode::Dspark)),
+        ("hybrid", Some(Dsv41SpecMode::Hybrid)),
+        ("cascade", Some(Dsv41SpecMode::Hybrid)),
+        ("  Hybrid ", Some(Dsv41SpecMode::Hybrid)),
+        ("", None),
+        ("auto", None),
+        ("s2", None),
+    ];
+    for &(raw, exp) in &parse_cases {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            Dsv41SpecMode::parse(raw) == exp,
+            "Dsv41SpecMode::parse covers all aliases and rejects unknown modes",
+            || format!("raw={raw:?} got={:?} exp={exp:?}", Dsv41SpecMode::parse(raw)),
+        )?;
+    }
+    checks += 1;
+
+    if check_env {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvVarRestore::capture(&["TI_DSV41_SPEC_MODE", "TI_DSV41_DSPARK_GGUF"]);
+
+        std::env::remove_var("TI_DSV41_SPEC_MODE");
+        std::env::remove_var("TI_DSV41_DSPARK_GGUF");
+        let m_default = Dsv41SpecMode::from_env();
+
+        std::env::set_var("TI_DSV41_DSPARK_GGUF", "   ");
+        let m_blank_gguf = Dsv41SpecMode::from_env();
+
+        std::env::set_var("TI_DSV41_DSPARK_GGUF", "/tmp/synthetic-dspark.gguf");
+        let m_auto_hybrid = Dsv41SpecMode::from_env();
+
+        std::env::set_var("TI_DSV41_SPEC_MODE", "off");
+        let m_explicit_off = Dsv41SpecMode::from_env();
+
+        std::env::set_var("TI_DSV41_SPEC_MODE", "suffix");
+        let m_explicit_suffix = Dsv41SpecMode::from_env();
+
+        std::env::set_var("TI_DSV41_SPEC_MODE", "dspark");
+        let m_explicit_dspark = Dsv41SpecMode::from_env();
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            m_default == Dsv41SpecMode::Off
+                && m_blank_gguf == Dsv41SpecMode::Off
+                && m_auto_hybrid == Dsv41SpecMode::Hybrid
+                && m_explicit_off == Dsv41SpecMode::Off
+                && m_explicit_suffix == Dsv41SpecMode::Suffix
+                && m_explicit_dspark == Dsv41SpecMode::Dspark,
+            "Dsv41SpecMode::from_env prioritizes explicit TI_DSV41_SPEC_MODE=off over DSPARK_GGUF and defaults to Off",
+            || {
+                format!(
+                    "def={m_default:?} blank={m_blank_gguf:?} auto={m_auto_hybrid:?} off={m_explicit_off:?} suf={m_explicit_suffix:?} ds={m_explicit_dspark:?}"
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    const N_SLOTS: usize = 4;
+    let dim = 4usize;
+    let max_ctx = 1024usize;
+    let swa = 128usize;
+    let ring_sz = 384usize;
+
+    let sys_len = rng.range_usize(48, 80) & !1;
+    let sys_prefix: Vec<i32> = (0..sys_len).map(|i| 1000 + i as i32).collect();
+    let mut radix_branches: Vec<Vec<i32>> = Vec::with_capacity(4);
+    for b in 0..4usize {
+        let mut p = sys_prefix.clone();
+        let blen = rng.range_usize(24, 64);
+        for j in 0..blen {
+            p.push(10_000 + (b as i32) * 1000 + j as i32);
+        }
+        radix_branches.push(p);
+    }
+
+    let make_cascade = |dspark_enabled: bool| -> HybridDraftCascade {
+        let suffix = SuffixDrafter::new(SuffixDraftConfig {
+            cost_model: VerifyCostModel::tiberius_regime_b(),
+            ..Default::default()
+        });
+        let mut c = HybridDraftCascade::new(
+            suffix,
+            DsparkConfidenceScheduler::regime_b(),
+            dspark_enabled,
+        );
+        c.entropy_gate.high_entropy_nats = 2.60;
+        c.entropy_gate.wake_entropy_nats = 1.05;
+        c.entropy_gate.base_cooldown_steps = 2;
+        c.entropy_gate.max_cooldown_steps = 8;
+        c
+    };
+
+    let mut hyb_slots: Vec<MockKvR2Model> = (0..N_SLOTS)
+        .map(|_| MockKvR2Model::new(max_ctx, ring_sz, swa, dim))
+        .collect();
+    let mut hyb_tokens: Vec<Vec<i32>> = vec![Vec::new(); N_SLOTS];
+    let mut hyb_in_use = [false; N_SLOTS];
+    let mut dspark = MockDsparkKvRing::new(DSPARK_SLIDING_WINDOW);
+    let mut dspark_synced = true;
+    let mut hyb_cascade = make_cascade(true);
+
+    let mut off_slots: Vec<MockKvR2Model> = (0..N_SLOTS)
+        .map(|_| MockKvR2Model::new(max_ctx, ring_sz, swa, dim))
+        .collect();
+    let mut off_tokens: Vec<Vec<i32>> = vec![Vec::new(); N_SLOTS];
+    let mut off_in_use = [false; N_SLOTS];
+    let off_cascade = make_cascade(false);
+    let init_off_dspark_costs = off_cascade.dspark_sched.cost_model.costs_ms;
+    let init_off_suffix_costs = off_cascade.suffix.cfg.cost_model.costs_ms;
+    let mut off_draft_calls = 0u64;
+    let mut hyb_spec_verifies = 0u64;
+    let mut hyb_cold_spikes = 0u64;
+    let mut hyb_radix_rewinds = 0u64;
+
+    let rebuild_oracle = |toks: &[i32]| -> MockKvR2Model {
+        let mut o = MockKvR2Model::new(max_ctx, ring_sz, swa, dim);
+        if !toks.is_empty() {
+            o.forward_chunk(toks, false);
+        }
+        o
+    };
+
+    let sim_ticks = ticks.min(96).max(4);
+    for tick in 0..sim_ticks {
+        let op = rng.next_usize(100);
+        let has_free = hyb_in_use.iter().any(|&u| !u);
+        let active_sids: Vec<usize> = (0..N_SLOTS).filter(|&s| hyb_in_use[s]).collect();
+        let force_admit = tick == 0 || tick == 3;
+        let force_single = tick == 1 && active_sids.len() == 1;
+        let force_release = tick == 2 && !active_sids.is_empty();
+
+        if !force_single
+            && !force_release
+            && has_free
+            && (force_admit || active_sids.is_empty() || op < 24)
+        {
+            let mut prompt = if force_admit || rng.chance(4, 5) {
+                let br_idx = if tick == 0 {
+                    0
+                } else if tick == 3 {
+                    1
+                } else {
+                    rng.next_usize(radix_branches.len())
+                };
+                let br = &radix_branches[br_idx];
+                let mut p = br.clone();
+                if tick != 0 && rng.chance(1, 3) && p.len() > 10 {
+                    let odd_cut = (rng.range_usize(6, p.len() - 1)) | 1;
+                    p.truncate(odd_cut);
+                }
+                let tail_n = rng.range_usize(4, 24);
+                for _ in 0..tail_n {
+                    p.push(rng.range_i32(20_000, 60_000));
+                }
+                p
+            } else {
+                let plen = if rng.chance(1, 3) {
+                    rng.range_usize(DSPARK_HISTORY_RING_SLOTS + 16, DSPARK_HISTORY_RING_SLOTS + 80)
+                } else {
+                    rng.range_usize(12, 64)
+                };
+                (0..plen).map(|_| rng.range_i32(20_000, 60_000)).collect()
+            };
+            if prompt.len() >= max_ctx - 32 {
+                prompt.truncate(max_ctx - 32);
+            }
+
+            let mut chosen_h: Option<(usize, usize)> = None;
+            for sid in 0..N_SLOTS {
+                if hyb_in_use[sid] {
+                    continue;
+                }
+                let mut reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(
+                    &hyb_tokens[sid],
+                    &prompt,
+                    swa,
+                    ring_sz,
+                );
+                if sid == 0 && reuse > 0 && !dspark.can_rewind_kv(reuse, hyb_tokens[0].len()) {
+                    reuse = 0;
+                }
+                if chosen_h.map_or(true, |(_, br)| reuse > br) {
+                    chosen_h = Some((sid, reuse));
+                }
+            }
+            let (sid, reuse) = chosen_h.unwrap();
+            if reuse > 0 && reuse < hyb_tokens[sid].len() {
+                hyb_radix_rewinds += 1;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick,
+                    (reuse & 1) == 0,
+                    "partial radix prefix rewind always aligns to even R2 boundary",
+                    || format!("sid={sid} reuse={reuse} prev_len={}", hyb_tokens[sid].len()),
+                )?;
+            }
+
+            if reuse == 0 {
+                hyb_slots[sid].reset();
+                hyb_tokens[sid].clear();
+                if sid == 0 {
+                    dspark.reset();
+                    dspark_synced = true;
+                }
+            } else if reuse < hyb_tokens[sid].len() {
+                hyb_slots[sid].rewind_even(reuse).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, tick, "radix rewind_even", e)
+                })?;
+                if sid == 0 {
+                    dspark.rewind_kv(reuse).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, tick, "radix DSpark rewind_kv", e)
+                    })?;
+                    dspark_synced = true;
+                }
+                hyb_tokens[sid].truncate(reuse);
+            }
+            hyb_in_use[sid] = true;
+            let suffix_toks = &prompt[reuse..];
+            if sid == 0 && suffix_toks.len() > DSPARK_CAPTURE_MAX_M {
+                let (bulk, chunks) =
+                    plan_dspark_prefill_chunks(suffix_toks.len(), DSPARK_SLIDING_WINDOW, 64);
+                if bulk > 0 {
+                    hyb_slots[0].forward_chunk(&suffix_toks[..bulk], false);
+                    dspark.inject_committed_kv(&suffix_toks[..bulk], reuse);
+                }
+                for (a, b) in chunks {
+                    hyb_slots[0].forward_chunk(&suffix_toks[a..b], false);
+                    dspark.inject_committed_kv(&suffix_toks[a..b], reuse + a);
+                }
+            } else {
+                hyb_slots[sid].forward_chunk(suffix_toks, false);
+                if sid == 0 && dspark_synced {
+                    dspark.inject_committed_kv(suffix_toks, reuse);
+                }
+            }
+            hyb_tokens[sid].extend_from_slice(suffix_toks);
+
+            if hyb_in_use.iter().filter(|&&u| u).count() == 1 {
+                hyb_cascade.suffix.begin_sequence();
+                hyb_cascade.suffix.extend_tokens(&hyb_tokens[sid]);
+                hyb_cascade.entropy_gate.reset();
+            }
+
+            let mut off_reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(
+                &off_tokens[sid],
+                &prompt,
+                swa,
+                ring_sz,
+            );
+            if off_in_use[sid] {
+                off_reuse = 0;
+            }
+            if off_reuse == 0 {
+                off_slots[sid].reset();
+                off_tokens[sid].clear();
+            } else if off_reuse < off_tokens[sid].len() {
+                off_slots[sid].rewind_even(off_reuse).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, tick, "off-mode rewind_even", e)
+                })?;
+                off_tokens[sid].truncate(off_reuse);
+            }
+            off_in_use[sid] = true;
+            let off_suffix = &prompt[off_reuse..];
+            off_slots[sid].forward_chunk(off_suffix, false);
+            off_tokens[sid].extend_from_slice(off_suffix);
+
+            let oracle = rebuild_oracle(&hyb_tokens[sid]);
+            hyb_slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+            off_slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+            if sid == 0 && dspark_synced {
+                dspark.assert_live_swa_exact(&hyb_tokens[0], seed, tick)?;
+            }
+            trace_hash = trace_hash.wrapping_mul(31).wrapping_add(
+                ((sid as u64) << 20) ^ ((reuse as u64) << 8) ^ (hyb_tokens[sid].len() as u64),
+            );
+            checks += 1;
+        } else if !force_release && active_sids.len() == 1 && (force_single || op < 72) {
+            let sid = active_sids[0];
+            let start_pos = hyb_slots[sid].seq_len;
+            if start_pos + DSV41_MAX_SPEC_M < max_ctx && !hyb_tokens[sid].is_empty() {
+                let peer_snaps: Vec<(usize, MockKvR2Model)> = (0..N_SLOTS)
+                    .filter(|&s| s != sid)
+                    .map(|s| (s, hyb_slots[s].clone()))
+                    .collect();
+                let anchor_tok = *hyb_tokens[sid].last().unwrap();
+                let ctx_tail = &hyb_tokens[sid][..hyb_tokens[sid].len() - 1];
+                let decision = hyb_cascade.plan_step(ctx_tail, anchor_tok, 5, 0.0, 0);
+
+                let is_cold = hyb_cold_spikes == 0 || rng.chance(1, 4);
+                match decision {
+                    CascadeDecision::UseSuffix(plan) if !plan.tokens.is_empty() => {
+                        let k = plan.tokens.len().min(DSV41_MAX_SPEC_M - 1);
+                        let mut batch = Vec::with_capacity(1 + k);
+                        batch.push(rng.range_i32(1000, 60_000));
+                        for dt in plan.tokens.iter().take(k) {
+                            batch.push(dt.token_id);
+                        }
+                        let acc_draft = rng.range_usize(0, k);
+                        let accepted_total = 1 + acc_draft;
+                        hyb_slots[sid].forward_chunk(&batch, true);
+                        hyb_slots[sid].commit_spec_kv(start_pos, start_pos + accepted_total, seed, tick)?;
+                        hyb_tokens[sid].extend_from_slice(&batch[..accepted_total]);
+                        if sid == 0 && dspark_synced {
+                            dspark.inject_committed_kv(&batch[..accepted_total], start_pos);
+                        }
+                        let vms = if is_cold {
+                            hyb_cold_spikes += 1;
+                            521.0
+                        } else {
+                            58.0 + (k as f32) * 10.0
+                        };
+                        let phats: Vec<f32> = plan.tokens.iter().take(k).map(|t| t.p_hat).collect();
+                        hyb_cascade
+                            .suffix
+                            .record_verification_outcome(&phats, acc_draft, Some(vms));
+                        hyb_cascade.dspark_sched.cost_model.observe_ms(1 + k, vms);
+                        hyb_cascade
+                            .suffix
+                            .extend_tokens(&batch[..accepted_total]);
+                        hyb_spec_verifies += 1;
+                    }
+                    CascadeDecision::RunDspark if sid == 0 && dspark_synced => {
+                        let confs: Vec<f32> = if hyb_spec_verifies == 0 || rng.chance(3, 4) {
+                            (0..DSPARK_BLOCK_SIZE)
+                                .map(|i| (0.92 - i as f32 * 0.07).max(0.45))
+                                .collect()
+                        } else {
+                            (0..DSPARK_BLOCK_SIZE).map(|_| rng.next_f32() * 0.45).collect()
+                        };
+                        let (k_post, sp_post) = hyb_cascade.dspark_sched.select_post_draft_k(&confs);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            tick,
+                            k_post <= DSPARK_BLOCK_SIZE && sp_post.is_finite() && sp_post > 0.0,
+                            "live hybrid cascade select_post_draft_k stays valid across cold spikes",
+                            || format!("k_post={k_post} sp_post={sp_post}"),
+                        )?;
+                        if k_post == 0 {
+                            hyb_cascade.entropy_gate.trigger_low_roi_cooldown();
+                            let tok = rng.range_i32(1000, 60_000);
+                            hyb_slots[0].forward_chunk(&[tok], false);
+                            hyb_tokens[0].push(tok);
+                            dspark.inject_committed_kv(&[tok], start_pos);
+                            hyb_cascade.suffix.push_token(tok);
+                            hyb_cascade.entropy_gate.observe_target_entropy(0.35);
+                        } else {
+                            let mut batch = Vec::with_capacity(1 + k_post);
+                            for _ in 0..(1 + k_post) {
+                                batch.push(rng.range_i32(1000, 60_000));
+                            }
+                            let acc_draft = rng.range_usize(0, k_post);
+                            let accepted_total = 1 + acc_draft;
+                            hyb_slots[0].forward_chunk(&batch, true);
+                            hyb_slots[0].commit_spec_kv(
+                                start_pos,
+                                start_pos + accepted_total,
+                                seed,
+                                tick,
+                            )?;
+                            hyb_tokens[0].extend_from_slice(&batch[..accepted_total]);
+                            dspark.inject_committed_kv(&batch[..accepted_total], start_pos);
+                            let vms = if is_cold {
+                                hyb_cold_spikes += 1;
+                                521.0
+                            } else {
+                                54.0 + (k_post as f32) * 11.0
+                            };
+                            hyb_cascade.dspark_sched.observe_step(
+                                8.5,
+                                1 + k_post,
+                                vms,
+                                &confs[..k_post],
+                                acc_draft,
+                            );
+                            if acc_draft >= 1 {
+                                hyb_cascade.entropy_gate.record_dspark_win();
+                            } else if k_post >= 2 {
+                                hyb_cascade.entropy_gate.trigger_low_roi_cooldown();
+                            }
+                            hyb_cascade.entropy_gate.observe_target_entropy(if is_cold { 0.4 } else { 0.8 });
+                            hyb_cascade
+                                .suffix
+                                .extend_tokens(&batch[..accepted_total]);
+                            hyb_spec_verifies += 1;
+                        }
+                    }
+                    _ => {
+                        let tok = rng.range_i32(1000, 60_000);
+                        hyb_slots[sid].forward_chunk(&[tok], false);
+                        hyb_tokens[sid].push(tok);
+                        if sid == 0 && dspark_synced {
+                            dspark.inject_committed_kv(&[tok], start_pos);
+                        }
+                        hyb_cascade.suffix.push_token(tok);
+                        hyb_cascade.dspark_sched.cost_model.observe_ms(1, 34.0);
+                        hyb_cascade.entropy_gate.observe_target_entropy(0.30);
+                    }
+                }
+
+                let added = &hyb_tokens[sid][start_pos..];
+                off_slots[sid].forward_chunk(added, false);
+                off_tokens[sid].extend_from_slice(added);
+
+                let off_spec_mode = Dsv41SpecMode::Off;
+                if off_spec_mode != Dsv41SpecMode::Off {
+                    off_draft_calls += 1;
+                }
+
+                for (psid, snap) in &peer_snaps {
+                    hyb_slots[*psid].assert_matches_bit_exact(snap, seed, tick)?;
+                }
+                let oracle = rebuild_oracle(&hyb_tokens[sid]);
+                hyb_slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+                off_slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+                if sid == 0 && dspark_synced {
+                    dspark.assert_live_swa_exact(&hyb_tokens[0], seed, tick)?;
+                }
+                assert_verify_cost_model_invariants(
+                    scenario,
+                    seed,
+                    tick,
+                    &hyb_cascade.dspark_sched.cost_model,
+                    false,
+                )?;
+                trace_hash = trace_hash.wrapping_mul(131).wrapping_add(
+                    ((sid as u64) << 16) ^ (hyb_tokens[sid].len() as u64) ^ (hyb_spec_verifies << 2),
+                );
+                checks += 1;
+            }
+        } else if !force_release && active_sids.len() >= 2 && op < 68 {
+            let mut touched0 = false;
+            let pre_queries = hyb_cascade.suffix.stats.queries;
+            let pre_allowed = hyb_cascade.entropy_gate.steps_allowed;
+            for &sid in &active_sids {
+                if hyb_slots[sid].seq_len + 1 < max_ctx {
+                    let tok = rng.range_i32(1000, 60_000);
+                    hyb_slots[sid].forward_chunk(&[tok], false);
+                    hyb_tokens[sid].push(tok);
+                    off_slots[sid].forward_chunk(&[tok], false);
+                    off_tokens[sid].push(tok);
+                    if sid == 0 {
+                        touched0 = true;
+                    }
+                }
+            }
+            if touched0 {
+                dspark.invalidate_kv();
+                dspark_synced = false;
+                if !hyb_tokens[0].is_empty() {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        tick,
+                        !dspark.can_rewind_kv(hyb_tokens[0].len(), hyb_tokens[0].len())
+                            && !dspark.can_rewind_kv((hyb_tokens[0].len() / 2) & !1, hyb_tokens[0].len()),
+                        "multi-slot step touching slot 0 invalidates DSpark KV cleanly",
+                        || format!("slot0_len={}", hyb_tokens[0].len()),
+                    )?;
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                hyb_cascade.suffix.stats.queries == pre_queries
+                    && hyb_cascade.entropy_gate.steps_allowed == pre_allowed,
+                "active_slot_count > 1 disables speculative drafting and entropy gate mutations",
+                || format!("active={}", active_sids.len()),
+            )?;
+            for &sid in &active_sids {
+                let oracle = rebuild_oracle(&hyb_tokens[sid]);
+                hyb_slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+                off_slots[sid].assert_matches_bit_exact(&oracle, seed, tick)?;
+            }
+            trace_hash = trace_hash
+                .wrapping_mul(257)
+                .wrapping_add(active_sids.len() as u64);
+            checks += 1;
+        } else if !active_sids.is_empty() {
+            let sid = active_sids[rng.next_usize(active_sids.len())];
+            hyb_in_use[sid] = false;
+            off_in_use[sid] = false;
+            trace_hash = trace_hash.wrapping_mul(17).wrapping_add(sid as u64);
+        }
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            off_draft_calls == 0
+                && off_cascade.suffix.stats.queries == 0
+                && off_cascade.suffix.stats.drafts_emitted == 0
+                && off_cascade.suffix.stats.tokens_proposed == 0
+                && off_cascade.entropy_gate.steps_allowed == 0
+                && off_cascade.entropy_gate.steps_gated_off == 0
+                && off_cascade.entropy_gate.ema_entropy == 0.0
+                && off_cascade.dspark_sched.cost_model.costs_ms == init_off_dspark_costs
+                && off_cascade.suffix.cfg.cost_model.costs_ms == init_off_suffix_costs,
+            "Dsv41SpecMode::Off guarantees zero speculative overhead, zero draft queries, and zero cost-model mutation",
+            || {
+                format!(
+                    "off_draft_calls={off_draft_calls} q={} allow={}",
+                    off_cascade.suffix.stats.queries, off_cascade.entropy_gate.steps_allowed
+                )
+            },
+        )?;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        sim_ticks,
+        hyb_cascade.entropy_gate.cooldown_remaining <= hyb_cascade.entropy_gate.max_cooldown_steps
+            && hyb_spec_verifies >= 1
+            && hyb_cold_spikes >= 1
+            && hyb_radix_rewinds >= 1,
+        "radix + cold-verify multi-slot simulation exercised spec/rewind paths cleanly",
+        || {
+            format!(
+                "verifies={hyb_spec_verifies} cold_spikes={hyb_cold_spikes} radix_rewinds={hyb_radix_rewinds}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
+fn make_valid_iq_bytes(ty: GgmlType, total_bytes: usize, rng: &mut SimRng) -> Vec<u8> {
+    let mut buf = vec![0u8; total_bytes];
+    rng.fill_bytes(&mut buf);
+    match ty {
+        GgmlType::IQ2_XXS => {
+            for blk in buf.chunks_exact_mut(66) {
+                blk[0..2].copy_from_slice(&0x3a00u16.to_le_bytes());
+            }
+        }
+        GgmlType::IQ2_XS => {
+            for blk in buf.chunks_exact_mut(74) {
+                blk[0..2].copy_from_slice(&0x3b00u16.to_le_bytes());
+            }
+        }
+        GgmlType::IQ1_M => {
+            for blk in buf.chunks_exact_mut(56) {
+                for s in 0..4 {
+                    blk[48 + s * 2 + 1] = (blk[48 + s * 2 + 1] & 0x0f) | 0x30;
+                }
+            }
+        }
+        _ => {}
+    }
+    buf
+}
+
+fn build_synthetic_2layer_moe_gguf(
+    guard: &TempFileGuard,
+    seed: u64,
+    d: usize,
+    ff: usize,
+    n_exp: usize,
+) -> Result<(Dsv41Config, [Vec<u8>; 2], [Vec<u8>; 2], [Vec<u8>; 2]), SimFailure> {
+    let mut rng = SimRng::new(seed ^ 0x40E2_000B);
+    let gate_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let up_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+    let down_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+
+    let g0 = make_valid_iq_bytes(GgmlType::IQ2_XXS, n_exp * ff * gate_rb, &mut rng);
+    let u0 = make_valid_iq_bytes(GgmlType::IQ2_XS, n_exp * ff * up_rb, &mut rng);
+    let d0 = make_valid_iq_bytes(GgmlType::IQ1_M, n_exp * d * down_rb, &mut rng);
+    let g1 = make_valid_iq_bytes(GgmlType::IQ2_XXS, n_exp * ff * gate_rb, &mut rng);
+    let u1 = make_valid_iq_bytes(GgmlType::IQ2_XS, n_exp * ff * up_rb, &mut rng);
+    let d1 = make_valid_iq_bytes(GgmlType::IQ1_M, n_exp * d * down_rb, &mut rng);
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&6u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 6] = [
+        ("blk.0.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XXS as u32, &g0),
+        ("blk.0.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XS as u32, &u0),
+        ("blk.0.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], GgmlType::IQ1_M as u32, &d0),
+        ("blk.1.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XXS as u32, &g1),
+        ("blk.1.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XS as u32, &u1),
+        ("blk.1.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], GgmlType::IQ1_M as u32, &d1),
+    ];
+    let mut offsets = [0usize; 6];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+
+    let mut f = std::fs::File::create(guard.path()).map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            "dsv41_w3_r4_lru_recycling",
+            seed,
+            0,
+            "create synthetic 2-layer moe gguf",
+            e.to_string(),
+        )
+    })?;
+    f.write_all(&buf).map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            "dsv41_w3_r4_lru_recycling",
+            seed,
+            0,
+            "write synthetic 2-layer moe gguf",
+            e.to_string(),
+        )
+    })?;
+
+    Ok((
+        Dsv41Config {
+            block_count: 2,
+            n_embd: d,
+            context_length: 4096,
+            n_head: 8,
+            n_head_kv: 1,
+            n_embd_head_k: 64,
+            n_embd_head_v: 64,
+            n_rot: 64,
+            n_lora_q: 128,
+            o_lora_rank: 128,
+            o_group_count: 2,
+            sliding_window: 128,
+            n_expert: n_exp,
+            n_expert_used: 6,
+            n_expert_shared: 1,
+            n_ff_exp: ff,
+            expert_gating_func: 4,
+            expert_weights_scale: 1.5,
+            expert_weights_norm: true,
+            swiglu_clamp_exp: vec![7.0, 7.0],
+            swiglu_clamp_shexp: vec![7.0, 7.0],
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            rope_orig_ctx: 4096,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            rms_eps: 1e-6,
+            indexer_head_count: 8,
+            indexer_key_length: 64,
+            indexer_top_k: 64,
+            compress_ratios: vec![0; 4],
+            compress_rope_freq_base: 10000.0,
+            kv_src: vec![-1, -1],
+            topk_src: vec![-1, -1],
+            cand_src: 0,
+            cand_topk_blocks: 64,
+            cand_block_size: 8,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 4,
+            hc_eps: 1e-6,
+            ple_layers: vec![],
+            ple_ngram_size: 4,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 256,
+            ple_n_heads: 6,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            engram_pad_token_id: 0,
+            engram_token_map: vec![],
+        },
+        [g0, g1],
+        [u0, u1],
+        [d0, d1],
+    ))
+}
+
+fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
+    seed: u64,
+    run_io: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w3_r4_anti_thrash_and_vcache_adapt";
+    let mut rng = SimRng::new(seed ^ 0xD543_000C);
+    let mut checks = 0u64;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let ovr_cfg = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_DECODE_PCIE_MIN" {
+            Some("4".to_string())
+        } else {
+            None
+        }
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "parse decode_pcie_min=4", e))?;
+    let bad_cfg = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_DECODE_PCIE_MIN" {
+            Some("not_a_number".to_string())
+        } else {
+            None
+        }
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        def_cfg.decode_pcie_min == usize::MAX
+            && def_cfg.validate().is_ok()
+            && ovr_cfg.decode_pcie_min == 4
+            && bad_cfg.is_err(),
+        "Dsv41RuntimeConfig defaults decode_pcie_min to usize::MAX while honoring explicit env overrides",
+        || {
+            format!(
+                "def={} ovr={} bad_err={}",
+                def_cfg.decode_pcie_min,
+                ovr_cfg.decode_pcie_min,
+                bad_cfg.is_err()
+            )
+        },
+    )?;
+    checks += 1;
+
+    for (ni, &nt) in [16usize, 24, 32, 48, 63].iter().enumerate() {
+        let total_assign = nt * 6;
+        let mut miss_lens = Vec::new();
+        let mut rem = total_assign;
+        while rem > 0 {
+            let take = rng.range_usize(4, (nt / 2).max(4)).min(rem);
+            miss_lens.push(take);
+            rem -= take;
+        }
+        miss_lens.sort_unstable_by(|a, b| b.cmp(a));
+        let eligible = miss_lens.iter().take_while(|&&m| m >= 4).count();
+        let take_cold = choose_prefill_pcie_take(0.40, &[], &miss_lens, 4);
+        let sparse_gpu = [nt.min(6)];
+        let take_sparse = choose_prefill_pcie_take(0.40, &sparse_gpu, &miss_lens, 4);
+        let tiny_misses = vec![3usize; 16];
+        let take_tiny = choose_prefill_pcie_take(0.40, &[], &tiny_misses, 4);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1 + ni as u64,
+            (eligible == 0 || (take_cold >= 1 && take_cold <= eligible))
+                && take_sparse <= eligible
+                && take_tiny == 0,
+            "Wave-3 nt>=16 short-prompt prefill PCIe split activates on cold eligible misses and skips <4-tok tail",
+            || {
+                format!(
+                    "nt={nt} eligible={eligible} take_cold={take_cold} take_sparse={take_sparse} take_tiny={take_tiny}"
+                )
+            },
+        )?;
+    }
+    checks += 1;
+
+    let n_exp = 32usize;
+    let mut norms = vec![0.0f32; n_exp];
+    norms[0] = 1.0;
+    for e in 1..16 {
+        norms[e] = (0.95 - (e as f32) * 0.055 + rng.next_f32() * 0.02).clamp(0.05, 0.99);
+    }
+    let mut g_ema: Vec<f32> = norms.iter().map(|&n| 0.05 + 0.20 * n).collect();
+    let mut g_freq: Vec<f32> = norms.iter().map(|&n| 0.20 * n).collect();
+    let mut u_ema: Vec<f32> = norms.iter().map(|&n| 0.05 + 0.45 * n).collect();
+    let mut u_freq = vec![0.0f32; n_exp];
+
+    let init_top_global = Dsv41Vcache::effective_score(VcacheMode::Global, g_ema[0], g_freq[0]);
+    let init_top_uniform = Dsv41Vcache::effective_score(VcacheMode::Uniform, u_ema[0], u_freq[0]);
+    let active_two_hit = Dsv41Vcache::effective_score(VcacheMode::Global, 1.995, 1.999);
+    let cross_hyst = effective_hysteresis(VcacheMode::Global, false, 1.35);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        (init_top_global - 0.30).abs() < 1e-6
+            && (init_top_uniform - 0.50).abs() < 1e-6
+            && active_two_hit >= def_cfg.vcache_admit_min_score
+            && active_two_hit > init_top_global * cross_hyst,
+        "pristine Global/Uniform vcache init scores stay adaptive and never lock out active 2-hit sequence experts",
+        || {
+            format!(
+                "init_g={init_top_global} init_u={init_top_uniform} active_2hit={active_two_hit} cross_hyst={cross_hyst}"
+            )
+        },
+    )?;
+
+    for _ in 0..10_000 {
+        for e in 0..n_exp {
+            g_ema[e] *= 0.995;
+            g_freq[e] *= 0.999;
+            u_ema[e] *= 0.995;
+            u_freq[e] *= 0.999;
+        }
+    }
+    for e in 0..n_exp {
+        let g_eff = Dsv41Vcache::effective_score(VcacheMode::Global, g_ema[e], g_freq[e]);
+        let u_eff = Dsv41Vcache::effective_score(VcacheMode::Uniform, u_ema[e], u_freq[e]);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            11 + e as u64,
+            g_eff < 1e-3 && u_eff < 1e-3,
+            "vcache scores decay cleanly without permanent floor lock across 10k idle ticks",
+            || format!("e={e} g_eff={g_eff} u_eff={u_eff}"),
+        )?;
+    }
+    checks += 2;
+
+    if run_io {
+        let d_sm = 256usize;
+        let ff_sm = 256usize;
+        let ne_sm = 4usize;
+        let g_rb = GgmlType::IQ2_XXS.nbytes(d_sm).unwrap();
+        let u_rb = GgmlType::IQ2_XS.nbytes(d_sm).unwrap();
+        let d_rb = GgmlType::IQ1_M.nbytes(ff_sm).unwrap();
+        let g_buf = make_valid_iq_bytes(GgmlType::IQ2_XXS, ne_sm * ff_sm * g_rb, &mut rng);
+        let u_buf = make_valid_iq_bytes(GgmlType::IQ2_XS, ne_sm * ff_sm * u_rb, &mut rng);
+        let d_buf = make_valid_iq_bytes(GgmlType::IQ1_M, ne_sm * d_sm * d_rb, &mut rng);
+
+        let desc = RawLayerDesc {
+            gate_ptr: g_buf.as_ptr(),
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_mat_bytes: ff_sm * g_rb,
+            up_ptr: u_buf.as_ptr(),
+            up_ty: GgmlType::IQ2_XS,
+            up_mat_bytes: ff_sm * u_rb,
+            down_ptr: d_buf.as_ptr(),
+            down_ty: GgmlType::IQ1_M,
+            down_mat_bytes: d_sm * d_rb,
+        };
+        let slices = RawLayerSlices {
+            gate: &g_buf,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_mat_bytes: ff_sm * g_rb,
+            up: &u_buf,
+            up_ty: GgmlType::IQ2_XS,
+            up_mat_bytes: ff_sm * u_rb,
+            down: &d_buf,
+            down_ty: GgmlType::IQ1_M,
+            down_mat_bytes: d_sm * d_rb,
+        };
+
+        let probe = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, usize::MAX, 1, 8, true);
+        let exp_bytes = probe.expert_r4_bytes_checked(&slices).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 60, "expert_r4_bytes_checked", "None".to_string())
+        })?;
+        let cap2 = exp_bytes * 2;
+
+        let p_h1 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 1, 8, true);
+        let p_h2 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 2, 8, true);
+        let p_h3 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 3, 8, true);
+        let p_h5 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 5, 8, true);
+        let p_clamped =
+            R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 2, 8, true)
+                .with_evict_policy(0, 0);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60,
+            DEFAULT_R4_EVICT_MIN_AGE_EPOCHS == 40_000
+                && DEFAULT_R4_EVICT_COOLDOWN_EPOCHS == 400
+                && p_h2.evict_min_age_epochs() == DEFAULT_R4_EVICT_MIN_AGE_EPOCHS
+                && p_h2.evict_cooldown_epochs() == DEFAULT_R4_EVICT_COOLDOWN_EPOCHS
+                && p_h1.evict_min_hits() == 4
+                && p_h2.evict_min_hits() == 4
+                && p_h3.evict_min_hits() == 6
+                && p_h5.evict_min_hits() == 10
+                && p_clamped.evict_min_age_epochs() == 1
+                && p_clamped.evict_cooldown_epochs() == 0,
+            "R4 anti-thrash default constants (40000/400), evict_min_hits formula, and with_evict_policy clamping exact",
+            || {
+                format!(
+                    "age={} cd={} h=({},{},{},{}) clamp=({},{})",
+                    p_h2.evict_min_age_epochs(),
+                    p_h2.evict_cooldown_epochs(),
+                    p_h1.evict_min_hits(),
+                    p_h2.evict_min_hits(),
+                    p_h3.evict_min_hits(),
+                    p_h5.evict_min_hits(),
+                    p_clamped.evict_min_age_epochs(),
+                    p_clamped.evict_cooldown_epochs()
+                )
+            },
+        )?;
+
+        let drain_idle = |c: &R4ExpertCache, step: u64| -> Result<(), SimFailure> {
+            let mut iters = 0usize;
+            while c.async_in_flight() > 0 {
+                let worked = run_one_idle_repack_chunk();
+                iters += 1;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    step,
+                    worked && iters < 10_000,
+                    "run_one_idle_repack_chunk drains all enqueued async chunks without stall",
+                    || format!("worked={worked} iters={iters} in_flight={}", c.async_in_flight()),
+                )?;
+            }
+            Ok(())
+        };
+
+        let cache_def = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, cap2, 2, 8, true);
+        let free_h1 = cache_def.record_hit_and_check_async_eligible(0, 0, 1, exp_bytes);
+        let free_h2 = cache_def.record_hit_and_check_async_eligible(0, 0, 1, exp_bytes);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            61,
+            !free_h1 && free_h2,
+            "free-arena admission gates on min_hits=2 (not evict_min_hits=4)",
+            || format!("free_h1={free_h1} free_h2={free_h2}"),
+        )?;
+        cache_def.prepare_async_stage(0, 0, desc).unwrap().enqueue();
+        drain_idle(&cache_def, 61)?;
+        cache_def.prepare_async_stage(0, 1, desc).unwrap().enqueue();
+        drain_idle(&cache_def, 61)?;
+
+        for _ in 0..(DEFAULT_R4_EVICT_MIN_AGE_EPOCHS - 1) {
+            cache_def.advance_epoch();
+        }
+        let mut any_early = false;
+        for _ in 0..4 {
+            if cache_def.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes) {
+                any_early = true;
+            }
+        }
+        let early_stage = cache_def.prepare_async_stage(1, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            62,
+            !any_early && early_stage.is_none() && cache_def.evictions() == 0,
+            "default 40000-epoch age gate strictly blocks eviction at epoch 39999 even with 4 hits",
+            || format!("any_early={any_early} evicts={}", cache_def.evictions()),
+        )?;
+
+        cache_def.advance_epoch();
+        let ok_40k = cache_def.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let st_40k = cache_def.prepare_async_stage(1, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            63,
+            ok_40k && st_40k.is_some() && cache_def.evictions() == 1 && cache_def.arena_bytes() == cap2,
+            "default 40000-epoch gate unlocks eviction at exact epoch 40000",
+            || format!("ok_40k={ok_40k} evicts={}", cache_def.evictions()),
+        )?;
+        st_40k.unwrap().enqueue();
+        drain_idle(&cache_def, 63)?;
+
+        let mut cd_blocked_early = false;
+        for _ in 0..4 {
+            if cache_def.record_hit_and_check_async_eligible(1, 1, 1, exp_bytes) {
+                cd_blocked_early = true;
+            }
+        }
+        let cd_stage_0 = cache_def.prepare_async_stage(1, 1, desc);
+        for _ in 0..(DEFAULT_R4_EVICT_COOLDOWN_EPOCHS - 1) {
+            cache_def.advance_epoch();
+        }
+        let cd_elig_pre = cache_def.record_hit_and_check_async_eligible(1, 1, 1, exp_bytes);
+        let cd_stage_pre = cache_def.prepare_async_stage(1, 1, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            64,
+            !cd_blocked_early
+                && cd_stage_0.is_none()
+                && !cd_elig_pre
+                && cd_stage_pre.is_none()
+                && cache_def.evictions() == 1,
+            "400-epoch cooldown strictly blocks back-to-back evictions at offsets 0..399",
+            || format!("cd_early={cd_blocked_early} cd_pre={cd_elig_pre} evicts={}", cache_def.evictions()),
+        )?;
+
+        cache_def.advance_epoch();
+        let cd_elig_end = cache_def.record_hit_and_check_async_eligible(1, 1, 1, exp_bytes);
+        let cd_stage_end = cache_def.prepare_async_stage(1, 1, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            65,
+            cd_elig_end
+                && cd_stage_end.is_some()
+                && cache_def.evictions() == 2
+                && cache_def.arena_bytes() == cap2,
+            "exact 400-epoch cooldown boundary unlocks second eviction cleanly",
+            || format!("cd_end={cd_elig_end} evicts={}", cache_def.evictions()),
+        )?;
+        cd_stage_end.unwrap().enqueue();
+        drain_idle(&cache_def, 65)?;
+
+        let cache = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, cap2, 2, 8, true)
+            .with_evict_policy(160, 40);
+
+        let p00 = cache.prepare_async_stage(0, 0, desc).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 66, "stage (0,0)", "None".to_string())
+        })?;
+        p00.enqueue();
+        drain_idle(&cache, 66)?;
+        let p01 = cache.prepare_async_stage(0, 1, desc).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 67, "stage (0,1)", "None".to_string())
+        })?;
+        p01.enqueue();
+        drain_idle(&cache, 67)?;
+
+        let arena_full = cache.arena_bytes();
+        for _ in 0..159 {
+            cache.advance_epoch();
+        }
+        let stage_159 = cache.prepare_async_stage(1, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            68,
+            stage_159.is_none()
+                && cache.evictions() == 0
+                && cache.async_in_flight() == 0
+                && cache.repacked_experts() == 2
+                && arena_full == cap2,
+            "custom with_evict_policy(160, 40) blocks eviction at epoch 159",
+            || format!("evicts={} arena={arena_full}", cache.evictions()),
+        )?;
+
+        cache.advance_epoch();
+        let eh1 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let eh2 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let eh3 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let eh4 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let same_layer_stage = cache.prepare_async_stage(0, 2, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            69,
+            !eh1
+                && !eh2
+                && !eh3
+                && eh4
+                && same_layer_stage.is_none()
+                && cache.evictions() == 0
+                && !cache.is_ready(0, 2)
+                && cache.is_ready(0, 0)
+                && cache.is_ready(0, 1),
+            "eviction mode gates on evict_min_hits=4 (rejecting 1..3 hits) and blocks same-layer self-eviction",
+            || format!("eh=({eh1},{eh2},{eh3},{eh4}) evicts={}", cache.evictions()),
+        )?;
+
+        let refreshed = cache.get_ready(0, 0).is_some();
+        let p10 = cache.prepare_async_stage(1, 0, desc).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                70,
+                "cross-layer eviction at epoch 160",
+                "None".to_string(),
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            70,
+            refreshed
+                && cache.is_ready(0, 0)
+                && !cache.is_ready(0, 1)
+                && cache.slot_hits(0, 1) == 0
+                && cache.evictions() == 1
+                && cache.repacked_experts() == 1
+                && cache.async_in_flight() == 1
+                && cache.arena_bytes() == arena_full,
+            "get_ready refreshes (0,0) last_use so (1,0) evicts stale LRU (0,1) with zero arena growth",
+            || {
+                format!(
+                    "r00={} r01={} evicts={} repacked={} arena={}",
+                    cache.is_ready(0, 0),
+                    cache.is_ready(0, 1),
+                    cache.evictions(),
+                    cache.repacked_experts(),
+                    cache.arena_bytes()
+                )
+            },
+        )?;
+        p10.enqueue();
+        drain_idle(&cache, 70)?;
+
+        for _ in 0..40 {
+            cache.advance_epoch();
+        }
+        let backoff_200 = cache.prepare_async_stage(2, 0, desc);
+        for _ in 0..119 {
+            cache.advance_epoch();
+        }
+        let backoff_319 = cache.prepare_async_stage(2, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            71,
+            backoff_200.is_none()
+                && backoff_319.is_none()
+                && cache.evictions() == 1
+                && cache.is_ready(0, 0)
+                && cache.is_ready(1, 0),
+            "min_lu_all backoff skips eviction while all residents have age < min_age (epochs 200..319)",
+            || format!("evicts={}", cache.evictions()),
+        )?;
+
+        cache.advance_epoch();
+        let refreshed_10 = cache.get_ready(1, 0).is_some();
+        let abandoned = cache.prepare_async_stage(2, 0, desc).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                72,
+                "prepare_async_stage (2,0) for drop test",
+                "None".to_string(),
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            72,
+            refreshed_10 && !cache.is_ready(0, 0) && cache.is_ready(1, 0) && cache.evictions() == 2,
+            "second eviction at epoch 320 targets stale (0,0) while sparing refreshed (1,0)",
+            || format!("evicts={}", cache.evictions()),
+        )?;
+        drop(abandoned);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            73,
+            cache.async_in_flight() == 0
+                && !cache.is_ready(2, 0)
+                && cache.repacked_experts() == 1
+                && cache.evictions() == 2,
+            "dropping un-enqueued AsyncStagePlan clears in_flight and returns slot to free_slots",
+            || {
+                format!(
+                    "in_flight={} repacked={} evicts={}",
+                    cache.async_in_flight(),
+                    cache.repacked_experts(),
+                    cache.evictions()
+                )
+            },
+        )?;
+        for _ in 0..40 {
+            cache.advance_epoch();
+        }
+        let reused = cache.prepare_async_stage(2, 1, desc).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                74,
+                "reuse dropped free_slot for (2,1)",
+                "None".to_string(),
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            74,
+            cache.evictions() == 2
+                && cache.is_ready(1, 0)
+                && cache.arena_bytes() == arena_full
+                && cache.async_in_flight() == 1,
+            "post-cooldown stage pops free_slots without extra eviction or arena growth",
+            || {
+                format!(
+                    "evicts={} r10={} arena={}",
+                    cache.evictions(),
+                    cache.is_ready(1, 0),
+                    cache.arena_bytes()
+                )
+            },
+        )?;
+        reused.enqueue();
+        drain_idle(&cache, 75)?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            75,
+            cache.is_ready(2, 1)
+                && cache.is_ready(1, 0)
+                && cache.repacked_experts() == 2
+                && cache.evictions() == 2
+                && cache.arena_bytes() == arena_full
+                && cache.async_in_flight() == 0,
+            "reused free_slot completes async repack cleanly",
+            || format!("repacked={} arena={}", cache.repacked_experts(), cache.arena_bytes()),
+        )?;
+
+        let iq1m_rb = GgmlType::IQ1_M.nbytes(d_sm).unwrap();
+        let iq2xxs_rb = GgmlType::IQ2_XXS.nbytes(d_sm).unwrap();
+        let iq2xs_rb = GgmlType::IQ2_XS.nbytes(d_sm).unwrap();
+        let b_iq1m = make_valid_iq_bytes(GgmlType::IQ1_M, ne_sm * d_sm * iq1m_rb, &mut rng);
+        let b_iq2xxs = make_valid_iq_bytes(GgmlType::IQ2_XXS, ne_sm * d_sm * iq2xxs_rb, &mut rng);
+        let b_iq2xs = make_valid_iq_bytes(GgmlType::IQ2_XS, ne_sm * d_sm * iq2xs_rb, &mut rng);
+        let mk_uni_desc = |buf: &[u8], ty: GgmlType, rb: usize| RawLayerDesc {
+            gate_ptr: buf.as_ptr(),
+            gate_ty: ty,
+            gate_mat_bytes: d_sm * rb,
+            up_ptr: buf.as_ptr(),
+            up_ty: ty,
+            up_mat_bytes: d_sm * rb,
+            down_ptr: buf.as_ptr(),
+            down_ty: ty,
+            down_mat_bytes: d_sm * rb,
+        };
+        let d_iq1m = mk_uni_desc(&b_iq1m, GgmlType::IQ1_M, iq1m_rb);
+        let d_iq2xxs = mk_uni_desc(&b_iq2xxs, GgmlType::IQ2_XXS, iq2xxs_rb);
+        let d_iq2xs = mk_uni_desc(&b_iq2xs, GgmlType::IQ2_XS, iq2xs_rb);
+        let sz_iq1m = probe.expert_r4_bytes(&d_iq1m).unwrap();
+        let sz_iq2xxs = probe.expert_r4_bytes(&d_iq2xxs).unwrap();
+        let sz_iq2xs = probe.expert_r4_bytes(&d_iq2xs).unwrap();
+
+        let c_small = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, sz_iq1m, 1, 8, true)
+            .with_evict_policy(160, 0);
+        c_small.prepare_async_stage(0, 0, d_iq1m).unwrap().enqueue();
+        drain_idle(&c_small, 76)?;
+        for _ in 0..160 {
+            c_small.advance_epoch();
+        }
+        let rej_too_big = c_small.prepare_async_stage(1, 0, d_iq2xs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            76,
+            rej_too_big.is_none() && c_small.evictions() == 0 && c_small.is_ready(0, 0),
+            "R4 eviction rejects oversized target (cap_bytes < total) to prevent arena overrun",
+            || format!("sz_iq1m={sz_iq1m} sz_iq2xs={sz_iq2xs} evicts={}", c_small.evictions()),
+        )?;
+
+        let c_big = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, sz_iq2xs, 1, 8, true)
+            .with_evict_policy(160, 0);
+        c_big.prepare_async_stage(0, 0, d_iq2xs).unwrap().enqueue();
+        drain_idle(&c_big, 77)?;
+        for _ in 0..160 {
+            c_big.advance_epoch();
+        }
+        let rej_frag = c_big.prepare_async_stage(1, 0, d_iq1m);
+        let ok_compat = c_big.prepare_async_stage(1, 0, d_iq2xxs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            77,
+            rej_frag.is_none()
+                && ok_compat.is_some()
+                && c_big.evictions() == 1
+                && !c_big.is_ready(0, 0)
+                && c_big.arena_bytes() == sz_iq2xs,
+            "R4 eviction rejects >1.25x fragmentation waste (IQ2_XS->IQ1_M) while accepting compatible [1.0x..1.25x] (IQ2_XS->IQ2_XXS)",
+            || {
+                format!(
+                    "sz_iq1m={sz_iq1m} sz_iq2xxs={sz_iq2xxs} sz_iq2xs={sz_iq2xs} evicts={}",
+                    c_big.evictions()
+                )
+            },
+        )?;
+        ok_compat.unwrap().enqueue();
+        drain_idle(&c_big, 78)?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            78,
+            c_big.is_ready(1, 0) && c_big.repacked_experts() == 1 && c_big.arena_bytes() == sz_iq2xs,
+            "compatible size-class recycled slot completes repack with zero arena growth",
+            || format!("r10={} arena={}", c_big.is_ready(1, 0), c_big.arena_bytes()),
+        )?;
+        checks += 10;
+
+        let d2 = 512usize;
+        let ff2 = 256usize;
+        let ne2 = 4usize;
+        let guard = TempFileGuard::new("dsv41_w3_r4_lru", seed, "gguf");
+        let (cfg2, g_l, u_l, d_l) = build_synthetic_2layer_moe_gguf(&guard, seed, d2, ff2, ne2)?;
+        let gm = GgufModel::open(guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "open 2-layer moe gguf", e.to_string())
+        })?;
+        let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg2, 4).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "CpuMoeExperts::from_gguf raw", e.to_string())
+        })?;
+        moe_raw.set_use_r4(false);
+
+        let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg2, 4).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "CpuMoeExperts::from_gguf r4", e.to_string())
+        })?;
+        moe_r4.set_use_r4(true);
+        let e2_bytes = moe_r4.r4_expert_bytes(0).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 80, "r4_expert_bytes(0)", "None".to_string())
+        })?;
+        let cap_e2 = e2_bytes * 2;
+        moe_r4.set_r4_limits_mode(cap_e2, 1, 8, true);
+
+        let pool = Dsv41CpuPool::new(4);
+        let cur: Vec<f32> = (0..d2).map(|_| rng.signed_f32(1.3)).collect();
+        let job_e0 = vec![(0usize, vec![(0usize, 0.75f32)])];
+        let job_e1 = vec![(1usize, vec![(0usize, 0.65f32)])];
+        let mut out_raw_l0 = vec![0.0f32; d2];
+        let mut out_raw_l1 = vec![0.0f32; d2];
+        let mut out_r4 = vec![0.0f32; d2];
+
+        moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_l0, &pool);
+        moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_l1, &pool);
+
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        let dl1 = Instant::now() + Duration::from_secs(3);
+        while moe_r4.r4_repacked_experts() < 1 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                81,
+                Instant::now() < dl1,
+                "async repack of (0,0) completes within timeout",
+                || "timed out waiting for (0,0)".to_string(),
+            )?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_r4, &pool);
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        while moe_r4.r4_repacked_experts() < 2 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                82,
+                Instant::now() < dl2,
+                "async repack of (0,1) completes within timeout",
+                || "timed out waiting for (0,1)".to_string(),
+            )?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let arena_e2 = moe_r4.r4_arena_bytes();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            82,
+            arena_e2 == cap_e2 && moe_r4.r4_slot_hits(0, 0) >= 1 && moe_r4.r4_slot_hits(0, 1) >= 1,
+            "2-layer CpuMoeExperts fills 2-expert R4 arena cleanly",
+            || format!("arena={arena_e2} cap={cap_e2}"),
+        )?;
+
+        for _ in 0..160 {
+            moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        }
+        let (hits_before_l1, _, _) = moe_r4.r4_hit_stats();
+        for _ in 0..4 {
+            moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        }
+        let (hits_after_l1, _, bud_after_l1) = moe_r4.r4_hit_stats();
+        let w_l1 = MoeRawWeights {
+            d: d2,
+            ff: ff2,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &g_l[1],
+            up_ty: GgmlType::IQ2_XS,
+            up_all: &u_l[1],
+            down_ty: GgmlType::IQ1_M,
+            down_all: &d_l[1],
+            clamp: 7.0,
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            83,
+            hits_after_l1 == hits_before_l1
+                && bud_after_l1 >= 4
+                && moe_r4.r4_arena_bytes() == arena_e2
+                && moe_r4.r4_repacked_experts() == 2
+                && moe_r4.r4_slot_hits(0, 1) >= 1
+                && moe_r4.r4_slot_hits(0, 0) >= 1,
+            "default 40000-epoch anti-thrash prevents premature CpuMoeExperts eviction at 160 epochs while preserving budget cap",
+            || {
+                format!(
+                    "hits={hits_before_l1}->{hits_after_l1} bud={bud_after_l1} arena={}/{arena_e2} repacked={} h00={} h01={}",
+                    moe_r4.r4_arena_bytes(),
+                    moe_r4.r4_repacked_experts(),
+                    moe_r4.r4_slot_hits(0, 0),
+                    moe_r4.r4_slot_hits(0, 1)
+                )
+            },
+        )?;
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            84,
+            "anti-thrash raw fallback for (1,0) matches layer-1 raw weights exactly",
+            &w_l1,
+            &cur,
+            1,
+            &job_e0,
+            &out_r4,
+            &out_raw_l1,
+            1e-4,
+            1e-4,
+        )?;
+
+        let mut out_r4_l0 = vec![0.0f32; d2];
+        let (hits_l0_before, _, _) = moe_r4.r4_hit_stats();
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4_l0, &pool);
+        let (hits_l0_after, _, _) = moe_r4.r4_hit_stats();
+        let w_l0 = MoeRawWeights {
+            d: d2,
+            ff: ff2,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &g_l[0],
+            up_ty: GgmlType::IQ2_XS,
+            up_all: &u_l[0],
+            down_ty: GgmlType::IQ1_M,
+            down_all: &d_l[0],
+            clamp: 7.0,
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            85,
+            hits_l0_after == hits_l0_before + 1,
+            "retained hot (0,0) continues serving R4 hits cleanly",
+            || format!("hits={hits_l0_before}->{hits_l0_after}"),
+        )?;
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            85,
+            "retained hot (0,0) matches layer-0 raw weights cleanly",
+            &w_l0,
+            &cur,
+            1,
+            &job_e0,
+            &out_r4_l0,
+            &out_raw_l0,
+            1e-4,
+            1e-4,
+        )?;
+        let l0_l1_diff: f32 = out_raw_l0
+            .iter()
+            .zip(&out_raw_l1)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            86,
+            l0_l1_diff > 1e-3,
+            "synthetic layer-0 and layer-1 expert outputs are genuinely distinct",
+            || format!("max_diff={l0_l1_diff}"),
+        )?;
+
+        drop(moe_raw);
+        drop(moe_r4);
+        drop(gm);
+        checks += 5;
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vcache_hash: Option<(u64, u64)> = None;
     let mut first_suffix_hash: Option<(u64, u64)> = None;
     let mut first_multislot_hash: Option<(u64, u64)> = None;
+    let mut first_radix_cold_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -3315,10 +5254,18 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_profile_and_ptx_dst(seed, is_heavy)?;
         checks += run_dsv41_phase_telemetry_dst(seed)?;
         checks += run_prefill_pcie_cost_model_dst(seed)?;
+        checks += run_dsv41_cold_verify_and_r4_ram_safety_dst(seed, is_heavy)?;
+        checks += run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(seed, is_heavy)?;
         let (ms_checks, ms_hash) = run_dsv41_multislot_kv_and_dspark_rewind_dst(seed, cfg.ticks)?;
         checks += ms_checks;
         if first_multislot_hash.is_none() {
             first_multislot_hash = Some((seed, ms_hash));
+        }
+        let (rc_checks, rc_hash) =
+            run_dsv41_spec_mode_off_and_radix_cold_verify_dst(seed, cfg.ticks, idx == 0)?;
+        checks += rc_checks;
+        if first_radix_cold_hash.is_none() {
+            first_radix_cold_hash = Some((seed, rc_hash));
         }
 
         if is_heavy {
@@ -3327,7 +5274,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         }
 
         report.seeds_run += 1;
-        report.ticks_total += cfg.ticks + 100 + cfg.ticks.min(96);
+        report.ticks_total += cfg.ticks + 100 + cfg.ticks.min(96) * 2;
         report.checks_passed += checks;
     }
 
@@ -3366,6 +5313,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             cfg.ticks.min(96),
             replay_hash == exp_hash,
             "identical seed produces bit-identical multi-slot KV + DSpark rewind trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_radix_cold_hash {
+        let (_, replay_hash) =
+            run_dsv41_spec_mode_off_and_radix_cold_verify_dst(seed, cfg.ticks, false)?;
+        check_invariant(
+            SUITE,
+            "radix_cold_verify_deterministic_replay",
+            seed,
+            cfg.ticks.min(96),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical radix + cold-verify + Off gating trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

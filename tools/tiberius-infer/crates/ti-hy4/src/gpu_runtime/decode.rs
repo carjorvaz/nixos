@@ -402,25 +402,48 @@ impl Hy4GpuRuntime {
                 continue;
             }
 
+            let use_f16_zin_d2h = m > ATTN_SUBCHUNK && m * HY4_D * 2 <= self.d_q_b.bytes();
+            if use_f16_zin_d2h {
+                self.f32_to_f16_range(
+                    self.d_z_in.as_device_ptr(),
+                    self.d_q_b.as_device_ptr(),
+                    m * HY4_D,
+                )?;
+            }
             self.ev_router_ready.record(&self.stream)?;
             self.stream_d2h.wait_event(&self.ev_router_ready)?;
             let n_pairs = m * HY4_TOPK;
-            // SAFETY: pinned h_eids, h_ew, and h_z_in buffers are sized for max_chunk * HY4_TOPK and max_chunk * HY4_D.
+            // SAFETY: pinned h_eids, h_ew, and h_z_in buffers are sized for max_chunk * HY4_TOPK and max_chunk * HY4_D f32s.
             unsafe {
                 let eids_host =
                     core::slice::from_raw_parts_mut(self.h_eids.as_mut_ptr() as *mut i32, n_pairs);
                 let ew_host =
                     core::slice::from_raw_parts_mut(self.h_ew.as_mut_ptr() as *mut f32, n_pairs);
-                let zin_host =
-                    core::slice::from_raw_parts_mut(self.h_z_in.as_mut_ptr() as *mut f32, m * HY4_D);
                 self.d_eids.download_async(eids_host, &self.stream_d2h)?;
                 self.d_ew.download_async(ew_host, &self.stream_d2h)?;
-                self.d_z_in.download_async(zin_host, &self.stream_d2h)?;
+                if use_f16_zin_d2h {
+                    let zin_f16_host = core::slice::from_raw_parts_mut(
+                        self.h_z_in.as_mut_ptr() as *mut u16,
+                        m * HY4_D,
+                    );
+                    self.d_q_b.download_async(zin_f16_host, &self.stream_d2h)?;
+                } else {
+                    let zin_host = core::slice::from_raw_parts_mut(
+                        self.h_z_in.as_mut_ptr() as *mut f32,
+                        m * HY4_D,
+                    );
+                    self.d_z_in.download_async(zin_host, &self.stream_d2h)?;
+                }
             }
             self.ev_d2h_done.record(&self.stream_d2h)?;
+            let zin_d2h_bytes = if use_f16_zin_d2h {
+                m * HY4_D * 2
+            } else {
+                m * HY4_D * 4
+            };
             step_telem.pcie_bytes_moved = step_telem
                 .pcie_bytes_moved
-                .saturating_add((n_pairs * 8 + m * HY4_D * 4) as u64);
+                .saturating_add((n_pairs * 8 + zin_d2h_bytes) as u64);
 
             if has_graph_ready {
                 self.decode_graphs[&m].part_b[il]
@@ -502,7 +525,9 @@ impl Hy4GpuRuntime {
                         if is_prefill {
                             pf_vcache_cnt[e] = pf_vcache_cnt[e].saturating_add(1);
                         } else {
-                            self.vcache.record_access(ml, e, ew);
+                            let res_slot = self.vram_experts[base_ml + e]
+                                .and_then(|ge| (ge.vcache_slot >= 0).then_some(ge.vcache_slot as usize));
+                            self.vcache.touch_decode_hit(ml, e, ew, res_slot);
                         }
                     }
                     if self.vram_experts_loaded > 0
@@ -661,11 +686,8 @@ impl Hy4GpuRuntime {
             }
 
             let t_cpu_start = Instant::now();
+            let cpu_hi = !allow_expert_fp16;
             let cpu_gen = if has_cpu {
-                // SAFETY: ev_d2h_done synchronized; h_z_in holds m * HY4_D valid f32s.
-                let zin_host = unsafe {
-                    core::slice::from_raw_parts(self.h_z_in.as_ptr() as *const f32, m * HY4_D)
-                };
                 // SAFETY: ev_d2h_done synchronized; h_ew holds n_pairs valid f32s.
                 let ew_host = unsafe {
                     core::slice::from_raw_parts(self.h_ew.as_ptr() as *const f32, n_pairs)
@@ -677,35 +699,65 @@ impl Hy4GpuRuntime {
                         m * HY4_D,
                     )
                 };
-                Some(self.moe_pool.submit_layer_async(
-                    &self.weights.arena,
-                    ml,
-                    m,
-                    zin_host,
-                    &self.scratch_cpu_eids[..n_pairs],
-                    ew_host,
-                    zcpu_host,
-                    self.moe_hi,
-                    2,
-                ))
+                if use_f16_zin_d2h {
+                    // SAFETY: ev_d2h_done synchronized; h_z_in holds m * HY4_D valid u16 fp16 values.
+                    let zin_f16_host = unsafe {
+                        core::slice::from_raw_parts(self.h_z_in.as_ptr() as *const u16, m * HY4_D)
+                    };
+                    Some(self.moe_pool.submit_layer_f16_async(
+                        &self.weights.arena,
+                        ml,
+                        m,
+                        zin_f16_host,
+                        &self.scratch_cpu_eids[..n_pairs],
+                        ew_host,
+                        zcpu_host,
+                        cpu_hi,
+                        2,
+                    ))
+                } else {
+                    // SAFETY: ev_d2h_done synchronized; h_z_in holds m * HY4_D valid f32s.
+                    let zin_host = unsafe {
+                        core::slice::from_raw_parts(self.h_z_in.as_ptr() as *const f32, m * HY4_D)
+                    };
+                    Some(self.moe_pool.submit_layer_f32_async(
+                        &self.weights.arena,
+                        ml,
+                        m,
+                        zin_host,
+                        &self.scratch_cpu_eids[..n_pairs],
+                        ew_host,
+                        zcpu_host,
+                        cpu_hi,
+                        2,
+                    ))
+                }
             } else {
                 None
             };
 
             if is_prefill && self.vcache.n_slots > 0 {
+                let large_prefill = m >= ATTN_SUBCHUNK;
                 for (e, &cnt) in pf_vcache_cnt.iter().enumerate() {
                     if cnt > 0 {
-                        let reps = if cnt >= 64 {
-                            4usize
-                        } else if cnt >= 16 {
-                            3usize
-                        } else if cnt >= 4 {
-                            2usize
+                        let res_slot = self.vram_experts[base_ml + e]
+                            .and_then(|ge| (ge.vcache_slot >= 0).then_some(ge.vcache_slot as usize));
+                        if large_prefill {
+                            self.vcache.record_prefill_chunk_access(ml, e, cnt, res_slot);
                         } else {
-                            1usize
-                        };
-                        for _ in 0..reps {
-                            self.vcache.record_access(ml, e, 0.0625);
+                            let reps = if cnt >= 64 {
+                                4usize
+                            } else if cnt >= 16 {
+                                3usize
+                            } else if cnt >= 4 {
+                                2usize
+                            } else {
+                                1usize
+                            };
+                            self.vcache.touch_decode_hit(ml, e, 0.0625, res_slot);
+                            for _ in 1..reps {
+                                self.vcache.record_access(ml, e, 0.0625);
+                            }
                         }
                     }
                 }
@@ -972,16 +1024,18 @@ impl Hy4GpuRuntime {
                                 && d2d_swaps < PREFILL_D2D_MAX_SWAPS_PER_LAYER
                             {
                                 if let Some(ref vram_buf) = self.d_vram_experts {
-                                    if let Some(cmd) = self.vcache.try_promote_eid_with_active(
-                                        ml,
-                                        eid,
-                                        &mut self.vram_experts,
-                                        body_bytes,
-                                        dn_off,
-                                        gu_code,
-                                        dn_code,
-                                        Some(&active_mask),
-                                    ) {
+                                    if let Some(cmd) =
+                                        self.vcache.try_promote_prefill_eid_with_active(
+                                            ml,
+                                            eid,
+                                            &mut self.vram_experts,
+                                            body_bytes,
+                                            dn_off,
+                                            gu_code,
+                                            dn_code,
+                                            Some(&active_mask),
+                                        )
+                                    {
                                         vram_buf.copy_from_dev_async(
                                             cmd.dev_offset,
                                             scratch_ptr,
@@ -1463,7 +1517,7 @@ impl Hy4GpuRuntime {
             self.vcache.advance_step();
             if m >= 16 && step_d2d_swaps < 64 {
                 let t_reb = Instant::now();
-                let reb_bytes = self.rebalance_vcache_prefill()?;
+                let reb_bytes = self.rebalance_vcache_prefill(m >= ATTN_SUBCHUNK)?;
                 step_telem.pcie_bytes_moved =
                     step_telem.pcie_bytes_moved.saturating_add(reb_bytes);
                 step_telem.pcie_dma_us = step_telem
@@ -2175,6 +2229,323 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
+    fn launch_dfly_mtp_fuse(&self, b: usize, hi: bool, fp16_i: i32) -> Result<(), String> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| "missing dfly state".to_string())?;
+        let cfg = self.cfg();
+        {
+            let (mut pw, mut pids, mut pout) = (
+                self.head.embed_ptr,
+                self.d_ids.as_device_ptr(),
+                dfly.d_h.as_device_ptr(),
+            );
+            let (mut m_i, mut hid_i) = (b as i32, DFLY_HIDDEN as i32);
+            // SAFETY: embed_ptr, d_ids, and dfly.d_h hold b <= DFLY_BMAX rows of DFLY_HIDDEN.
+            unsafe {
+                let mut a: [*mut c_void; 5] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pids as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut hid_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_embed_s8k.launch(
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        {
+            let (mut px, mut pw, mut po) = (
+                dfly.d_h.as_device_ptr(),
+                dfly.mtp_enorm_ptr,
+                dfly.d_hcin.as_device_ptr(),
+            );
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
+            // SAFETY: dfly.d_h, mtp_enorm_ptr, and dfly.d_hcin hold DFLY_HIDDEN elements.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels
+                    .k_rmsnorm
+                    .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+            }
+            let (mut ph, mut pnw, mut po2) = (
+                self.d_o_proj.as_device_ptr(),
+                dfly.mtp_hnorm_ptr,
+                dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
+            );
+            // SAFETY: d_o_proj staged hidden row, mtp_hnorm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut ph as *mut _ as *mut c_void,
+                    &mut pnw as *mut _ as *mut c_void,
+                    &mut po2 as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels
+                    .k_rmsnorm
+                    .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+            }
+            self.desc_linear_t(
+                &dfly.mtp_eh_proj,
+                dfly.d_hcin.as_device_ptr(),
+                self.d_cur.as_device_ptr(),
+                1,
+                hi,
+            )?;
+            let (mut pdst, mut pgate, mut pdel) = (
+                dfly.d_h.as_device_ptr(),
+                dfly.mtp_gate_ptr,
+                self.d_cur.as_device_ptr(),
+            );
+            let mut d_i = DFLY_HIDDEN as i32;
+            // SAFETY: dfly.d_h, mtp_gate_ptr, and d_cur hold DFLY_HIDDEN elements.
+            unsafe {
+                let mut a: [*mut c_void; 4] = [
+                    &mut pdst as *mut _ as *mut c_void,
+                    &mut pgate as *mut _ as *mut c_void,
+                    &mut pdel as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_dfly_mtp_add.launch(
+                    (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dfly_hc_step(
+        &self,
+        j: usize,
+        check_conf: bool,
+        cand_n: usize,
+        lm_code_opt: Option<i32>,
+        hi: bool,
+        fp16_i: i32,
+    ) -> Result<(), String> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| "missing dfly state".to_string())?;
+        let cfg = self.cfg();
+        {
+            let (mut pw, mut pids, mut pout) = (
+                self.head.embed_ptr,
+                self.d_ids.as_device_ptr(),
+                dfly.d_ec.as_device_ptr(),
+            );
+            let (mut m_i, mut hid_i) = (1i32, DFLY_HIDDEN as i32);
+            // SAFETY: embed_ptr, d_ids, and dfly.d_ec hold 1 row of DFLY_HIDDEN.
+            unsafe {
+                let mut a: [*mut c_void; 5] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pids as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut hid_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_embed_s8k.launch(
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        let hfj_ptr = dfly.d_hf.as_device_ptr() + (j * DFLY_HIDDEN * 4) as u64;
+        {
+            let (mut px, mut pw, mut po) =
+                (hfj_ptr, dfly.hc_hidden_norm_ptr, dfly.d_hcin.as_device_ptr());
+            let (mut d_i, mut m_i, mut eps, mut fr) =
+                (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
+            // SAFETY: hfj_ptr, hc_hidden_norm_ptr, and first half of d_hcin hold DFLY_HIDDEN elements.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels
+                    .k_rmsnorm
+                    .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+            }
+            let (mut pe, mut pew, mut po2) = (
+                dfly.d_ec.as_device_ptr(),
+                dfly.hc_embed_norm_ptr,
+                dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
+            );
+            // SAFETY: dfly.d_ec, hc_embed_norm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut pew as *mut _ as *mut c_void,
+                    &mut po2 as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fr as *mut _ as *mut c_void,
+                ];
+                self.kernels
+                    .k_rmsnorm
+                    .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
+            }
+        }
+        let prep_hc =
+            self.prepare_linear_input(dfly.d_hcin.as_device_ptr(), 1, dfly.hc_gate.k, hi)?;
+        self.desc_linear_prepared_t(
+            prep_hc,
+            &dfly.hc_gate,
+            dfly.d_hcin.as_device_ptr(),
+            self.d_mlp_g.as_device_ptr(),
+            1,
+            hi,
+        )?;
+        self.desc_linear_prepared_t(
+            prep_hc,
+            &dfly.hc_up,
+            dfly.d_hcin.as_device_ptr(),
+            self.d_mlp_u.as_device_ptr(),
+            1,
+            hi,
+        )?;
+        {
+            let mut n_sw = DFLY_HIDDEN as i32;
+            let (mut pg, mut pu, mut ph) = (
+                self.d_mlp_g.as_device_ptr(),
+                self.d_mlp_u.as_device_ptr(),
+                self.d_mlp_h.as_device_ptr(),
+            );
+            // SAFETY: d_mlp_{g,u,h} hold at least DFLY_HIDDEN elements.
+            unsafe {
+                let mut a: [*mut c_void; 4] = [
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pu as *mut _ as *mut c_void,
+                    &mut ph as *mut _ as *mut c_void,
+                    &mut n_sw as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_swiglu_unclamped.launch(
+                    (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        self.desc_linear_t(
+            &dfly.hc_down,
+            self.d_mlp_h.as_device_ptr(),
+            self.d_o_proj.as_device_ptr(),
+            1,
+            hi,
+        )?;
+        dfly.d_hcorr
+            .copy_from_dev_async(0, hfj_ptr, DFLY_HIDDEN * 4, &self.stream)?;
+        {
+            let mut n_add = DFLY_HIDDEN as i32;
+            let (mut pd, mut ps) = (dfly.d_hcorr.as_device_ptr(), self.d_o_proj.as_device_ptr());
+            // SAFETY: dfly.d_hcorr and d_o_proj hold DFLY_HIDDEN f32 elements.
+            unsafe {
+                let mut a: [*mut c_void; 3] = [
+                    &mut pd as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void,
+                    &mut n_add as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_add_vec.launch(
+                    (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        if check_conf {
+            let (mut phc, mut pw, mut pb, mut po) = (
+                dfly.d_hcorr.as_device_ptr(),
+                dfly.conf_w_ptr,
+                dfly.conf_b_ptr,
+                dfly.d_conf.as_device_ptr(),
+            );
+            let mut d_i = DFLY_HIDDEN as i32;
+            // SAFETY: dfly.d_hcorr, conf_w/b, and dfly.d_conf are valid device allocations.
+            unsafe {
+                let mut a: [*mut c_void; 5] = [
+                    &mut phc as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_dfly_conf_score.launch(
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        if let Some(lm_code_i) = lm_code_opt.filter(|_| cand_n > 0) {
+            let cand_off = (j - 1) * cand_n * 4;
+            let (mut pw, mut pcand, mut px, mut pout) = (
+                self.head.lm_head.dev_ptr,
+                dfly.d_cand.as_device_ptr() + cand_off as u64,
+                dfly.d_hcorr.as_device_ptr(),
+                dfly.d_cscore.as_device_ptr(),
+            );
+            let (mut n_i, mut hid_i, mut cid_i) = (cand_n as i32, DFLY_HIDDEN as i32, lm_code_i);
+            // SAFETY: lm_head, dfly.d_cand slice, dfly.d_hcorr, and dfly.d_cscore hold cand_n candidates.
+            unsafe {
+                let mut a: [*mut c_void; 7] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut pcand as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pout as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut hid_i as *mut _ as *mut c_void,
+                    &mut cid_i as *mut _ as *mut c_void,
+                ];
+                self.kernels.k_dfly_cand_score.launch(
+                    (((cand_n + 7) / 8) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut a,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn dfly_draft_tokens(
         &mut self,
         anchor_tok: i32,
@@ -2202,7 +2573,7 @@ impl Hy4GpuRuntime {
 
         let t_dfly = Instant::now();
         let cfg = self.cfg().clone();
-        let hi = true;
+        let hi = false;
         let fp16_i = if self.prec.fp16_act { 1i32 } else { 0i32 };
         let kv_q8_i = if self.prec.kv_q8 || self.kv_pool.dtype.is_q8() {
             1i32
@@ -2272,105 +2643,24 @@ impl Hy4GpuRuntime {
                 .dfly
                 .as_ref()
                 .ok_or_else(|| "missing dfly state".to_string())?;
-            {
-                let (mut pw, mut pids, mut pout) = (
-                    self.head.embed_ptr,
-                    self.d_ids.as_device_ptr(),
-                    dfly.d_h.as_device_ptr(),
-                );
-                let (mut m_i, mut hid_i) = (b as i32, DFLY_HIDDEN as i32);
-                // SAFETY: embed_ptr, d_ids, and dfly.d_h hold b <= DFLY_BMAX rows of DFLY_HIDDEN.
-                unsafe {
-                    let mut a: [*mut c_void; 5] = [
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut pids as *mut _ as *mut c_void,
-                        &mut pout as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut hid_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_embed_s8k.launch(
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
+            let h_slot_src =
+                dfly.d_h_slots.as_device_ptr() + (seq.swa_ring_id * DFLY_HIDDEN * 4) as u64;
+            self.d_o_proj
+                .copy_from_dev_async(0, h_slot_src, DFLY_HIDDEN * 4, &self.stream)?;
 
-            {
-                let (mut px, mut pw, mut po) = (
-                    dfly.d_h.as_device_ptr(),
-                    dfly.mtp_enorm_ptr,
-                    dfly.d_hcin.as_device_ptr(),
-                );
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
-                // SAFETY: dfly.d_h, mtp_enorm_ptr, and dfly.d_hcin hold DFLY_HIDDEN elements.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut po as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels
-                        .k_rmsnorm
-                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                }
-                let (mut ph, mut pnw, mut po2) = (
-                    dfly.d_h_slots.as_device_ptr() + (seq.swa_ring_id * DFLY_HIDDEN * 4) as u64,
-                    dfly.mtp_hnorm_ptr,
-                    dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
-                );
-                // SAFETY: dfly.d_h_slots[swa_ring_id], mtp_hnorm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut ph as *mut _ as *mut c_void,
-                        &mut pnw as *mut _ as *mut c_void,
-                        &mut po2 as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels
-                        .k_rmsnorm
-                        .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                }
-                self.desc_linear_t(
-                    &dfly.mtp_eh_proj,
-                    dfly.d_hcin.as_device_ptr(),
-                    self.d_cur.as_device_ptr(),
-                    1,
-                    hi,
-                )?;
-                let (mut pdst, mut pgate, mut pdel) = (
-                    dfly.d_h.as_device_ptr(),
-                    dfly.mtp_gate_ptr,
-                    self.d_cur.as_device_ptr(),
-                );
-                let mut d_i = DFLY_HIDDEN as i32;
-                // SAFETY: dfly.d_h, mtp_gate_ptr, and d_cur hold DFLY_HIDDEN elements.
-                unsafe {
-                    let mut a: [*mut c_void; 4] = [
-                        &mut pdst as *mut _ as *mut c_void,
-                        &mut pgate as *mut _ as *mut c_void,
-                        &mut pdel as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_dfly_mtp_add.launch(
-                        (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
+            let cap_mtp = if has_dfly_graph {
+                self.dfly_graphs[&k_req].mtp_fuse.launch(&self.stream)?;
+                None
+            } else if cap_layers.is_some() {
+                self.stream.begin_capture()?;
+                self.launch_dfly_mtp_fuse(b, hi, fp16_i)?;
+                let g = self.stream.end_capture_instantiate()?;
+                g.launch(&self.stream)?;
+                Some(g)
+            } else {
+                self.launch_dfly_mtp_fuse(b, hi, fp16_i)?;
+                None
+            };
 
             for d in 0..DFLY_NUM_LAYERS {
                 let dl = &dfly.layers[d];
@@ -2458,14 +2748,21 @@ impl Hy4GpuRuntime {
                 self.dfly_graphs[&k_req]
                     .final_lm_topn
                     .launch(&self.stream)?;
-            } else if let Some(cl) = cap_layers.take() {
+            } else if let (Some(cl), Some(mtp_fuse)) = (cap_layers.take(), cap_mtp) {
                 self.stream.begin_capture()?;
                 self.launch_dfly_final_topn(b, k_req, cand_n, lm_code_opt.is_some(), hi, fp16_i)?;
                 let final_lm_topn = self.stream.end_capture_instantiate()?;
                 final_lm_topn.launch(&self.stream)?;
+                let mut hc_steps = Vec::with_capacity(k_req);
+                for _ in 0..k_req {
+                    hc_steps.push(None);
+                }
                 cap_graph_set = Some(DflyGraphSet {
+                    mtp_fuse,
                     layers: cl,
                     final_lm_topn,
+                    hc_conf_enabled: self.dfly_conf_threshold > 0.0,
+                    hc_steps,
                 });
             } else {
                 self.launch_dfly_final_topn(b, k_req, cand_n, lm_code_opt.is_some(), hi, fp16_i)?;
@@ -2482,6 +2779,7 @@ impl Hy4GpuRuntime {
         let mut prev_tok = anchor_tok;
         let mut drafted = Vec::with_capacity(k_req);
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let conf_enabled = self.dfly_conf_threshold > 0.0;
         for j in 1..=k_req {
             {
                 // SAFETY: h_ids holds at least 1 i32 element.
@@ -2491,185 +2789,47 @@ impl Hy4GpuRuntime {
                 ids_s[0] = prev_tok;
                 self.d_ids.upload_async(ids_s, &self.stream)?;
             }
-            let check_conf = self.dfly_conf_threshold > 0.0 && j > 1;
+            let check_conf = conf_enabled && j > 1;
+            let hc_graph_ready = self.use_cuda_graphs
+                && self
+                    .dfly_graphs
+                    .get(&k_req)
+                    .is_some_and(|gs| gs.hc_conf_enabled == conf_enabled && gs.hc_steps[j - 1].is_some());
+            if hc_graph_ready {
+                self.dfly_graphs[&k_req].hc_steps[j - 1]
+                    .as_ref()
+                    .ok_or_else(|| format!("missing dfly hc graph k={k_req} j={j}"))?
+                    .launch(&self.stream)?;
+            } else if self.use_cuda_graphs
+                && self
+                    .dfly_graphs
+                    .get(&k_req)
+                    .is_some_and(|gs| gs.hc_conf_enabled == conf_enabled)
             {
+                self.stream.begin_capture()?;
+                self.launch_dfly_hc_step(j, check_conf, cand_n, lm_code_opt, hi, fp16_i)?;
+                let g = self.stream.end_capture_instantiate()?;
+                g.launch(&self.stream)?;
+                if let Some(gs) = self.dfly_graphs.get_mut(&k_req) {
+                    gs.hc_steps[j - 1] = Some(g);
+                }
+            } else {
+                self.launch_dfly_hc_step(j, check_conf, cand_n, lm_code_opt, hi, fp16_i)?;
+            }
+
+            if check_conf {
                 let dfly = self
                     .dfly
                     .as_ref()
                     .ok_or_else(|| "missing dfly state".to_string())?;
-                {
-                    let (mut pw, mut pids, mut pout) = (
-                        self.head.embed_ptr,
-                        self.d_ids.as_device_ptr(),
-                        dfly.d_ec.as_device_ptr(),
-                    );
-                    let (mut m_i, mut hid_i) = (1i32, DFLY_HIDDEN as i32);
-                    // SAFETY: embed_ptr, d_ids, and dfly.d_ec hold 1 row of DFLY_HIDDEN.
-                    unsafe {
-                        let mut a: [*mut c_void; 5] = [
-                            &mut pw as *mut _ as *mut c_void,
-                            &mut pids as *mut _ as *mut c_void,
-                            &mut pout as *mut _ as *mut c_void,
-                            &mut m_i as *mut _ as *mut c_void,
-                            &mut hid_i as *mut _ as *mut c_void,
-                        ];
-                        self.kernels.k_embed_s8k.launch(
-                            (1, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut a,
-                        )?;
-                    }
-                }
-                let hfj_ptr = dfly.d_hf.as_device_ptr() + (j * DFLY_HIDDEN * 4) as u64;
-                {
-                    let (mut px, mut pw, mut po) =
-                        (hfj_ptr, dfly.hc_hidden_norm_ptr, dfly.d_hcin.as_device_ptr());
-                    let (mut d_i, mut m_i, mut eps, mut fr) =
-                        (DFLY_HIDDEN as i32, 1i32, cfg.rms_eps, fp16_i);
-                    // SAFETY: hfj_ptr, hc_hidden_norm_ptr, and first half of d_hcin hold DFLY_HIDDEN elements.
-                    unsafe {
-                        let mut a: [*mut c_void; 7] = [
-                            &mut px as *mut _ as *mut c_void,
-                            &mut pw as *mut _ as *mut c_void,
-                            &mut po as *mut _ as *mut c_void,
-                            &mut d_i as *mut _ as *mut c_void,
-                            &mut m_i as *mut _ as *mut c_void,
-                            &mut eps as *mut _ as *mut c_void,
-                            &mut fr as *mut _ as *mut c_void,
-                        ];
-                        self.kernels
-                            .k_rmsnorm
-                            .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                    }
-                    let (mut pe, mut pew, mut po2) = (
-                        dfly.d_ec.as_device_ptr(),
-                        dfly.hc_embed_norm_ptr,
-                        dfly.d_hcin.as_device_ptr() + (DFLY_HIDDEN * 4) as u64,
-                    );
-                    // SAFETY: dfly.d_ec, hc_embed_norm_ptr, and second half of d_hcin hold DFLY_HIDDEN elements.
-                    unsafe {
-                        let mut a: [*mut c_void; 7] = [
-                            &mut pe as *mut _ as *mut c_void,
-                            &mut pew as *mut _ as *mut c_void,
-                            &mut po2 as *mut _ as *mut c_void,
-                            &mut d_i as *mut _ as *mut c_void,
-                            &mut m_i as *mut _ as *mut c_void,
-                            &mut eps as *mut _ as *mut c_void,
-                            &mut fr as *mut _ as *mut c_void,
-                        ];
-                        self.kernels
-                            .k_rmsnorm
-                            .launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-                    }
-                }
-                let prep_hc =
-                    self.prepare_linear_input(dfly.d_hcin.as_device_ptr(), 1, dfly.hc_gate.k, hi)?;
-                self.desc_linear_prepared_t(
-                    prep_hc,
-                    &dfly.hc_gate,
-                    dfly.d_hcin.as_device_ptr(),
-                    self.d_mlp_g.as_device_ptr(),
-                    1,
-                    hi,
-                )?;
-                self.desc_linear_prepared_t(
-                    prep_hc,
-                    &dfly.hc_up,
-                    dfly.d_hcin.as_device_ptr(),
-                    self.d_mlp_u.as_device_ptr(),
-                    1,
-                    hi,
-                )?;
-                {
-                    let mut n_sw = DFLY_HIDDEN as i32;
-                    let (mut pg, mut pu, mut ph) = (
-                        self.d_mlp_g.as_device_ptr(),
-                        self.d_mlp_u.as_device_ptr(),
-                        self.d_mlp_h.as_device_ptr(),
-                    );
-                    // SAFETY: d_mlp_{g,u,h} hold at least DFLY_HIDDEN elements.
-                    unsafe {
-                        let mut a: [*mut c_void; 4] = [
-                            &mut pg as *mut _ as *mut c_void,
-                            &mut pu as *mut _ as *mut c_void,
-                            &mut ph as *mut _ as *mut c_void,
-                            &mut n_sw as *mut _ as *mut c_void,
-                        ];
-                        self.kernels.k_swiglu_unclamped.launch(
-                            (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut a,
-                        )?;
-                    }
-                }
-                self.desc_linear_t(
-                    &dfly.hc_down,
-                    self.d_mlp_h.as_device_ptr(),
-                    self.d_o_proj.as_device_ptr(),
-                    1,
-                    hi,
-                )?;
-                dfly.d_hcorr
-                    .copy_from_dev_async(0, hfj_ptr, DFLY_HIDDEN * 4, &self.stream)?;
-                {
-                    let mut n_add = DFLY_HIDDEN as i32;
-                    let (mut pd, mut ps) =
-                        (dfly.d_hcorr.as_device_ptr(), self.d_o_proj.as_device_ptr());
-                    // SAFETY: dfly.d_hcorr and d_o_proj hold DFLY_HIDDEN f32 elements.
-                    unsafe {
-                        let mut a: [*mut c_void; 3] = [
-                            &mut pd as *mut _ as *mut c_void,
-                            &mut ps as *mut _ as *mut c_void,
-                            &mut n_add as *mut _ as *mut c_void,
-                        ];
-                        self.kernels.k_add_vec.launch(
-                            (((DFLY_HIDDEN + 255) / 256) as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut a,
-                        )?;
-                    }
-                }
-
-                if check_conf {
-                    let (mut phc, mut pw, mut pb, mut po) = (
-                        dfly.d_hcorr.as_device_ptr(),
-                        dfly.conf_w_ptr,
-                        dfly.conf_b_ptr,
-                        dfly.d_conf.as_device_ptr(),
-                    );
-                    let mut d_i = DFLY_HIDDEN as i32;
-                    // SAFETY: dfly.d_hcorr, conf_w/b, and dfly.d_conf are valid device allocations.
-                    unsafe {
-                        let mut a: [*mut c_void; 5] = [
-                            &mut phc as *mut _ as *mut c_void,
-                            &mut pw as *mut _ as *mut c_void,
-                            &mut pb as *mut _ as *mut c_void,
-                            &mut po as *mut _ as *mut c_void,
-                            &mut d_i as *mut _ as *mut c_void,
-                        ];
-                        self.kernels.k_dfly_conf_score.launch(
-                            (1, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut a,
-                        )?;
-                    }
-                    // SAFETY: dfly.h_conf holds 1 f32 in pinned host memory exclusively used by this D2H copy.
-                    let conf_s = unsafe {
-                        core::slice::from_raw_parts_mut(dfly.h_conf.as_ptr() as *mut f32, 1)
-                    };
-                    dfly.d_conf.download_at_async(0, conf_s, &self.stream)?;
-                }
+                // SAFETY: dfly.h_conf holds 1 f32 in pinned host memory exclusively used by this D2H copy.
+                let conf_s = unsafe {
+                    core::slice::from_raw_parts_mut(dfly.h_conf.as_ptr() as *mut f32, 1)
+                };
+                dfly.d_conf.download_at_async(0, conf_s, &self.stream)?;
             }
 
-            let cand_res = if let Some(lm_code_i) = lm_code_opt.filter(|_| cand_n > 0) {
+            let cand_res = if lm_code_opt.is_some() && cand_n > 0 {
                 let mut stop_low_conf = false;
                 {
                     let dfly = self
@@ -2677,33 +2837,6 @@ impl Hy4GpuRuntime {
                         .as_ref()
                         .ok_or_else(|| "missing dfly state".to_string())?;
                     let cand_off = (j - 1) * cand_n * 4;
-                    let (mut pw, mut pcand, mut px, mut pout) = (
-                        self.head.lm_head.dev_ptr,
-                        dfly.d_cand.as_device_ptr() + cand_off as u64,
-                        dfly.d_hcorr.as_device_ptr(),
-                        dfly.d_cscore.as_device_ptr(),
-                    );
-                    let (mut n_i, mut hid_i, mut cid_i) =
-                        (cand_n as i32, DFLY_HIDDEN as i32, lm_code_i);
-                    // SAFETY: lm_head, dfly.d_cand slice, dfly.d_hcorr, and dfly.d_cscore hold cand_n candidates.
-                    unsafe {
-                        let mut a: [*mut c_void; 7] = [
-                            &mut pw as *mut _ as *mut c_void,
-                            &mut pcand as *mut _ as *mut c_void,
-                            &mut px as *mut _ as *mut c_void,
-                            &mut pout as *mut _ as *mut c_void,
-                            &mut n_i as *mut _ as *mut c_void,
-                            &mut hid_i as *mut _ as *mut c_void,
-                            &mut cid_i as *mut _ as *mut c_void,
-                        ];
-                        self.kernels.k_dfly_cand_score.launch(
-                            (((cand_n + 7) / 8) as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut a,
-                        )?;
-                    }
                     // SAFETY: dfly.h_cand holds DFLY_TOPN_CANDS >= cand_n i32 elements.
                     let c_ids = unsafe {
                         core::slice::from_raw_parts_mut(dfly.h_cand.as_ptr() as *mut i32, cand_n)

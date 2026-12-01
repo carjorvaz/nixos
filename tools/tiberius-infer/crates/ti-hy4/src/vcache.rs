@@ -8,6 +8,10 @@ pub const VCACHE_HYST_STEADY: f32 = 1.25;
 pub const VCACHE_HYST_WARMUP: f32 = 1.05;
 pub const VCACHE_WARMUP_STEPS: u64 = 128;
 pub const VCACHE_ADMIT_MIN_HITS: u16 = 2;
+pub const VCACHE_PREFILL_SCORE_CAP: f32 = 56.0;
+pub const VCACHE_PREFILL_VICTIM_DECODE_DISCOUNT: f32 = 0.08;
+pub const VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT: f32 = 0.10;
+pub const VCACHE_STALE_PREFILL_VICTIM_DISCOUNT: f32 = 0.25;
 
 #[inline]
 pub fn align4k(n: usize) -> usize {
@@ -59,6 +63,8 @@ pub struct AdaptiveVcache {
     slot_caps: Vec<usize>,
     access_hits: Vec<u16>,
     admit_min_hits: u16,
+    slot_prefill_only: Vec<bool>,
+    slot_prefill_step: Vec<u64>,
 }
 
 impl AdaptiveVcache {
@@ -84,6 +90,8 @@ impl AdaptiveVcache {
             slot_caps,
             access_hits: vec![0u16; moe_layers * HY4_E],
             admit_min_hits: VCACHE_ADMIT_MIN_HITS,
+            slot_prefill_only: vec![false; n_slots],
+            slot_prefill_step: vec![0u64; n_slots],
         }
     }
 
@@ -119,6 +127,8 @@ impl AdaptiveVcache {
             slot_caps,
             access_hits: vec![0u16; moe_layers * HY4_E],
             admit_min_hits: VCACHE_ADMIT_MIN_HITS,
+            slot_prefill_only: vec![false; n_slots],
+            slot_prefill_step: vec![0u64; n_slots],
         }
     }
 
@@ -175,6 +185,81 @@ impl AdaptiveVcache {
     }
 
     #[inline]
+    pub fn record_prefill_chunk_access(
+        &mut self,
+        ml: usize,
+        eid: usize,
+        cnt: u16,
+        resident_slot: Option<usize>,
+    ) {
+        if cnt == 0 {
+            return;
+        }
+        let idx = ml * HY4_E + eid;
+        if idx < self.vscore.len() {
+            let boost = ((cnt as f32).sqrt() * 3.5).min(48.0);
+            let cur_norm = self.score(ml, eid);
+            let target_norm = (cur_norm + boost)
+                .min(VCACHE_PREFILL_SCORE_CAP)
+                .max(cur_norm);
+            self.vscore[idx] = (target_norm as f64 * self.inv_scale) as f32;
+            let hit_add = if cnt >= 4 { 2u16 } else { 1u16 };
+            self.access_hits[idx] = self.access_hits[idx].saturating_add(hit_add);
+        }
+        if let Some(s) = resident_slot {
+            if s < self.slot_prefill_step.len() {
+                self.slot_prefill_step[s] = self.step_count;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn touch_decode_hit(
+        &mut self,
+        ml: usize,
+        eid: usize,
+        rw: f32,
+        resident_slot: Option<usize>,
+    ) {
+        if let Some(s) = resident_slot {
+            if s < self.slot_prefill_only.len() && self.slot_prefill_only[s] {
+                self.slot_prefill_only[s] = false;
+                let idx = ml * HY4_E + eid;
+                if idx < self.vscore.len() && self.score(ml, eid) > 8.0 {
+                    self.vscore[idx] = (8.0f64 * self.inv_scale) as f32;
+                }
+            }
+        }
+        self.record_access(ml, eid, rw);
+    }
+
+    #[inline]
+    pub fn slot_is_prefill_only(&self, slot: usize) -> bool {
+        self.slot_prefill_only.get(slot).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn effective_victim_score(&self, s_idx: usize, vml: usize, veid: usize, for_prefill: bool) -> f32 {
+        let raw = self.vscore[vml * HY4_E + veid];
+        let is_pf_slot = self.slot_prefill_only[s_idx];
+        if for_prefill {
+            if is_pf_slot {
+                if self.step_count.saturating_sub(self.slot_prefill_step[s_idx]) >= 2 {
+                    raw * VCACHE_STALE_PREFILL_VICTIM_DISCOUNT
+                } else {
+                    raw
+                }
+            } else {
+                raw * VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT
+            }
+        } else if is_pf_slot {
+            raw * VCACHE_PREFILL_VICTIM_DECODE_DISCOUNT
+        } else {
+            raw
+        }
+    }
+
+    #[inline]
     pub fn hyst_threshold(&self) -> f32 {
         if self.step_count < VCACHE_WARMUP_STEPS {
             VCACHE_HYST_WARMUP
@@ -196,6 +281,7 @@ impl AdaptiveVcache {
         dn_code: SkCode,
         hyst: f32,
         active_mask: Option<&[u64; 8]>,
+        for_prefill: bool,
     ) -> Option<VcachePromoteCmd> {
         let idx = ml * HY4_E + cand_eid;
         if body_bytes > self.slot_stride
@@ -248,7 +334,7 @@ impl AdaptiveVcache {
                             None => continue,
                         }
                     }
-                    let vs = self.vscore[vml * HY4_E + veid];
+                    let vs = self.effective_victim_score(s_idx, vml, veid, for_prefill);
                     let eff_hyst = if vml == ml {
                         (hyst * 0.92).max(1.08)
                     } else {
@@ -292,6 +378,10 @@ impl AdaptiveVcache {
         }
         self.promoting_mask[idx] = true;
         self.slots[vslot] = VcacheSlotState::Promoting { ml, eid: cand_eid };
+        self.slot_prefill_only[vslot] = for_prefill;
+        if for_prefill {
+            self.slot_prefill_step[vslot] = self.step_count;
+        }
         Some(VcachePromoteCmd {
             ml,
             eid: cand_eid,
@@ -361,6 +451,45 @@ impl AdaptiveVcache {
             dn_code,
             hyst,
             active_mask,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_promote_prefill_eid_with_active(
+        &mut self,
+        ml: usize,
+        cand_eid: usize,
+        resident: &mut [Option<GpuExpertEntry>],
+        body_bytes: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        active_mask: Option<&[u64; 8]>,
+    ) -> Option<VcachePromoteCmd> {
+        let idx = ml * HY4_E + cand_eid;
+        if self.deterministic
+            || self.n_slots == 0
+            || idx >= self.vscore.len()
+            || resident[idx].is_some()
+            || self.promoting_mask[idx]
+        {
+            return None;
+        }
+        let cand_score = self.vscore[idx];
+        let hyst = self.hyst_threshold();
+        self.reserve_victim_slot(
+            ml,
+            cand_eid,
+            cand_score,
+            resident,
+            body_bytes,
+            dn_off,
+            gu_code,
+            dn_code,
+            hyst,
+            active_mask,
+            true,
         )
     }
 
@@ -460,13 +589,13 @@ impl AdaptiveVcache {
                             None => continue,
                         }
                         if ci < n_classes {
-                            let vs = self.vscore[vml * HY4_E + veid];
+                            let vs = self.effective_victim_score(s_idx, vml, veid, false);
                             if vs < class_min_same[ci] {
                                 class_min_same[ci] = vs;
                             }
                         }
                     } else if ci < n_classes {
-                        let vs = self.vscore[vml * HY4_E + veid];
+                        let vs = self.effective_victim_score(s_idx, vml, veid, false);
                         if vs < class_min_other[ci] {
                             class_min_other[ci] = vs;
                         }
@@ -548,6 +677,7 @@ impl AdaptiveVcache {
                 dn_code,
                 hyst,
                 active_mask,
+                false,
             ) {
                 cmds.push(cmd);
             }
@@ -589,6 +719,31 @@ impl AdaptiveVcache {
     where
         F: Fn(usize, usize) -> Option<(usize, usize, SkCode, SkCode)>,
     {
+        self.plan_global_rebalance_inner(resident, meta_of, limit, false)
+    }
+
+    pub fn plan_prefill_global_rebalance<F>(
+        &mut self,
+        resident: &mut [Option<GpuExpertEntry>],
+        meta_of: F,
+        limit: usize,
+    ) -> Vec<VcachePromoteCmd>
+    where
+        F: Fn(usize, usize) -> Option<(usize, usize, SkCode, SkCode)>,
+    {
+        self.plan_global_rebalance_inner(resident, meta_of, limit, true)
+    }
+
+    fn plan_global_rebalance_inner<F>(
+        &mut self,
+        resident: &mut [Option<GpuExpertEntry>],
+        meta_of: F,
+        limit: usize,
+        for_prefill: bool,
+    ) -> Vec<VcachePromoteCmd>
+    where
+        F: Fn(usize, usize) -> Option<(usize, usize, SkCode, SkCode)>,
+    {
         if self.deterministic || self.n_slots == 0 || limit == 0 {
             return Vec::new();
         }
@@ -617,7 +772,7 @@ impl AdaptiveVcache {
                 VcacheSlotState::Ready { ml, eid } => Some((
                     s_idx,
                     self.slot_caps[s_idx],
-                    self.vscore[ml * HY4_E + eid],
+                    self.effective_victim_score(s_idx, ml, eid, for_prefill),
                     Some((ml, eid)),
                 )),
                 VcacheSlotState::Promoting { .. } => None,
@@ -641,7 +796,7 @@ impl AdaptiveVcache {
             let cand_cap = align4k(body_bytes);
             let has_exact = self.slot_caps.iter().any(|&c| c == cand_cap);
             let mut chosen: Option<usize> = None;
-            for (vi, &( _, vcap, v_score, evicted)) in victims.iter().enumerate() {
+            for (vi, &(_, vcap, v_score, evicted)) in victims.iter().enumerate() {
                 if victim_used[vi] || vcap < body_bytes {
                     continue;
                 }
@@ -667,6 +822,10 @@ impl AdaptiveVcache {
             }
             self.promoting_mask[ml * HY4_E + eid] = true;
             self.slots[vslot] = VcacheSlotState::Promoting { ml, eid };
+            self.slot_prefill_only[vslot] = for_prefill;
+            if for_prefill {
+                self.slot_prefill_step[vslot] = self.step_count;
+            }
             cmds.push(VcachePromoteCmd {
                 ml,
                 eid,

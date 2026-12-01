@@ -143,6 +143,19 @@ impl Dsv41Runtime {
         self.dspark_main_hidden.as_ref().map(|b| b.as_device_ptr())
     }
 
+    pub(crate) fn dspark_inject_scratch(&self) -> (u64, usize, u64, usize, u64, usize, u64, usize) {
+        (
+            self.w_f16_stage.as_device_ptr(),
+            self.w_f16_stage.bytes(),
+            self.x_f16_stage.as_device_ptr(),
+            self.x_f16_stage.bytes(),
+            self.cur_f32.as_device_ptr(),
+            self.cur_f32.bytes(),
+            self.dev_moe_out.as_device_ptr(),
+            self.dev_moe_out.bytes(),
+        )
+    }
+
     pub fn download_dspark_main_hidden(&self, nt: usize) -> Result<Vec<f32>, String> {
         let buf = self
             .dspark_main_hidden

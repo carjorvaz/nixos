@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use ti_cuda::{CudaContext, CudaEvent, CudaStream, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
+use ti_cuda::{CudaContext, CudaEvent, CudaStream, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_16F, CUDA_R_32F};
 use ti_format::gguf::GgmlType;
 
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
@@ -298,25 +298,26 @@ impl Dsv41Runtime {
             let n_swi = sm * ff_exp;
             let mut g_p = self.shexp_gate.as_device_ptr();
             let mut u_p = self.shexp_up.as_device_ptr();
+            let mut o_p = xf_p;
             let mut n_i = n_swi as i32;
             let mut cl = clamp;
+            // SAFETY: shexp_gate/shexp_up hold >= n_swi f32s and xf_p holds >= n_swi f16s.
             unsafe {
-                self.kernels.swiglu_clamp.launch(
-                    (div_ceil(n_swi, 256), 1, 1),
+                self.kernels.swiglu_clamp_f16.launch(
+                    (div_ceil((n_swi + 3) / 4, 256), 1, 1),
                     (256, 1, 1),
                     0,
                     &self.stream,
                     &mut [
                         &mut g_p as *mut _ as *mut c_void,
                         &mut u_p as *mut _ as *mut c_void,
-                        &mut g_p as *mut _ as *mut c_void,
+                        &mut o_p as *mut _ as *mut c_void,
                         &mut n_i as *mut _ as *mut c_void,
                         &mut cl as *mut _ as *mut c_void,
                     ],
                 )?;
             }
 
-            self.f32_to_f16(self.shexp_gate.as_device_ptr(), xf_p, sm * ff_exp)?;
             self._cublas.gemm_f16_tn_f32(wd_f16, xf_p, out_ptr, sm, d, ff_exp, &self.stream)?;
             s0 += sm;
         }
@@ -339,12 +340,13 @@ impl Dsv41Runtime {
             let sub_m = (m_exp - ch0).min(step);
             let sub_idxs = idxs_p + (ch0 * 4) as u64;
             let sub_wts = wts_p + (ch0 * 4) as u64;
-            {
+            let (x_in_ptr, is_q8, x_pre_f16) = if sub_m <= 8 {
                 let mut src_p = self.cur_f32.as_device_ptr();
                 let mut dst_p = self.gpu_moe_x_tmp.as_device_ptr();
                 let mut rp = sub_idxs;
                 let mut m_i = sub_m as i32;
                 let mut d_i = d as i32;
+                // SAFETY: cur_f32, gpu_moe_x_tmp, and sub_idxs satisfy k_gather_rows_f32 ABI.
                 unsafe {
                     self.kernels.gather_rows_f32.launch(
                         (div_ceil(sub_m * (d / 4), 256), 1, 1),
@@ -360,21 +362,41 @@ impl Dsv41Runtime {
                         ],
                     )?;
                 }
-            }
-            let (x_in_ptr, is_q8) = if sub_m <= 8 {
                 self.quantize_q8_1(self.gpu_moe_x_tmp.as_device_ptr(), self.gpu_moe_q8_x.as_device_ptr(), sub_m, d)?;
-                (self.gpu_moe_q8_x.as_device_ptr(), true)
+                (self.gpu_moe_q8_x.as_device_ptr(), true, false)
             } else {
-                (self.gpu_moe_x_tmp.as_device_ptr(), false)
+                let mut src_p = self.cur_f32.as_device_ptr();
+                let mut dst_p = self.x_f16_stage.as_device_ptr();
+                let mut rp = sub_idxs;
+                let mut m_i = sub_m as i32;
+                let mut d_i = d as i32;
+                // SAFETY: cur_f32, x_f16_stage (>= GPU_MOE_MAX_M * d f16s), and sub_idxs match k_gather_rows_f16 ABI.
+                unsafe {
+                    self.kernels.gather_rows_f16.launch(
+                        (div_ceil(sub_m * (d / 4), 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut src_p as *mut _ as *mut c_void,
+                            &mut dst_p as *mut _ as *mut c_void,
+                            &mut rp as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                (self.x_f16_stage.as_device_ptr(), false, true)
             };
-            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, x_in_ptr, is_q8, false, self.gpu_moe_gate.as_device_ptr(), sub_m, ff_exp, d, is_soa)?;
-            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, x_in_ptr, is_q8, !is_q8, self.gpu_moe_up.as_device_ptr(), sub_m, ff_exp, d, is_soa)?;
-            {
+            self.matmul_iq_vram(loc.gate_ty, loc.gate_ptr, x_in_ptr, is_q8, x_pre_f16, self.gpu_moe_gate.as_device_ptr(), sub_m, ff_exp, d, is_soa)?;
+            self.matmul_iq_vram(loc.up_ty, loc.up_ptr, x_in_ptr, is_q8, x_pre_f16, self.gpu_moe_up.as_device_ptr(), sub_m, ff_exp, d, is_soa)?;
+            let (mid_ptr, mid_is_q8, mid_pre_f16) = if sub_m <= 8 {
                 let n_swi = sub_m * ff_exp;
                 let mut g_p = self.gpu_moe_gate.as_device_ptr();
                 let mut u_p = self.gpu_moe_up.as_device_ptr();
                 let mut n_i = n_swi as i32;
                 let mut cl = clamp;
+                // SAFETY: gpu_moe_gate and gpu_moe_up hold >= n_swi f32 elements.
                 unsafe {
                     self.kernels.swiglu_clamp.launch(
                         (div_ceil(n_swi, 256), 1, 1),
@@ -390,14 +412,34 @@ impl Dsv41Runtime {
                         ],
                     )?;
                 }
-            }
-            let (mid_ptr, mid_is_q8) = if sub_m <= 8 {
                 self.quantize_q8_1(self.gpu_moe_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), sub_m, ff_exp)?;
-                (self.gpu_moe_q8_mid.as_device_ptr(), true)
+                (self.gpu_moe_q8_mid.as_device_ptr(), true, false)
             } else {
-                (self.gpu_moe_gate.as_device_ptr(), false)
+                let n_swi = sub_m * ff_exp;
+                let mut g_p = self.gpu_moe_gate.as_device_ptr();
+                let mut u_p = self.gpu_moe_up.as_device_ptr();
+                let mut o_p = self.x_f16_stage.as_device_ptr();
+                let mut n_i = n_swi as i32;
+                let mut cl = clamp;
+                // SAFETY: gpu_moe_gate/up hold >= n_swi f32s and x_f16_stage holds >= n_swi f16s.
+                unsafe {
+                    self.kernels.swiglu_clamp_f16.launch(
+                        (div_ceil((n_swi + 3) / 4, 256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut g_p as *mut _ as *mut c_void,
+                            &mut u_p as *mut _ as *mut c_void,
+                            &mut o_p as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut cl as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                (self.x_f16_stage.as_device_ptr(), false, true)
             };
-            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, mid_ptr, mid_is_q8, false, self.gpu_moe_down.as_device_ptr(), sub_m, d, ff_exp, is_soa)?;
+            self.matmul_iq_vram(loc.down_ty, loc.down_ptr, mid_ptr, mid_is_q8, mid_pre_f16, self.gpu_moe_down.as_device_ptr(), sub_m, d, ff_exp, is_soa)?;
             {
                 let mut dst_p = self.dev_moe_out.as_device_ptr();
                 let mut src_p = self.gpu_moe_down.as_device_ptr();
@@ -446,18 +488,44 @@ impl Dsv41Runtime {
 
         {
             let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
-            // SAFETY: pinned staging buffer holds total bytes and eid lies within layer matrices.
+            // SAFETY: pinned staging buffer holds gate_mat_bytes <= total and eid lies within gate tensor.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     lr.gate_ptr.add(eid * lr.gate_mat_bytes),
                     sl.as_mut_ptr(),
                     lr.gate_mat_bytes,
                 );
+            }
+        }
+        self.d_pcie_scratch[buf].upload_at_async_raw(
+            0,
+            self.h_pcie_stage[buf].as_ptr(),
+            lr.gate_mat_bytes,
+            &self.stream_pcie,
+        )?;
+        {
+            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
+            // SAFETY: pinned staging buffer holds up_off + up_mat_bytes <= total and eid lies within up tensor.
+            unsafe {
                 core::ptr::copy_nonoverlapping(
                     lr.up_ptr.add(eid * lr.up_mat_bytes),
                     sl[up_off..].as_mut_ptr(),
                     lr.up_mat_bytes,
                 );
+            }
+        }
+        // SAFETY: up_off + up_mat_bytes lies within h_pcie_stage[buf] and d_pcie_scratch[buf].
+        let up_h_ptr = unsafe { self.h_pcie_stage[buf].as_ptr().add(up_off) };
+        self.d_pcie_scratch[buf].upload_at_async_raw(
+            up_off,
+            up_h_ptr,
+            lr.up_mat_bytes,
+            &self.stream_pcie,
+        )?;
+        {
+            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
+            // SAFETY: pinned staging buffer holds down_off + down_mat_bytes <= total and eid lies within down tensor.
+            unsafe {
                 core::ptr::copy_nonoverlapping(
                     lr.down_ptr.add(eid * lr.down_mat_bytes),
                     sl[down_off..].as_mut_ptr(),
@@ -465,7 +533,14 @@ impl Dsv41Runtime {
                 );
             }
         }
-        self.d_pcie_scratch[buf].upload_at_async_raw(0, self.h_pcie_stage[buf].as_ptr(), total, &self.stream_pcie)?;
+        // SAFETY: down_off + down_mat_bytes lies within h_pcie_stage[buf] and d_pcie_scratch[buf].
+        let down_h_ptr = unsafe { self.h_pcie_stage[buf].as_ptr().add(down_off) };
+        self.d_pcie_scratch[buf].upload_at_async_raw(
+            down_off,
+            down_h_ptr,
+            lr.down_mat_bytes,
+            &self.stream_pcie,
+        )?;
         self.ev_pcie_h2d_done[buf].record(&self.stream_pcie)?;
 
         let dev_base = self.d_pcie_scratch[buf].as_device_ptr();
@@ -1445,8 +1520,9 @@ impl Dsv41Runtime {
         let expert_bytes = (self.moe.layers[il].gate_mat_bytes
             + self.moe.layers[il].up_mat_bytes
             + self.moe.layers[il].down_mat_bytes) as u64;
+        let run_cpu_bg = n_cpu > 0 && !self.pcie_misses.is_empty();
         let t_cpu = Instant::now();
-        if n_cpu > 0 {
+        if run_cpu_bg {
             let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
             let moe_out_sl = unsafe {
                 core::slice::from_raw_parts_mut(self.pin_moe_out.as_mut_ptr() as *mut f32, cur_len)
@@ -1500,7 +1576,7 @@ impl Dsv41Runtime {
                     .saturating_add((total_gpu_toks * 8) as u64);
             }
 
-            const PCIE_PREFETCH_DEPTH: usize = 2;
+            const PCIE_PREFETCH_DEPTH: usize = 3;
             let clamp = self.cfg.swiglu_clamp_exp[il];
             if pcie_spans.is_empty() {
                 for &(loc, sp_off, m_exp) in &gpu_spans {
@@ -1509,17 +1585,19 @@ impl Dsv41Runtime {
                     self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
                 }
             } else {
-                let initial_gpu = gpu_spans.len().min(2);
+                let initial_gpu = gpu_spans.len().min(4);
                 for &(loc, sp_off, m_exp) in &gpu_spans[..initial_gpu] {
                     let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
                     let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
                     self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
                 }
 
-                let mut staged_locs: [Option<VramExpertLoc>; 4] = [None; 4];
+                let mut staged_locs: [Option<(VramExpertLoc, bool)>; 4] = [None; 4];
                 let pre_stage = pcie_spans.len().min(PCIE_PREFETCH_DEPTH);
                 for pi in 0..pre_stage {
-                    staged_locs[pi] = Some(self.stage_pcie_expert(pi, il, pcie_spans[pi].0, self.opt_gpu_soa)?);
+                    let want_soa = self.opt_gpu_soa && pcie_spans[pi].2 <= 16;
+                    let loc = self.stage_pcie_expert(pi, il, pcie_spans[pi].0, want_soa)?;
+                    staged_locs[pi] = Some((loc, want_soa));
                 }
                 let rem_gpu = gpu_spans.len() - initial_gpu;
                 let n_pcie = pcie_spans.len();
@@ -1537,18 +1615,16 @@ impl Dsv41Runtime {
                     let (_, sp_off, m_exp) = pcie_spans[step];
                     let idxs_p = self.dev_row_idxs.as_device_ptr() + (sp_off * 4) as u64;
                     let wts_p = self.dev_row_weights.as_device_ptr() + (sp_off * 4) as u64;
-                    if let Some(loc) = staged_locs[buf] {
-                        self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, self.opt_gpu_soa)?;
+                    if let Some((loc, is_soa)) = staged_locs[buf] {
+                        self.launch_iq_expert_m(loc, m_exp, idxs_p, wts_p, clamp, is_soa)?;
                     }
                     self.ev_pcie_done[buf].record(&self.stream)?;
                     if step + PCIE_PREFETCH_DEPTH < n_pcie {
                         let nb = (step + PCIE_PREFETCH_DEPTH) & 3;
-                        staged_locs[nb] = Some(self.stage_pcie_expert(
-                            nb,
-                            il,
-                            pcie_spans[step + PCIE_PREFETCH_DEPTH].0,
-                            self.opt_gpu_soa,
-                        )?);
+                        let next_idx = step + PCIE_PREFETCH_DEPTH;
+                        let want_soa = self.opt_gpu_soa && pcie_spans[next_idx].2 <= 16;
+                        let loc = self.stage_pcie_expert(nb, il, pcie_spans[next_idx].0, want_soa)?;
+                        staged_locs[nb] = Some((loc, want_soa));
                     }
                 }
                 debug_assert_eq!(gpu_cursor, rem_gpu);
@@ -1571,8 +1647,31 @@ impl Dsv41Runtime {
         }
 
         if n_cpu > 0 {
-            self.moe.wait_cpu_jobs_bg(self.pool);
-            let cpu_us = t_cpu.elapsed().as_micros() as u64;
+            let cpu_us = if run_cpu_bg {
+                self.moe.wait_cpu_jobs_bg(self.pool);
+                t_cpu.elapsed().as_micros() as u64
+            } else {
+                let t_fg = Instant::now();
+                // SAFETY: pin_cur and pin_moe_out hold >= cur_len f32s and are disjoint pinned host buffers.
+                let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
+                // SAFETY: pin_moe_out holds >= cur_len f32s and is uniquely borrowed here.
+                let moe_out_sl = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.pin_moe_out.as_mut_ptr() as *mut f32,
+                        cur_len,
+                    )
+                };
+                self.moe.eval_cpu_jobs(
+                    il,
+                    cur_sl,
+                    nt,
+                    &self.cpu_misses[..n_cpu],
+                    self.cfg.swiglu_clamp_exp[il],
+                    moe_out_sl,
+                    self.pool,
+                );
+                t_fg.elapsed().as_micros() as u64
+            };
             if self.profile_phases {
                 self.stats.cpu_moe_us += cpu_us;
             }
@@ -2634,8 +2733,9 @@ impl Dsv41Runtime {
                     n_lora_q,
                     &self.stream,
                 )?;
-                self.apply_rope(
+                self.apply_rope_to_f16(
                     self.attn_out.as_device_ptr(),
+                    slot_ptrs[s],
                     self.dev_pos.as_device_ptr() + (sub0 * 4) as u64,
                     sub_m,
                     nh,
@@ -2644,7 +2744,6 @@ impl Dsv41Runtime {
                     comp_rope,
                     1.0,
                 )?;
-                self.f32_to_f16(self.attn_out.as_device_ptr(), slot_ptrs[s], sub_m * nh * hd)?;
             }
             let wqb_us = t_wqb.elapsed().as_micros() as u64;
             if self.profile_phases {
@@ -2733,8 +2832,9 @@ impl Dsv41Runtime {
 
                 let sp_ir = pf_prof.begin_span(3, &self.ctx, &self.stream)?;
                 let t_ir = Instant::now();
-                self.apply_rope(
+                self.apply_rope_to_f16(
                     self.attn_out.as_device_ptr(),
+                    slot_ptrs[s],
                     self.dev_pos.as_device_ptr() + (sub0 * 4) as u64,
                     sub_m,
                     nh,
@@ -2743,7 +2843,6 @@ impl Dsv41Runtime {
                     comp_rope,
                     -1.0,
                 )?;
-                self.f32_to_f16(self.attn_out.as_device_ptr(), slot_ptrs[s], sub_m * nh * hd)?;
                 let ir_us = t_ir.elapsed().as_micros() as u64;
                 if self.profile_phases {
                     self.stats.trunk_us += ir_us;
@@ -2798,17 +2897,12 @@ impl Dsv41Runtime {
                     ng * in_g,
                     in_g as i64,
                     0.0,
-                    self.attn_out.as_device_ptr(),
-                    CUDA_R_32F,
+                    oa_f16_all_p + (pair_tok0 * ng * out_g * 2) as u64,
+                    CUDA_R_16F,
                     ng * out_g,
                     out_g as i64,
                     ng,
                     &self.stream,
-                )?;
-                self.f32_to_f16(
-                    self.attn_out.as_device_ptr(),
-                    oa_f16_all_p + (pair_tok0 * ng * out_g * 2) as u64,
-                    pair_m * ng * out_g,
                 )?;
             }
             let woa_us = t_woa.elapsed().as_micros() as u64;
@@ -3031,26 +3125,26 @@ impl Dsv41Runtime {
                 let n_swi = tm * ff_exp;
                 let mut g_p = sh_g_p;
                 let mut u_p = sh_u_p;
+                let mut o_p = xf_p;
                 let mut n_i = n_swi as i32;
                 let mut cl = clamp_sh;
-                // SAFETY: q and attn_out each hold >= tm * ff_exp f32 elements.
+                // SAFETY: q/attn_out hold >= n_swi f32s and x_f16_stage holds >= n_swi f16s.
                 unsafe {
-                    self.kernels.swiglu_clamp.launch(
-                        (div_ceil(n_swi, 256), 1, 1),
+                    self.kernels.swiglu_clamp_f16.launch(
+                        (div_ceil((n_swi + 3) / 4, 256), 1, 1),
                         (256, 1, 1),
                         0,
                         &self.stream,
                         &mut [
                             &mut g_p as *mut _ as *mut c_void,
                             &mut u_p as *mut _ as *mut c_void,
-                            &mut g_p as *mut _ as *mut c_void,
+                            &mut o_p as *mut _ as *mut c_void,
                             &mut n_i as *mut _ as *mut c_void,
                             &mut cl as *mut _ as *mut c_void,
                         ],
                     )?;
                 }
             }
-            self.f32_to_f16(sh_g_p, xf_p, tm * ff_exp)?;
             self._cublas.gemm_f16_tn_f32(wd_sh_f16_p, xf_p, out_t, tm, d, ff_exp, &self.stream)?;
             let sh_us = t_sh.elapsed().as_micros() as u64;
             if self.profile_phases {

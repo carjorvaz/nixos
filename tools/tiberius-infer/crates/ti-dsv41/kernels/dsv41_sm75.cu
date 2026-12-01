@@ -1059,6 +1059,56 @@ __global__ void k_rope_dsv41(
     ptr[1] = x0 * s + x1 * c;
 }
 
+__global__ void k_rope_dsv41_to_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    const int32_t* __restrict__ pos,
+    int n_tokens, int n_heads, int head_dim, int n_nope, int n_rot,
+    float freq_base, float freq_scale, float ext_factor, float attn_factor,
+    int n_ctx_orig, float beta_fast, float beta_slow, float sin_sign
+) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h >= n_heads || t >= n_tokens) return;
+    const size_t base = ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
+    const float4* s4 = reinterpret_cast<const float4*>(src + base);
+    uint2* d4_out = reinterpret_cast<uint2*>(dst + base);
+    const int hd4 = head_dim >> 2;
+    const int nope4 = n_nope >> 2;
+    const int rot_end4 = (n_nope + n_rot) >> 2;
+    const int pos_t = pos[t];
+
+    for (int d4 = threadIdx.x; d4 < hd4; d4 += blockDim.x) {
+        const float4 v = __ldg(s4 + d4);
+        __half2 h01, h23;
+        if (d4 >= nope4 && d4 < rot_end4) {
+            const int pair0 = (d4 - nope4) << 1;
+            float c0, s0, c1, s1;
+            dsv41_rope_cs(
+                pair0, pos_t, n_rot,
+                freq_base, freq_scale, ext_factor, attn_factor,
+                n_ctx_orig, beta_fast, beta_slow, sin_sign,
+                &c0, &s0
+            );
+            dsv41_rope_cs(
+                pair0 + 1, pos_t, n_rot,
+                freq_base, freq_scale, ext_factor, attn_factor,
+                n_ctx_orig, beta_fast, beta_slow, sin_sign,
+                &c1, &s1
+            );
+            h01 = __floats2half2_rn(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0);
+            h23 = __floats2half2_rn(v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+        } else {
+            h01 = __floats2half2_rn(v.x, v.y);
+            h23 = __floats2half2_rn(v.z, v.w);
+        }
+        uint2 pack;
+        pack.x = *reinterpret_cast<const uint32_t*>(&h01);
+        pack.y = *reinterpret_cast<const uint32_t*>(&h23);
+        d4_out[d4] = pack;
+    }
+}
+
 __global__ void k_rope_q_kv_write_raw_f16(
     float* __restrict__ q,
     float* __restrict__ kv,
@@ -1425,6 +1475,37 @@ __global__ void k_swiglu_clamp(
     const float silu = fminf(g / (1.0f + expf(-g)), limit);
     const float u = fminf(fmaxf(up[i], -limit), limit);
     out[i] = silu * u;
+}
+
+__global__ void k_swiglu_clamp_f16(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    __half* __restrict__ out,
+    int n, float limit
+) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int base = i4 << 2;
+    if (base + 3 < n) {
+        const float4 g = __ldg(reinterpret_cast<const float4*>(gate) + i4);
+        const float4 u = __ldg(reinterpret_cast<const float4*>(up) + i4);
+        const float r0 = fminf(g.x / (1.0f + expf(-g.x)), limit) * fminf(fmaxf(u.x, -limit), limit);
+        const float r1 = fminf(g.y / (1.0f + expf(-g.y)), limit) * fminf(fmaxf(u.y, -limit), limit);
+        const float r2 = fminf(g.z / (1.0f + expf(-g.z)), limit) * fminf(fmaxf(u.z, -limit), limit);
+        const float r3 = fminf(g.w / (1.0f + expf(-g.w)), limit) * fminf(fmaxf(u.w, -limit), limit);
+        const __half2 h01 = __floats2half2_rn(r0, r1);
+        const __half2 h23 = __floats2half2_rn(r2, r3);
+        uint2 pack;
+        pack.x = *reinterpret_cast<const uint32_t*>(&h01);
+        pack.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(out)[i4] = pack;
+    } else {
+        for (int i = base; i < n && i < base + 4; ++i) {
+            const float g = gate[i];
+            const float silu = fminf(g / (1.0f + expf(-g)), limit);
+            const float u = fminf(fmaxf(up[i], -limit), limit);
+            out[i] = __float2half(silu * u);
+        }
+    }
 }
 
 __global__ void k_add_inplace(float* __restrict__ dst, const float* __restrict__ src, int n) {
@@ -5956,6 +6037,27 @@ __global__ void k_gather_rows_f32(
     const float4* s4 = reinterpret_cast<const float4*>(src);
     float4* d4 = reinterpret_cast<float4*>(dst);
     d4[idx] = __ldg(s4 + (size_t)row_idxs[row] * dim4 + col4);
+}
+
+__global__ void k_gather_rows_f16(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    const int32_t* __restrict__ row_idxs,
+    int m, int dim
+) {
+    const int dim4 = dim >> 2;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)m * dim4;
+    if (idx >= total) return;
+    const int row = (int)(idx / dim4);
+    const int col4 = (int)(idx - (size_t)row * dim4);
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src) + (size_t)row_idxs[row] * dim4 + col4);
+    const __half2 h01 = __floats2half2_rn(v.x, v.y);
+    const __half2 h23 = __floats2half2_rn(v.z, v.w);
+    uint2 pack;
+    pack.x = *reinterpret_cast<const uint32_t*>(&h01);
+    pack.y = *reinterpret_cast<const uint32_t*>(&h23);
+    reinterpret_cast<uint2*>(dst)[idx] = pack;
 }
 
 __global__ void k_weighted_add_rows(
