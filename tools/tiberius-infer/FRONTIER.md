@@ -13,11 +13,13 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 
 | Track | Best Run | Commit | Score | % Ceiling | c=1 (tok/s) | c=4 agg | c=8 agg | 4K prefill | 32K prefill | VRAM (MiB) | SysRAM (GiB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `hy4-sq128-off` | `cand-w3c3b-sq128-off` | `49f2b57` | **22.835** | 53.4% | 16.27 | 22.46 | 27.21 | 803.9 | 747.3 | 21350 | 109.88 |
-| `hy4-sq128-dfly2` | `cand-w3c3b-sq128-dfly2` | `49f2b57` | **23.067** | 53.9% | 16.75 | 22.46 | 27.35 | 802.7 | 747.2 | 21380 | 110.40 |
-| `hy4-sq96-off` | `cand-w3c3b-sq96-off` | `49f2b57` | **27.216** | 49.9% | 19.00 | 29.73 | 35.05 | 842.6 | 751.1 | 21328 | 89.34 |
-| `hy4-sq96-dfly2` | `cand-w3c3b-sq96-dfly2-r2` | `49f2b57` | **28.022** | 51.3% | 21.18 | 28.86 | 35.19 | 845.5 | 753.8 | 21356 | 88.53 |
+| `hy4-sq128-off` | `cand-c3-sq128-off` | `0708bc6` | **26.019** | 60.8% | 20.72 | 25.06 | 30.17 | 816.2 | 758.4 | 21358 | 109.01 |
+| `hy4-sq128-dfly2` | `cand-c3-sq128-dfly2` | `0708bc6` | **25.968** | 60.7% | 20.86 | 25.11 | 29.38 | 814.9 | 757.4 | 21384 | 109.29 |
+| `hy4-sq96-off` | `cand-c3-sq96-off` | `0708bc6` | **33.008** | 60.5% | 26.80 | 34.78 | 40.57 | 881.5 | 763.1 | 21290 | 88.38 |
+| `hy4-sq96-dfly2` | `cand-c3-sq96-dfly2` | `0708bc6` | **34.028** | 62.3% | 29.13 | 34.98 | 40.06 | 880.7 | 763.4 | 21344 | 88.35 |
 | `dsv41-iq2xxs` | `cand-w2r3-dsv41-full` | `f57f6e6` | **48.846** | 89.6% | 42.02 | 66.42 | 80.57 | 767.7 | 814.2 | 20750 | 26.91 |
+| `dsv41-http-off` | `cand-c5-off` | `0708bc6` | **27.127** | 49.8% | 22.65 | 25.24 | - | 803.1 | 842.8 | 20752 | 24.61 |
+| `dsv41-http-hybrid` | `cand-c5-hyb` | `0708bc6` | **19.308** | 57.6% | 22.41 | - | - | 788.1 | 832.5 | 20840 | 24.31 |
 
 ## Track History
 
@@ -37,6 +39,7 @@ Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (RTX
 | 9 | 2026-12-01 | `cand-p3r2-sq128-off` | `aec5280` | `accepted` | 20.974 | +1.825 | 15.64 | 21.84 | 26.21 | 646.4 | 565.4 | PASS | Phase 3 Hy4 R2 SQ-128 draft=off (+9.5% vs 19.149); 1031 vcache slots (74.3% hit), 4K needle 763.9 / 32K needle 613.8; all 6 gates + 3/3 4K/32K needles + radix + tools PASS |
 | 10 | 2026-12-01 | `cand-w2r3-sq128-off` | `f57f6e6` | `accepted` | 21.434 | +0.460 | 16.31 | 22.28 | 26.88 | 623.5 | 574.6 | PASS | Wave-2 Hy4 R3 SQ-128 draft=off (+2.2% vs 20.974); c1=16.31 (+4.3%), c8=26.88, 32K=574.6 (needle 617.8), 67.7% vcache hit; all 6 gates + 3/3 needles + radix + tools PASS |
 | 11 | 2026-12-01 | `cand-w3c3b-sq128-off` | `49f2b57` | `accepted` | 22.835 | +1.401 | 16.27 | 22.46 | 27.21 | 803.9 | 747.3 | PASS | Wave-3 Hy4 Round 3b SQ-128 draft=off (+6.5% vs 21.434); closes H3 (4K=803.9 needle 860.0 >= 750, 32K=747.3 needle 748.0 >= 650); FastMoePool + 97.8 GiB Node-0 2M THP + startup 16.75s (-35%) + 73.9% vcache hit; all 6 gates + 3/3 needles + radix + tools PASS |
+| 12 | 2026-12-02 | `cand-c3-sq128-off` | `0708bc6` | `accepted` | 26.019 | +3.184 | 20.72 | 25.06 | 30.17 | 816.2 | 758.4 | PASS | Wave-4 Hy4 C3 SQ-128 draft=off (+13.9% vs Wave-3, 60.8% ceiling); c1=20.72 (+27.4%), c8=30.17, 4K=816.2, 32K=758.4, 73.9% vcache hit, Optane 72C; 4/4 GPU parity (cos=0.980283 on 13312 MiB) + all 6 gates + tools + 3/3 needles PASS |
 
 ### `hy4-sq128-dfly2` — Hy4-Flash SQ-128 (dfly2 spec)
 Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (base ceiling; spec lifts c1))
@@ -51,6 +54,7 @@ Physical ceiling score: **42.785** (c1=36.3, c4/c8=45.5, prefill=1100 tok/s (bas
 | 6 | 2026-12-01 | `cand-p3r2-sq128-dfly2` | `aec5280` | `accepted` | 20.845 | +1.902 | 15.44 | 21.97 | 26.21 | 636.4 | 556.5 | PASS | Phase 3 Hy4 R2 SQ-128 dfly2 (+10.0% vs 18.943); c1=15.44 tok/s, 54.6% spec accept, 1123 vcache slots (72.9% hit), 4K needle 758.9 / 32K needle 611.0; all 6 gates + 3/3 needles + radix + tools PASS |
 | 7 | 2026-12-01 | `cand-w2r3-sq128-dfly2` | `f57f6e6` | `accepted` | 21.568 | +0.723 | 16.54 | 22.54 | 27.31 | 609.3 | 562.2 | PASS | Wave-2 Hy4 R3 SQ-128 dfly2 (+3.5% vs 20.845); closes H4 (c1=16.54 >= 16.5, 55.6% spec accept), c8=27.31, 4K needle 683.7 / 32K needle 586.5; all 6 gates + 3/3 needles + radix + tools PASS |
 | 8 | 2026-12-01 | `cand-w3c3b-sq128-dfly2` | `49f2b57` | `accepted` | 23.067 | +1.499 | 16.75 | 22.46 | 27.35 | 802.7 | 747.2 | PASS | Wave-3 Hy4 Round 3b SQ-128 dfly2 (+7.0% vs 21.568); closes H3 (4K=802.7 needle 853.2, 32K=747.2 needle 744.1); c1=16.75, c8=27.35, 54.2% spec accept, 71.4% vcache hit, 97.9 GiB Node-0 2M THP, startup 16.81s (-35%); all 6 gates + 3/3 needles + radix + tools PASS |
+| 9 | 2026-12-02 | `cand-c3-sq128-dfly2` | `0708bc6` | `accepted` | 25.968 | +2.901 | 20.86 | 25.11 | 29.38 | 814.9 | 757.4 | PASS | Wave-4 Hy4 C3 SQ-128 dfly2 (+12.6% vs Wave-3, 60.7% ceiling); c1=20.86 (+24.5%), 61.5% spec accept, 4K=814.9, 32K=757.4, 72.1% vcache hit, Optane 72C; all 6 gates + tools + 3/3 needles PASS |
 
 ### `hy4-sq96-off` — Hy4-Flash SQ-96 (draft=off)
 Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (RTX 2080 Ti + 5-ch DDR4))
@@ -64,6 +68,7 @@ Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (RTX
 | 5 | 2026-12-01 | `cand-p3r2-sq96-off` | `aec5280` | `accepted` | 24.814 | +1.864 | 18.12 | 27.69 | 32.70 | 688.2 | 600.4 | PASS | Phase 3 Hy4 R2 formal A->Cand->B ACCEPTED (+8.0% score, +5.1% c1 vs CTL A/B, 0 regressions); hoisted Part-A dequant, 1597 size-class vcache slots (63.7% hit), m=1..8+part_c CUDA graphs; 4K needle 785.8 / 32K needle 632.0; all gates + greedy 1.0 PASS |
 | 6 | 2026-12-01 | `cand-w2r3-sq96-off` | `f57f6e6` | `accepted` | 26.339 | +1.525 | 19.17 | 29.39 | 35.55 | 706.1 | 636.0 | PASS | Wave-2 Hy4 R3 formal A->Cand->B ACCEPTED (+6.1% vs 24.814, +6.03% c1 vs CTL A/B, 0 regressions); closes H2 (26.339 >= 25.0, c1=19.17, c8=35.55); log-capped prefill vcache + 1-pass Q8_1 linear_gate/o_proj + hi q_b; 4K needle 799.0 / 32K needle 692.5; all 6 gates + tools + greedy 1.0 PASS |
 | 7 | 2026-12-01 | `cand-w3c3b-sq96-off` | `49f2b57` | `accepted` | 27.216 | +0.877 | 19.00 | 29.73 | 35.05 | 842.6 | 751.1 | PASS | Wave-3 Hy4 Round 3b SQ-96 draft=off (+3.3% vs 26.339); closes H3 (4K=842.6 needle 890.4 >= 750, 32K=751.1 needle 753.2 >= 650); FastMoePool + 100% Node-0 MPOL_BIND 2M THP + startup 13.65s (-38%) + 62.8% vcache hit; all 6 gates + tools + greedy 1.0 PASS |
+| 8 | 2026-12-02 | `cand-c3-sq96-off` | `0708bc6` | `accepted` | 33.008 | +5.792 | 26.80 | 34.78 | 40.57 | 881.5 | 763.1 | PASS | Wave-4 Hy4 C3 SQ-96 draft=off formal A->Cand->B ACCEPTED (5/5 metrics: c1 +40.68%, c4 +18.40%, c8 +13.86%, 4K +3.98%, 32K +1.31%, 0 regressions; 60.5% ceiling, +21.3% vs Wave-3); 0-spill packed Q8_1 sm75_sk_gemv + 4-launch batched GPU MoE + IEEE expf_poly_cpu + cross-class vcache/hy4-expert-profile (81.5% hit) + 256-row FastMoePool; all 6 gates + tools + greedy 1.0 PASS |
 
 ### `hy4-sq96-dfly2` — Hy4-Flash SQ-96 (dfly2 spec)
 Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (base ceiling; spec lifts c1))
@@ -75,6 +80,7 @@ Physical ceiling score: **54.585** (c1=47.1, c4/c8=59.1, prefill=1300 tok/s (bas
 | 3 | 2026-12-01 | `cand-p3r2-sq96-dfly2` | `aec5280` | `accepted` | 24.957 | +2.935 | 19.05 | 26.82 | 32.49 | 685.1 | 596.6 | PASS | Phase 3 Hy4 R2 SQ-96 dfly2 (+13.3% vs 22.022); c1=19.05 tok/s, 64.2% spec accept, 1549 vcache slots (62.9% hit), 4K needle 780.5 / 32K needle 629.6; all 6 gates + 3/3 needles + greedy 1.0 PASS |
 | 4 | 2026-12-01 | `cand-w2r3-sq96-dfly2` | `f57f6e6` | `accepted` | 26.766 | +1.809 | 20.15 | 29.14 | 36.06 | 701.6 | 633.0 | PASS | Wave-2 Hy4 R3 SQ-96 dfly2 (+7.2% vs 24.957); first >20 tok/s Hy4-220B c1 (20.15), c8=36.06, 62.3% spec accept, 4K needle 800.1 / 32K needle 676.4; all 6 gates + 3/3 needles + tools + greedy 1.0 PASS |
 | 5 | 2026-12-01 | `cand-w3c3b-sq96-dfly2-r2` | `49f2b57` | `accepted` | 28.022 | +1.256 | 21.18 | 28.86 | 35.19 | 845.5 | 753.8 | PASS | Wave-3 Hy4 Round 3b SQ-96 dfly2 (+4.7% vs 26.766); closes H3 (4K=845.5 needle 886.8, 32K=753.8 needle 754.2); new Hy4-220B c1 record 21.18 tok/s (60.7% spec accept), startup 13.78s (-38%), 60.8% vcache hit, 100% Node-0 2M THP; all 6 gates + tools + greedy 1.0 PASS |
+| 6 | 2026-12-02 | `cand-c3-sq96-dfly2` | `0708bc6` | `accepted` | 34.028 | +6.006 | 29.13 | 34.98 | 40.06 | 880.7 | 763.4 | PASS | Wave-4 Hy4 C3 SQ-96 dfly2 formal A->Cand->B ACCEPTED (5/5 metrics: c1 +38.45% to 29.13 tok/s, c4 +19.73%, c8 +13.82%, 4K +4.03%, 32K +1.29%, 0 regressions; 62.3% ceiling, +21.4% vs Wave-3); single-graph dfly2 + j==1 conf gating (k=3, 67.0% spec accept) + 0-spill packed GEMV + 4-launch GPU MoE + 80.1% vcache hit; all 6 gates + tools + greedy 1.0 PASS |
 
 ### `dsv41-iq2xxs` — DeepSeek-V4.1-Flash IQ2_XXS (763B)
 Physical ceiling score: **54.500** (c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane))
@@ -89,3 +95,19 @@ Physical ceiling score: **54.500** (c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 20
 | 6 | 2026-11-29 | `ti-dsv41-r4-round2-gen134` | `6bdc4ee` | `accepted` | 35.834 | +5.108 | 29.59 | 54.23 | 64.03 | 494.4 | 459.6 | PASS | Regime B _R4 4-row interleaved CPU MoE + Round-2 sm_75 + global W-TinyLFU vcache + lossless suffix/dspark spec |
 | 7 | 2026-12-01 | `cand-r4c-dsv41-full` | `aec5280` | `accepted` | 39.133 | +3.299 | 31.61 | 53.13 | 60.36 | 727.0 | 750.9 | PASS | Phase 3 R4c formal A->Cand->B ACCEPTED (+9.2% vs 35.834, 0 regressions); combines ti-dsv41-bench M-curve (M=1 warm 31.61, M=4 53.13, M=8 60.36) with live bench_dsv41 off-ms4 (4K=727.0, 32K=750.9, VRAM=20748 MiB, SysRAM=30.06 GiB, Optane=71C); live HTTP all-gates + greedy 1.0 + 3/3 needles PASS: off-ms4 c1=18.57 c4=21.49 (23.122), off-ms1 c1=17.96 sust=25.20 (16.327), suffix c1=18.62 spec=74.4% (16.675), hybrid 32K=717.9 spec=86.8% radix-fixed (9.595) |
 | 8 | 2026-12-01 | `cand-w2r3-dsv41-full` | `f57f6e6` | `accepted` | 48.846 | +9.713 | 42.02 | 66.42 | 80.57 | 767.7 | 814.2 | PASS | Wave-2 DSv4.1 R3 formal A->Cand->B ACCEPTED (+24.8% vs 39.133, 89.6% ceiling, +9.27% 32K / +57.54% c1 vs CTL A/B, 0 regressions); closes D5 (48.846 >= 43.0); combines ti-dsv41-bench M-curve (M=1 warm 42.02, M=4 66.42, M=8 80.57) with live bench_dsv41 off-ms4 (4K=767.7, 32K=814.2, VRAM=20750 MiB, SysRAM=26.91 GiB, Optane=72C); live HTTP all-gates + greedy 1.0 + 3/3 needles PASS: off-ms4 c1=17.03 c4=21.68 (22.928), suffix c1=18.84 4K=776.0 32K=808.3 spec=69.8% (17.341), hybrid c1=13.45 4K=677.3 (+133.6%) 32K=802.8 spec=82.4% SysRAM=25.7 GiB (14.125) |
+
+### `dsv41-http-off` — DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (off-ms4)
+Physical ceiling score: **54.500** (c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP off-ms4))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-02 | `ctla-c5-off` | `f0077dc` | `baseline` | 24.065 | base | 19.06 | 22.23 | - | 732.2 | 841.1 | PASS | Wave-3 control A baseline for live HTTP off-ms4 (0.62 GiB GGUF evicted under 16 GiB R4 arena) |
+| 2 | 2026-12-02 | `cand-c5-off` | `0708bc6` | `accepted` | 27.127 | +3.062 | 22.65 | 25.24 | - | 803.1 | 842.8 | PASS | Wave-4 DSv4.1 C5 live HTTP off-ms4 formal A->Cand->B ACCEPTED (4/4 metrics: c1 +10.65%, c4 +12.83%, 4K +5.17%, 32K +0.28%, 0 regressions; 49.8% ceiling); 12288 MiB R4 cap eliminates GGUF eviction (0.00 GiB evicted, SysRAM 24.61 GiB), 0-spill MT=1..8 sm_75 GEMV + 4-row raw AVX-512 VNNI + auto-probed GATHER=1 + LPT moe.rs; 6/6 gates + greedy 1.0 + 3/3 needles PASS |
+
+### `dsv41-http-hybrid` — DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid)
+Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base ceiling; DSpark spec lifts c1, c4=n/a))
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-02 | `ctla-c5-hyb` | `f0077dc` | `baseline` | 18.591 | base | 21.01 | - | - | 785.7 | 831.5 | PASS | Wave-3 control A baseline for live HTTP DSpark hybrid (c4=n/a, startup=16.42s, spec=78.66%) |
+| 2 | 2026-12-02 | `cand-c5-hyb` | `0708bc6` | `accepted` | 19.308 | +0.717 | 22.41 | - | - | 788.1 | 832.5 | PASS | Wave-4 DSv4.1 C5 live HTTP DSpark hybrid formal A->Cand->B ACCEPTED (4/4 metrics: c1 +4.74%, sust +15.30%, 4K +0.35%, 32K +0.12%, 0 regressions; 57.6% ceiling); single-pass O_DIRECT overlapped DSpark preload cuts startup 16.42s->10.78s (0.005 GiB cached), 8192 MiB hybrid R4 cap keeps 0.00 GiB GGUF evicted (SysRAM 24.31 GiB), GPU argmax/cutoff + unclamped LiveVerifyCostTracker lift spec 84.65% (1.91 acc/st, avg_draft 5.61ms); 6/6 gates + greedy 1.0 + 3/3 needles PASS |
