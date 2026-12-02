@@ -365,10 +365,20 @@ in
     };
   };
 
+  users = {
+    groups.lisp-corpus-archive = { };
+    users.lisp-corpus-archive = {
+      isSystemUser = true;
+      group = "lisp-corpus-archive";
+      extraGroups = [ "nginx" ];
+    };
+  };
+
   systemd = {
     tmpfiles.rules = [
       "d /persist/var/cache 0755 root root -"
-      "d ${archiveCacheDir} 0755 root root -"
+      "d ${archiveCacheDir} 0755 lisp-corpus-archive lisp-corpus-archive -"
+      "Z ${archiveCacheDir} - lisp-corpus-archive lisp-corpus-archive -"
     ];
 
     services.lisp-corpus-share-archive = {
@@ -377,11 +387,34 @@ in
       unitConfig.ConditionPathIsDirectory = corpusRoot;
       serviceConfig = {
         Type = "oneshot";
+        User = "lisp-corpus-archive";
+        Group = "lisp-corpus-archive";
         ExecStart = lib.getExe refreshArchive;
         Nice = 10;
         IOSchedulingClass = "best-effort";
         IOSchedulingPriority = 7;
         UMask = "0022";
+        CapabilityBoundingSet = "";
+        LockPersonality = true;
+        NoNewPrivileges = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        PrivateTmp = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHome = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectSystem = "strict";
+        ReadOnlyPaths = [ corpusRoot ];
+        ReadWritePaths = [ archiveCacheDir ];
+        RemoveIPC = true;
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
       };
     };
 

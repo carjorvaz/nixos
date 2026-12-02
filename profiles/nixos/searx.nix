@@ -454,9 +454,35 @@ in
         before = [ "searx-init.service" ];
         serviceConfig = {
           Type = "oneshot";
+          UMask = "0077";
+          CapabilityBoundingSet = "";
+          LockPersonality = true;
+          NoNewPrivileges = true;
+          PrivateDevices = true;
+          PrivateNetwork = true;
+          PrivateTmp = true;
+          ProtectClock = true;
+          ProtectControlGroups = true;
+          ProtectHome = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          ProtectSystem = "strict";
+          ReadWritePaths = [ "/run" ];
+          RemoveIPC = true;
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          SystemCallArchitectures = "native";
           ExecStart = pkgs.writeShellScript "searx-gen-secret" ''
-            printf 'SEARX_SECRET_KEY=%s\n' "$(${pkgs.openssl}/bin/openssl rand -hex 32)" > ${secretFile}
-            chmod 400 ${secretFile}
+            set -euo pipefail
+            tmp="$(${pkgs.coreutils}/bin/mktemp /run/.searx-secret.XXXXXX)"
+            trap '${pkgs.coreutils}/bin/rm -f "$tmp"' EXIT
+            printf 'SEARX_SECRET_KEY=%s\n' "$(${pkgs.openssl}/bin/openssl rand -hex 32)" > "$tmp"
+            ${pkgs.coreutils}/bin/chmod 0400 "$tmp"
+            ${pkgs.coreutils}/bin/mv -f "$tmp" ${secretFile}
+            trap - EXIT
           '';
         };
       };

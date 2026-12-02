@@ -61,9 +61,6 @@ in
     gtk = {
       enable = true;
       iconTheme = {
-        # name = "Yaru-olive";
-        # package = pkgs.yaru-theme;
-        # Alternative with better tray icon coverage:
         name = "Papirus-Dark";
         package = pkgs.papirus-icon-theme;
       };

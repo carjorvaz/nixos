@@ -53,11 +53,13 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import signal
 import socket
 import sys
 import time
+import urllib.parse
 
 DOOR_FRONT = "front"
 DOOR_BACK = "back"
@@ -77,7 +79,8 @@ HEAD_TIMEOUT = 60.0  # client -> proxy: the request head
 CONNECT_TIMEOUT = 10.0  # proxy -> engine: the TCP connect
 RESPONSE_HEAD_TIMEOUT = 900.0  # prefill may run for minutes before any header
 HOLD_POLL = 0.1  # how often a held request re-checks the lease
-RESOLVE_RETRY = 60.0  # how long an unresolvable --background-host waits
+RESOLVE_TTL = 60.0  # how often resolved --background-host names are refreshed
+RESOLVE_RETRY = 5.0  # short retry interval when --background-host resolution fails
 STREAM_CHUNK = 64 * 1024
 READ_LIMIT = 1024 * 1024  # largest head the stream readers will buffer
 SHUTDOWN_GRACE = 5.0
@@ -108,7 +111,7 @@ class Request:
     from the one header the proxy owns (Connection).
     """
 
-    __slots__ = ("method", "target", "path", "start", "headers")
+    __slots__ = ("headers", "method", "path", "start", "target")
 
     def __init__(self, method, target, path, start, headers):
         self.method = method
@@ -119,7 +122,7 @@ class Request:
 
 
 class Response:
-    __slots__ = ("code", "start", "headers")
+    __slots__ = ("code", "headers", "start")
 
     def __init__(self, code, start, headers):
         self.code = code
@@ -146,9 +149,15 @@ def parse_request(head):
     parts = lines[0].split()
     if len(parts) != 3 or not parts[2].startswith(b"HTTP/"):
         raise ProtocolError("malformed request line")
+    header_lines = lines[1:]
+    for line in header_lines:
+        name, sep, _value = line.partition(b":")
+        # RFC 9112 §5.1 forbids obs-fold and whitespace between field-name and colon.
+        if not sep or not name or any(ch in name for ch in (b" ", b"\t")):
+            raise ProtocolError("malformed request header")
     method = parts[0].decode("latin-1")
     target = parts[1].decode("latin-1")
-    return Request(method, target, target.split("?", 1)[0], lines[0], lines[1:])
+    return Request(method, target, target.split("?", 1)[0], lines[0], header_lines)
 
 
 def parse_response(head):
@@ -214,16 +223,24 @@ def expects_continue(headers):
 
 
 def request_body_kind(headers):
-    """('chunked' | 'length' | 'none', byte count or 0)."""
+    """('chunked' | 'length' | 'none', byte count or 0).
+
+    Strict RFC 9112 framing: reject simultaneous Transfer-Encoding and
+    Content-Length as well as duplicate or malformed Content-Length headers.
+    """
     transfer = headers.get(b"transfer-encoding")
+    lengths = headers.get(b"content-length")
+    if transfer and lengths:
+        raise ProtocolError("conflicting transfer-encoding and content-length")
     if transfer:
         if not is_chunked(transfer):
             raise ProtocolError("unsupported transfer-encoding")
         return "chunked", 0
-    lengths = headers.get(b"content-length")
     if lengths:
-        raw = lengths[-1].strip()
-        if not raw.isdigit():
+        if len(lengths) > 1:
+            raise ProtocolError("duplicate content-length")
+        raw = lengths[0].strip()
+        if not raw or not raw.isdigit():
             raise ProtocolError("bad content-length")
         return "length", int(raw)
     return "none", 0
@@ -348,63 +365,118 @@ class BackgroundSources:
 
     The names come from --background-host.  Resolution does not happen in the
     constructor: a tailnet name can be unresolvable for a while after boot, and
-    that case must be an explicit, logged failure - never a crash, and never a
-    silent "everything is interactive".
+    that case must be an explicit, logged failure - never a crash.  Failed
+    lookups retry quickly (RESOLVE_RETRY), and resolved names refresh on a
+    periodic TTL (RESOLVE_TTL) so IP changes take effect automatically.
     """
 
-    def __init__(self, hosts):
+    def __init__(self, hosts, *, ttl=RESOLVE_TTL, retry=RESOLVE_RETRY, resolver=None):
         self.hosts = list(dict.fromkeys(hosts))
-        self.addresses = set()
+        self.ttl = ttl
+        self.retry = retry
+        self._resolver = resolver
+        self._by_host: dict[str, set[str]] = {}
+        self.addresses: set[str] = set()
 
     def contains(self, address):
         return address is not None and address in self.addresses
 
-    async def resolve(self):
+    async def _lookup(self, host):
+        if self._resolver is not None:
+            raw = self._resolver(host)
+            if asyncio.iscoroutine(raw):
+                raw = await raw
+            return {canonical(addr) for addr in raw} - {None}
         loop = asyncio.get_running_loop()
-        pending = list(self.hosts)
-        while pending:
-            failures = []
-            for host in pending:
-                try:
-                    infos = await loop.getaddrinfo(
-                        host, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
-                    )
-                except OSError as exc:
-                    failures.append((host, exc))
-                    continue
-                found = {canonical(info[4][0]) for info in infos} - {None}
-                if not found:
-                    failures.append((host, "no addresses"))
-                    continue
-                self.addresses |= found
+        infos = await loop.getaddrinfo(
+            host, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+        )
+        return {canonical(info[4][0]) for info in infos} - {None}
+
+    async def refresh_once(self) -> bool:
+        """Resolve every configured host once; return True iff all succeeded."""
+        all_ok = True
+        for host in self.hosts:
+            try:
+                found = await self._lookup(host)
+            except OSError as exc:
+                all_ok = False
+                print(
+                    f"[lease] cannot resolve background source {host!r} ({exc}); "
+                    f"retrying in {self.retry:g} s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if not found:
+                all_ok = False
+                print(
+                    f"[lease] cannot resolve background source {host!r} (no addresses); "
+                    f"retrying in {self.retry:g} s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            previous = self._by_host.get(host)
+            self._by_host[host] = found
+            if found != previous:
                 print(
                     f"[lease] background source {host} -> {' '.join(sorted(found))}",
                     file=sys.stderr,
                     flush=True,
                 )
-            if not failures:
+        self.addresses = set().union(*self._by_host.values()) if self._by_host else set()
+        return all_ok
+
+    async def resolve(self, stop: asyncio.Event | None = None):
+        """Continuously resolve and periodically refresh background host IPs."""
+        while True:
+            ok = await self.refresh_once()
+            delay = self.ttl if ok else self.retry
+            if stop is None:
+                await asyncio.sleep(delay)
+                continue
+            if stop.is_set():
                 return
-            for host, reason in failures:
-                print(
-                    f"[lease] cannot resolve background source {host!r} ({reason}); "
-                    f"retrying in {RESOLVE_RETRY:g} s",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            pending = [host for host, _reason in failures]
-            await asyncio.sleep(RESOLVE_RETRY)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+                return
+            except asyncio.TimeoutError:
+                pass
 
 
 # -- the proxy ---------------------------------------------------------------
 
+ABSOLUTE_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def normalize_path(path: str) -> str:
+    """Canonicalize a request target path before web-UI blocking checks."""
+    clean = path
+    if ABSOLUTE_URI_SCHEME_RE.match(clean):
+        clean = urllib.parse.urlsplit(clean).path
+    clean = clean.split("#", 1)[0].split("?", 1)[0]
+    for _ in range(8):
+        decoded = urllib.parse.unquote(clean)
+        if decoded == clean:
+            break
+        clean = decoded
+    clean = re.sub(r"/+", "/", clean)
+    if not clean.startswith("/"):
+        clean = "/" + clean
+    clean = posixpath.normpath(clean)
+    return re.sub(r"/+", "/", clean)
+
 
 def is_web_ui_request(method: str, path: str) -> bool:
     """Bundled web app pages, assets, and /settings; API endpoints stay untouched."""
-    clean = path.rstrip("/")
+    clean = normalize_path(path).rstrip("/")
     upper = method.upper()
     if upper in ("GET", "HEAD"):
-        return clean in ("", "/api-monitor", "/settings") or clean.startswith(("/web/", "/fonts/"))
-    if upper == "POST":
+        return clean in ("", "/api-monitor", "/settings", "/web", "/fonts") or clean.startswith(
+            ("/web/", "/fonts/")
+        )
+    if upper in ("POST", "PUT", "PATCH", "DELETE"):
         return clean == "/settings"
     return False
 
@@ -482,9 +554,9 @@ class LeaseProxy:
                 return
             try:
                 request = parse_request(head)
-            except ProtocolError:
+            except ProtocolError as exc:
                 status = "400"
-                await self.fail(writer, 400, "Bad Request", "malformed request line")
+                await self.fail(writer, 400, "Bad Request", str(exc))
                 return
             method, path = request.method, request.path
             leased = self.lease_active()
@@ -496,7 +568,7 @@ class LeaseProxy:
             if status == "-":
                 status = "aborted"
             print(f"[lease] door={door} broken connection: {exc}", file=sys.stderr, flush=True)
-        except Exception as exc:  # one bad request must never take the door down
+        except Exception as exc:  # noqa: BLE001 -- per-connection guard so one bad request cannot take the door down
             if status == "-":
                 status = "error"
             print(f"[lease] door={door} {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
@@ -520,6 +592,12 @@ class LeaseProxy:
         headers = header_index(request.headers)
         origin = cors_origin(headers)
         CORS_ORIGIN.set(origin)
+        try:
+            request_body_kind(headers)
+        except ProtocolError as exc:
+            await self.fail(writer, 400, "Bad Request", str(exc))
+            return "400"
+
         if (
             request.method.upper() == "OPTIONS"
             and origin
@@ -528,7 +606,7 @@ class LeaseProxy:
             await self.preflight(writer, origin)
             return "204"
 
-        if self.block_web_ui and is_web_ui_request(request.method, request.path):
+        if self.block_web_ui and is_web_ui_request(request.method, request.target):
             await self.fail(writer, 404, "Not Found", "not found")
             await self.discard_body(reader, headers)
             return "404"
@@ -790,9 +868,9 @@ async def run(front, back, upstream, lease_seconds, hold_cap, background_hosts, 
         with contextlib.suppress(NotImplementedError, RuntimeError):
             loop.add_signal_handler(sig, stop.set)
 
-    # Resolution never blocks the listeners: a name that is not there yet keeps
-    # retrying in the background while the doors serve what they already have.
-    resolver = loop.create_task(proxy.sources.resolve()) if proxy.sources.hosts else None
+    # Resolution never blocks the listeners: names retry quickly on failure and
+    # refresh periodically while the doors serve what they already have.
+    resolver = loop.create_task(proxy.sources.resolve(stop)) if proxy.sources.hosts else None
 
     listeners = [(front, DOOR_FRONT)]
     if back is not None:
@@ -876,7 +954,7 @@ def main(argv=None):
         default=None,
         metavar="NAME",
         help="an address or host name whose requests are background traffic on every door "
-        "(repeatable, or comma-separated); resolved at startup and retried until it resolves",
+        "(repeatable, or comma-separated); resolved asynchronously and refreshed periodically",
     )
     parser.add_argument(
         "--lease-seconds",

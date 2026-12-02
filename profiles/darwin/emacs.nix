@@ -10,15 +10,23 @@ let
     url = "https://raw.githubusercontent.com/leaferiksen/emacs-liquid-glass-icon/1d2cba63900f1e9d67914774c38d74b19601b630/Resources/Assets.car";
     sha256 = "08bzygf6ihsglj81x9g143ccwyv68n1p9ss4pjmlsaagji3jzlqd";
   };
+
+  emacsSystemAppearancePatch = pkgs.fetchurl {
+    url = "https://raw.githubusercontent.com/d12frosted/homebrew-emacs-plus/76117b7139803c48fc9b35f0402f60b7917b0250/patches/emacs-31/system-appearance.patch";
+    sha256 = "53283503db5ed2887e9d733baaaf80f2c810e668e782e988bda5855a0b1ebeb4";
+  };
 in
 {
   environment.systemPackages = with pkgs; [
     # Emacs - https://github.com/leaferiksen/emacs-liquid-glass-icon
     (
       let
-        # Emacs Mac Port exposes the native macOS appearance-change hook that
-        # auto-dark can use without polling.
-        emacsPackage = emacs30-macport;
+        # Apply emacs-plus's system-appearance patch so upstream Emacs (NS/Cocoa
+        # port) exposes ns-system-appearance-change-functions for auto-dark
+        # without polling.
+        emacsPackage = emacs.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ emacsSystemAppearancePatch ];
+        });
         myEmacs = (emacsPackagesFor emacsPackage).emacsWithPackages (epkgs: [
           epkgs.vterm
           epkgs.pdf-tools
@@ -65,13 +73,9 @@ in
     pandoc # markdown preview/export
     pyright
     python3Packages.pygments
-    # Use project dev shells for the Rust compiler and Cargo.
-    # cargo
-    # rustc
+    # Use project dev shells for cargo/rustc and full TeX Live.
     rust-analyzer
     texlab
-    # Keep full TeX Live opt-in; use a project shell when needed.
-    # texlive.combined.scheme-full
     sqlite # org-roam
     zstd # undo-fu-session compression
     imagemagick

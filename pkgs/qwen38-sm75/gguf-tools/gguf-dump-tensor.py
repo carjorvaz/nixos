@@ -1,6 +1,7 @@
-#!/usr/bin/env python3
 """Dump one tensor's raw bytes from a GGUF. usage: gguf-dump-tensor.py in.gguf name out.raw"""
-import struct, sys
+import struct
+import sys
+
 
 def read_string(f):
     (n,) = struct.unpack("<Q", f.read(8))
@@ -61,7 +62,7 @@ def main():
     assert len(data) == nbytes, (len(data), nbytes)
     with open(out, "wb") as g:
         g.write(data)
-    print("dumped %s: dims=%s type=%d bytes=%d" % (want.decode(), dims, tt, nbytes))
+    print(f"dumped {want.decode()}: dims={dims} type={tt} bytes={nbytes}")
 
 if __name__ == "__main__":
     main()

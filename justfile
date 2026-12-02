@@ -4,9 +4,13 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 _default:
     @just --list
 
-# Run the public-safe non-mutating validation harness (includes deadnix + nixfmt + statix)
+# Run the public-safe non-mutating validation harness (includes repo_check + shellcheck + ruff + deadnix + nixfmt + statix)
 validate:
     ./scripts/validate
+
+# Run strict validation (fails if deadnix, nixfmt, statix, shellcheck, ruff, or python3 is missing)
+validate-strict:
+    ./scripts/validate --strict
 
 # Validate one NixOS host's toplevel evaluation
 validate-host host:
@@ -15,6 +19,30 @@ validate-host host:
 # Run validation plus dry-run checks for x86_64-linux check attributes
 validate-dry:
     ./scripts/validate --dry-run-checks
+
+# Run the Paradigm-swarms repo static checker (pass --strict, --json, etc.)
+check-repo *args:
+    ./scripts/repo_check.py {{args}}
+
+# Run built-in Nix lexer and rule self-tests for scripts/repo_check.py
+check-repo-self-test:
+    ./scripts/repo_check.py --self-test
+
+# Collect a read-only repo eval/hygiene metrics snapshot (never builds Linux closures on air)
+bench-repo *args:
+    ./scripts/bench_repo.py bench {{args}}
+
+# Verify FRONTIER.jsonl schema, gates, and monotonic non-regression
+frontier-check *args:
+    ./scripts/bench_repo.py check {{args}}
+
+# Render ASCII frontier curves and optional Unified HTML/SVG Loss-Curve UI (--html <path>)
+frontier-curve *args:
+    ./scripts/bench_repo.py curve {{args}}
+
+# Open/generate the human-gated non-mutating Fleet Decision Inbox (--html <path>, --host <name>, --json)
+fleet-inbox *args:
+    ./scripts/fleet_inbox.py {{args}}
 
 # Run the tiberius-infer local verification harness (pass --fast, --full, --gpu, --seeds N, etc.)
 verify-infer *args:
@@ -48,17 +76,16 @@ fmt-check:
 lint-nix:
     statix check .
 
-# Open the Quad9 DoH profile for installation (macOS requires the System Settings pane)
-mac-dns-install:
-    open profiles/darwin/dns/quad9-doh.mobileconfig
-
-# Verify Quad9 DoH is active and Tailscale MagicDNS still resolves
+# Verify Tailscale Quad9 DoH is active and MagicDNS resolves (FQDN + short names)
 mac-dns-check:
     ./scripts/mac-dns-check
 
-# Remove the Quad9 DoH profile and fall back to DHCP DNS (offline-safe, e.g. captive portals)
+# Temporarily disable Tailscale DNS to fall back to DHCP DNS (offline-safe, e.g. captive portals)
 mac-dns-off:
-    -sudo profiles remove -identifier=one.vaz.air.dns
-    sudo dscacheutil -flushcache
-    sudo killall -HUP mDNSResponder
-    @echo "Profile removed; reinstall with: just mac-dns-install"
+    tailscale set --accept-dns=false
+    @echo "Tailscale DNS disabled (using DHCP DNS); re-enable with: just mac-dns-on"
+
+# Re-enable Tailscale DNS (Quad9 Auto-DoH + MagicDNS)
+mac-dns-on:
+    tailscale set --accept-dns=true
+    @echo "Tailscale DNS enabled; verify with: just mac-dns-check"

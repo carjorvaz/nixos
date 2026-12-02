@@ -20,7 +20,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 DEFAULT_BASE_URL = "https://cloud.vaz.one"
@@ -143,11 +143,11 @@ def parse_date(raw: str) -> str:
 
 def split_amount(amount: Decimal, members: list[dict[str, Any]]) -> list[Decimal]:
     weights = [Decimal(str(member["weight"])) for member in members]
-    total_weight = sum(weights, Decimal("0"))
+    total_weight = sum(weights, Decimal(0))
     if total_weight <= 0:
         raise CospendError("Selected members have no positive split weight")
     shares: list[Decimal] = []
-    allocated = Decimal("0")
+    allocated = Decimal(0)
     for index, weight in enumerate(weights):
         if index == len(weights) - 1:
             share = amount - allocated
@@ -180,7 +180,7 @@ def bill_ower_amounts(
                 raise CospendError(
                     f"Bill {bill.get('id')} references unknown custom ower {ower_id}"
                 )
-            owed[ower_id] = owed.get(ower_id, Decimal("0")) + Decimal(
+            owed[ower_id] = owed.get(ower_id, Decimal(0)) + Decimal(
                 str(entry["amount"])
             ).quantize(CENT)
         return owed
@@ -199,12 +199,12 @@ def bill_ower_amounts(
                 f"Bill {bill.get('id')} has non-positive split weight for member {ower_id}"
             )
         weights.append(weight)
-    total_weight = sum(weights, Decimal("0"))
+    total_weight = sum(weights, Decimal(0))
     amount = Decimal(str(bill["amount"])).quantize(CENT)
     owed = {}
     for ower_id, weight in zip(ower_ids, weights):
         share = amount * weight / total_weight
-        owed[ower_id] = owed.get(ower_id, Decimal("0")) + share
+        owed[ower_id] = owed.get(ower_id, Decimal(0)) + share
     return owed
 
 
@@ -217,7 +217,7 @@ def compute_balances(
     the Cospend web app displays (a running balance of 171.585 shows as 171.59).
     Rounding per bill would drift by a cent instead of matching the app.
     """
-    balances = {member_id: Decimal("0") for member_id in members}
+    balances = {member_id: Decimal(0) for member_id in members}
     for bill in bills:
         payer_id = int(bill["payer_id"])
         if payer_id not in balances:
@@ -226,7 +226,7 @@ def compute_balances(
         for ower_id, share in bill_ower_amounts(bill, members).items():
             balances[ower_id] -= share
     return {
-        member_id: int((balance * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        member_id: int((balance * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
         for member_id, balance in balances.items()
     }
 
@@ -296,6 +296,7 @@ def keychain_password(account: str, service: str) -> str:
         [security, "find-generic-password", "-w", "-a", account, "-s", service],
         text=True,
         capture_output=True,
+        check=False,
     )
     if result.returncode != 0:
         raise CospendError(

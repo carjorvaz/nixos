@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Measure decode rate, speculative acceptance and prefix caching on a live server.
 
 This talks to a *running* OpenAI-compatible vLLM endpoint; it never starts or

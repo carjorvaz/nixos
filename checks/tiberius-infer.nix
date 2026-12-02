@@ -56,23 +56,78 @@ let
   mkModuleCheck =
     tiberiusCfg:
     let
-      strataUnit = tiberiusCfg.config.systemd.units."tiberius-strata.service".text or "";
+      strataEnabledCfg = tiberiusCfg.extendModules {
+        modules = [
+          {
+            services = {
+              tiberius-infer.enable = lib.mkForce false;
+              tiberius-strata.enable = lib.mkForce true;
+            };
+          }
+        ];
+      };
+      inferUnit = tiberiusCfg.config.systemd.units."tiberius-infer.service".text or "";
+      inferLeaseUnit = tiberiusCfg.config.systemd.units."tiberius-infer-lease.service".text or "";
+      strataUnit = strataEnabledCfg.config.systemd.units."tiberius-strata.service".text or "";
       qwenUnit = tiberiusCfg.config.systemd.units."tiberius-qwen38.service".text or "";
       qwenUncensoredUnit =
         tiberiusCfg.config.systemd.units."tiberius-qwen38-uncensored.service".text or "";
 
+      inferUnitSec = sectionOf "Unit" inferUnit;
+      inferLeaseUnitSec = sectionOf "Unit" inferLeaseUnit;
+      inferLeaseSvcSec = sectionOf "Service" inferLeaseUnit;
       strataUnitSec = sectionOf "Unit" strataUnit;
       qwenUnitSec = sectionOf "Unit" qwenUnit;
       qwenUncensoredUnitSec = sectionOf "Unit" qwenUncensoredUnit;
+
+      tiberiusInferCfg = tiberiusCfg.config.services.tiberius-infer;
+      tiberiusInferExec =
+        tiberiusCfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
+      tiberiusInferEnv = tiberiusCfg.config.systemd.services.tiberius-infer.environment or { };
 
       xidWatchDrv = tiberiusCfg.config.systemd.services.tiberius-gpu-xid-watch.serviceConfig.ExecStart;
       xidWatchText = xidWatchDrv.text or "";
       xidWatchExec = toString xidWatchDrv;
 
-      mkInferTiberius =
+      # Lightweight lib.evalModules harness for the 8 preset/negative-path
+      # option cases (avoids re-evaluating full tiberius + specialisations 8x).
+      evalInfer =
         inferCfg:
-        tiberiusCfg.extendModules {
+        lib.evalModules {
+          specialArgs = { inherit pkgs; };
           modules = [
+            ../profiles/nixos/tiberius-infer.nix
+            {
+              options = {
+                assertions = lib.mkOption {
+                  type = lib.types.listOf (
+                    lib.types.submodule {
+                      options = {
+                        assertion = lib.mkOption { type = lib.types.bool; };
+                        message = lib.mkOption { type = lib.types.str; };
+                      };
+                    }
+                  );
+                  default = [ ];
+                };
+                warnings = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                };
+                hardware.nvidia.package = lib.mkOption {
+                  type = lib.types.anything;
+                  default = "/stub/nvidia";
+                };
+                systemd.services = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.anything;
+                  default = { };
+                };
+                environment.systemPackages = lib.mkOption {
+                  type = lib.types.listOf lib.types.anything;
+                  default = [ ];
+                };
+              };
+            }
             {
               services.tiberius-infer = {
                 enable = true;
@@ -86,57 +141,89 @@ let
       hasFailedAssertion =
         needle: cfg: builtins.any (a: !a.assertion && lib.hasInfix needle a.message) cfg.config.assertions;
 
-      sq128Cfg = mkInferTiberius { model = "sq128"; };
-      sq96OffCfg = mkInferTiberius {
+      sq128Cfg = evalInfer { model = "sq128"; };
+      sq96OffCfg = evalInfer {
         model = "sq96";
         draftMode = "off";
       };
-      dsv41DefaultCfg = mkInferTiberius {
+      dsv41DefaultCfg = evalInfer {
         model = "dsv41";
         threads = 8;
       };
-      dsv41HybridCfg = mkInferTiberius {
+      dsv41HybridCfg = evalInfer {
         model = "dsv41";
         draftMode = "hybrid";
         dsparkGgufPath = "/data/models/dsv41-dspark/dspark.gguf";
       };
+      dsv41LeaseCfg = evalInfer {
+        model = "dsv41";
+        draftMode = "suffix";
+        specRegime = "b";
+        maxSlots = 1;
+        maxKvTokens = 524288;
+        host = "127.0.0.1";
+        port = 8081;
+        leaseProxy.enable = true;
+      };
 
-      badDsv41Dfly2 = mkInferTiberius {
+      badDsv41Dfly2 = evalInfer {
         model = "dsv41";
         draftMode = "dfly2";
       };
-      badSq128Suffix = mkInferTiberius {
+      badSq128Suffix = evalInfer {
         model = "sq128";
         draftMode = "suffix";
       };
-      badDsv41DsparkNoPath = mkInferTiberius {
+      badDsv41DsparkNoPath = evalInfer {
         model = "dsv41";
         draftMode = "dspark";
       };
-      badSq128DsparkPath = mkInferTiberius {
+      badSq128DsparkPath = evalInfer {
         model = "sq128";
         draftMode = "dfly2";
         dsparkGgufPath = "/data/models/dsv41-dspark/dspark.gguf";
       };
+      badDsv41TooManySlots = evalInfer {
+        model = "dsv41";
+        maxSlots = 9;
+      };
+      badLeaseNonLoopback = evalInfer {
+        model = "dsv41";
+        host = "0.0.0.0";
+        port = 8081;
+        leaseProxy.enable = true;
+      };
+      badLeasePortCollision = evalInfer {
+        model = "dsv41";
+        host = "127.0.0.1";
+        port = 8080;
+        leaseProxy = {
+          enable = true;
+          port = 8080;
+        };
+      };
 
-      sq128Unit = sq128Cfg.config.systemd.units."tiberius-infer.service".text or "";
-      sq128UnitSec = sectionOf "Unit" sq128Unit;
-      sq128ServiceSec = sectionOf "Service" sq128Unit;
-      sq128After = lineWith "After=" sq128UnitSec;
-      sq128Conflicts = lineWith "Conflicts=" sq128UnitSec;
-      sq128Exec = sq128Cfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
-      sq128Env = sq128Cfg.config.systemd.services.tiberius-infer.environment or { };
+      sq128Svc = sq128Cfg.config.systemd.services.tiberius-infer;
+      sq128UnitCfg = sq128Svc.unitConfig or { };
+      sq128SvcCfg = sq128Svc.serviceConfig or { };
+      sq128After = sq128Svc.after or [ ];
+      sq128Conflicts = sq128Svc.conflicts or [ ];
+      sq128WantsMounts = lib.toList (sq128UnitCfg.WantsMountsFor or [ ]);
+      sq128Exec = sq128SvcCfg.ExecStart or "";
+      sq128Env = sq128Svc.environment or { };
 
       sq96OffExec = sq96OffCfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
 
-      dsv41Unit = dsv41DefaultCfg.config.systemd.units."tiberius-infer.service".text or "";
-      dsv41UnitSec = sectionOf "Unit" dsv41Unit;
-      dsv41Exec = dsv41DefaultCfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
-      dsv41Env = dsv41DefaultCfg.config.systemd.services.tiberius-infer.environment or { };
+      dsv41Svc = dsv41DefaultCfg.config.systemd.services.tiberius-infer;
+      dsv41WantsMounts = lib.toList (dsv41Svc.unitConfig.WantsMountsFor or [ ]);
+      dsv41Exec = dsv41Svc.serviceConfig.ExecStart or "";
+      dsv41Env = dsv41Svc.environment or { };
 
-      dsv41HybridUnit = dsv41HybridCfg.config.systemd.units."tiberius-infer.service".text or "";
-      dsv41HybridServiceSec = sectionOf "Service" dsv41HybridUnit;
-      dsv41HybridEnv = dsv41HybridCfg.config.systemd.services.tiberius-infer.environment or { };
+      dsv41HybridSvc = dsv41HybridCfg.config.systemd.services.tiberius-infer;
+      dsv41HybridExecStartPre = lib.concatStringsSep "\n" (
+        lib.toList (dsv41HybridSvc.serviceConfig.ExecStartPre or [ ])
+      );
+      dsv41HybridEnv = dsv41HybridSvc.environment or { };
 
       pkg = pkgs.tiberius-infer;
       pkgBinaries = pkg.passthru.binaries or [ ];
@@ -157,31 +244,93 @@ let
       ];
 
       failures =
-        lib.optional (tiberiusCfg.config.services.tiberius-infer.enable or false
-        ) "hosts/tiberius.nix must keep services.tiberius-infer disabled by default"
+        lib.optional
+          (
+            !(tiberiusInferCfg.enable or false)
+            || tiberiusInferCfg.model != "dsv41"
+            || tiberiusInferCfg.draftMode != "suffix"
+            || tiberiusInferCfg.specRegime != "b"
+            || tiberiusInferCfg.maxSlots != 1
+            || tiberiusInferCfg.maxKvTokens != 524288
+            || tiberiusInferCfg.host != "127.0.0.1"
+            || tiberiusInferCfg.port != 8081
+            || !(tiberiusInferCfg.leaseProxy.enable or false)
+            || tiberiusInferCfg.leaseProxy.port != 8080
+          )
+          "hosts/tiberius.nix must enable services.tiberius-infer (dsv41, suffix, regime b, 1 slot, 512K ctx, loopback :8081 behind lease proxy :8080)"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "--max-slots 1" tiberiusInferExec)
+              || !(lib.hasInfix "--max-kv-tokens 524288" tiberiusInferExec)
+              || !(lib.hasInfix "--host 127.0.0.1" tiberiusInferExec)
+              || !(lib.hasInfix "--port 8081" tiberiusInferExec)
+              || (tiberiusInferEnv.TI_DSV41_SPEC_MODE or "") != "suffix"
+              || (tiberiusInferEnv.TI_DSV41_SPEC_REGIME or "") != "b"
+            )
+            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 1-slot 512K dsv41 suffix regime b on 127.0.0.1:8081"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "BindsTo=tiberius-infer.service" inferLeaseUnitSec)
+              || !(lib.hasInfix "PartOf=tiberius-infer.service" inferLeaseUnitSec)
+              || !(lib.hasInfix "DynamicUser=true" inferLeaseSvcSec)
+              || !(lib.hasInfix "--front 0.0.0.0:8080" inferLeaseSvcSec)
+              || !(lib.hasInfix "--upstream 127.0.0.1:8081" inferLeaseSvcSec)
+              || !(lib.hasInfix "--background-host pius" inferLeaseSvcSec)
+              || !(lib.hasInfix "--block-web-ui" inferLeaseSvcSec)
+            )
+            "tiberius-infer-lease.service must bind to tiberius-infer, run DynamicUser, and front :8080 -> 127.0.0.1:8081 with --background-host pius"
+        ++ lib.optional (
+          !(lib.hasInfix "tiberius-strata-lease.service" (lineWith "Conflicts=" inferUnitSec))
+        ) "tiberius-infer.service [Unit] Conflicts= must include tiberius-strata-lease.service"
         ++ lib.optional (
           !(builtins.any (
             p: (p.pname or "") == "tiberius-infer"
           ) tiberiusCfg.config.environment.systemPackages)
         ) "hosts/tiberius.nix must include pkgs.tiberius-infer in environment.systemPackages"
-        ++ lib.optional (
-          !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" strataUnitSec))
-        ) "tiberius-strata.service [Unit] Conflicts= must include tiberius-infer.service"
-        ++ lib.optional (
-          !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" strataUnitSec))
-        ) "tiberius-strata.service [Unit] After= must include tiberius-infer.service"
-        ++ lib.optional (
-          !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" qwenUnitSec))
-        ) "tiberius-qwen38.service [Unit] Conflicts= must include tiberius-infer.service"
-        ++ lib.optional (
-          !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" qwenUnitSec))
-        ) "tiberius-qwen38.service [Unit] After= must include tiberius-infer.service"
-        ++ lib.optional (
-          !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" qwenUncensoredUnitSec))
-        ) "tiberius-qwen38-uncensored.service [Unit] Conflicts= must include tiberius-infer.service"
-        ++ lib.optional (
-          !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" qwenUncensoredUnitSec))
-        ) "tiberius-qwen38-uncensored.service [Unit] After= must include tiberius-infer.service"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" strataUnitSec))
+              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "Conflicts=" strataUnitSec))
+            )
+            "tiberius-strata.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" strataUnitSec))
+              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "After=" strataUnitSec))
+            )
+            "tiberius-strata.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" qwenUnitSec))
+              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "Conflicts=" qwenUnitSec))
+            )
+            "tiberius-qwen38.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" qwenUnitSec))
+              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "After=" qwenUnitSec))
+            )
+            "tiberius-qwen38.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" qwenUncensoredUnitSec))
+              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "Conflicts=" qwenUncensoredUnitSec))
+            )
+            "tiberius-qwen38-uncensored.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" qwenUncensoredUnitSec))
+              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "After=" qwenUncensoredUnitSec))
+            )
+            "tiberius-qwen38-uncensored.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
         ++ lib.optional (
           !(lib.hasInfix "tiberius-infer.service" xidWatchText)
         ) "tiberius-gpu-xid-watch must stop tiberius-infer.service during an Xid storm"
@@ -192,50 +341,49 @@ let
           sq128Cfg.config.services.tiberius-infer.draftMode != "dfly2"
         ) "sq128 preset must default draftMode to dfly2"
         ++ lib.optional (
-          !(lib.hasInfix "tiberius-strata.service" sq128Conflicts)
-          || !(lib.hasInfix "tiberius-qwen38.service" sq128Conflicts)
-          || !(lib.hasInfix "tiberius-qwen38-uncensored.service" sq128Conflicts)
-          || !(lib.hasInfix "tiberius-ninfer.service" sq128Conflicts)
+          !(builtins.elem "tiberius-strata.service" sq128Conflicts)
+          || !(builtins.elem "tiberius-qwen38.service" sq128Conflicts)
+          || !(builtins.elem "tiberius-qwen38-uncensored.service" sq128Conflicts)
+          || !(builtins.elem "tiberius-ninfer.service" sq128Conflicts)
         ) "tiberius-infer.service [Unit] Conflicts= must cover all competing GPU engines"
         ++
           lib.optional
             (
-              !(lib.hasInfix "nvidia-persistenced.service" sq128After)
-              || !(lib.hasInfix "tiberius-strata.service" sq128After)
-              || !(lib.hasInfix "tiberius-qwen38.service" sq128After)
-              || !(lib.hasInfix "tiberius-qwen38-uncensored.service" sq128After)
+              !(builtins.elem "nvidia-persistenced.service" sq128After)
+              || !(builtins.elem "tiberius-strata.service" sq128After)
+              || !(builtins.elem "tiberius-qwen38.service" sq128After)
+              || !(builtins.elem "tiberius-qwen38-uncensored.service" sq128After)
             )
             "tiberius-infer.service [Unit] After= must order after nvidia-persistenced and competing GPU engines"
         ++ lib.optional (
-          !(lib.hasInfix "WantsMountsFor=/optane-pool" sq128UnitSec)
+          !(builtins.elem "/optane-pool" sq128WantsMounts)
         ) "tiberius-infer.service [Unit] must declare WantsMountsFor=/optane-pool for sq128"
-        ++ lib.optional (lib.hasInfix "RequiresMountsFor=" sq128UnitSec) "tiberius-infer.service [Unit] must use WantsMountsFor= rather than RequiresMountsFor="
         ++ lib.optional (
-          !(lib.hasInfix "StartLimitIntervalSec=600" sq128UnitSec)
-          || !(lib.hasInfix "StartLimitBurst=5" sq128UnitSec)
+          sq128UnitCfg ? RequiresMountsFor
+        ) "tiberius-infer.service [Unit] must use WantsMountsFor= rather than RequiresMountsFor="
+        ++ lib.optional (
+          toString (sq128UnitCfg.StartLimitIntervalSec or "") != "600"
+          || toString (sq128UnitCfg.StartLimitBurst or "") != "5"
         ) "tiberius-infer.service [Unit] must set StartLimitIntervalSec=600 and StartLimitBurst=5"
-        ++ lib.optional (lib.hasInfix "StartLimit" sq128ServiceSec) "tiberius-infer.service [Service] must not contain StartLimit* (keep them in unitConfig)"
+        ++ lib.optional (builtins.any (lib.hasPrefix "StartLimit") (builtins.attrNames sq128SvcCfg)) "tiberius-infer.service [Service] must not contain StartLimit* (keep them in unitConfig)"
         ++ lib.optional (
-          !(lib.hasInfix "PrivateTmp=true" sq128ServiceSec)
-          || !(lib.hasInfix "ProtectHome=true" sq128ServiceSec)
-          || !(lib.hasInfix "NoNewPrivileges=true" sq128ServiceSec)
-          || !(lib.hasInfix "ProtectKernelLogs=true" sq128ServiceSec)
-          || !(lib.hasInfix "ProtectControlGroups=true" sq128ServiceSec)
+          !(sq128SvcCfg.PrivateTmp or false)
+          || !(sq128SvcCfg.ProtectHome or false)
+          || !(sq128SvcCfg.NoNewPrivileges or false)
+          || !(sq128SvcCfg.ProtectKernelLogs or false)
+          || !(sq128SvcCfg.ProtectControlGroups or false)
         ) "tiberius-infer.service [Service] must apply safe systemd hardening"
         ++
           lib.optional
-            (
-              lib.hasInfix "PrivateDevices=true" sq128ServiceSec
-              || lib.hasInfix "ProtectSystem=strict" sq128ServiceSec
-            )
+            ((sq128SvcCfg.PrivateDevices or false) || (sq128SvcCfg.ProtectSystem or "") == "strict")
             "tiberius-infer.service [Service] must not enable PrivateDevices or ProtectSystem=strict (breaks /dev/nvidia* or /optane-pool)"
         ++
           lib.optional
             (
-              !(lib.hasInfix "CapabilityBoundingSet=CAP_SYS_ADMIN" sq128ServiceSec)
-              || !(lib.hasInfix "AmbientCapabilities=CAP_SYS_ADMIN" sq128ServiceSec)
-              || !(lib.hasInfix "LimitMEMLOCK=infinity" sq128ServiceSec)
-              || !(lib.hasInfix "TimeoutStopSec=30s" sq128ServiceSec)
+              !(builtins.elem "CAP_SYS_ADMIN" (lib.toList (sq128SvcCfg.CapabilityBoundingSet or [ ])))
+              || !(builtins.elem "CAP_SYS_ADMIN" (lib.toList (sq128SvcCfg.AmbientCapabilities or [ ])))
+              || (sq128SvcCfg.LimitMEMLOCK or "") != "infinity"
+              || (sq128SvcCfg.TimeoutStopSec or "") != "30s"
             )
             "tiberius-infer.service [Service] must preserve CAP_SYS_ADMIN, LimitMEMLOCK=infinity, and TimeoutStopSec=30s"
         ++
@@ -268,7 +416,7 @@ let
           dsv41DefaultCfg.config.services.tiberius-infer.draftMode != "off"
         ) "dsv41 preset must default draftMode to off (not dfly2)"
         ++ lib.optional (
-          !(lib.hasInfix "/optane-pool" dsv41UnitSec) || !(lib.hasInfix "/data" dsv41UnitSec)
+          !(builtins.elem "/optane-pool" dsv41WantsMounts) || !(builtins.elem "/data" dsv41WantsMounts)
         ) "dsv41 preset [Unit] WantsMountsFor= must include both /optane-pool and /data"
         ++ lib.optional (
           (dsv41Env.TI_DSV41_THREADS or "") != "8"
@@ -291,7 +439,7 @@ let
             (
               (dsv41HybridEnv.TI_DSV41_SPEC_MODE or "") != "hybrid"
               || (dsv41HybridEnv.TI_DSV41_DSPARK_GGUF or "") != "/data/models/dsv41-dspark/dspark.gguf"
-              || !(lib.hasInfix "/data/models/dsv41-dspark/dspark.gguf" dsv41HybridServiceSec)
+              || !(lib.hasInfix "/data/models/dsv41-dspark/dspark.gguf" dsv41HybridExecStartPre)
             )
             "dsv41 hybrid preset must export TI_DSV41_SPEC_MODE=hybrid, TI_DSV41_DSPARK_GGUF, and check the file in ExecStartPre"
         ++
@@ -306,6 +454,18 @@ let
         ++ lib.optional (
           !(hasFailedAssertion "dsparkGgufPath" badSq128DsparkPath)
         ) "sq128 with non-null dsparkGgufPath must fail NixOS assertions"
+        ++ lib.optional (
+          !(allAssertionsPass dsv41LeaseCfg)
+        ) "dsv41 512K suffix regime b with leaseProxy must pass all NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "maxSlots" badDsv41TooManySlots)
+        ) "dsv41 with maxSlots > 8 must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "leaseProxy" badLeaseNonLoopback)
+        ) "leaseProxy with non-loopback host must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "leaseProxy" badLeasePortCollision)
+        ) "leaseProxy with port == leaseProxy.port must fail NixOS assertions"
         ++ lib.optional (
           (pkg.pname or "") != "tiberius-infer"
         ) "pkgs.tiberius-infer pname must be tiberius-infer"

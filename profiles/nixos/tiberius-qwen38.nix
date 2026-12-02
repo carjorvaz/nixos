@@ -66,6 +66,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = builtins.elem "nvidia" config.services.xserver.videoDrivers;
+        message = "services.tiberius-qwen38 requires the NVIDIA driver (services.xserver.videoDrivers must include \"nvidia\").";
+      }
+    ];
+
     environment.systemPackages = [ qwenPackage ];
 
     systemd.services = {
@@ -73,7 +80,7 @@ in
         description = "Prepare the pinned Qwen3.8 Turing runtime and checkpoints";
         wants = [ "network-online.target" ];
         after = [ "network-online.target" ];
-        unitConfig.RequiresMountsFor = qwenRuntimeRoot;
+        unitConfig.WantsMountsFor = [ qwenRuntimeRoot ];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -94,7 +101,7 @@ in
           "tiberius-qwen38-prepare.service"
         ];
         requires = [ "tiberius-qwen38-prepare.service" ];
-        unitConfig.RequiresMountsFor = [ "/data" ];
+        unitConfig.WantsMountsFor = [ "/data" ];
         serviceConfig = {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -111,18 +118,31 @@ in
         description = "Qwen3.8-27B uncensored on the RTX 2080 Ti (alternative lane)";
         conflicts = [
           "tiberius-infer.service"
+          "tiberius-infer-lease.service"
           "tiberius-qwen38.service"
           "tiberius-ninfer.service"
+          "tiberius-strata.service"
+          "tiberius-strata-lease.service"
         ];
         requires = [ "tiberius-qwen38-uncensored-prepare.service" ];
         after = [
           "tiberius-qwen38-uncensored-prepare.service"
           "nvidia-persistenced.service"
           "tiberius-infer.service"
+          "tiberius-infer-lease.service"
           "tiberius-ninfer.service"
+          "tiberius-qwen38.service"
           "tiberius-strata.service"
+          "tiberius-strata-lease.service"
         ];
-        unitConfig.RequiresMountsFor = [ "/data" ];
+        unitConfig = {
+          WantsMountsFor = [
+            qwenRuntimeRoot
+            "/data"
+          ];
+          StartLimitIntervalSec = 600;
+          StartLimitBurst = 5;
+        };
         environment = {
           QWEN_RUNTIME_ROOT = qwenRuntimeRoot;
           OMP_NUM_THREADS = "1";
@@ -211,7 +231,8 @@ in
               "30"
             ]
           }";
-          Restart = "no";
+          Restart = "on-failure";
+          RestartSec = "15s";
           TimeoutStopSec = "30s";
           LimitMEMLOCK = "infinity";
           MemoryHigh = "5G";
@@ -226,18 +247,28 @@ in
         wantedBy = lib.mkForce [ ];
         conflicts = [
           "tiberius-infer.service"
+          "tiberius-infer-lease.service"
           "tiberius-ninfer.service"
           "tiberius-qwen38-uncensored.service"
+          "tiberius-strata.service"
+          "tiberius-strata-lease.service"
         ];
         requires = [ "tiberius-qwen38-prepare.service" ];
         after = [
           "tiberius-qwen38-prepare.service"
           "nvidia-persistenced.service"
           "tiberius-infer.service"
+          "tiberius-infer-lease.service"
           "tiberius-ninfer.service"
+          "tiberius-qwen38-uncensored.service"
           "tiberius-strata.service"
+          "tiberius-strata-lease.service"
         ];
-        unitConfig.RequiresMountsFor = qwenRuntimeRoot;
+        unitConfig = {
+          WantsMountsFor = [ qwenRuntimeRoot ];
+          StartLimitIntervalSec = 600;
+          StartLimitBurst = 5;
+        };
         environment = {
           QWEN_RUNTIME_ROOT = qwenRuntimeRoot;
           OMP_NUM_THREADS = "1";
@@ -326,7 +357,7 @@ in
               "30"
             ]
           }";
-          Restart = "always";
+          Restart = "on-failure";
           RestartSec = "15s";
           TimeoutStopSec = "30s";
           LimitMEMLOCK = "infinity";

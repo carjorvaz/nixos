@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Microbenchmark the Turing int4 prefill path: paged-KV gather vs attention.
 
 Run under the runtime manifest's environment (see with_manifest_env in the
@@ -13,7 +12,9 @@ profiling a live server.
 
 Usage: prefill_bench.py [--lengths 16384,32768,65536,131072] [--chunks 512,2048]
 """
+
 import argparse
+import functools
 import math
 import sys
 import time
@@ -21,8 +22,8 @@ import time
 import torch
 
 sys.path.insert(0, "/data/ab")
-from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs  # noqa: E402
-from vllm.v1.attention.ops.turing_prefill_attn import (  # noqa: E402
+from vllm.v1.attention.ops.int4_per_token_head import _get_rht_signs
+from vllm.v1.attention.ops.turing_prefill_attn import (
     _gather_kv,
     acquire_turing_prefill,
 )
@@ -84,7 +85,7 @@ def main() -> None:
     lengths = [int(v) for v in args.lengths.split(",")]
     chunks = [int(v) for v in args.chunks.split(",")]
     workspace = acquire_turing_prefill(args.capacity, KV_HEADS, DIM, DEVICE)
-    signs = _get_rht_signs(DIM, 0, torch.device(DEVICE))
+    _get_rht_signs(DIM, 0, torch.device(DEVICE))
 
     if args.sweep_gather:
         length, chunk = lengths[0], chunks[-1]
@@ -95,8 +96,24 @@ def main() -> None:
         for rows in (8, 16, 32, 64):
             for warps in (4, 8):
                 for stages in (1, 2):
-                    ms = timed(lambda r=rows, w=warps, st=stages: gather_launch(
-                        workspace, key, value, ks, vs, table, length, r, w, st)) * 1e3
+                    ms = (
+                        timed(
+                            functools.partial(
+                                gather_launch,
+                                workspace,
+                                key,
+                                value,
+                                ks,
+                                vs,
+                                table,
+                                length,
+                                rows,
+                                warps,
+                                stages,
+                            )
+                        )
+                        * 1e3
+                    )
                     print(f"  ROWS={rows:<3} warps={warps} stages={stages} -> {ms:.2f} ms")
         del key, value, table, ks, vs
         torch.cuda.empty_cache()
@@ -110,12 +127,41 @@ def main() -> None:
             q = torch.randn(chunk, HEADS, DIM, device=DEVICE, dtype=torch.float16)
             out = torch.empty_like(q)
 
-            def run():
-                workspace.run(q, key, value, out, table, length, SCALE, ks, vs)
-
-            gather_ms = timed(lambda: gather_launch(
-                workspace, key, value, ks, vs, table, length, 16, 4, 1)) * 1e3
-            run_ms = timed(run) * 1e3
+            gather_ms = (
+                timed(
+                    functools.partial(
+                        gather_launch,
+                        workspace,
+                        key,
+                        value,
+                        ks,
+                        vs,
+                        table,
+                        length,
+                        16,
+                        4,
+                        1,
+                    )
+                )
+                * 1e3
+            )
+            run_ms = (
+                timed(
+                    functools.partial(
+                        workspace.run,
+                        q,
+                        key,
+                        value,
+                        out,
+                        table,
+                        length,
+                        SCALE,
+                        ks,
+                        vs,
+                    )
+                )
+                * 1e3
+            )
             attn_ms = run_ms - gather_ms
             kv_bytes = length * KV_HEADS * 2 * (DIM // 2)  # packed int4 payload
             print(f"{length:>8} {chunk:>6} {run_ms:>8.2f} {gather_ms:>10.2f} "

@@ -10,6 +10,9 @@
 # bursts, or GPU thermal excursions. Stores counters only, never request payloads.
 let
   cfg = config.services.tiberius-strata-telemetry;
+  strataCfg = config.services.tiberius-strata or { };
+  strataEnabled = strataCfg.enable or false;
+  strataUpstreamPort = strataCfg.upstreamPort or 8081;
 
   telemetryScript = pkgs.writeText "tiberius-strata-telemetry.py" ''
     #!/usr/bin/env python3
@@ -112,8 +115,8 @@ let
                 consecutive_fails += 1
                 if consecutive_fails == 2:
                     warn(
-                        "strata /metrics unreachable for two consecutive scrapes "
-                        "(engine down, loading, or loopback :8081 not answering); writing state=down until it returns"
+                        f"strata /metrics unreachable for two consecutive scrapes "
+                        f"(engine down, loading, or {metrics_url} not answering); writing state=down until it returns"
                     )
             else:
                 live = raw.get("live") or {}
@@ -219,7 +222,7 @@ in
     enable = lib.mkEnableOption "persisting the tiberius Strata /metrics counters and warning on engine drift";
 
     dataDir = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.strMatching "^/[^[:space:]]+$";
       default = "/persist/strata/metrics";
       description = ''
         Directory for daily `YYYY-MM-DD.jsonl` counter logs under `/persist/strata`.
@@ -227,18 +230,26 @@ in
     };
 
     interval = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[1-9][0-9]*s?$";
       default = "15s";
       description = ''
-        Time span between `/metrics` scrapes (e.g. `"15s"`).
+        Time span in seconds between `/metrics` scrapes (e.g. `"15s"` or `"15"`).
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = strataEnabled;
+        message = "services.tiberius-strata-telemetry requires services.tiberius-strata.enable = true.";
+      }
+    ];
+
     systemd = {
       tmpfiles.rules = [
-        "d ${toString cfg.dataDir} 0755 root root -"
+        # Preserve root:root ownership for existing 0640 JSONL logs under /persist/strata/metrics.
+        "d ${cfg.dataDir} 0755 root root -"
       ];
 
       services.tiberius-strata-telemetry = {
@@ -252,14 +263,20 @@ in
           Restart = "always";
           RestartSec = "15s";
           UMask = "0027";
+          CapabilityBoundingSet = "";
+          IPAddressAllow = [ "127.0.0.1/32" ];
+          IPAddressDeny = [ "any" ];
+          LockPersonality = true;
           NoNewPrivileges = true;
+          PrivateDevices = true;
           ProtectSystem = "strict";
           ProtectHome = true;
           PrivateTmp = true;
           ProtectKernelTunables = true;
           ProtectKernelModules = true;
           ProtectControlGroups = true;
-          ReadWritePaths = [ (toString cfg.dataDir) ];
+          RestrictSUIDSGID = true;
+          ReadWritePaths = [ cfg.dataDir ];
           RestrictAddressFamilies = [
             "AF_INET"
             "AF_INET6"
@@ -267,8 +284,8 @@ in
           ];
         };
         environment = {
-          STRATA_TELEMETRY_DATA_DIR = toString cfg.dataDir;
-          STRATA_TELEMETRY_URL = "http://127.0.0.1:8081/metrics";
+          STRATA_TELEMETRY_DATA_DIR = cfg.dataDir;
+          STRATA_TELEMETRY_URL = "http://127.0.0.1:${toString strataUpstreamPort}/metrics";
           STRATA_TELEMETRY_INTERVAL = cfg.interval;
           STRATA_TELEMETRY_BOOT_DELAY = "60s";
           STRATA_TELEMETRY_RETENTION_DAYS = "14";

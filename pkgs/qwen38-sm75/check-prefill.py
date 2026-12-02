@@ -8,7 +8,6 @@ from pathlib import Path
 import torch
 from vllm.v1.attention.ops.turing_prefill_attn import TuringPrefillAttention
 
-
 reference_spec = importlib.util.spec_from_file_location(
     "attention_reference", Path(__file__).with_name("check-attention.py")
 )
@@ -134,10 +133,11 @@ print("TURING_PREFILL_REFERENCE_PASS")
 # Keep the original cases and tolerances above. Additionally exercise the tiled
 # implementation through the real paged gather, not only an isolated kernel.
 import os
+
 import vllm.v1.attention.ops.turing_prefill_attn as module
-from torch.nn.functional import scaled_dot_product_attention as original
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
+from torch.nn.functional import scaled_dot_product_attention as original
 from vllm.v1.attention.ops.turing_prefill_tiles import load_turing_prefill_tiles
 
 native = module.scaled_dot_product_attention

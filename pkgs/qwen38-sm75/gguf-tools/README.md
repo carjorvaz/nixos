@@ -1,7 +1,7 @@
 # GGUF surgery tools
 
 Small stdlib-only helpers used to build the fast-draft model for the Turing
-campaign (see `docs/exec-plans/active/llamacpp-parity.md`).
+campaign.
 
 - `gguf-dump-tensor.py in.gguf tensor.name out.raw` - extract one tensor's raw
   bytes (works for any quant type).

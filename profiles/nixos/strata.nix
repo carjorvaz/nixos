@@ -13,8 +13,9 @@
 let
   cfg = config.services.tiberius-strata;
   strataModel = import ./strata-model.nix;
+  absPathType = lib.types.strMatching "^/[^[:space:]]+$";
 
-  upstreamPort = 8081;
+  inherit (cfg) upstreamPort;
 
   leaseProxy = pkgs.writeText "strata-lease-proxy.py" (
     builtins.readFile ../../pkgs/strata-lease-proxy.py
@@ -244,19 +245,19 @@ in
     };
 
     dataDir = lib.mkOption {
-      type = lib.types.str;
+      type = absPathType;
       default = "/optane/strata-data";
       description = "Prepared model data root: packs/, ple/, dflash2/, sessions/.";
     };
 
     modelsRoot = lib.mkOption {
-      type = lib.types.str;
+      type = absPathType;
       default = "/data/strata-models";
       description = "Root of raw split GGUF shards linked into stateDir/native/ on start.";
     };
 
     stateDir = lib.mkOption {
-      type = lib.types.str;
+      type = absPathType;
       default = "/persist/strata";
       description = "Persistent engine log and symlink directory.";
     };
@@ -271,7 +272,7 @@ in
     };
 
     context = lib.mkOption {
-      type = lib.types.int;
+      type = lib.types.ints.positive;
       default = defaultContext;
       description = "Maximum context in tokens (native window 262144).";
     };
@@ -284,11 +285,11 @@ in
         "k8v4"
       ];
       default = "int8";
-      description = "KV cache quantization format (int8 + STRATA_KV_ROT=1 validated in docs/VALIDATION.md).";
+      description = "KV cache quantization format (int8 + STRATA_KV_ROT=1).";
     };
 
     hostTierGib = lib.mkOption {
-      type = lib.types.float;
+      type = lib.types.numbers.nonnegative;
       default = 0.0;
       description = "GiB of profile-ranked host-RAM experts via --resident-budget-gib (disables --kv-grow when > 0; 0 uses mmapExperts or full RAM ExpertArena).";
     };
@@ -308,13 +309,19 @@ in
     parallel = lib.mkOption {
       type = lib.types.ints.positive;
       default = 1;
-      description = "Concurrent decode slots written to strata-general.json as \"parallel\" when > 1 (disables --kv-grow when > 1).";
+      description = "Concurrent decode slots written to strata-general.json as \"parallel\" when > 1 (incompatible with --kv-grow).";
     };
 
     port = lib.mkOption {
       type = lib.types.port;
       default = 8080;
-      description = "Public port served by the lease proxy; engine listens on 127.0.0.1:8081.";
+      description = "Public port served by the lease proxy; engine listens on 127.0.0.1:<upstreamPort>.";
+    };
+
+    upstreamPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8081;
+      description = "Loopback port served by the Strata engine behind tiberius-strata-lease.";
     };
 
     mountOptane = lib.mkOption {
@@ -331,6 +338,33 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.port != cfg.upstreamPort;
+        message = "services.tiberius-strata.port (${toString cfg.port}) must differ from upstreamPort (${toString cfg.upstreamPort}).";
+      }
+      {
+        assertion = cfg.port >= 1024;
+        message = "services.tiberius-strata.port (${toString cfg.port}) must be >= 1024 because tiberius-strata-lease runs unprivileged (DynamicUser).";
+      }
+      {
+        assertion = !(cfg.hostTierGib > 0 && cfg.mmapExperts);
+        message = "services.tiberius-strata: hostTierGib > 0 (--resident-budget-gib) and mmapExperts = true (--mmap-experts) are mutually exclusive.";
+      }
+      {
+        assertion = cfg.parallel == 1;
+        message = "services.tiberius-strata.parallel (${toString cfg.parallel}) > 1 is incompatible with --kv-grow / STRATA_KV_GROW_HOLD=1 enabled by this profile.";
+      }
+      {
+        assertion = (!cfg.formatOptane) || cfg.mountOptane;
+        message = "services.tiberius-strata.formatOptane requires mountOptane = true.";
+      }
+    ];
+
+    warnings = lib.optional cfg.formatOptane ''
+      services.tiberius-strata.formatOptane is enabled; recreating namespace0.0 or formatting /dev/pmem0 destroys existing Optane data.
+    '';
+
     environment.systemPackages = [
       cfg.package
       pkgs.libndctl
@@ -366,12 +400,14 @@ in
           "network-online.target"
           "nvidia-persistenced.service"
           "tiberius-infer.service"
+          "tiberius-infer-lease.service"
           "tiberius-qwen38.service"
           "tiberius-qwen38-uncensored.service"
           "tiberius-ninfer.service"
         ];
         conflicts = [
           "tiberius-infer.service"
+          "tiberius-infer-lease.service"
           "tiberius-qwen38.service"
           "tiberius-qwen38-uncensored.service"
           "tiberius-ninfer.service"
@@ -389,21 +425,61 @@ in
           Restart = "on-failure";
           RestartSec = "10s";
           ExecStartPre = [
-            "${pkgs.coreutils}/bin/mkdir -p ${cfg.stateDir}"
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/mkdir"
+              "-p"
+              cfg.stateDir
+            ])
             # Refuse to start without experts.bin; silent GGUF fallback on SATA is ~20x slower.
-            "${pkgs.coreutils}/bin/test -f ${selectedLane.packDir}/experts.bin"
-            "${pkgs.coreutils}/bin/test -f ${selectedLane.shard1Source}"
-            "${pkgs.coreutils}/bin/test -f ${selectedLane.pleSource}"
-            "${pkgs.coreutils}/bin/mkdir -p ${nativeDir}"
-            "${pkgs.coreutils}/bin/ln -sfn ${selectedLane.shard1Source} ${nativeDir}/${selectedLane.shard1Name}"
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/test"
+              "-f"
+              "${selectedLane.packDir}/experts.bin"
+            ])
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/test"
+              "-f"
+              selectedLane.shard1Source
+            ])
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/test"
+              "-f"
+              selectedLane.pleSource
+            ])
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/mkdir"
+              "-p"
+              nativeDir
+            ])
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/ln"
+              "-sfn"
+              selectedLane.shard1Source
+              "${nativeDir}/${selectedLane.shard1Name}"
+            ])
           ]
           ++ lib.optional (selectedLane.id == "gsq-rco-iq3_s") "${ensureDflash2}"
           ++ map (
-            s: "${pkgs.coreutils}/bin/ln -sfn ${s.source} ${nativeDir}/${s.name}"
+            s:
+            lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/ln"
+              "-sfn"
+              s.source
+              "${nativeDir}/${s.name}"
+            ]
           ) selectedLane.midShards
           ++ [
-            "${pkgs.coreutils}/bin/ln -sfn ${selectedLane.pleSource} ${nativeDir}/${selectedLane.pleName}"
-            "${pkgs.coreutils}/bin/mkdir -p ${cfg.dataDir}/sessions"
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/ln"
+              "-sfn"
+              selectedLane.pleSource
+              "${nativeDir}/${selectedLane.pleName}"
+            ])
+            (lib.escapeShellArgs [
+              "${pkgs.coreutils}/bin/mkdir"
+              "-p"
+              "${cfg.dataDir}/sessions"
+            ])
           ];
           ExecStart = lib.escapeShellArgs [
             "${python}/bin/python3"
@@ -424,11 +500,22 @@ in
 
       tiberius-strata-lease = {
         description = "Lease front end for Strata (:${toString cfg.port})";
-        wantedBy = config.systemd.services.tiberius-strata.wantedBy;
-        wants = [ "tiberius-strata.service" ];
+        wantedBy = config.systemd.services.tiberius-strata.wantedBy ++ [ "tiberius-strata.service" ];
+        bindsTo = [ "tiberius-strata.service" ];
+        partOf = [ "tiberius-strata.service" ];
         after = [
           "tiberius-strata.service"
           "nss-lookup.target"
+          "tiberius-infer.service"
+          "tiberius-infer-lease.service"
+          "tiberius-qwen38.service"
+          "tiberius-qwen38-uncensored.service"
+        ];
+        conflicts = [
+          "tiberius-infer.service"
+          "tiberius-infer-lease.service"
+          "tiberius-qwen38.service"
+          "tiberius-qwen38-uncensored.service"
         ];
         serviceConfig = {
           Type = "exec";
@@ -445,10 +532,17 @@ in
             "pius"
             "--block-web-ui"
           ];
+          DynamicUser = true;
           NoNewPrivileges = true;
           ProtectSystem = "strict";
           ProtectHome = true;
           PrivateTmp = true;
+          PrivateDevices = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
           RestrictAddressFamilies = [
             "AF_INET"
             "AF_INET6"

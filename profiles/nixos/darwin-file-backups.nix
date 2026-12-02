@@ -11,23 +11,26 @@ let
   # Keep the existing dataset and mountpoint names to avoid moving live backup
   # data around on pius just for nomenclature.
   inherit (cfg) dataset mountpoint hosts;
+  zfsDatasetType = lib.types.strMatching "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$";
+  absPathType = lib.types.strMatching "^/[^[:space:]]+$";
+  hostSegmentType = lib.types.strMatching "^[A-Za-z0-9._-]+$";
 in
 {
   options.cjv.storage.pius.darwinFileBackups = {
     dataset = lib.mkOption {
-      type = lib.types.str;
+      type = zfsDatasetType;
       default = "zsafe/mac-backups";
       description = "ZFS dataset for plain-file Darwin backups.";
     };
 
     mountpoint = lib.mkOption {
-      type = lib.types.str;
+      type = absPathType;
       default = "/mnt/mac-backups";
       description = "Mountpoint for plain-file Darwin backups.";
     };
 
     hosts = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.nonEmptyListOf hostSegmentType;
       default = [ "air" ];
       description = "Darwin host directories to ensure under the backup mountpoint.";
     };
@@ -38,6 +41,21 @@ in
   ];
 
   config = {
+    assertions = [
+      {
+        assertion = hosts != [ ];
+        message = "cjv.storage.pius.darwinFileBackups.hosts must not be empty.";
+      }
+      {
+        assertion = builtins.all (h: h != "." && h != "..") hosts;
+        message = "cjv.storage.pius.darwinFileBackups.hosts must not contain '.' or '..'.";
+      }
+      {
+        assertion = builtins.length (lib.unique hosts) == builtins.length hosts;
+        message = "cjv.storage.pius.darwinFileBackups.hosts must not contain duplicate host names.";
+      }
+    ];
+
     services.sanoid = {
       templates.darwinFiles = {
         frequently = 0;
@@ -65,13 +83,13 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        if ! ${pkgs.zfs}/bin/zfs list -H -o name ${dataset} >/dev/null 2>&1; then
-          ${pkgs.zfs}/bin/zfs create -o mountpoint=${mountpoint} ${dataset}
+        if ! ${pkgs.zfs}/bin/zfs list -H -o name ${lib.escapeShellArg dataset} >/dev/null 2>&1; then
+          ${pkgs.zfs}/bin/zfs create -o mountpoint=${lib.escapeShellArg mountpoint} ${lib.escapeShellArg dataset}
         fi
 
-        ${pkgs.zfs}/bin/zfs mount ${dataset} >/dev/null 2>&1 || true
+        ${pkgs.zfs}/bin/zfs mount ${lib.escapeShellArg dataset} >/dev/null 2>&1 || true
         ${lib.concatMapStringsSep "\n" (
-          host: "${pkgs.coreutils}/bin/install -d -m 0750 ${mountpoint}/${host}"
+          host: "${pkgs.coreutils}/bin/install -d -m 0750 ${lib.escapeShellArg "${mountpoint}/${host}"}"
         ) hosts}
       '';
     };

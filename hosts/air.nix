@@ -260,7 +260,6 @@ in
     };
 
     systemPackages = with pkgs; [
-      # colima # Re-enable when a local Docker VM is needed; also pulls in QEMU.
       docker
       htop
       freerdp
@@ -297,6 +296,16 @@ in
       cospend-cli
       org-daily-scratch
       inputs.agenix.packages.${pkgs.stdenv.hostPlatform.system}.default
+
+      # Pinned CLI and agent tools (migrated from floating Homebrew)
+      bun
+      darwin.trash
+      herdr
+      llama-cpp
+      llm-agents.antigravity-cli # STATE: Tern custom agent runs /run/current-system/sw/bin/agy acp; sign in with agy.
+      llm-agents.claude-code
+      llm-agents.codex
+      pi-coding-agent
 
       # HM's mpv module doesn't support package = null, so reference its
       # finalPackage to land mpv.app in /Applications/Nix Apps without
@@ -341,18 +350,13 @@ in
       # Avoid nix-darwin's deprecated `brew bundle --cleanup` path; keep
       # non-interactive cleanup on `brew bundle install` via the supported flag.
       extraFlags = [ "--force-cleanup" ];
-      upgrade = true;
+      upgrade = false;
     };
 
     brews = [
-      "bun"
       "chrome-devtools-mcp"
-      "herdr"
-      "llama.cpp"
       "mas"
-      "pi-coding-agent"
       "playwright-cli"
-      "trash"
     ];
 
     # Update these applicatons manually.
@@ -360,14 +364,11 @@ in
     # version, it could lead to data loss.
     casks = [
       "antigravity"
-      "antigravity-cli" # STATE: Tern custom agent runs /opt/homebrew/bin/agy acp; sign in with agy.
-      "ardia" # Chromium (Helium-patched) with an Arc-style sidebar; trial only, see notes in the reply
+      "ardia"
       "balenaetcher"
       "brave-browser"
-      "claude-code@latest"
       "cmux"
       "comfy"
-      "codex"
       "deepseek-harness" # Plugin-based desktop agent; auto-updates itself.
       "feather"
       "firefox"
@@ -375,10 +376,8 @@ in
       "ghostty"
       "hermes-desktop" # Upstream Hermes Desktop (self-updating app + its own installer); replaced the Nix-built desktop 2026-11-19.
       "karabiner-elements" # STATE: Rebind right-command to right-option
-      "keepingyouawake" # Simple open-source menu bar wrapper around caffeinate. If I want a more custom toggle later, SwiftBar plus a small plugin is a good fallback.
-      # "microsoft-office" # Only have installed when needed (has some sinister telemetry).
-      "microsoft-teams" # Only have installed when needed (has some sinister telemetry).
-      # "monitorcontrol" # Brightness and volume controls for external monitors.
+      "keepingyouawake"
+      "microsoft-teams"
       "orcaslicer"
       "orion"
       "stremio"
@@ -388,7 +387,6 @@ in
       "telegram-desktop"
       "transmission"
       "trader-workstation"
-      # "tunnelblick" # OpenVPN client - re-enable if needed.
       "ukelele"
       "unnaturalscrollwheels"
       "utm"
@@ -409,20 +407,16 @@ in
       # shader compiler ships only inside Xcode).
       Xcode = 497799835;
       Bitwarden = 1352778147;
-      #"Davinci Resolve" = 571213070;
       # STATE: Enable in Safari > Settings > Extensions.
       "Kagi for Safari" = 1622835804;
+      # STATE: Tailscale Admin Console -> DNS -> Quad9 Public DNS + Override DNS servers ON
+      # (auto-DoH on air; NixOS hosts ignore it via --accept-dns=false). See profiles/darwin/dns/README.md.
       Tailscale = 1475387142;
       "uBlock Origin Lite" = 6745342698;
     };
 
   };
 
-  # Keep post-activation cleanup targeted. Avoid mutating app bundles here:
-  # patching /Applications/cmux.app breaks its code signature, which in turn
-  # makes macOS more likely to forget Files & Folders consent across updates.
-  # cmux can already consume Ghostty integration via the exported
-  # GHOSTTY_RESOURCES_DIR environment variable above.
   system = {
     # Disable press and hold for diacritics.
     # I want to be able to press and hold j and k

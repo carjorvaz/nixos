@@ -7,13 +7,12 @@
 }:
 let
   cfg = config.services.zfsBackup.source;
+  useNetworkManagerMeteredCheck = cfg.skipOnMetered && config.networking.networkmanager.enable;
 
-  # Script to check if current network is metered
+  # Only evaluated when networking.networkmanager.enable is true, so networkd
+  # hosts do not pull pkgs.networkmanager into their closures.
   isMeteredScript = pkgs.writeShellScript "is-metered" ''
-    # Check if any active connection is metered
-    # nmcli returns "yes" for metered, "no" or "unknown" for unmetered
-    ${pkgs.networkmanager}/bin/nmcli -t -f GENERAL.METERED device show 2>/dev/null | grep -q ":yes"
-    if [ $? -eq 0 ]; then
+    if ${pkgs.networkmanager}/bin/nmcli -t -f GENERAL.METERED device show 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q ":yes"; then
       echo "Skipping backup: network is metered"
       exit 1
     fi
@@ -176,14 +175,18 @@ in
       default = true;
       description = ''
         Skip backup when connected to a metered network (e.g., mobile tethering).
-        Uses NetworkManager to detect metered connections.
-        Mark connections as metered with: nmcli connection modify "ConnectionName" connection.metered yes
+        Uses NetworkManager (`nmcli`) when `networking.networkmanager.enable` is true;
+        inactive on non-NetworkManager hosts.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = cfg.datasets != { };
+        message = "services.zfsBackup.source.datasets must not be empty when services.zfsBackup.source.enable is true.";
+      }
       {
         assertion = (!cfg.createBookmark) || cfg.snapshotMode == "existing";
         message = "services.zfsBackup.source.createBookmark requires snapshotMode = \"existing\".";
@@ -194,18 +197,15 @@ in
       }
     ];
 
-    # Enable sanoid snapshots for all configured datasets
     services.sanoid.datasets = lib.mapAttrs (_dataset: _opts: {
       use_template = [ "default" ];
       recursive = true;
     }) cfg.datasets;
 
-    # Declarative known_hosts for backup targets
     programs.ssh.knownHosts = lib.mapAttrs (_host: publicKey: {
       inherit publicKey;
     }) cfg.targetHosts;
 
-    # Enable syncoid replication
     services.syncoid = {
       enable = true;
       inherit (cfg) interval sshKey;
@@ -228,15 +228,15 @@ in
       }) cfg.datasets;
     };
 
-    # Add metered network check to syncoid services
-    systemd.services = lib.mkIf cfg.skipOnMetered (
+    systemd.services = lib.mkIf useNetworkManagerMeteredCheck (
       lib.mapAttrs' (
         dataset: _opts:
         let
           serviceName = "syncoid-${builtins.replaceStrings [ "/" ] [ "-" ] dataset}";
         in
         lib.nameValuePair serviceName {
-          serviceConfig.ExecCondition = "+" + isMeteredScript; # + runs as root, avoids CHDIR issues
+          # + runs as root to avoid CHDIR issues under syncoid's service user.
+          serviceConfig.ExecCondition = "+${isMeteredScript}";
         }
       ) cfg.datasets
     );

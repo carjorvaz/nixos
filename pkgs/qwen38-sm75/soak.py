@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Sustained mixed-load soak for a running Qwen server.
 
 Keeps three workers busy with short, medium and long prompts (cold and
@@ -9,11 +8,11 @@ a summary. Read-only against the server; never restarts it.
 import argparse
 import json
 import random
-import re
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 STOP = threading.Event()
@@ -103,7 +102,7 @@ def worker(base, model, sizes, deadline, text=None):
             content = f"nonce-{rng.getrandbits(48):012x} " + content
         try:
             before = scrape(base)
-            completion, ttft, decode = chat(base, model, content, 128, 1800)
+            _completion, ttft, decode = chat(base, model, content, 128, 1800)
             after = scrape(base)
             with LOCK:
                 STATS["requests"] += 1
@@ -133,45 +132,55 @@ def worker(base, model, sizes, deadline, text=None):
 def dmesg_xid():
     """Number of Xid lines in the kernel ring, plus the first line text."""
     try:
-        out = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=20).stdout
-    except Exception:
+        proc = subprocess.run(
+            ["dmesg"], capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
         return None, None
-    lines = [line for line in out.splitlines() if "Xid" in line]
+    if proc.returncode != 0:
+        return None, None
+    lines = [line for line in proc.stdout.splitlines() if "Xid" in line]
     return len(lines), (lines[0] if lines else None)
 
 
 def monitor(out_dir, base, deadline):
-    csv = open(out_dir + "/soak-gpu.csv", "w")
-    csv.write("epoch,power_w,temp_c,sm_mhz,util_pct,mem_mib\n")
     baseline = dmesg_xid()[0] or 0
     next_xid = time.monotonic() + 30
-    while not STOP.is_set() and time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(base + "/metrics", timeout=30) as response:
-                body = response.read()
-        except Exception:
-            body = b""
-        try:
-            out = subprocess.run(
-                ["nvidia-smi", "--query-gpu=power.draw,temperature.gpu,clocks.sm,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=30,
-            ).stdout.strip()
-            csv.write(f"{time.time():.0f},{out}\n")
-            csv.flush()
-        except Exception:
-            pass
-        if time.monotonic() >= next_xid:
-            next_xid = time.monotonic() + 30
-            count, first = dmesg_xid()
-            if count is not None:
-                with LOCK:
-                    STATS["xid"] = count
-                if count > baseline:
-                    print(f"XID_DETECTED count={count} first={first}", flush=True)
-                    STOP.set()
-                    break
-        time.sleep(10)
-    csv.close()
+    with open(out_dir + "/soak-gpu.csv", "w") as csv:
+        csv.write("epoch,power_w,temp_c,sm_mhz,util_pct,mem_mib\n")
+        while not STOP.is_set() and time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(base + "/metrics", timeout=30) as response:
+                    response.read()
+            except (OSError, urllib.error.URLError) as exc:
+                print(f"monitor metrics error: {exc}", file=sys.stderr, flush=True)
+            try:
+                out = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=power.draw,temperature.gpu,clocks.sm,utilization.gpu,memory.used",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                ).stdout.strip()
+                csv.write(f"{time.time():.0f},{out}\n")
+                csv.flush()
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"monitor nvidia-smi error: {exc}", file=sys.stderr, flush=True)
+            if time.monotonic() >= next_xid:
+                next_xid = time.monotonic() + 30
+                count, first = dmesg_xid()
+                if count is not None:
+                    with LOCK:
+                        STATS["xid"] = count
+                    if count > baseline:
+                        print(f"XID_DETECTED count={count} first={first}", flush=True)
+                        STOP.set()
+                        break
+            time.sleep(10)
 
 
 def main():

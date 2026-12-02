@@ -124,43 +124,20 @@ in
     "${self}/profiles/nixos/laptop.nix"
     "${self}/profiles/nixos/laptopServer.nix"
     "${self}/profiles/nixos/remote-builder.nix"
-    # "${self}/profiles/nixos/mullvad.nix"
     "${self}/profiles/nixos/zfs/common.nix"
     "${self}/profiles/nixos/zfs/backupSource.nix"
     "${self}/profiles/nixos/zramSwap.nix"
 
     "${self}/profiles/nixos/cjv.nix"
-    # "${self}/profiles/nixos/claude-deepseek.nix"
-    # "${self}/profiles/nixos/podman.nix"
     "${self}/profiles/nixos/emacs.nix"
     "${self}/profiles/nixos/comma.nix"
     "${self}/profiles/nixos/home-assistant.nix"
-    # BROUGHT DOWN 2026-11-19: the 24/7 gateway, SimpleX transport and Desktop
-    # backend (hermes-agent/-backend/-simplex + release-notify timer) were
-    # stopped and their state archived to
-    # ~/Documents/archive/hermes-2026-11-19/trajanus on air. Re-enable by
-    # uncommenting; /var/lib/hermes was left in place at stop time (it is no
-    # longer declaratively owned, so a re-enable reuses the archived identity
-    # only after copying it back).
-    # "${self}/profiles/nixos/hermes.nix"
     "${self}/profiles/nixos/nginx/common.nix"
     "${self}/profiles/nixos/valetudo.nix"
     "${self}/profiles/nixos/syncthing.nix"
     "${self}/profiles/nixos/graphical/niri.nix"
     "${self}/profiles/nixos/libvirt.nix"
     "${self}/profiles/nixos/ssh.nix"
-
-    # Local LLM serving (llama-cpp + llm.trajanus.vaz.ovh nginx vhost).
-    # BROUGHT DOWN 2026-08-11: vibe-check verdict "not good enough" (dense
-    # 27B ~6 t/s; A3B MoE 27 t/s but quality didn't pass). Re-enable by
-    # uncommenting; profile retains model paths, quant choices, and the
-    # A3B-vs-FF711 swap documentation.
-    # NOTE: /models/sota-src (llama.cpp builds) and /models/engines were
-    # pruned 2026-08-11 — re-clone and rebuild the Vulkan llama-server
-    # binary before re-enabling. Model weights were also deleted
-    # (pius:/persist/models/bench/trajanus-llm-experiment-20260811 holds
-    # the experiment record; weights are re-downloadable from HF).
-    # "${self}/profiles/nixos/local-model.nix"
 
     # STATE: sudo tailscale up --advertise-exit-node (2026-10-08); exit routes enabled via API 2026-10-11
     "${self}/profiles/nixos/tailscale.nix"

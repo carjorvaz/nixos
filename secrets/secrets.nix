@@ -57,7 +57,13 @@ in
     piusSystem
   ]
   ++ users;
-  "ovh.age".publicKeys = systems ++ users;
+  "ovh.age".publicKeys = [
+    piusSystem
+    hadrianusSystem
+    juliusSystem
+    trajanusSystem
+  ]
+  ++ users;
 
   # olx-scraper (webhook/URL pairs, see flake.nix for format)
   "olx-scraper-config.age".publicKeys = [
@@ -80,30 +86,20 @@ in
   # Hindsight API raw bearer token on pius
   "hindsightApiToken.age".publicKeys = [ piusSystem ] ++ users;
 
-  # pdf-translator DeepSeek API key
-  "deepseek-api-key.age".publicKeys = [
-    piusSystem
-    trajanusSystem
-  ]
-  ++ users;
-
   # Brave Search API key (omp web_search, etc.)
   "brave-search-api-key.age".publicKeys = users;
 
-  # Session token shared by the trajanus Hermes backend and Desktop on air
-  "hermesDashboardSessionToken.age".publicKeys = [ trajanusSystem ] ++ users;
-
-  # Private Lisp corpus share credential
+  # Terreno web app credentials
   "terrenoEnv.age".publicKeys = [
     piusSystem
-    hadrianusSystem
   ]
   ++ users;
   "terrenoHtpasswd.age".publicKeys = [
-    piusSystem
     hadrianusSystem
   ]
   ++ users;
+
+  # Private Lisp corpus share credential
   "lispCorpusShareHtpasswd.age".publicKeys = [
     piusSystem
     hadrianusSystem

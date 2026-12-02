@@ -2,7 +2,6 @@ _:
 
 {
   hardware.graphics.enable = true;
-  # hardware.amdgpu.opencl.enable = true;
 
   environment.sessionVariables = {
     # Multi-threaded OpenGL dispatch — benefits any GL app (browsers, compositors, video).

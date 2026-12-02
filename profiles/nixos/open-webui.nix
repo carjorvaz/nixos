@@ -98,9 +98,5 @@ in
       inherit user;
       group = user;
     }
-    # {
-    #   directory = "/var/lib/private/open-webui";
-    #   parentDirectory.mode = "0700";
-    # }
   ];
 }

@@ -31,7 +31,6 @@ in
       projectFile = "src/Recyclarr.Cli/Recyclarr.Cli.csproj";
       dotnetProjectFiles = [ "src/Recyclarr.Cli/Recyclarr.Cli.csproj" ];
     });
-    # schedule = "daily"; # default
 
     configuration = {
       # SQP-1: 4K preferred, 1080p/720p fallback — includes Bluray + WEB

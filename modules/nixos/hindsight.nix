@@ -281,6 +281,14 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = builtins.match "^[a-zA-Z0-9._-]+$" cfg.llmProvider != null;
+        message = "services.hindsight.llmProvider must be a non-empty provider identifier.";
+      }
+      {
+        assertion = builtins.match "^[a-zA-Z0-9._-]+$" cfg.embeddingsProvider != null;
+        message = "services.hindsight.embeddingsProvider must be a non-empty provider identifier.";
+      }
+      {
         assertion = (cfg.tenantApiKeyFile != null) == (cfg.tenantExtension != null);
         message = "services.hindsight.tenantApiKeyFile and services.hindsight.tenantExtension must be set together.";
       }

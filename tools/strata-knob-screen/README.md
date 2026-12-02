@@ -102,7 +102,7 @@ held.
 ### Revisit / bisect arms (2026-11-23 session sweep)
 
 Added after sweeping the DSH session history for small or untested knobs the old +4 % gate left
-behind (`docs/exec-plans/active/strata-revisit-queue.md`):
+behind:
 
 | arm | knob | measured (5 reps) |
 |---|---|---|
@@ -157,9 +157,8 @@ inconclusive, not negative: raise `--persist-fill`.
 `manifest.json` (argv, script/config sha256, arms and their env, cells, the unit-env keys
 applied), `results.json` (one record per run/cell, including the engine start line),
 `summary.md`, `logs/*.log`, `config/*.json`, `prompts/*.txt`; a failed arm goes to
-`failures.json` and the screen keeps going. Copy the summary's numbers and the evidence path
-into `docs/VALIDATION.md` (public-safe: numbers and public flag names only); record the adopted
-arm in `profiles/nixos/strata.nix` with the measurement comment convention already used there.
+`failures.json` and the screen keeps going. Record the adopted arm and its public-safe
+measurement summary in `profiles/nixos/strata.nix` using the comment convention already used there.
 
 ## Limits
 

@@ -3,13 +3,15 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/validate [--dry-run-checks] [--verify-infer] [--host HOST]...
+Usage: scripts/validate [--strict] [--dry-run-checks] [--verify-infer] [--host HOST]...
 
 Public-safe, non-mutating repository validation. This command does not SSH to
-hosts, deploy, decrypt secrets, switch systems, or print full evaluated host
-configs.
+hosts, deploy, decrypt secrets, switch systems, build Linux closures on macOS,
+or print full evaluated host configs.
 
 Options:
+  --strict          Fail if deadnix, nixfmt, statix, shellcheck, ruff, or
+                    python3 is missing from PATH instead of skipping.
   --dry-run-checks  Also run nix build --dry-run --no-link for every
                     checks.x86_64-linux attribute.
   --verify-infer    Also run tools/tiberius-infer/scripts/verify.sh --fast
@@ -20,12 +22,17 @@ Options:
 USAGE
 }
 
+strict=0
 run_dry_checks=0
 run_verify_infer=0
 hosts=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --strict)
+      strict=1
+      shift
+      ;;
     --dry-run-checks)
       run_dry_checks=1
       shift
@@ -61,6 +68,16 @@ require() {
   fi
 }
 
+missing_tool() {
+  local tool="$1"
+  local desc="$2"
+  if [[ "$strict" -eq 1 ]]; then
+    echo "error: required tool not found under --strict: ${tool} (${desc})" >&2
+    exit 127
+  fi
+  echo "(${tool} not found — skipping ${desc}; run from dev shell for full coverage)"
+}
+
 step() {
   printf '\n==> %s\n' "$*"
 }
@@ -70,12 +87,27 @@ run() {
   "$@"
 }
 
+array_contains() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "$item" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
 if [[ -z "$repo_root" ]]; then
   echo "error: scripts/validate must be run from inside the git repository" >&2
   exit 1
 fi
 cd "$repo_root"
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "${tmp_dir:-}"' EXIT
 
 require git
 require nix
@@ -94,15 +126,90 @@ fi
 
 run git diff --check HEAD --
 
-# Harness Engineering: prevent dead code, formatting drift, and Nix anti-patterns
-# at the gate. These tools are available in the dev shell; skip gracefully outside it.
+if command -v python3 >/dev/null 2>&1; then
+  run ./scripts/repo_check.py --self-test
+  if [[ "$strict" -eq 1 ]]; then
+    run ./scripts/repo_check.py --strict
+  else
+    run ./scripts/repo_check.py
+  fi
+else
+  missing_tool python3 "repo_check.py static harness checks"
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shell_scripts=()
+  while IFS= read -r -d '' file; do
+    if [[ -f "$file" ]] && ! array_contains "$file" "${shell_scripts[@]+"${shell_scripts[@]}"}"; then
+      shell_scripts+=("$file")
+    fi
+  done < <(git ls-files -z -- '*.sh' '*.bash')
+
+  for candidate in scripts/*; do
+    [[ -f "$candidate" ]] || continue
+    case "$candidate" in
+      *.sh|*.bash)
+        if ! array_contains "$candidate" "${shell_scripts[@]+"${shell_scripts[@]}"}"; then
+          shell_scripts+=("$candidate")
+        fi
+        ;;
+      *.*)
+        continue
+        ;;
+      *)
+        if head -n 1 "$candidate" | grep -Eq '^#![[:space:]]*(/usr/bin/env[[:space:]]+(-S[[:space:]]+)?|/[^[:space:]]*/)(ba|da|k)?sh([[:space:]]|$)'; then
+          if ! array_contains "$candidate" "${shell_scripts[@]+"${shell_scripts[@]}"}"; then
+            shell_scripts+=("$candidate")
+          fi
+        fi
+        ;;
+    esac
+  done
+
+  if ((${#shell_scripts[@]} > 0)); then
+    sorted_shell_scripts=()
+    while IFS= read -r file; do
+      [[ -n "$file" ]] || continue
+      sorted_shell_scripts+=("$file")
+    done < <(printf '%s\n' "${shell_scripts[@]}" | LC_ALL=C sort)
+    step "shellcheck (${#sorted_shell_scripts[@]} tracked shell scripts)"
+    shellcheck "${sorted_shell_scripts[@]}"
+  fi
+else
+  missing_tool shellcheck "shellcheck lint on tracked shell scripts"
+fi
+
+if command -v ruff >/dev/null 2>&1; then
+  py_files=()
+  while IFS= read -r -d '' file; do
+    case "$file" in
+      tools/tiberius-infer/*)
+        continue
+        ;;
+    esac
+    if [[ -f "$file" ]]; then
+      py_files+=("$file")
+    fi
+  done < <(git ls-files -z -- '*.py')
+  if ((${#py_files[@]} > 0)); then
+    step "ruff check (${#py_files[@]} tracked .py files, excluding tools/tiberius-infer/)"
+    if ! ruff check --no-cache "${py_files[@]}"; then
+      echo "error: ruff found Python lint issues. Run: ruff check ${py_files[*]}" >&2
+      exit 1
+    fi
+  fi
+else
+  missing_tool ruff "ruff check on tracked *.py files"
+fi
+
 if command -v deadnix >/dev/null 2>&1; then
-  if ! deadnix . >/dev/null 2>&1; then
-    echo "error: deadnix found unused declarations. Run: just lint-nix" >&2
+  step "deadnix --fail ."
+  if ! deadnix --fail .; then
+    echo "error: deadnix found unused declarations. Run: deadnix --fail ." >&2
     exit 1
   fi
 else
-  echo "(deadnix not found — skipping dead-code check; run from dev shell for full coverage)"
+  missing_tool deadnix "dead-code check"
 fi
 
 if command -v nixfmt >/dev/null 2>&1; then
@@ -112,37 +219,150 @@ if command -v nixfmt >/dev/null 2>&1; then
       nix_files+=("$file")
     fi
   done < <(git ls-files -z -- '*.nix')
-  if ((${#nix_files[@]} > 0)) && ! nixfmt --check "${nix_files[@]}"; then
-    echo "error: nixfmt found unformatted files. Run nixfmt on the reported files." >&2
-    exit 1
+  if ((${#nix_files[@]} > 0)); then
+    step "nixfmt --check (${#nix_files[@]} tracked .nix files)"
+    if ! nixfmt --check "${nix_files[@]}"; then
+      echo "error: nixfmt found unformatted files. Run nixfmt on the reported files." >&2
+      exit 1
+    fi
   fi
 else
-  echo "(nixfmt not found — skipping format check; run from dev shell for full coverage)"
+  missing_tool nixfmt "format check"
 fi
 
 if command -v statix >/dev/null 2>&1; then
-  if ! statix check . >/dev/null 2>&1; then
+  step "statix check ."
+  if ! statix check .; then
     echo "error: statix found Nix anti-patterns. Run: statix check ." >&2
     exit 1
   fi
 else
-  echo "(statix not found — skipping lint check; run from dev shell for full coverage)"
+  missing_tool statix "lint check"
 fi
 
 run nix flake show --allow-import-from-derivation --no-write-lock-file
 
-for host in "${hosts[@]}"; do
-  run nix eval --raw ".#nixosConfigurations.${host}.config.system.build.toplevel.drvPath"
-done
+eval_hosts_parallel() {
+  local max_jobs=4
+  local host_dir="${tmp_dir}/hosts"
+  mkdir -p "$host_dir"
+
+  local active_pids=()
+  local all_pids=()
+  local all_hosts=()
+  local idx=0
+  local host
+
+  step "nix eval NixOS toplevel.drvPath (${#hosts[@]} host(s), max ${max_jobs} parallel)"
+  for host in "${hosts[@]}"; do
+    while ((${#active_pids[@]} >= max_jobs)); do
+      local next_active=()
+      local pid
+      for pid in "${active_pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          next_active+=("$pid")
+        fi
+      done
+      active_pids=("${next_active[@]+"${next_active[@]}"}")
+      if ((${#active_pids[@]} >= max_jobs)); then
+        sleep 0.1
+      fi
+    done
+
+    local out_file="${host_dir}/${idx}.out"
+    local err_file="${host_dir}/${idx}.err"
+    (
+      nix eval --raw ".#nixosConfigurations.${host}.config.system.build.toplevel.drvPath" \
+        >"$out_file" 2>"$err_file"
+    ) &
+    local job_pid=$!
+    active_pids+=("$job_pid")
+    all_pids+=("$job_pid")
+    all_hosts+=("$host")
+    idx=$((idx + 1))
+  done
+
+  local failed=0
+  local i
+  for i in "${!all_pids[@]}"; do
+    local cur_host="${all_hosts[$i]}"
+    local cur_pid="${all_pids[$i]}"
+    local cur_out="${host_dir}/${i}.out"
+    local cur_err="${host_dir}/${i}.err"
+    local rc=0
+    wait "$cur_pid" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      echo "error: nix eval failed for nixosConfigurations.${cur_host} (exit ${rc}):" >&2
+      if [[ -s "$cur_err" ]]; then
+        cat "$cur_err" >&2
+      fi
+      if [[ -s "$cur_out" ]]; then
+        cat "$cur_out" >&2
+      fi
+      failed=1
+    else
+      local drv_path
+      drv_path=$(cat "$cur_out")
+      printf '  %-22s %s\n' "$cur_host" "$drv_path"
+    fi
+  done
+
+  return "$failed"
+}
+
+eval_hosts_parallel
 
 run nix eval --raw '.#darwinConfigurations.air.system'
 current_system=$(nix eval --raw --impure --expr 'builtins.currentSystem')
 run nix eval --json ".#checks.${current_system}" --apply 'builtins.attrNames'
-run nix build --no-link ".#checks.${current_system}.repo-harness-docs"
+run nix build --no-link ".#checks.${current_system}.repo-swarm-harness"
 run nix build --no-link ".#checks.${current_system}.tiberius-infer-swarm-harness"
-run nix eval --json '.#checks.x86_64-linux' --apply 'builtins.attrNames'
 run nix eval --raw '.#packages.x86_64-linux.tiberius-infer.drvPath'
-run nix eval --raw '.#checks.x86_64-linux.tiberius-infer-module-eval.drvPath'
+
+step "nix eval --json .#checks.x86_64-linux.*.drvPath (batched)"
+checks_json_file="${tmp_dir}/checks.json"
+nix eval --json '.#checks.x86_64-linux' \
+  --apply 'builtins.mapAttrs (_: v: v.drvPath)' >"$checks_json_file"
+
+linux_checks=()
+if command -v python3 >/dev/null 2>&1; then
+  checks_list_file="${tmp_dir}/linux_checks.txt"
+  python3 - "$checks_json_file" "$checks_list_file" <<'PY'
+import json
+import sys
+
+json_path, list_path = sys.argv[1], sys.argv[2]
+with open(json_path, encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict) or not data:
+    raise SystemExit("error: expected non-empty JSON map from checks.x86_64-linux")
+names = sorted(data)
+print(f"Evaluated {len(names)} checks.x86_64-linux derivations:")
+with open(list_path, "w", encoding="utf-8") as fh:
+    for name in names:
+        drv = data[name]
+        if not isinstance(drv, str) or not drv.endswith(".drv"):
+            raise SystemExit(f"error: invalid drvPath for check {name!r}: {drv!r}")
+        print(f"  {name:34s} {drv}")
+        fh.write(name + "\n")
+PY
+  while IFS= read -r check || [[ -n "$check" ]]; do
+    [[ -n "$check" ]] || continue
+    linux_checks+=("$check")
+  done <"$checks_list_file"
+else
+  cat "$checks_json_file"
+  printf '\n'
+  if [[ "$run_dry_checks" -eq 1 ]]; then
+    while IFS= read -r check || [[ -n "$check" ]]; do
+      [[ -n "$check" ]] || continue
+      linux_checks+=("$check")
+    done < <(
+      nix eval --raw '.#checks.x86_64-linux' \
+        --apply 'attrs: builtins.concatStringsSep "\n" (builtins.attrNames attrs)'
+    )
+  fi
+fi
 
 if [[ "$run_verify_infer" -eq 1 ]]; then
   if [[ ! -x tools/tiberius-infer/scripts/verify.sh ]]; then
@@ -153,16 +373,14 @@ if [[ "$run_verify_infer" -eq 1 ]]; then
 fi
 
 if [[ "$run_dry_checks" -eq 1 ]]; then
-  require python3
-  check_names=$(
-    nix eval --json '.#checks.x86_64-linux' --apply 'builtins.attrNames' \
-      | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin)))'
-  )
-
-  while IFS= read -r check; do
-    [[ -n "$check" ]] || continue
-    run nix build --dry-run --no-link ".#checks.x86_64-linux.${check}"
-  done <<< "$check_names"
+  dry_targets=()
+  for check in "${linux_checks[@]}"; do
+    dry_targets+=(".#checks.x86_64-linux.${check}")
+  done
+  if ((${#dry_targets[@]} > 0)); then
+    step "nix build --dry-run --no-link (${#dry_targets[@]} x86_64-linux checks)"
+    nix build --dry-run --no-link "${dry_targets[@]}"
+  fi
 fi
 
 printf '\nValidation completed successfully.\n'

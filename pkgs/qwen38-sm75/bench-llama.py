@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Measure decode rate and speculative acceptance on a live llama-server.
 
 This talks to a *running* llama.cpp/beellama OpenAI-compatible endpoint; it

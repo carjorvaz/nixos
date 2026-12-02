@@ -23,16 +23,27 @@
     nix-index-database.inputs.nixpkgs.follows = "nixpkgs";
 
     nixos-hardware.url = "github:NixOS/nixos-hardware/master";
+    nixos-hardware.inputs.nixpkgs.follows = "nixpkgs-unstable";
 
     agenix.url = "github:ryantm/agenix";
     agenix.inputs.nixpkgs.follows = "nixpkgs";
 
-    nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel/release";
+    # Keep nixpkgs unfollowed to preserve lantian binary cache hits.
+    nix-cachyos-kernel = {
+      url = "github:xddxdd/nix-cachyos-kernel/release";
+      inputs.flake-compat.follows = "simple-nixos-mailserver/flake-compat";
+      inputs.flake-parts.follows = "llm-agents/flake-parts";
+    };
 
     disko.url = "github:nix-community/disko";
     disko.inputs.nixpkgs.follows = "nixpkgs";
 
-    lanzaboote.url = "github:nix-community/lanzaboote/v1.1.0";
+    lanzaboote = {
+      url = "github:nix-community/lanzaboote/v1.1.0";
+      inputs.nixpkgs.follows = "nixpkgs";
+      # Upstream lanzaboote does not bind pre-commit in flake outputs.
+      inputs.pre-commit.follows = "";
+    };
 
     firefox-addons.url = "gitlab:rycee/nur-expressions?dir=pkgs/firefox-addons";
     firefox-addons.inputs.nixpkgs.follows = "nixpkgs";
@@ -43,7 +54,11 @@
     home-manager-darwin.url = "github:nix-community/home-manager";
     home-manager-darwin.inputs.nixpkgs.follows = "nixpkgs-darwin";
 
-    impermanence.url = "github:nix-community/impermanence";
+    impermanence = {
+      url = "github:nix-community/impermanence";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
+    };
 
     niri = {
       url = "github:sodiboo/niri-flake";
@@ -52,45 +67,47 @@
     };
 
     simple-nixos-mailserver.url = "gitlab:simple-nixos-mailserver/nixos-mailserver/nixos-26.05";
+    simple-nixos-mailserver.inputs.nixpkgs.follows = "nixpkgs";
 
     olx-scraper.url = "github:carjorvaz/olx-scraper-rs";
     olx-scraper.inputs.nixpkgs.follows = "nixpkgs-unstable";
 
-    cl-ultimate-tic-tac-toe.url = "github:carjorvaz/cl-ultimate-tic-tac-toe";
-    cl-ultimate-tic-tac-toe.inputs.nixpkgs.follows = "nixpkgs-unstable";
+    strava-trophy-rs = {
+      url = "git+ssh://git@github.com/carjorvaz/strava-trophy-rs.git?ref=refs/heads/main";
+      inputs.nixpkgs.follows = "nixpkgs-unstable";
+      inputs.flake-utils.follows = "ott-rs/flake-utils";
+    };
 
-    # Terreno: GPX runs -> 3D-printable trophy web app (private tailnet test).
-    strava-trophy-rs.url = "git+ssh://git@github.com/carjorvaz/strava-trophy-rs.git?ref=refs/heads/main";
-    strava-trophy-rs.inputs.nixpkgs.follows = "nixpkgs-unstable";
-
-    # Deploy ott-rs from the reviewed master release line. Pin the exact
-    # nixpkgs the packaged FFmpeg field-duration patch was qualified against;
-    # following this host's nixpkgs would pull a newer FFmpeg the patch rejects.
-    ott-rs.url = "git+ssh://git@github.com/carjorvaz/ott-rs.git?ref=refs/heads/master";
-    ott-rs.inputs.nixpkgs.url = "github:NixOS/nixpkgs/567a49d1913ce81ac6e9582e3553dd90a955875f";
+    # Pin the nixpkgs rev qualified against ott-rs' FFmpeg field-duration patch;
+    # following host nixpkgs pulls a newer FFmpeg that rejects the patch.
+    ott-rs = {
+      url = "git+ssh://git@github.com/carjorvaz/ott-rs.git?ref=refs/heads/master";
+      inputs.nixpkgs.url = "github:NixOS/nixpkgs/567a49d1913ce81ac6e9582e3553dd90a955875f";
+      inputs.flake-utils.inputs.systems.follows = "llm-agents/systems";
+    };
 
     rustab.url = "github:carjorvaz/rustab";
     rustab.inputs.nixpkgs.follows = "nixpkgs-unstable";
 
-    telegram-mirror-rs.url = "git+ssh://git@github.com/carjorvaz/telegram-mirror-rs.git";
-    telegram-mirror-rs.inputs.nixpkgs.follows = "nixpkgs";
-
-    hermes-agent.url = "github:NousResearch/hermes-agent/v2026.9.24";
+    telegram-mirror-rs = {
+      url = "git+ssh://git@github.com/carjorvaz/telegram-mirror-rs.git";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "ott-rs/flake-utils";
+    };
 
     llm-agents.url = "github:numtide/llm-agents.nix";
 
-    tuxedo-nixos.url = "github:sund3RRR/tuxedo-nixos";
-
-    ik-llama.url = "github:ikawrakow/ik_llama.cpp";
+    tuxedo-nixos = {
+      url = "github:sund3RRR/tuxedo-nixos";
+      inputs.nixpkgs.follows = "nixpkgs-unstable";
+      inputs.flake-compat.follows = "simple-nixos-mailserver/flake-compat";
+    };
   };
 
   outputs =
     { self, ... }@inputs:
     let
-      # Auto-discover all packages in pkgs/.  A directory only counts as a
-      # package when it actually has a default.nix to import, so data-only
-      # directories (e.g. pkgs/kernel-patches with just patch files) are
-      # skipped instead of breaking evaluation.
+      # Skip data-only pkgs/ subdirs lacking default.nix (e.g. kernel-patches).
       pkgsDir = ./pkgs;
       packageEntries =
         let
@@ -153,84 +170,14 @@
           ];
       };
 
-      mkIkLlamaPackages =
-        pkgs:
-        let
-          # ik_llama.cpp: upstream package.nix currently returns env = [] when
-          # ROCm is disabled. mkDerivation requires env to be an attrset.
-          patchedStdenv = pkgs.stdenv // {
-            mkDerivation =
-              fnOrAttrs:
-              pkgs.stdenv.mkDerivation (
-                if builtins.isFunction fnOrAttrs then
-                  finalAttrs:
-                  let
-                    result = fnOrAttrs finalAttrs;
-                  in
-                  result // { env = if builtins.isList (result.env or { }) then { } else result.env; }
-                else
-                  fnOrAttrs // { env = if builtins.isList (fnOrAttrs.env or { }) then { } else fnOrAttrs.env; }
-              );
-          };
-
-          mkIkLlama =
-            {
-              pname,
-              useRpc ? false,
-              extraCmakeFlags ? [ ],
-            }:
-            (pkgs.callPackage "${inputs.ik-llama}/.devops/nix/package.nix" {
-              effectiveStdenv = patchedStdenv;
-              inherit useRpc;
-            }).overrideAttrs
-              (old: {
-                inherit pname;
-                cmakeFlags =
-                  old.cmakeFlags
-                  ++ [
-                    (pkgs.lib.cmakeBool "GGML_LTO" true)
-                  ]
-                  ++ extraCmakeFlags;
-              });
-        in
-        {
-          ik-llama = mkIkLlama { pname = "ik-llama"; };
-          ik-llama-rpc = mkIkLlama {
-            pname = "ik-llama-rpc";
-            useRpc = true;
-          };
-          ik-llama-avx2 = mkIkLlama {
-            pname = "ik-llama-avx2";
-            extraCmakeFlags = [
-              (pkgs.lib.cmakeBool "GGML_NATIVE" false)
-              (pkgs.lib.cmakeBool "GGML_AVX" true)
-              (pkgs.lib.cmakeBool "GGML_AVX2" true)
-              (pkgs.lib.cmakeBool "GGML_FMA" true)
-              (pkgs.lib.cmakeBool "GGML_F16C" true)
-            ];
-          };
-          ik-llama-zen4 = mkIkLlama {
-            pname = "ik-llama-zen4";
-            extraCmakeFlags = [
-              (pkgs.lib.cmakeBool "GGML_NATIVE" false)
-              (pkgs.lib.cmakeBool "GGML_AVX512" true)
-              (pkgs.lib.cmakeBool "GGML_AVX512_VBMI" true)
-              (pkgs.lib.cmakeBool "GGML_AVX512_VNNI" true)
-              (pkgs.lib.cmakeBool "GGML_AVX512_BF16" true)
-            ];
-          };
-        };
-
       baseModules = [
         inputs.agenix.nixosModules.default
         inputs.disko.nixosModules.disko
         inputs.lanzaboote.nixosModules.lanzaboote
         inputs.impermanence.nixosModule
-        ./modules/nixos/llmTuning.nix
         {
           nixpkgs.overlays = [
             localPackagesOverlay
-            inputs.llm-agents.overlays.shared-nixpkgs
           ];
           programs = {
             command-not-found.enable = false;
@@ -244,6 +191,9 @@
         inputs.nix-flatpak.nixosModules.nix-flatpak
         inputs.home-manager.nixosModules.home-manager
         {
+          nixpkgs.overlays = [
+            inputs.llm-agents.overlays.shared-nixpkgs
+          ];
           home-manager = {
             useGlobalPkgs = true;
             useUserPackages = true;
@@ -278,7 +228,6 @@
           system = "x86_64-linux";
           specialArgs = { inherit inputs self; };
           modules = baseModules ++ [
-            inputs.cl-ultimate-tic-tac-toe.nixosModules.default
             ./hosts/hadrianus.nix
             ./disko/base.nix
             ./disko/encryption.nix
@@ -362,11 +311,24 @@
         };
         trajanus = inputs.nixpkgs-unstable.lib.nixosSystem {
           system = "x86_64-linux";
-          specialArgs = { inherit inputs self; };
+          specialArgs = {
+            inherit inputs self;
+            isUnstableChannel = true;
+          };
           modules =
             baseModules
             ++ desktopModules
             ++ [
+              {
+                nixpkgs.overlays = [
+                  # `pinned` keeps cachyosKernels on the kernel flake's own nixpkgs — the
+                  # revision its Hydra/Attic builds were made against. The default overlay
+                  # drifts onto our nixpkgs, which turns cache hits into local kernel
+                  # builds. The `release` input only advances to revisions whose CI jobs
+                  # succeeded; bumping to master can force local LTO builds.
+                  inputs.nix-cachyos-kernel.overlays.pinned
+                ];
+              }
               inputs.nixos-hardware.nixosModules.tuxedo-infinitybook-pro14-gen9-amd
               inputs.tuxedo-nixos.nixosModules.default
               ./hosts/trajanus.nix
@@ -379,14 +341,6 @@
               { cjv.impermanence.zfsBootRollback.rootDataset = "zroot/local/root"; }
               { _module.args.disks = [ "/dev/nvme0n1" ]; }
             ];
-        };
-
-        llmClusterLive = inputs.nixpkgs-unstable.lib.nixosSystem {
-          system = "x86_64-linux";
-          specialArgs = { inherit inputs self; };
-          modules = [
-            ./profiles/nixos/llm-cluster-live.nix
-          ];
         };
       };
 
@@ -404,6 +358,7 @@
             };
             nixpkgs.overlays = [
               localPackagesOverlay
+              inputs.llm-agents.overlays.shared-nixpkgs
             ];
           }
           inputs.nix-index-database.darwinModules.nix-index
@@ -454,10 +409,21 @@
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
             })
+            // (import ./checks/fleet-invariants.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+              hosts = self.nixosConfigurations;
+              darwinHosts = self.darwinConfigurations;
+            })
             // (import ./checks/hindsight.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
               pius = self.nixosConfigurations.pius;
+            })
+            // (import ./checks/modules.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+              hosts = self.nixosConfigurations;
             })
             // (import ./checks/strata.nix {
               inherit pkgs;
@@ -468,6 +434,22 @@
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
               tiberius = self.nixosConfigurations.tiberius;
+            })
+            // (import ./checks/vm-hadrianus-edge.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+            })
+            // (import ./checks/vm-tiberius-gpu-lanes.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+            })
+            // (import ./checks/vm-openwebui-searx.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
+            })
+            // (import ./checks/vm-zfs-backup-e2e.nix {
+              inherit pkgs;
+              lib = inputs.nixpkgs.lib;
             });
         };
 
@@ -492,11 +474,15 @@
                 packages = with pkgs; [
                   deadnix
                   difftastic
+                  dix
                   git
                   just
                   jujutsu
                   nil
                   nixfmt
+                  python3
+                  ruff
+                  shellcheck
                   statix
                 ];
 
@@ -516,10 +502,6 @@
           };
         in
         availableLocalPackages pkgs
-        // inputs.nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          llm-cluster-live-iso = self.nixosConfigurations.llmClusterLive.config.system.build.isoImage;
-        }
-        // inputs.nixpkgs.lib.optionalAttrs (system == "x86_64-linux") (mkIkLlamaPackages pkgs)
       );
     };
 }

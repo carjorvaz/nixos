@@ -2,13 +2,14 @@
 
 * Repository map
 
-See =docs/README.md= for the durable repository guidance map:
-architecture, validation, public-boundary policy, and plan conventions.
+See =AGENTS.md= for the operational contract: architecture layer DAG, hard
+invariants, public-boundary policy, Paradigm swarm rules (=repo.layers.yaml= /
+=scripts/repo_check.py=), and verification entrypoints.
 
 Run the public-safe local validation entrypoint before reporting changes ready:
 
 #+begin_src sh
-scripts/validate
+./scripts/validate
 #+end_src
 
 * Bootstrapping and deploying

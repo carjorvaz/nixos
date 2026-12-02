@@ -11,35 +11,52 @@ let
   inherit (cfg) privatePath;
   tmPath = cfg.timeMachinePath;
   tmDataset = cfg.timeMachineDataset;
+  zfsDatasetType = lib.types.strMatching "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$";
+  absPathType = lib.types.strMatching "^/[^[:space:]]+$";
 in
 {
   options.cjv.storage.pius.samba = {
     privateDataset = lib.mkOption {
-      type = lib.types.str;
+      type = zfsDatasetType;
       default = "zsafe/samba";
       description = "ZFS dataset backing the private Samba share.";
     };
 
     privatePath = lib.mkOption {
-      type = lib.types.str;
+      type = absPathType;
       default = "/mnt/samba/private";
       description = "Mountpoint and exported path for the private Samba share.";
     };
 
     timeMachineDataset = lib.mkOption {
-      type = lib.types.str;
+      type = zfsDatasetType;
       default = "zsafe/timemachine";
       description = "ZFS dataset backing the Time Machine Samba share.";
     };
 
     timeMachinePath = lib.mkOption {
-      type = lib.types.str;
+      type = absPathType;
       default = "/mnt/samba/tm_share";
       description = "Mountpoint and exported path for the Time Machine Samba share.";
     };
   };
 
   config = {
+    assertions = [
+      {
+        assertion = cfg.privateDataset != cfg.timeMachineDataset;
+        message = "cjv.storage.pius.samba: privateDataset and timeMachineDataset must be distinct (got ${cfg.privateDataset}).";
+      }
+      {
+        assertion = cfg.privatePath != cfg.timeMachinePath;
+        message = "cjv.storage.pius.samba: privatePath and timeMachinePath must be distinct (got ${cfg.privatePath}).";
+      }
+      {
+        assertion = !(config.services.samba.openFirewall or false);
+        message = "cjv.storage.pius.samba requires services.samba.openFirewall = false so SMB stays restricted to Tailscale/loopback.";
+      }
+    ];
+
     # https://wiki.nixos.org/wiki/Samba#Server_setup
     services = {
       samba = {
@@ -55,7 +72,7 @@ in
             # Only available on localhost and Tailscale
             # note: localhost is the ipv6 localhost ::1
             "hosts allow" = "100.64.0.0/10 127.0.0.1 localhost";
-            "hosts deny" = "0.0.0.0/0";
+            "hosts deny" = "ALL";
             "guest account" = "nobody";
             "map to guest" = "bad user";
           };
@@ -154,7 +171,7 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        ${pkgs.zfs}/bin/zfs set quota=2T ${tmDataset}
+        ${pkgs.zfs}/bin/zfs set quota=2T ${lib.escapeShellArg tmDataset}
       '';
     };
 

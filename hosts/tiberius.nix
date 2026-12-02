@@ -349,11 +349,6 @@ in
     "${self}/profiles/nixos/server.nix"
     "${self}/profiles/nixos/bootloader/systemd-boot.nix"
     "${self}/profiles/nixos/gpu/nvidia.nix"
-    # Unimported 2026-09-19: ninfer-sm75 no longer builds (dies in the fixup
-    # phase after ~1h26m with the daemon disconnecting), which blocks every
-    # configuration build for this host. Restore together with the service
-    # override below once the package builds again.
-    # "${self}/profiles/nixos/ninfer-qwen.nix"
     "${self}/profiles/nixos/cpu/intel.nix"
     "${self}/profiles/nixos/ssh.nix"
     "${self}/profiles/nixos/serial.nix"
@@ -361,14 +356,12 @@ in
     # STATE: sudo tailscale up (first auth is manual)
     "${self}/profiles/nixos/tailscale.nix"
     "${self}/profiles/nixos/dns/blocky-doq.nix"
-    # Strata (UD-IQ2_XS) on the Optane PMEM + parked Qwen3.8-27B vLLM fallback.
+    # Strata on Optane PMEM + parked Qwen3.8-27B vLLM fallback.
     "${self}/profiles/nixos/strata.nix"
     "${self}/profiles/nixos/strata-telemetry.nix"
     "${self}/profiles/nixos/tiberius-infer.nix"
     "${self}/profiles/nixos/tiberius-qwen38.nix"
-    # Volatile TU102 full-rate tensor-core unlock at boot. Its firmware is built
-    # from NVIDIA's own 610.43.03 installer since 2026-11-23 (the CachyOS package
-    # URL rotted); see pkgs/turing-unlock and the assessment doc.
+    # Volatile TU102 full-rate tensor-core unlock at boot; see pkgs/turing-unlock.
     "${self}/profiles/nixos/turing-unlock.nix"
   ];
 
@@ -408,13 +401,6 @@ in
     };
   };
 
-  # The A/B boot arms that measured the kernel options (specialisations
-  # `kernel-cachy-v4` and `preempt-full`) were removed after the measurement:
-  # CachyOS 7.2.8-v4 bought <=0.6 % decode (and that arm was confounded by the
-  # driver bump its package set carries), `preempt=full` was a clean null, and
-  # the engine-side AVX-512 tier was the only real winner.  The record lives in
-  # docs/exec-plans/active/tiberius-kernel-tuning.md; the default arm here is
-  # the stock kernel + fsdax long-term pin, unchanged.
   networking = {
     hostName = "tiberius";
     hostId = "5eed08d7";
@@ -461,15 +447,6 @@ in
       # Start blocky only after the link is online, otherwise its first upstream
       # probes fail with "network is unreachable".
       blocky.after = [ "network-online.target" ];
-      # Keep NInfer available for manual fallback, but boot into vLLM. Never let
-      # both resident engines contend for the single GPU or the API port.
-      # Parked with the profile import above (the unit no longer exists without
-      # it). The `conflicts`/`after` references to it elsewhere in this file stay
-      # as bare names, which systemd accepts for absent units.
-      # tiberius-ninfer = {
-      #   wantedBy = lib.mkForce [ ];
-      #   conflicts = [ "tiberius-qwen38.service" ];
-      # };
 
       # The card is factory-capped at 250 W and supports 280 W; under vLLM load
       # it drew 245 W at ~1724 MHz at the cap and 273-287 W at 1680-1800 MHz
@@ -548,7 +525,7 @@ in
       # config reset and runs the thermal guard: crossing any threshold hands
       # the fans back to the BMC until the chassis cools well below the trip
       # points, so the pin cannot hide a rising trend.  The interface has no UI
-      # or Redfish surface; see docs/VALIDATION.md.
+      # or Redfish surface.
       tiberius-fan-quiet = {
         description = "Pin the chassis fans quietly, unless the chassis runs hot";
         serviceConfig = {
@@ -575,9 +552,8 @@ in
 
   # Remote builders are reached by the nix daemon (not by an interactive ssh
   # session), and the root filesystem rolls back on every boot: without
-  # declarative host keys the daemon fails with "Host key verification failed",
-  # silently falls back to building locally, and a full-parallel CUDA build on
-  # this 7.5 GB box takes the whole host down with it.
+  # declarative host keys the daemon fails with "Host key verification failed"
+  # and silently falls back to slow local CUDA builds.
   programs.ssh.knownHosts = {
     pius.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKAJul712iSthWHXLAgBh38x4lpjXgsTd2KzlP5Jnf55";
     trajanus.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPGoGQXDEcTd0T72g+YRzoQO30E09BvbfD9eBtcl3NRf";
@@ -648,10 +624,10 @@ in
     noCheck = true;
   };
 
-  # Strata (Qwen3.8-Flash-Next, GSQ-RCO IQ3_S) is the boot engine on this host:
-  # 156 GiB RAM holds the full 46.84 GiB ExpertArena in DDR4 with --kv-grow
-  # active for the 262K int8-KV window and a 16 GiB conversation cache, backed
-  # by /optane-pool for the IQ3_S pack/shards and /optane for DFlash2/sessions.
+  # DeepSeek-V4.1-Flash (763B IQ2_XXS + 103 GiB Optane Engram-IQ4_NL) is the
+  # boot engine on this host: single-slot 512K context with suffix speculative
+  # decoding (regime b) on 127.0.0.1:8081 behind tiberius-infer-lease on :8080
+  # so background Hindsight traffic on pius yields to interactive turns.
   services = {
     lvm.enable = true;
 
@@ -669,21 +645,36 @@ in
 
     tiberius-qwen38.enable = true;
 
-    tiberius-strata = {
+    tiberius-infer = {
       enable = true;
+      model = "dsv41";
+      draftMode = "suffix";
+      specRegime = "b";
+      threads = 12;
+      maxSlots = 1;
+      maxKvTokens = 524288;
+      host = "127.0.0.1";
+      port = 8081;
+      leaseProxy = {
+        enable = true;
+        port = 8080;
+        backgroundHosts = [ "pius" ];
+      };
+    };
+
+    tiberius-strata = {
+      enable = false;
       package = pkgs.strata-sm75;
       lane = "gsq-rco-iq3_s";
       context = 262144;
       formatOptane = false;
       kv = "int8";
-      # Keep mmapExperts = false (full ExpertArena in RAM) rather than
-      # hostTierGib > 0 (--resident-budget-gib), which disables --kv-grow.
       mmapExperts = false;
       conversationCacheMib = 16384;
       parallel = 1;
     };
 
-    tiberius-strata-telemetry.enable = true;
+    tiberius-strata-telemetry.enable = false;
   };
 
   # Volatile TU102 tensor-core unlock at boot, back on since 2026-11-23 after
@@ -817,9 +808,11 @@ in
           # Prefer 4-channel Zone-A (node 0) for inference services while letting
           # page cache overflow cleanly to node 1; ti-dsv41 additionally pins its
           # bounded _R4/DSpark arenas to node 0 with MPOL_BIND.
-          tiberius-strata.serviceConfig = {
-            NUMAPolicy = "preferred";
-            NUMAMask = "0";
+          tiberius-strata = lib.mkIf config.services.tiberius-strata.enable {
+            serviceConfig = {
+              NUMAPolicy = "preferred";
+              NUMAMask = "0";
+            };
           };
 
           tiberius-infer = lib.mkIf config.services.tiberius-infer.enable {

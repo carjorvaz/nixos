@@ -2,29 +2,33 @@
 
 let
   cfg = config.cjv.homeAssistant;
+  fqdnType = lib.types.strMatching "^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$";
+  serverHosts = if builtins.isList cfg.serverHost then cfg.serverHost else [ cfg.serverHost ];
+  loopbackReachable = builtins.any (h: h == "127.0.0.1" || h == "0.0.0.0") serverHosts;
+  extraHttp = cfg.extraConfig.http or { };
 in
 {
   options.cjv.homeAssistant = {
     domain = lib.mkOption {
-      type = lib.types.str;
+      type = fqdnType;
       default = "home-assistant.${config.networking.hostName}.vaz.ovh";
       description = "External DNS name used for this host's Home Assistant instance.";
     };
 
     homerName = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nonEmptyStr;
       default = "Home Assistant";
       description = "Name shown for this Home Assistant instance in Homer.";
     };
 
     homerSubtitle = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nonEmptyStr;
       default = "Smart home";
       description = "Subtitle shown for this Home Assistant instance in Homer.";
     };
 
     serverHost = lib.mkOption {
-      type = lib.types.either lib.types.str (lib.types.listOf lib.types.str);
+      type = lib.types.either lib.types.nonEmptyStr (lib.types.listOf lib.types.nonEmptyStr);
       default = "127.0.0.1";
       description = "Address or addresses Home Assistant should bind to.";
     };
@@ -36,13 +40,13 @@ in
     };
 
     trustedProxies = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.nonEmptyStr;
       default = [ "127.0.0.1" ];
       description = "Reverse proxies trusted by Home Assistant's HTTP integration.";
     };
 
     extraComponents = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.nonEmptyStr;
       default = [ ];
       description = "Additional Home Assistant integration domains to include in the Nix package.";
     };
@@ -55,6 +59,21 @@ in
   };
 
   config = {
+    assertions = [
+      {
+        assertion = loopbackReachable;
+        message = "cjv.homeAssistant.serverHost must include \"127.0.0.1\" or \"0.0.0.0\" so nginx can proxy to http://127.0.0.1:${toString cfg.serverPort}.";
+      }
+      {
+        assertion = builtins.elem "127.0.0.1" cfg.trustedProxies;
+        message = "cjv.homeAssistant.trustedProxies must include \"127.0.0.1\" for the local nginx reverse proxy.";
+      }
+      {
+        assertion = !(extraHttp ? server_port) && !(extraHttp ? server_host);
+        message = "cjv.homeAssistant.extraConfig must not override http.server_port or http.server_host; use cjv.homeAssistant.serverPort / serverHost instead.";
+      }
+    ];
+
     services = {
       # Home Assistant remains tailnet-private, but we avoid nginx-level
       # Tailscale auth for now because the mobile app and API-style clients are

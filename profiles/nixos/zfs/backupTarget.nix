@@ -19,7 +19,7 @@ in
     enable = lib.mkEnableOption "Enable ZFS backup target (receive backups from other hosts)";
 
     sshPublicKeys = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.nonEmptyStr;
       default = [ ];
       description = "SSH public host keys of source machines that can send backups";
       example = [
@@ -41,41 +41,34 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # Create the backup dataset on first setup:
-    #   zfs create -o mountpoint=/mnt/backups zsafe/backups
-    #
-    # You can manually mount/unmount with:
-    #   zfs mount zsafe/backups
-    #   zfs unmount zsafe/backups
+    assertions = [
+      {
+        assertion = cfg.sshPublicKeys != [ ];
+        message = "services.zfsBackup.target.sshPublicKeys must not be empty when services.zfsBackup.target.enable is true.";
+      }
+      {
+        assertion = cfg.dataset != "";
+        message = "services.zfsBackup.target.dataset must not be empty when services.zfsBackup.target.enable is true.";
+      }
+      {
+        assertion = lib.hasPrefix "/" cfg.mountpoint;
+        message = "services.zfsBackup.target.mountpoint must be an absolute path.";
+      }
+    ];
 
-    # Sanoid on backup target: prune only, with LONGER retention than sources.
-    # This ensures source prunes first, syncoid moves to a newer base snapshot,
-    # then target prunes the old one. Prevents "invalid backup stream" errors.
-    #
-    # IMPORTANT: Sanoid will NOT prune a dataset down to zero snapshots.
-    # Pruning requires BOTH: (1) snapshot older than retention, AND (2) at least
-    # retention+1 snapshots of that type exist. If replication stops, pruning
-    # stops once minimums are reached. Discontinued devices keep their snapshots.
-    # Reference: https://discourse.practicalzfs.com/t/keeping-a-minimum-number-of-snapshots/1326/4
-    #
-    # Manual commands:
-    #   # Force prune now (respects retention minimums):
-    #   sanoid --prune-snapshots --force-prune
-    #
-    #   # Remove a discontinued host's backups entirely:
-    #   zfs destroy -r zsafe/backups/hostname
+    # Prune-only with ~2x source retention so sources prune first and syncoid
+    # advances to a newer common base snapshot before the target prunes old
+    # ones. Sanoid never prunes below retention minimums if replication stops.
     services.sanoid = {
       templates.backup = {
-        # Retention (~2x source). If replication stops, these become the minimums
-        # that sanoid will preserve indefinitely (won't prune below these counts).
-        frequently = 0; # Don't keep frequent snaps on backup (source: 4)
-        hourly = 48; # 2 days worth preserved minimum (source: 24)
-        daily = 14; # 2 weeks worth preserved minimum (source: 7)
-        weekly = 8; # 2 months worth preserved minimum (source: 4)
-        monthly = 24; # 2 years worth preserved minimum (source: 12)
-        yearly = 5; # 5 years worth preserved minimum (source: 2)
-        autosnap = false; # Don't create snapshots, only receive replicated ones
-        autoprune = true; # Safe: won't prune below retention minimums
+        frequently = 0;
+        hourly = 48;
+        daily = 14;
+        weekly = 8;
+        monthly = 24;
+        yearly = 5;
+        autosnap = false;
+        autoprune = true;
       };
 
       datasets.${cfg.dataset} = {
@@ -84,7 +77,6 @@ in
       };
     };
 
-    # Create syncoid user for receiving backups
     users.users.syncoid = {
       isSystemUser = true;
       group = "syncoid";
@@ -96,7 +88,6 @@ in
 
     users.groups.syncoid = { };
 
-    # Grant ZFS permissions to syncoid user for the backup dataset
     systemd.services.syncoid-permissions = {
       description = "Grant ZFS permissions to syncoid user for receiving backups";
       wantedBy = [ "multi-user.target" ];
@@ -106,13 +97,11 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        ${pkgs.zfs}/bin/zfs allow -u syncoid canmount,compression,create,destroy,hold,mount,mountpoint,receive,release,send,snapshot,rollback ${cfg.dataset}
-        # Allow syncoid to create child mountpoint directories
-        chown syncoid:syncoid ${cfg.mountpoint}
+        ${pkgs.zfs}/bin/zfs allow -u syncoid canmount,compression,create,destroy,hold,mount,mountpoint,receive,release,send,snapshot,rollback ${lib.escapeShellArg cfg.dataset}
+        chown syncoid:syncoid ${lib.escapeShellArg cfg.mountpoint}
       '';
     };
 
-    # Persist syncoid user data
     environment.persistence."/persist".directories = [
       "/var/lib/syncoid"
     ];

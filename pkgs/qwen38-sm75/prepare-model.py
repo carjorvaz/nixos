@@ -10,13 +10,12 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import struct
 import sys
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-
 
 # Git-hosted files use Git blob SHA-1, LFS objects use SHA-256. These inventories
 # come from the HF revision API with blobs=true, not mutable branch names.
@@ -339,9 +338,11 @@ def verify_ready(root):
             expected = embedding["output"] if name == EMBED_SHARD else manifest["sources"][family]["files"][name]
             if any(record[field] != expected[field] for field in ("size", "sha256")):
                 return False
-            if name.endswith((".json", ".jinja")):
-                if digest_file(models / relative, ASSETS[family][name])["sha256"] != record["sha256"]:
-                    return False
+            if (
+                name.endswith((".json", ".jinja"))
+                and digest_file(models / relative, ASSETS[family][name])["sha256"] != record["sha256"]
+            ):
+                return False
         return True
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -383,9 +384,12 @@ def prepare(root):
         receipt = None
         try:
             candidate = json.loads(receipt_path.read_text())
-            if all(candidate.get(key) == value for key, value in identity.items()) and 0 <= candidate["relative_error"] < 0.01:
-                if verified(destination, (candidate["output"]["size"], candidate["output"]["sha256"])):
-                    receipt = candidate
+            if (
+                all(candidate.get(key) == value for key, value in identity.items())
+                and 0 <= candidate["relative_error"] < 0.01
+                and verified(destination, (candidate["output"]["size"], candidate["output"]["sha256"]))
+            ):
+                receipt = candidate
         except (OSError, ValueError, KeyError, TypeError):
             pass
         if receipt is None:

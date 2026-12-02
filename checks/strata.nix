@@ -5,16 +5,32 @@
 }:
 
 let
-  strataUnit = tiberius.config.systemd.units."tiberius-strata.service".text or "";
-  prepareUnit = tiberius.config.systemd.units."strata-optane-prepare.service".text or "";
-  leaseUnit = tiberius.config.systemd.units."tiberius-strata-lease.service".text or "";
-  telemetryUnit = tiberius.config.systemd.units."tiberius-strata-telemetry.service".text or "";
-  telemetryTimerUnit = tiberius.config.systemd.units."tiberius-strata-telemetry.timer".text or "";
-  strataExecStart = tiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
+  strataTiberius = tiberius.extendModules {
+    modules = [
+      {
+        services = {
+          tiberius-infer.enable = lib.mkForce false;
+          tiberius-strata.enable = lib.mkForce true;
+          tiberius-strata-telemetry.enable = lib.mkForce true;
+        };
+      }
+    ];
+  };
+  strataUnit = strataTiberius.config.systemd.units."tiberius-strata.service".text or "";
+  prepareUnit = strataTiberius.config.systemd.units."strata-optane-prepare.service".text or "";
+  leaseUnit = strataTiberius.config.systemd.units."tiberius-strata-lease.service".text or "";
+  telemetryUnit = strataTiberius.config.systemd.units."tiberius-strata-telemetry.service".text or "";
+  telemetryTimerUnit =
+    strataTiberius.config.systemd.units."tiberius-strata-telemetry.timer".text or "";
+  strataExecStart =
+    strataTiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
   fanQuietExec = toString (
-    tiberius.config.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart or ""
+    strataTiberius.config.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart or ""
   );
-  udIq2Tiberius = tiberius.extendModules {
+  dflash2LinkExec = lib.findFirst (lib.hasInfix "strata-link-dflash2") "" (
+    strataTiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStartPre or [ ]
+  );
+  udIq2Tiberius = strataTiberius.extendModules {
     modules = [
       { services.tiberius-strata.lane = lib.mkForce "ud-iq2_xs"; }
     ];
@@ -68,10 +84,12 @@ let
 
   unitSection = sectionOf "Unit" strataUnit;
   serviceSection = sectionOf "Service" strataUnit;
+  leaseUnitSection = sectionOf "Unit" leaseUnit;
   leaseServiceSection = sectionOf "Service" leaseUnit;
   telemetryServiceSection = sectionOf "Service" telemetryUnit;
   unitLines = linesOf unitSection;
   afterLine = lib.findFirst (l: lib.hasPrefix "After=" l) "" unitLines;
+  leaseConflictsLine = lib.findFirst (l: lib.hasPrefix "Conflicts=" l) "" (linesOf leaseUnitSection);
 
   kernelPatchNames = map (p: p.name) tiberius.config.boot.kernelPatches;
   optanePoolFs = tiberius.config.fileSystems."/optane-pool" or null;
@@ -146,6 +164,20 @@ let
       !(lib.hasInfix "--block-web-ui" leaseServiceSection)
     ) "tiberius-strata-lease.service must pass --block-web-ui"
     ++ lib.optional (lib.hasInfix ":8090" leaseServiceSection) "tiberius-strata-lease.service must not bind unused :8090 door"
+    ++ lib.optional (
+      !(lib.hasInfix "BindsTo=tiberius-strata.service" leaseUnitSection)
+    ) "tiberius-strata-lease.service [Unit] must set BindsTo=tiberius-strata.service"
+    ++ lib.optional (
+      !(lib.hasInfix "PartOf=tiberius-strata.service" leaseUnitSection)
+    ) "tiberius-strata-lease.service [Unit] must set PartOf=tiberius-strata.service"
+    ++ lib.optional (
+      !(lib.hasInfix "tiberius-infer.service" leaseConflictsLine)
+      || !(lib.hasInfix "tiberius-qwen38.service" leaseConflictsLine)
+      || !(lib.hasInfix "tiberius-qwen38-uncensored.service" leaseConflictsLine)
+    ) "tiberius-strata-lease.service [Unit] Conflicts= must include competing :8080 GPU engines"
+    ++ lib.optional (
+      !(lib.hasInfix "DynamicUser=true" leaseServiceSection)
+    ) "tiberius-strata-lease.service [Service] must run unprivileged with DynamicUser=true"
     ++ lib.optional (
       !(lib.hasInfix "Type=simple" telemetryServiceSection)
     ) "tiberius-strata-telemetry.service must be a Type=simple daemon"
@@ -330,6 +362,252 @@ let
                 proc.terminate()
                 proc.wait(timeout=5)
 
+        def test_rfc9112_framing_rejects_smuggling(self):
+            asyncio.run(self._run_framing_checks())
+
+        async def _send_raw(self, port, payload):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(payload)
+                await writer.drain()
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+                status = int(head.split(b"\r\n", 1)[0].split(b" ", 2)[1])
+                body = await asyncio.wait_for(reader.read(), timeout=5.0)
+                return status, body
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async def _run_framing_checks(self):
+            upstream_calls = []
+
+            async def handle_upstream(reader, writer):
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    req_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+                    method, target, _ = req_line.split()
+                    headers = mod.header_index(head[:-4].split(b"\r\n")[1:])
+                    kind, length = mod.request_body_kind(headers)
+                    if kind == "length" and length:
+                        body = await reader.readexactly(length)
+                    elif kind == "chunked":
+                        chunks = []
+                        while True:
+                            size_line = await reader.readuntil(b"\r\n")
+                            size = int(size_line.split(b";", 1)[0].strip(), 16)
+                            if size == 0:
+                                while await reader.readuntil(b"\r\n") != b"\r\n":
+                                    pass
+                                break
+                            chunks.append(await reader.readexactly(size))
+                            await reader.readexactly(2)
+                        body = b"".join(chunks)
+                    else:
+                        body = b""
+                    upstream_calls.append((method, target, body))
+                    resp = json.dumps({"ok": True}).encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(resp)).encode()
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + resp
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            up_srv = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+            proxy = mod.LeaseProxy(("127.0.0.1", up_port), lease_seconds=0.2, hold_cap=5.0, block_web_ui=True)
+            front_srv = await asyncio.start_server(
+                lambda r, w: proxy.handle(r, w, mod.DOOR_FRONT), "127.0.0.1", 0
+            )
+            front_port = front_srv.sockets[0].getsockname()[1]
+            try:
+                smuggle_payloads = [
+                    (
+                        "duplicate identical CL",
+                        b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 4\r\nContent-Length: 4\r\n\r\ntest",
+                    ),
+                    (
+                        "duplicate conflicting CL",
+                        b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 4\r\nContent-Length: 8\r\n\r\ntest",
+                    ),
+                    (
+                        "TE + CL (TE first)",
+                        b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+                    ),
+                    (
+                        "CL + TE (CL first)",
+                        b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                    ),
+                    (
+                        "comma-separated CL",
+                        b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 4, 4\r\n\r\ntest",
+                    ),
+                    (
+                        "whitespace before colon",
+                        b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length : 4\r\n\r\ntest",
+                    ),
+                ]
+                for label, raw in smuggle_payloads:
+                    status, _ = await self._send_raw(front_port, raw)
+                    self.assertEqual(status, 400, f"{label} should return 400")
+                self.assertEqual(upstream_calls, [], "smuggled requests must never reach upstream")
+
+                # Legitimate single Content-Length and chunked requests still pass through.
+                status, _ = await self._send_raw(
+                    front_port,
+                    b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+                )
+                self.assertEqual(status, 200)
+                status, _ = await self._send_raw(
+                    front_port,
+                    b"POST /v1/models HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(len(upstream_calls), 2)
+            finally:
+                front_srv.close()
+                up_srv.close()
+                await asyncio.gather(front_srv.wait_closed(), up_srv.wait_closed(), return_exceptions=True)
+
+        def test_web_ui_canonical_path_blocking(self):
+            asyncio.run(self._run_web_ui_bypass_checks())
+
+        async def _run_web_ui_bypass_checks(self):
+            upstream_calls = []
+
+            async def handle_upstream(reader, writer):
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    req_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+                    method, target, _ = req_line.split()
+                    upstream_calls.append((method, target))
+                    resp = b'{"ok":true}'
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(resp)).encode()
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + resp
+                    )
+                    await writer.drain()
+                finally:
+                    writer.close()
+
+            up_srv = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+            proxy = mod.LeaseProxy(("127.0.0.1", up_port), lease_seconds=0.2, hold_cap=5.0, block_web_ui=True)
+            front_srv = await asyncio.start_server(
+                lambda r, w: proxy.handle(r, w, mod.DOOR_FRONT), "127.0.0.1", 0
+            )
+            front_port = front_srv.sockets[0].getsockname()[1]
+            try:
+                bypass_cases = [
+                    ("GET", "//settings"),
+                    ("POST", "//settings"),
+                    ("GET", "/./settings"),
+                    ("GET", "/%73ettings"),
+                    ("POST", "/%73ettings"),
+                    ("GET", "/%2573ettings"),
+                    ("GET", "/a/../settings"),
+                    ("POST", "/a/../settings"),
+                    ("GET", "/settings?foo=1"),
+                    ("GET", "/settings/"),
+                    ("GET", "/%2e/settings"),
+                    ("GET", "/%2fsettings"),
+                    ("GET", "//api-monitor"),
+                    ("GET", "/web//app.js"),
+                    ("GET", "/a/../web/app.js"),
+                    ("GET", "/a/../fonts/inter.woff2"),
+                    ("GET", "//"),
+                    ("GET", "http://127.0.0.1/settings"),
+                ]
+                for method, target in bypass_cases:
+                    self.assertTrue(
+                        mod.is_web_ui_request(method, target),
+                        f"is_web_ui_request({method!r}, {target!r}) should be True",
+                    )
+                    raw = (
+                        f"{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                    ).encode("latin-1")
+                    status, _ = await self._send_raw(front_port, raw)
+                    self.assertEqual(status, 404, f"{method} {target} should return 404")
+                self.assertEqual(upstream_calls, [], "blocked web-UI bypass must never hit upstream")
+
+                # Legitimate API endpoints remain unaffected.
+                for method, target in [("GET", "/health"), ("GET", "/v1/models")]:
+                    self.assertFalse(mod.is_web_ui_request(method, target))
+                    raw = f"{method} {target} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("latin-1")
+                    status, _ = await self._send_raw(front_port, raw)
+                    self.assertEqual(status, 200)
+                self.assertEqual(len(upstream_calls), 2)
+            finally:
+                front_srv.close()
+                up_srv.close()
+                await asyncio.gather(front_srv.wait_closed(), up_srv.wait_closed(), return_exceptions=True)
+
+        def test_background_dns_retry_and_ttl_refresh(self):
+            asyncio.run(self._run_dns_refresh_checks())
+
+        async def _run_dns_refresh_checks(self):
+            # Sequence: boot DNS failure -> first IP -> rotated IP -> transient outage.
+            outcomes = [
+                OSError("Temporary failure in name resolution"),
+                ["100.121.87.116"],
+                ["100.121.87.200"],
+                OSError("transient DNS hiccup"),
+            ]
+            call_times = []
+
+            def fake_resolver(_host):
+                call_times.append(time.monotonic())
+                idx = min(len(call_times) - 1, len(outcomes) - 1)
+                result = outcomes[idx]
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            sources = mod.BackgroundSources(["pius"], ttl=0.06, retry=0.02, resolver=fake_resolver)
+            stop = asyncio.Event()
+            task = asyncio.create_task(sources.resolve(stop))
+            try:
+                # Attempt 1 failed -> short retry (~0.02s) brings attempt 2 online.
+                deadline = time.monotonic() + 1.0
+                while not sources.contains("100.121.87.116"):
+                    self.assertLess(time.monotonic(), deadline, "DNS retry did not resolve background host")
+                    await asyncio.sleep(0.005)
+                self.assertGreaterEqual(len(call_times), 2)
+
+                # TTL refresh picks up rotated IP and drops stale IP.
+                deadline = time.monotonic() + 1.0
+                while not sources.contains("100.121.87.200"):
+                    self.assertLess(time.monotonic(), deadline, "DNS TTL refresh did not update IP")
+                    await asyncio.sleep(0.005)
+                self.assertFalse(sources.contains("100.121.87.116"))
+
+                # Transient failure preserves the last known address instead of clearing it.
+                deadline = time.monotonic() + 1.0
+                while len(call_times) < 4:
+                    self.assertLess(time.monotonic(), deadline, "DNS loop stopped refreshing")
+                    await asyncio.sleep(0.005)
+                self.assertTrue(sources.contains("100.121.87.200"))
+            finally:
+                stop.set()
+                await task
+
+            # Verify default constants use short retry (< TTL) for boot resilience.
+            self.assertLess(mod.RESOLVE_RETRY, mod.RESOLVE_TTL)
+            self.assertEqual(mod.RESOLVE_TTL, 60.0)
+            self.assertEqual(mod.RESOLVE_RETRY, 5.0)
+
 
     if __name__ == "__main__":
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(LeaseProxyTests)
@@ -348,7 +626,7 @@ in
           cfg=$(printf '%s\n' ${lib.escapeShellArg strataExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
           udiq2_cfg=$(printf '%s\n' ${lib.escapeShellArg udIq2ExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
           fan_quiet=${lib.escapeShellArg fanQuietExec}
-          dflash2_link=$(printf '%s\n' ${lib.escapeShellArg serviceSection} | grep -oE '/nix/store/[^[:space:]"]+strata-link-dflash2' | head -n1)
+          dflash2_link=${lib.escapeShellArg dflash2LinkExec}
           if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
             echo "missing strata-general.json in tiberius-strata ExecStart" >&2
             exit 1
@@ -366,9 +644,11 @@ in
             exit 1
           fi
           grep -q -- 'max_dimm_sensor' "$fan_quiet"
+          grep -q -- 'max_optane_media' "$fan_quiet"
           grep -q -- '-ge 65' "$fan_quiet"
           grep -q -- '-le 58' "$fan_quiet"
-          grep -q -- '-ge 84' "$fan_quiet"
+          grep -q -- '-ge 82' "$fan_quiet"
+          grep -q -- '-ge 78' "$fan_quiet"
           grep -q -- '\[ -L "\$link" \] || \[ ! -e "\$link" \]' "$dflash2_link"
           grep -q -- '/optane-pool/dflash2' "$dflash2_link"
           python3 - "$cfg" "$udiq2_cfg" <<'PY'

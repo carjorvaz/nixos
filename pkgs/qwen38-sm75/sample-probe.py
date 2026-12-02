@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Sampled-traffic probe: acceptance, per-position acceptance, throughput.
 
 Sends N independent completions with the *default* sampling (temperature > 0,

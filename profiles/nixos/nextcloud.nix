@@ -70,72 +70,92 @@ in
     group = "nextcloud";
   };
 
-  services.nextcloud = {
-    enable = true;
-    package = pkgs.nextcloud34; # Major upgrades require an app compatibility review.
-    phpPackage = phpSecurityPatched;
-    hostName = domain;
-    database.createLocally = true;
-    configureRedis = true;
+  services = {
+    nextcloud = {
+      enable = true;
+      package = pkgs.nextcloud34; # Major upgrades require an app compatibility review.
+      phpPackage = phpSecurityPatched;
+      hostName = domain;
+      database.createLocally = true;
+      configureRedis = true;
 
-    maxUploadSize = "16G";
-    https = true;
+      maxUploadSize = "16G";
+      https = true;
 
-    extraAppsEnable = true;
-    extraApps =
-      let
-        packagedApps = config.services.nextcloud.package.packages.apps;
-        cameraRawPreviewsApp =
-          (pkgs.fetchNextcloudApp {
-            appName = "camerarawpreviews";
-            appVersion = "1.1.3";
-            url = "https://github.com/ariselseng/camerarawpreviews/releases/download/v1.1.3/camerarawpreviews_nextcloud.tar.gz";
-            hash = "sha256-d3SxLG99pQvU+IsCvAV0DkRIo4pP1fmP610IqtX7E+w=";
-            license = "agpl3Only";
-            description = "Preview and show camera RAW files in Nextcloud";
-            homepage = "https://github.com/ariselseng/camerarawpreviews";
-          }).overrideAttrs
-            (old: {
-              # The bundled RAW fallback needs the NixOS loader and C++ runtime.
-              nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.autoPatchelfHook ];
-              buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.stdenv.cc.cc.lib ];
-              phases = old.phases ++ [ "fixupPhase" ];
-            });
-      in
-      {
-        inherit (packagedApps)
-          calendar
-          cookbook
-          contacts
-          cospend
-          mail
-          memories
-          news
-          notes
-          previewgenerator # Useful on its own; required by Memories when enabled
-          tasks
-          ;
+      extraAppsEnable = true;
+      extraApps =
+        let
+          packagedApps = config.services.nextcloud.package.packages.apps;
+          cameraRawPreviewsApp =
+            (pkgs.fetchNextcloudApp {
+              appName = "camerarawpreviews";
+              appVersion = "1.1.3";
+              url = "https://github.com/ariselseng/camerarawpreviews/releases/download/v1.1.3/camerarawpreviews_nextcloud.tar.gz";
+              hash = "sha256-d3SxLG99pQvU+IsCvAV0DkRIo4pP1fmP610IqtX7E+w=";
+              license = "agpl3Only";
+              description = "Preview and show camera RAW files in Nextcloud";
+              homepage = "https://github.com/ariselseng/camerarawpreviews";
+            }).overrideAttrs
+              (old: {
+                # The bundled RAW fallback needs the NixOS loader and C++ runtime.
+                nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.autoPatchelfHook ];
+                buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.stdenv.cc.cc.lib ];
+                phases = old.phases ++ [ "fixupPhase" ];
+              });
+        in
+        {
+          inherit (packagedApps)
+            calendar
+            cookbook
+            contacts
+            cospend
+            mail
+            memories
+            news
+            notes
+            previewgenerator # Useful on its own; required by Memories when enabled
+            tasks
+            ;
 
-        camerarawpreviews = cameraRawPreviewsApp;
+          camerarawpreviews = cameraRawPreviewsApp;
+        };
+
+      settings = {
+        default_phone_region = "PT";
+        overwriteprotocol = "https";
+        trusted_proxies = [ "100.103.78.39" ];
+        mail_smtpmode = "sendmail";
+        mail_sendmailmode = "pipe";
       };
 
-    settings = {
-      default_phone_region = "PT";
-      overwriteprotocol = "https";
-      trusted_proxies = [ "100.103.78.39" ];
-      mail_smtpmode = "sendmail";
-      mail_sendmailmode = "pipe";
+      config = {
+        dbtype = "pgsql";
+        adminuser = "admin";
+        adminpassFile = config.age.secrets.nextcloud-admin-pass.path;
+      };
+
+      phpOptions = {
+        "opcache.interned_strings_buffer" = "16";
+      };
     };
 
-    config = {
-      dbtype = "pgsql";
-      adminuser = "admin";
-      adminpassFile = config.age.secrets.nextcloud-admin-pass.path;
-    };
+    # Restrict the cleartext :80 Nextcloud vhost to the hadrianus bastion over
+    # Tailscale (and loopback) so LAN peers cannot bypass TLS termination.
+    nginx.virtualHosts.${domain}.extraConfig = ''
+      allow 100.103.78.39;
+      allow 127.0.0.1;
+      deny all;
+    '';
 
-    phpOptions = {
-      "opcache.interned_strings_buffer" = "16";
-    };
+    homer.entries = [
+      {
+        name = "Nextcloud";
+        subtitle = "Cloud storage";
+        url = "https://${domain}";
+        logo = "/assets/icons/nextcloud.svg";
+        group = "productivity";
+      }
+    ];
   };
 
   # Memories app dependencies.
@@ -145,16 +165,6 @@ in
     imagemagick
     nodejs
     perl
-  ];
-
-  services.homer.entries = [
-    {
-      name = "Nextcloud";
-      subtitle = "Cloud storage";
-      url = "https://${domain}";
-      logo = "/assets/icons/nextcloud.svg";
-      group = "productivity";
-    }
   ];
 
   environment.persistence."/persist".directories = [

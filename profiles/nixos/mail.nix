@@ -180,7 +180,6 @@ in
           "carlos@vaz.one" = {
             hashedPasswordFile = config.age.secrets.mailCarlosHashedPassword.path;
 
-            # aliases = [ "postmaster@example.com" ];
             # Aliases starting with @ are catchall aliases
             aliases = [
               "@vaz.one"

@@ -32,9 +32,6 @@ in
     "${self}/profiles/nixos/ssh.nix"
     "${self}/profiles/nixos/umami.nix"
 
-    # ntfy and ultimate-tic-tac-toe are unused; on this 2 GB host their
-    # resident memory (~350 MB) is needed by mail and DNS.
-
     # STATE: sudo tailscale up; disable key expiry
     "${self}/profiles/nixos/tailscale.nix"
   ];

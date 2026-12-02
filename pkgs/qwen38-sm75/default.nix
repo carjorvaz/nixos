@@ -41,7 +41,6 @@ let
     cp ${local}/prepare-model.py "$out/prepare-model.py"
     cp ${local}/requirements.lock "$out/requirements.lock"
     cp ${local}/check-attention.py "$out/check-attention.py"
-    cp ${local}/check-downloads.py "$out/check-downloads.py"
     cp ${local}/check-prefill.py "$out/check-prefill.py"
     cp ${local}/check-prefix.py "$out/check-prefix.py"
     cp ${local}/check-gdn.py "$out/check-gdn.py"
@@ -149,8 +148,8 @@ let
   check = writeShellScriptBin "qwen38-sm75-check" ''
     set -euo pipefail
     case "''${1:-}" in
-      attention|prefill|prefix|gdn|downloads) check="$1" ;;
-      *) echo "Usage: qwen38-sm75-check attention|prefill|prefix|gdn|downloads" >&2; exit 2 ;;
+      attention|prefill|prefix|gdn) check="$1" ;;
+      *) echo "Usage: qwen38-sm75-check attention|prefill|prefix|gdn" >&2; exit 2 ;;
     esac
     root="''${QWEN_RUNTIME_ROOT:-/persist/qwen38-sm75}"
     root="$(${coreutils}/bin/realpath -e "$root")"

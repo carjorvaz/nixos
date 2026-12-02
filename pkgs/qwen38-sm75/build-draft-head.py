@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build the 40k-token int4 draft head for the uncensored checkpoint.
 
 The uncensored model ships an int8, full-vocabulary lm_head and a bf16 MTP
@@ -39,7 +38,6 @@ from compressed_tensors.compressors.pack_quantized.helpers import (
     unpack_from_int32,
 )
 from safetensors import safe_open
-
 
 BYTES = {"I32": 4, "I64": 8, "F16": 2, "BF16": 2, "F32": 4, "I8": 1, "U8": 1}
 

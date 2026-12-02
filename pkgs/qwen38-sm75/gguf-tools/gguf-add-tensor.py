@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Add one raw tensor to a GGUF file, copying metadata and existing tensors verbatim.
 
 usage: gguf-add-tensor.py in.gguf out.gguf name type_id raw_file dim0 dim1 ...
@@ -120,8 +119,9 @@ def main():
         o.write(raw)
         tail = (alignment - len(raw) % alignment) % alignment
         o.write(b"\0" * tail)
-    print("wrote %s: +1 tensor (%s, type %d, dims %s, %d bytes) at offset %d" %
-          (out_path, name, type_id, dims, len(raw), new_off))
+    print(
+        f"wrote {out_path}: +1 tensor ({name}, type {type_id}, dims {dims}, {len(raw)} bytes) at offset {new_off}"
+    )
     return 0
 
 

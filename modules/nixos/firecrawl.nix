@@ -108,8 +108,23 @@ let
     FIRECRAWL_APP_PORT = "443";
   };
 
+  moduleOwnedEnvironmentKeys = lib.unique (
+    lib.attrNames baseEnvironment
+    ++ [
+      "PLAYWRIGHT_MICROSERVICE_URL"
+      "FIRECRAWL_APP_SCHEME"
+      "FIRECRAWL_APP_HOST"
+      "FIRECRAWL_APP_PORT"
+      "NUQ_POD_NAME"
+    ]
+  );
+  overriddenModuleEnvironmentKeys = lib.intersectLists moduleOwnedEnvironmentKeys (
+    lib.attrNames cfg.environment
+  );
+  unownedExtraEnvironment = builtins.removeAttrs cfg.environment moduleOwnedEnvironmentKeys;
+
   serviceEnvironment = lib.mapAttrs (_: toSystemdEnvironmentValue) (
-    lib.filterAttrs (_: value: value != null) (baseEnvironment // cfg.environment)
+    lib.filterAttrs (_: value: value != null) (unownedExtraEnvironment // baseEnvironment)
   );
 
   serviceConfig = {
@@ -215,7 +230,16 @@ in
     };
 
     logLevel = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "none"
+          "error"
+          "warn"
+          "info"
+          "debug"
+          "trace"
+        ]
+      );
       default = "info";
       description = "Firecrawl LOGGING_LEVEL value.";
     };
@@ -253,7 +277,7 @@ in
         ]
       );
       default = { };
-      description = "Additional Firecrawl environment variables. Values override module defaults.";
+      description = "Additional Firecrawl environment variables. Must not override module-owned keys.";
     };
 
     environmentFile = lib.mkOption {
@@ -385,6 +409,14 @@ in
       {
         assertion = cfg.useDbAuthentication || isLoopbackBind;
         message = "services.firecrawl.bindAddress must remain loopback when services.firecrawl.useDbAuthentication is false.";
+      }
+      {
+        assertion = builtins.match "^[a-z_][a-z0-9_-]*$" cfg.postgresql.user != null;
+        message = "services.firecrawl.postgresql.user must match ^[a-z_][a-z0-9_-]*$.";
+      }
+      {
+        assertion = overriddenModuleEnvironmentKeys == [ ];
+        message = "services.firecrawl.environment must not override module-owned environment keys: ${lib.concatStringsSep ", " overriddenModuleEnvironmentKeys}";
       }
     ];
 

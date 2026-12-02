@@ -2,7 +2,6 @@
   self,
   config,
   inputs,
-  lib,
   pkgs,
   ...
 }:
@@ -12,7 +11,6 @@ let
   telegramSecretGroup = "telegram-secrets";
   ottRsPackage = inputs.ott-rs.packages.${pkgs.system}.default;
   healthDir = "/var/lib/ott-rs/health";
-  auditDir = "/var/lib/ott-rs/audit";
   healthStatePath = "${healthDir}/health-state.json";
   healthStateLockPath = "${healthDir}/health-state.lock";
   # switch-to-configuration-ng starts changed services from the previously

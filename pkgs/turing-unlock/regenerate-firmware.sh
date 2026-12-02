@@ -47,11 +47,12 @@ fetch() { # url dest sha
     return 0
   fi
   curl -fL --retry 3 -o "$2.part" "$1"
-  mv "$2.part" "$2"
-  echo "$3  $2" | sha256sum -c --status || {
+  if ! echo "$3  $2.part" | sha256sum -c --status; then
+    rm -f "$2.part"
     echo "hash mismatch: $2" >&2
     exit 1
-  }
+  fi
+  mv -f "$2.part" "$2"
 }
 
 fetch "$run_url" "$cache/$run_name" "$run_sha"

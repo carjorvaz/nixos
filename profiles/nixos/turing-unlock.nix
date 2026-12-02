@@ -18,6 +18,8 @@
 let
   cfg = config.hardware.turingUnlock;
   kernel = pkgs.linuxPackages.kernel;
+  targetPattern = "^(all|[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7])$";
+  isValidTarget = t: builtins.match targetPattern t != null;
 
   unlock = pkgs.callPackage ../../pkgs/turing-unlock { };
 in
@@ -28,7 +30,7 @@ in
     '';
 
     targets = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.nonEmptyListOf (lib.types.strMatching targetPattern);
       default = [ "0000:17:00.0" ];
       description = ''
         PCI addresses of the cards to unlock (or `[ "all" ]`). The module only
@@ -50,6 +52,18 @@ in
           vermagic must match; adjust the kernel in
           pkgs/turing-unlock/default.nix.
         '';
+      }
+      {
+        assertion = builtins.all isValidTarget cfg.targets;
+        message = "hardware.turingUnlock.targets entries must be \"all\" or a PCI BDF (DDDD:BB:DD.F), got: ${lib.concatStringsSep ", " cfg.targets}";
+      }
+      {
+        assertion = !(builtins.elem "all" cfg.targets && builtins.length cfg.targets > 1);
+        message = "hardware.turingUnlock.targets cannot combine \"all\" with individual PCI addresses.";
+      }
+      {
+        assertion = builtins.length (lib.unique cfg.targets) == builtins.length cfg.targets;
+        message = "hardware.turingUnlock.targets must not contain duplicate entries.";
       }
     ];
 

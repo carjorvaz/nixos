@@ -12,12 +12,11 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import sys
 import uuid
-
+from pathlib import Path
 
 REVISION = os.environ.get("QWEN_SOURCE_REVISION", "")
 if not REVISION:
@@ -137,9 +136,11 @@ def prepare(root, assets, python, identity, fingerprint, patches):
     ], check=True)
     package = Path(subprocess.check_output([
         executable, "-c",
-        "import importlib.metadata as m; "
-        f"assert m.version('vllm') == {VLLM_VERSION!r}; "
-        "print(m.distribution('vllm').locate_file('vllm'))",
+        (
+            "import importlib.metadata as m; "
+            f"assert m.version('vllm') == {VLLM_VERSION!r}; "
+            "print(m.distribution('vllm').locate_file('vllm'))"
+        ),
     ], text=True).strip())
     if not package.is_relative_to(runtime):
         raise RuntimeError("vLLM installation escaped the new runtime")

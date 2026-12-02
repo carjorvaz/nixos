@@ -23,7 +23,6 @@
     })
   ];
 
-  # Pipewire
   security.rtkit.enable = true;
 
   services = {
@@ -78,7 +77,6 @@
     displayManager.gdm.autoSuspend = false;
 
     libinput = {
-      # Disable mouse acceleration.
       mouse.accelProfile = "flat";
 
       touchpad = {
@@ -167,73 +165,6 @@
     ];
 
     xdg = {
-      configFile = {
-        "opencode/opencode.json".text = builtins.toJSON {
-          autoupdate = false;
-          share = "disabled";
-          theme = config.graphical.theme.appNames.opencode;
-          permission = {
-            bash = "ask";
-            edit = "ask";
-            webfetch = "allow";
-          };
-          compaction = {
-            auto = true;
-            prune = true;
-          };
-          provider.local-qwen = {
-            npm = "@ai-sdk/openai-compatible";
-            name = "Hauhau Qwen3.6 35B A3B (pius)";
-            options = {
-              baseURL = "https://llm.vaz.ovh/v1";
-              apiKey = "not-needed";
-            };
-            models."qwen3.6-35b-a3b-hauhau-aggressive" = {
-              name = "Qwen3.6 35B A3B Hauhau Aggressive";
-              limit.context = 131072;
-              limit.output = 32768;
-            };
-          };
-          model = "local-qwen/qwen3.6-35b-a3b-hauhau-aggressive";
-          small_model = "local-qwen/qwen3.6-35b-a3b-hauhau-aggressive";
-        };
-
-        "opencode/tui.json".text = builtins.toJSON {
-          "$schema" = "https://opencode.ai/tui.json";
-          theme = config.graphical.theme.appNames.opencode;
-        };
-
-        "opencode/commands/commit.md".text = ''
-          ---
-          description: Create a git commit with a meaningful message
-          ---
-          Analyze the current changes and create a git commit:
-
-          1. Run `git status` and `git diff` (staged + unstaged) to understand all changes
-          2. Run `git log --oneline -5` to match the repo's commit message style
-          3. Stage relevant files individually (avoid `git add -A` to prevent committing secrets)
-          4. Draft a concise commit message that explains the **why**, not just the **what**
-          5. Create the commit. Use a heredoc for the message: `git commit -m "$(cat <<'EOF' ... EOF)"`
-          6. Do NOT push to remote unless explicitly asked
-          7. Do NOT commit files that may contain secrets (.env, credentials, API keys)
-        '';
-
-        "opencode/commands/pr.md".text = ''
-          ---
-          description: Create a GitHub pull request
-          ---
-          Create a pull request for the current branch:
-
-          1. Run `git status`, `git log`, and `git diff main...HEAD` to understand all changes
-          2. Check if the branch is pushed to remote; push with `-u` if needed
-          3. Draft a short PR title (under 70 chars) and a body with:
-             - `## Summary` - 1-3 bullet points
-             - `## Test plan` - checklist of testing steps
-          4. Create the PR with `gh pr create`
-          5. Return the PR URL
-        '';
-      };
-
       desktopEntries = {
         smarttube = {
           name = "Send to SmartTube";
@@ -280,25 +211,24 @@
 
       git = {
         enable = true;
-        # Reference: https://github.com/basecamp/omarchy/blob/master/config/git/config
         settings = {
           init.defaultBranch = "master";
-          pull.rebase = true; # Rebase (instead of merge) on pull
-          push.autoSetupRemote = true; # Automatically set upstream branch on push
-          commit.verbose = true; # Include diff comment in commit message template
-          column.ui = "auto"; # Output in columns when possible
-          branch.sort = "-committerdate"; # Sort branches by most recent commit first
-          tag.sort = "-version:refname"; # Sort version numbers as you would expect
+          pull.rebase = true;
+          push.autoSetupRemote = true;
+          commit.verbose = true;
+          column.ui = "auto";
+          branch.sort = "-committerdate";
+          tag.sort = "-version:refname";
 
           diff = {
-            algorithm = "histogram"; # Clearer diffs on moved/edited lines
-            colorMoved = "plain"; # Highlight moved blocks in diffs
-            mnemonicPrefix = true; # More intuitive refs in diff output
+            algorithm = "histogram";
+            colorMoved = "plain";
+            mnemonicPrefix = true;
           };
 
           rerere = {
-            enabled = true; # Record and reuse conflict resolutions
-            autoupdate = true; # Apply stored conflict resolutions automatically
+            enabled = true;
+            autoupdate = true;
           };
         };
       };
@@ -324,7 +254,6 @@
             jnoortheen.nix-ide
             julialang.language-julia
             mkhl.direnv
-            rooveterinaryinc.roo-cline
             tecosaur.latex-utilities
             valentjn.vscode-ltex
           ];
@@ -346,14 +275,6 @@
               "language-julia.interrupt"
             ];
             "julia.symbolCacheDownload" = true;
-            "julia.executablePath" = "/run/current-system/sw/bin/julia";
-
-            "roo-cline.allowedCommands" = [
-              "git log"
-              "git diff"
-              "git show"
-            ];
-            "roo-cline.deniedCommands" = [ ];
 
             "claudeCode.preferredLocation" = "panel";
           };
@@ -431,10 +352,8 @@
       openssl.out
       rlwrap
 
-      aider-chat-full
       llm-agents.claude-code
       llm-agents.codex
-      llm-agents.opencode
       python3
 
       android-tools

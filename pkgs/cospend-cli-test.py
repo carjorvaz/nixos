@@ -8,6 +8,7 @@ import json
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 MODULE_PATH = Path(__file__).with_name("cospend-cli.py")
@@ -107,7 +108,7 @@ class FakeClient:
 
 
 class CospendCliTests(unittest.TestCase):
-    ARGS = [
+    ARGS: ClassVar[list[str]] = [
         "--description", "China flights",
         "--amount", "2133.48",
         "--date", "2026-07-11",
@@ -203,16 +204,18 @@ class CospendCliTests(unittest.TestCase):
     def test_repeated_pagination_page_fails_closed(self):
         client = MODULE.CospendClient("https://example.invalid", "user", "pass")
         page = [{"id": bill_id} for bill_id in range(1, 101)]
-        with mock.patch.object(
-            client,
-            "request",
-            side_effect=[
-                {"nb_bills": 101, "bills": page},
-                {"nb_bills": 101, "bills": page},
-            ],
+        with (
+            mock.patch.object(
+                client,
+                "request",
+                side_effect=[
+                    {"nb_bills": 101, "bills": page},
+                    {"nb_bills": 101, "bills": page},
+                ],
+            ),
+            self.assertRaises(MODULE.CospendError),
         ):
-            with self.assertRaises(MODULE.CospendError):
-                client.recent_bills("china-2026")
+            client.recent_bills("china-2026")
 
     def test_production_parser_has_no_base_url_override(self):
         self.assertNotIn(
@@ -548,7 +551,7 @@ class CospendCliTests(unittest.TestCase):
         self.assertIn('"books_balanced": false', stdout)
         self.assertIn('"suggested_transfers": null', stdout)
 
-    SOURCE_CATEGORIES = [
+    SOURCE_CATEGORIES: ClassVar[list[dict[str, object]]] = [
         {"id": 12, "name": "Alojamento", "icon": "🏨", "color": "#000000", "order": 0},
         {"id": 13, "name": "Transportes", "icon": "🚇", "color": "#000000", "order": 1},
         {"id": 14, "name": "Voos", "icon": "✈️", "color": "#000000", "order": 2},

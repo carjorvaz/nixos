@@ -2,6 +2,18 @@ _:
 let
   domain = "valetudo.trajanus.vaz.ovh";
   robotHost = "192.168.1.140";
+  lanAddress = "192.168.1.2";
+  mqttListener = address: {
+    inherit address;
+    port = 1883;
+    omitPasswordAuth = true;
+    settings.allow_anonymous = true;
+    acl = [
+      "topic readwrite valetudo/#"
+      "topic readwrite homeassistant/#"
+      "topic readwrite homie/#"
+    ];
+  };
 in
 {
   services = {
@@ -21,24 +33,14 @@ in
     };
 
     # Apartment-local broker for Valetudo -> Home Assistant discovery/state.
-    # MQTT must be reachable by the robot on the apartment LAN.
-    # Keep this listener LAN-only via the firewall and tighten to
-    # credentialed agenix users later if MQTT is exposed beyond the apartment LAN.
+    # Bind only to the apartment LAN address (for the robot) and loopback (for
+    # local Home Assistant) so anonymous MQTT is never reachable on tailscale0.
     mosquitto = {
       enable = true;
       persistence = true;
       listeners = [
-        {
-          address = "0.0.0.0";
-          port = 1883;
-          omitPasswordAuth = true;
-          settings.allow_anonymous = true;
-          acl = [
-            "topic readwrite valetudo/#"
-            "topic readwrite homeassistant/#"
-            "topic readwrite homie/#"
-          ];
-        }
+        (mqttListener lanAddress)
+        (mqttListener "127.0.0.1")
       ];
     };
 
@@ -53,4 +55,13 @@ in
   };
 
   networking.firewall.interfaces.enp103s0f4u1.allowedTCPPorts = [ 1883 ];
+
+  environment.persistence."/persist".directories = [
+    {
+      directory = "/var/lib/mosquitto";
+      user = "mosquitto";
+      group = "mosquitto";
+      mode = "0700";
+    }
+  ];
 }

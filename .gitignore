@@ -2,6 +2,7 @@
 /result-*
 .direnv/
 .jj/
+__pycache__/
 *.log
 /.stfolder/
 /.stversions/

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Verbatim-reproduction bench: how well does speculation draft from context?
 
 Builds a long filler prompt with a unique passage, asks the model to reproduce

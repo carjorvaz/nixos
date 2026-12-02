@@ -14,7 +14,7 @@
 # (e.g. trajanus) can build deterministically for tiberius. With
 # STRATA_BUILD_TESTS=OFF and STRATA_OWN_CPU_QUANT=ON, upstream skips ggml-cpu
 # entirely and compiles strata_quant with explicit per-file ISA flags + runtime
-# CPUID dispatch. See docs/VALIDATION.md for measured tuning history.
+# CPUID dispatch.
 let
   c = cudaPackages;
   revision = "b28ca95e3e6847f2d5e317994f253b66716deeaa"; # v0.2.22 / engine 0.1.69

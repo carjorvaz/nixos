@@ -1,4 +1,4 @@
-{
+args@{
   self,
   config,
   lib,
@@ -9,6 +9,7 @@
 }:
 
 let
+  isUnstableChannel = args.isUnstableChannel or false;
   bootstrapPassword = config.cjv.bootstrap.initialHashedPassword;
   loginPasswordFile = config.age.secrets.cjvHashedPassword.path;
   hasCoredumpSettings = options.systemd.coredump ? settings;
@@ -223,19 +224,18 @@ in
     config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
 
     overlays = [
-      # `pinned` keeps cachyosKernels on the kernel flake's own nixpkgs — the
-      # revision its Hydra/Attic builds were made against. The default overlay
-      # drifts onto our nixpkgs, which turns cache hits into local kernel
-      # builds. The `release` input only advances to revisions whose CI jobs
-      # succeeded (2026-10-12: release = b133239/7.2.8, fully cached for the
-      # default-arch variants; master = 7.2.9 with failing LTO jobs). Bumping
-      # to master today would force local LTO builds on every LTO host.
-      inputs.nix-cachyos-kernel.overlays.pinned
       (_final: prev: {
-        unstable = import inputs.nixpkgs-unstable {
-          system = prev.stdenv.hostPlatform.system;
-          config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
-        };
+        # Hosts already evaluated from nixpkgs-unstable (e.g. trajanus) reuse
+        # `prev` directly instead of instantiating a second full nixpkgs-unstable
+        # fixpoint; using `prev` (not `final`) avoids self-referential recursion.
+        unstable =
+          if isUnstableChannel then
+            prev
+          else
+            import inputs.nixpkgs-unstable {
+              system = prev.stdenv.hostPlatform.system;
+              config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
+            };
       })
     ];
   };
@@ -319,6 +319,35 @@ in
       Defaults lecture = never
     '';
   };
+
+  assertions = [
+    {
+      assertion = !config.users.mutableUsers;
+      message = "profiles/nixos/base.nix requires users.mutableUsers = false.";
+    }
+    {
+      assertion = config.security.sudo.execWheelOnly;
+      message = "profiles/nixos/base.nix requires security.sudo.execWheelOnly = true.";
+    }
+    {
+      assertion = !config.systemd.enableEmergencyMode;
+      message = "profiles/nixos/base.nix requires systemd.enableEmergencyMode = false.";
+    }
+    {
+      assertion = (config.boot.kernel.sysctl."kernel.kptr_restrict" or 0) == 2;
+      message = "profiles/nixos/base.nix requires boot.kernel.sysctl.\"kernel.kptr_restrict\" = 2.";
+    }
+    {
+      assertion =
+        !(builtins.any (lib.hasInfix "cache.garnix.io") (config.nix.settings.substituters or [ ]));
+      message = "profiles/nixos/base.nix forbids retired cache.garnix.io in nix.settings.substituters.";
+    }
+    {
+      assertion =
+        !(builtins.any (lib.hasInfix "attic.xuyh0120.win") (config.nix.settings.substituters or [ ]));
+      message = "profiles/nixos/base.nix forbids retired attic.xuyh0120.win in nix.settings.substituters (migrated to cache.lantian.pub).";
+    }
+  ];
 
   # Refuse to activate a closure on a machine whose running hostname does not
   # match `networking.hostName`: `nixos-rebuild --target-host root@host` with

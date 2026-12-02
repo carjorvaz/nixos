@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Prepare the optional uncensored Qwen3.8 W4A16 checkpoint, or verify an existing one.
 
 This is a second, independent model family beside the production target: it is
@@ -23,7 +22,6 @@ import json
 import os
 import sys
 from pathlib import Path
-
 
 _spec = importlib.util.spec_from_file_location(
     "prepare_model", Path(__file__).resolve().parent / "prepare-model.py"
@@ -118,9 +116,9 @@ def prepare(root):
             if key not in headers[shard]:
                 raise ValueError(f"Missing indexed tensor: {key}")
         helper.tensor_header(destination_dir / "model_extra_tensors.safetensors")
-        for name in ASSETS:
+        for name, expected in ASSETS.items():
             path = destination_dir / name
-            manifest["files"][name] = dict(helper.digest_file(path, ASSETS[name]), stat=helper.stamp(path))
+            manifest["files"][name] = dict(helper.digest_file(path, expected), stat=helper.stamp(path))
         helper.write_json(manifest_file, manifest)
         if not verify_ready(root):
             manifest_file.unlink(missing_ok=True)
@@ -146,9 +144,11 @@ def verify_ready(root):
             record = manifest["files"][name]
             if helper.stamp(path) != record["stat"] or record["size"] != size:
                 return False
-            if name.endswith((".json", ".jinja")):
-                if helper.digest_file(path, ASSETS[name])["sha256"] != record["sha256"]:
-                    return False
+            if (
+                name.endswith((".json", ".jinja"))
+                and helper.digest_file(path, (size, digest))["sha256"] != record["sha256"]
+            ):
+                return False
         return True
     except (OSError, ValueError, KeyError, TypeError):
         return False

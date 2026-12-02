@@ -1,0 +1,142 @@
+schema_version: 1
+workspace: nixos
+
+layers:
+  hosts:
+    paths:
+      - hosts
+    allowed_deps:
+      - profiles
+      - modules
+      - packages
+      - disko
+      - nixpkgs
+
+  profiles:
+    paths:
+      - profiles/nixos
+      - profiles/darwin
+      - profiles/home-manager
+    allowed_deps:
+      - profiles
+      - modules
+      - packages
+      - nixpkgs
+
+  modules:
+    paths:
+      - modules/nixos
+    allowed_deps:
+      - modules
+      - packages
+      - nixpkgs
+    generic_only: true
+
+  packages:
+    paths:
+      - pkgs
+    allowed_deps:
+      - packages
+      - nixpkgs
+
+  verification:
+    paths:
+      - checks
+      - scripts
+    allowed_deps:
+      - hosts
+      - profiles
+      - modules
+      - packages
+      - verification
+      - nixpkgs
+
+required_files:
+  - AGENTS.md
+  - repo.layers.yaml
+  - scripts/repo_check.py
+  - scripts/validate
+  - justfile
+  - .gitignore
+
+forbidden_dirs:
+  - docs
+  - .skills
+  - .claude/skills
+
+external_docs_prefixes:
+  - ott-rs
+
+parked_profiles: []
+
+generic_module_forbidden:
+  - vaz.ovh
+  - tailscaleAuth
+  - /persist
+  - agenix
+  - hadrianus
+  - pius
+  - julius
+  - tiberius
+  - trajanus
+  - phoneputer
+  - air
+
+public_boundary_patterns:
+  pem_private_key: "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+  age_secret_key: "AGE[-]SECRET[-]KEY-"
+  github_pat: "\\b(?:ghp|gho)_[A-Za-z0-9]{10,}"
+  slack_bot_token: "\\bxoxb-[A-Za-z0-9-]{10,}"
+  openai_style_key: "\\bsk-[A-Za-z0-9_-]{20,}"
+  google_api_key: "\\bAIza[0-9A-Za-z_-]{20,}"
+  nix_store_path: "/nix/store/[a-z0-9]{32}-"
+  url_credentials: "[a-zA-Z][a-zA-Z0-9+.-]*://[^/\\s:@]+:[^/\\s@]+@"
+
+harness_invariants:
+  gitignore_entries:
+    - .jj/
+  frontier_files:
+    - GOAL.md
+    - FRONTIER.jsonl
+  executable_files:
+    - scripts/validate
+    - scripts/repo_check.py
+    - scripts/bench_repo.py
+    - scripts/fleet_inbox.py
+  justfile_recipes:
+    - jj-status
+    - jj-diff
+    - jj-ops
+    - verify-infer
+    - check-repo
+    - bench-repo
+    - frontier-check
+    - frontier-curve
+    - fleet-inbox
+  agents_jj_markers:
+    - jj status
+    - jj diff
+    - jj bookmark move
+    - Git/GitHub
+  devshell_tools:
+    - jujutsu
+    - difftastic
+    - dix
+    - just
+    - python3
+    - ruff
+    - shellcheck
+  searx_health_markers:
+    - "searx-health = {"
+    - "timers.searx-health = {"
+    - /var/lib/searx-health/health.json
+    - unresponsive_engines
+
+rules:
+  REPO-L01: Required operational files exist, zero forbidden distraction dirs (docs, .skills, .claude/skills) remain, and zero dangling local docs/ references exist
+  REPO-L02: Zero >=3-line commented-out Nix code blocks, leftover chat prose, private ~/agents/ leaks, unreferenced modules/nixos/*.nix files, or unreachable profiles/**/*.nix files outside parked_profiles
+  REPO-L03: Zero unwired agent unit-test dirs under pkgs/**/tests/
+  REPO-L04: Strict generic-module isolation across all modules/nixos/*.nix (zero vaz.ovh, tailscaleAuth, /persist, agenix, or host names in code or comments)
+  REPO-L05: Public-boundary hygiene across text files (zero PEM private keys, age secret keys, API token prefixes, hardcoded /nix/store/<32-char>- paths, or plaintext URL credentials)
+  REPO-L06: Valid Python syntax (ast.parse) on all *.py files plus clean shellcheck on all tracked shell scripts and ruff check on *.py outside tools/tiberius-infer/ (required under --strict)
+  REPO-L07: Repo harness invariants (.jj/ gitignore, GOAL.md/FRONTIER.jsonl, executable harness scripts, justfile frontier/inbox recipes, devShells tools incl. dix, open-webui loopback guard, searx health monitor)

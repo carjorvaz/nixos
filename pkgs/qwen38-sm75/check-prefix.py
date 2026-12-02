@@ -1,12 +1,17 @@
-#!/usr/bin/env python3
 """CPU-only tests of exact boundary selection and real allocator/hash metadata."""
 from types import SimpleNamespace as NS
+
 import torch
-from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+)
 
 BLOCK, HASH = 1632, 16
 full = FullAttentionSpec(block_size=BLOCK,num_kv_heads=4,head_size=256,dtype=torch.float16)

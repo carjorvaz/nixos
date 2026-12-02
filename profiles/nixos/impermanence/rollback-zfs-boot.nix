@@ -6,6 +6,10 @@
 
 let
   cfg = config.cjv.impermanence.zfsBootRollback;
+  shutdownRollbackActive = config.cjv.impermanence.zfsShutdownRollback.enable or false;
+  isValidDataset = ds: builtins.match "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$" ds != null;
+  isValidSnapshot =
+    snap: builtins.match "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+@[a-zA-Z0-9._:-]+$" snap != null;
   pool =
     if cfg.rootDataset == null then null else builtins.elemAt (lib.splitString "/" cfg.rootDataset) 0;
   snapshot =
@@ -40,28 +44,54 @@ in
     };
   };
 
-  config = lib.mkIf (cfg.rootDataset != null) {
-    boot.initrd.systemd.enable = true;
-
-    boot.initrd.systemd.services.zfs-rollback-root = {
-      description = "Roll back ZFS root dataset before mounting /sysroot";
-      requiredBy = [ "sysroot.mount" ];
-      requires = [ importService ];
-      after = [ importService ];
-      before = [
-        "sysroot.mount"
-        "shutdown.target"
+  config = lib.mkMerge [
+    {
+      assertions = [
+        {
+          assertion = cfg.rootDataset != null || cfg.blankSnapshot == null;
+          message = "cjv.impermanence.zfsBootRollback.blankSnapshot cannot be set when rootDataset is null.";
+        }
       ];
-      conflicts = [ "shutdown.target" ];
-      unitConfig.DefaultDependencies = false;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
+    }
+
+    (lib.mkIf (cfg.rootDataset != null) {
+      assertions = [
+        {
+          assertion = !shutdownRollbackActive;
+          message = "cjv.impermanence.zfsBootRollback and cjv.impermanence.zfsShutdownRollback cannot both be active simultaneously.";
+        }
+        {
+          assertion = isValidDataset cfg.rootDataset;
+          message = "cjv.impermanence.zfsBootRollback.rootDataset must be a valid non-empty ZFS dataset path (pool/dataset), got: ${cfg.rootDataset}";
+        }
+        {
+          assertion = isValidSnapshot snapshot && lib.hasPrefix "${cfg.rootDataset}@" snapshot;
+          message = "cjv.impermanence.zfsBootRollback.blankSnapshot must be a valid snapshot of ${cfg.rootDataset}, got: ${snapshot}";
+        }
+      ];
+
+      boot.initrd.systemd.enable = true;
+
+      boot.initrd.systemd.services.zfs-rollback-root = {
+        description = "Roll back ZFS root dataset before mounting /sysroot";
+        requiredBy = [ "sysroot.mount" ];
+        requires = [ importService ];
+        after = [ importService ];
+        before = [
+          "sysroot.mount"
+          "shutdown.target"
+        ];
+        conflicts = [ "shutdown.target" ];
+        unitConfig.DefaultDependencies = false;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          printf 'Rolling back %s to %s\n' ${lib.escapeShellArg cfg.rootDataset} ${lib.escapeShellArg snapshot}
+          /bin/zfs rollback -r ${lib.escapeShellArg snapshot}
+        '';
       };
-      script = ''
-        echo "Rolling back ${cfg.rootDataset} to ${snapshot}"
-        /bin/zfs rollback -r ${lib.escapeShellArg snapshot}
-      '';
-    };
-  };
+    })
+  ];
 }

@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
 """Check native SM75 GDN state against FLA, including chained state and graphs."""
 
 import gc
 import json
 import os
 from unittest.mock import patch
+
 import torch
 from vllm.third_party.flash_linear_attention.ops import turing_gdn
 
@@ -34,12 +34,12 @@ from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
     chunk_scaled_dot_kkt_fwd,
 )
 from vllm.third_party.flash_linear_attention.ops.cumsum import chunk_local_cumsum
-from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
-from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd
 from vllm.third_party.flash_linear_attention.ops.index import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
 )
+from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
+from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd
 
 native = turing_gdn.load_turing_gdn()
 
@@ -103,7 +103,7 @@ def fixture(
     )
     ci = prepare_chunk_indices(cu, 64)
     co = prepare_chunk_offsets(cu, 64)
-    common = dict(cu_seqlens=cu, chunk_indices=ci)
+    common = {"cu_seqlens": cu, "chunk_indices": ci}
     g = chunk_local_cumsum(g, chunk_size=64, **common)
     a = chunk_scaled_dot_kkt_fwd(
         k=k, beta=beta, g=g, output_dtype=torch.float32, **common

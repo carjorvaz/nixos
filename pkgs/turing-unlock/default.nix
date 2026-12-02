@@ -62,8 +62,7 @@ let
   # 988-byte landing page on 2026-11-23; NVIDIA's own installer carries the same
   # gsp_tu10x.bin, and the v67 payload is pure constants, so the whole set comes
   # from NVIDIA now. Hashes are checked against the deployed generations in the
-  # build; see regenerate-firmware.sh and
-  # docs/exec-plans/active/turing-unlock-assessment.md.
+  # build; see regenerate-firmware.sh.
   nvidiaSource = fetchurl {
     url = "https://download.nvidia.com/XFree86/NVIDIA-kernel-module-source/NVIDIA-kernel-module-source-${nvVersion}.tar.xz";
     hash = "sha256-fhGJI8eiPtw2EU1jJzpG4+BOmvmGlaQiA+esLf6fwdw=";

@@ -13,7 +13,6 @@ let
 in
 {
   age.secrets = {
-    # cjv / nalves599 (apr1). Same password as the app's STAFF_TOKEN.
     terrenoHtpasswd = {
       file = "${self}/secrets/terrenoHtpasswd.age";
       owner = "root";

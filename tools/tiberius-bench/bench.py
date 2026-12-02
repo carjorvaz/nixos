@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Engine-agnostic LLM serving benchmark & qualification gate harness.
 
 Implements the measurement methodology and acceptance gates from
@@ -46,10 +45,28 @@ PROMPTS: list[str] = [
     "Summarise the causes and consequences of the 1929 stock market crash in five paragraphs.",
 ]
 
-FILLER_WORDS: list[str] = (
-    "river stone paper cloud engine garden silver market winter orange signal "
-    "harbor violet candle forest mirror thunder copper meadow lantern"
-).split()
+FILLER_WORDS: list[str] = [
+    "river",
+    "stone",
+    "paper",
+    "cloud",
+    "engine",
+    "garden",
+    "silver",
+    "market",
+    "winter",
+    "orange",
+    "signal",
+    "harbor",
+    "violet",
+    "candle",
+    "forest",
+    "mirror",
+    "thunder",
+    "copper",
+    "meadow",
+    "lantern",
+]
 
 DEFAULT_PREFILL_LENGTHS: list[int] = [4096, 32768, 131072]
 
@@ -94,12 +111,12 @@ def on_ac() -> bool:
     try:
         if sys.platform == "darwin":
             out = subprocess.run(
-                ["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5
+                ["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5, check=False
             ).stdout
             return "AC Power" in out or "Battery" not in out
         vals = [Path(p).read_text().strip() for p in glob.glob("/sys/class/power_supply/*/online")]
         return not vals or "1" in vals
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return True
 
 
@@ -107,11 +124,11 @@ def _run_cmd(cmd: list[str], timeout: float = 5.0) -> str | None:
     if not shutil.which(cmd[0]):
         return None
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         if res.returncode == 0:
             return res.stdout.strip()
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError):
+        return None
     return None
 
 
@@ -176,8 +193,8 @@ def hardware_snapshot() -> dict[str, Any]:
                 )
             if pmem_stats:
                 snap["optane_dimms"] = pmem_stats
-        except Exception:
-            pass
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            log(f"WARN: failed to parse ndctl telemetry: {exc}")
 
     # Linux /proc/meminfo & loadavg
     if os.path.exists("/proc/meminfo"):
@@ -189,8 +206,8 @@ def hardware_snapshot() -> dict[str, Any]:
                     kb = float(v.strip().split()[0])
                     mem[k] = round(kb / 1048576.0, 2)
             snap["ram_gib"] = mem
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            log(f"WARN: failed to read /proc/meminfo: {exc}")
 
     try:
         la = os.getloadavg()
@@ -225,7 +242,7 @@ class OpenAIClient:
         try:
             models = [m.get("id", "") for m in (self.get_json("/v1/models").get("data") or [])]
             return bool(models), models
-        except Exception:
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
             return False, []
 
     def chat_stream(
@@ -505,19 +522,29 @@ class MemWatch(threading.Thread):
         self.on_trip = on_trip
         self.peak = 0
         self.tripped = False
+        self.probe_failures = 0
         self.stop_ev = threading.Event()
 
     def run(self) -> None:
         cap = float(self.mcfg.get("cap_gib", 1e9)) * (2**30)
         interval = float(self.mcfg.get("interval_s", 3))
+        max_failures = int(self.mcfg.get("max_probe_failures", 3))
         while not self.stop_ev.wait(interval):
             try:
-                out = subprocess.run(
-                    self.mcfg["probe"], capture_output=True, text=True, timeout=30
-                ).stdout.strip()
+                proc = subprocess.run(
+                    self.mcfg["probe"], capture_output=True, text=True, timeout=30, check=True
+                )
+                out = proc.stdout.strip()
                 b = int(out or 0)
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                self.probe_failures += 1
+                log(f"WARN: memory probe failed ({self.probe_failures}/{max_failures}): {exc}")
+                if self.probe_failures >= max_failures and not self.tripped:
+                    self.tripped = True
+                    log("MEMORY WATCHDOG BLIND: probe failed repeatedly, tripping stop handler")
+                    self.on_trip()
                 continue
+            self.probe_failures = 0
             self.peak = max(self.peak, b)
             if b > cap and not self.tripped:
                 self.tripped = True
@@ -569,7 +596,9 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
 
     def stop_server() -> None:
         if cfg.get("stop"):
-            subprocess.run(cfg["stop"], capture_output=True)
+            proc = subprocess.run(cfg["stop"], capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                log(f"WARN: stop command exited {proc.returncode}: {(proc.stderr or '').strip()}")
 
     watch = MemWatch(cfg["memory"], stop_server) if cfg.get("memory", {}).get("probe") else None
 
@@ -667,7 +696,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
             flags.extend(gate_flags)
 
         res["ok"] = not any(f.startswith("GATE_") or f in ("LOOP", "REQ_FAIL") for f in flags)
-    except Exception as exc:
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, subprocess.SubprocessError, KeyError, ValueError, RuntimeError) as exc:
         res.update(ok=False, error=repr(exc))
         flags.append("REQ_FAIL")
 
@@ -749,15 +778,21 @@ def evaluate_ab(
         if k.endswith("_ttft_ms") or k == "ttft_short_ms" or k == "startup_s":
             # Lower is better
             for lbl, r_ctl in ((ctl_a, ra), (ctl_b, rb)):
-                if isinstance(r_ctl.get(k), (int, float)) and r_ctl[k] > 0:
-                    if (val_c - r_ctl[k]) / r_ctl[k] * 100.0 > max_regress_pct:
-                        regressions.append(f"{k} regressed vs {lbl}: {val_c} > {r_ctl[k]}")
-        elif k.endswith("_decode") or k.endswith("_aggregate") or (k.startswith("prefill_") and k[8:].isdigit()):
+                if (
+                    isinstance(r_ctl.get(k), (int, float))
+                    and r_ctl[k] > 0
+                    and (val_c - r_ctl[k]) / r_ctl[k] * 100.0 > max_regress_pct
+                ):
+                    regressions.append(f"{k} regressed vs {lbl}: {val_c} > {r_ctl[k]}")
+        elif k.endswith(("_decode", "_aggregate")) or (k.startswith("prefill_") and k[8:].isdigit()):
             # Higher is better
             for lbl, r_ctl in ((ctl_a, ra), (ctl_b, rb)):
-                if isinstance(r_ctl.get(k), (int, float)) and r_ctl[k] > 0:
-                    if (r_ctl[k] - val_c) / r_ctl[k] * 100.0 > max_regress_pct:
-                        regressions.append(f"{k} regressed vs {lbl}: {val_c} < {r_ctl[k]}")
+                if (
+                    isinstance(r_ctl.get(k), (int, float))
+                    and r_ctl[k] > 0
+                    and (r_ctl[k] - val_c) / r_ctl[k] * 100.0 > max_regress_pct
+                ):
+                    regressions.append(f"{k} regressed vs {lbl}: {val_c} < {r_ctl[k]}")
 
     accepted = beats_both and not regressions and bool(rc.get("ok"))
     ctl_mid = (va + vb) / 2.0
@@ -808,7 +843,7 @@ def _run_self_test() -> int:
             self.end_headers()
 
             def emit(obj: dict[str, Any]) -> None:
-                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
                 self.wfile.flush()
 
             # Tool call round-trip handling
@@ -957,8 +992,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-decode-tokens", type=int, default=512)
     p_run.add_argument("--temperature", type=float, default=0.6)
     p_run.add_argument("--prefill-lengths", default="4096,32768,131072", help="Comma-separated prefill prompt lengths")
-    p_run.add_argument("--context-length", type=int, default=131072, help="Target context length for 50%/100% needle checks")
-    p_run.add_argument("--needle-contexts", help="Explicit comma-separated needle lengths (overrides 50%/100% of --context-length)")
+    p_run.add_argument("--context-length", type=int, default=131072, help="Target context length for 50%%/100%% needle checks")
+    p_run.add_argument("--needle-contexts", help="Explicit comma-separated needle lengths (overrides 50%%/100%% of --context-length)")
     p_run.add_argument("--skip-cn", action="store_true")
     p_run.add_argument("--skip-prefill", action="store_true")
     p_run.add_argument("--skip-gates", action="store_true")

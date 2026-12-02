@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Make the prefill tile port's constants tunable, for a sweep.
 
 The prefill tile port (carjorvaz/qwen38-27b-rtx2080ti `patches-turing/prefill-attn-tiles.patch`)
@@ -24,8 +23,8 @@ Measured 2026-09-19 on the 64k/256k shapes: warpN=64/minBlocks=1 (shipped)
 and 2204.5 (register spills break the load iterator); warpN=32 does not
 compile. The shipped constants are the right ones -- at 32 TFLOPS effective the
 kernel is at 60-70% of the sm75 fp32-accumulate ceiling, so the remaining gap
-is the Cutlass template's shape, not a tunable. Recorded in
-`docs/VALIDATION.md`; the patch that ships in the runtime keeps 64 and 1.
+is the Cutlass template's shape, not a tunable. The patch that ships in the
+runtime keeps 64 and 1.
 """
 
 import pathlib

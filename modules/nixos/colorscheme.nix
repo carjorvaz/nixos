@@ -1,5 +1,8 @@
-{ lib, ... }:
+{ config, lib, ... }:
 
+let
+  hexColor = lib.types.strMatching "^[0-9a-fA-F]{6}$";
+in
 {
   options.graphical.theme = {
     name = lib.mkOption {
@@ -17,42 +20,42 @@
       type = lib.types.submodule {
         options = {
           bg = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Background color (6-char hex, no #).";
           };
 
           fg = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Foreground color (6-char hex, no #).";
           };
 
           softFg = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Softer foreground/accent text color (6-char hex, no #).";
           };
 
           border = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Border and chrome color (6-char hex, no #).";
           };
 
           accent = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Primary accent color (6-char hex, no #).";
           };
 
           info = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Informational/verification color (6-char hex, no #).";
           };
 
           warning = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Warning/check color (6-char hex, no #).";
           };
 
           critical = lib.mkOption {
-            type = lib.types.str;
+            type = hexColor;
             description = "Critical/error color (6-char hex, no #).";
           };
         };
@@ -64,42 +67,51 @@
       type = lib.types.submodule {
         options = {
           foot = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Foot theme name for the active theme.";
           };
 
           ghostty = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Ghostty theme name for the active theme.";
           };
 
           helix = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Helix theme name for the active theme.";
           };
 
           opencode = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Opencode theme name for the active theme.";
           };
 
           vscodeDark = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Preferred dark VS Code theme for the active theme.";
           };
 
           vscodeLight = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Preferred light VS Code theme for the active theme.";
           };
 
           zellij = lib.mkOption {
-            type = lib.types.str;
+            type = lib.types.nonEmptyStr;
             description = "Zellij theme name for the active theme.";
           };
         };
       };
       description = "App-specific theme names for the active theme.";
     };
+  };
+
+  config = {
+    assertions = [
+      {
+        assertion = config.graphical.theme.name != "";
+        message = "graphical.theme.name must not be empty.";
+      }
+    ];
   };
 }

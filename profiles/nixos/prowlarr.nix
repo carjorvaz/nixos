@@ -18,7 +18,10 @@ in
       };
     };
 
-    prowlarr.enable = true;
+    prowlarr = {
+      enable = true;
+      settings.server.bindaddress = "127.0.0.1";
+    };
 
     homer.entries = [
       {

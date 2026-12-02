@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# Verify that the Quad9 DoH profile is active and that Tailscale MagicDNS
-# still resolves. Run after installing profiles/darwin/dns/quad9-doh.mobileconfig.
-#
-# Note: use dscacheutil here, not dig/host/nslookup. Those read
-# /etc/resolv.conf (which Tailscale owns) and bypass the system resolver,
-# so they never exercise an encrypted DNS profile.
+# Verify that Tailscale Global Nameservers (Quad9 Auto-DoH) are active on air
+# and that MagicDNS resolves both FQDNs and single-label short names across
+# macOS mDNSResponder and /etc/resolv.conf.
 
 set -uo pipefail
 
-profile_id="one.vaz.air.dns"
 tailnet_domain="tail01b8d.ts.net"
-tailnet_name="pius.${tailnet_domain}"
+tailnet_short="pius"
+tailnet_fqdn="${tailnet_short}.${tailnet_domain}"
 tailnet_addr="100.121.87.116"
 
 fail=0
@@ -18,50 +15,114 @@ ok() { printf 'ok    %s\n' "$*"; }
 bad() { printf 'FAIL  %s\n' "$*"; fail=1; }
 note() { printf 'note  %s\n' "$*"; }
 
-printf '== Resolvers (scutil --dns) ==\n'
-scutil --dns | sed -n '1,40p'
+printf '== Tailscale DNS ==\n'
+ts_dns=$(tailscale dns status 2>&1)
+printf '%s\n' "$ts_dns" | sed -n '1,22p'
 printf '\n'
 
-if scutil --dns | grep -Eq "nameserver\\[[0-9]+\\] : (9\\.9\\.9\\.9|149\\.112\\.112\\.112|2620:fe::fe|2620:fe::9)$"; then
-    ok "Quad9 is listed as a system resolver"
+if printf '%s\n' "$ts_dns" | grep -q 'Tailscale DNS: enabled\.'; then
+    ok "Tailscale DNS is enabled"
 else
-    bad "Quad9 is not listed as a system resolver (profile not installed?)"
+    bad "Tailscale DNS is disabled (run: just mac-dns-on)"
 fi
 
-if scutil --dns | grep -A4 "domain *: ${tailnet_domain}\\." | grep -q '100\.100\.100\.100'; then
-    ok "${tailnet_domain} still has Tailscale's split resolver (100.100.100.100)"
+if printf '%s\n' "$ts_dns" | grep -Eq '^[[:space:]]*-[[:space:]]+(9\.9\.9\.9|149\.112\.112\.112|2620:fe::fe|2620:fe::9)$'; then
+    ok "Quad9 is configured as a Tailscale global resolver"
+else
+    bad "Quad9 is not listed under Tailscale Resolvers (enable Override DNS servers in Tailscale Admin)"
+fi
+
+printf '\n== System resolvers (scutil --dns) ==\n'
+scutil_out=$(scutil --dns)
+printf '%s\n' "$scutil_out" | sed -n '1,30p'
+printf '\n'
+
+if printf '%s\n' "$scutil_out" | grep -q 'nameserver\[0\] : 100\.100\.100\.100'; then
+    ok "100.100.100.100 is an active system resolver"
+else
+    bad "100.100.100.100 is missing from scutil --dns"
+fi
+
+if printf '%s\n' "$scutil_out" | grep -A4 "domain *: ${tailnet_domain}\\." | grep -q '100\.100\.100\.100'; then
+    ok "${tailnet_domain} routes to Tailscale MagicDNS (100.100.100.100)"
 else
     bad "${tailnet_domain} split resolver is missing"
 fi
 
-printf '\n== MagicDNS ==\n'
-out=$(dscacheutil -q host -a name "$tailnet_name" 2>&1)
-printf '%s\n' "$out" | sed 's/^/  /'
-if printf '%s' "$out" | grep -q "$tailnet_addr"; then
-    ok "$tailnet_name -> $tailnet_addr"
+printf '\n== MagicDNS (FQDN + short name) ==\n'
+fqdn_out=$(dscacheutil -q host -a name "$tailnet_fqdn" 2>&1)
+if printf '%s' "$fqdn_out" | grep -q "$tailnet_addr"; then
+    ok "$tailnet_fqdn -> $tailnet_addr"
 else
-    bad "$tailnet_name did not resolve; MagicDNS is being intercepted"
+    bad "$tailnet_fqdn did not resolve to $tailnet_addr"
 fi
 
-printf '\n== Public DNS ==\n'
-if dscacheutil -q host -a name example.com 2>&1 | grep -q 'ip_address'; then
-    ok "example.com resolves through the system resolver"
+short_out=$(dscacheutil -q host -a name "$tailnet_short" 2>&1)
+if printf '%s' "$short_out" | grep -q "$tailnet_addr"; then
+    ok "$tailnet_short (single-label) -> $tailnet_addr"
 else
-    bad "example.com did not resolve"
+    bad "$tailnet_short (single-label) did not resolve to $tailnet_addr (needed by nix/machines, ssh, backups)"
 fi
 
-printf '\n== DoH transport ==\n'
-if netstat -an 2>/dev/null | grep -Eq '(9\.9\.9\.9|149\.112\.112\.112)\.443[[:space:]]|(2620:fe::fe|2620:fe::9)\.443[[:space:]]'; then
-    ok "established connection to Quad9:443 (DoH is carrying queries)"
+printf '\n== Quad9 DoH transport (/etc/resolv.conf + mDNSResponder) ==\n'
+dig_proto=$(dig +short +time=3 +tries=1 proto.on.quad9.net TXT 2>/dev/null | tr -d '"' | head -n 1)
+if [ "$dig_proto" = "doh" ]; then
+    ok "dig (/etc/resolv.conf) -> Quad9 protocol: $dig_proto"
 else
-    note "no Quad9:443 connection visible; run 'dscacheutil -q host -a name example.com' and re-check"
+    bad "dig (/etc/resolv.conf) -> expected 'doh', got '${dig_proto:-empty}'"
+fi
+
+dig_pop=$(dig +short +time=3 +tries=1 id.server CH TXT 2>/dev/null | tr -d '"' | head -n 1)
+if [ -n "$dig_pop" ]; then
+    ok "Quad9 edge PoP: $dig_pop"
+else
+    note "id.server CH TXT returned no PoP label"
+fi
+
+# Verify macOS mDNSResponder itself (used by browsers, curl, ssh, nix-daemon)
+# gets TXT "doh" (03 64 6F 68) from proto.on.quad9.net.
+mdns_hex=$(
+    python3 - <<'PY'
+import re, select, subprocess, time
+
+proc = subprocess.Popen(
+    ["dns-sd", "-Q", "proto.on.quad9.net", "TXT"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+)
+deadline = time.monotonic() + 4.0
+found = ""
+try:
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([proc.stdout], [], [], max(0.05, deadline - time.monotonic()))
+        if not ready:
+            continue
+        line = proc.stdout.readline()
+        if not line:
+            break
+        if re.search(r"\b03 64 6F 68\b", line, re.IGNORECASE):
+            found = "doh"
+            break
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+print(found)
+PY
+)
+if [ "$mdns_hex" = "doh" ]; then
+    ok "mDNSResponder (dns-sd) -> Quad9 protocol: doh"
+else
+    bad "mDNSResponder (dns-sd) did not receive 'doh' from proto.on.quad9.net"
 fi
 
 printf '\n'
 if [ "$fail" -eq 0 ]; then
-    printf 'PASS  encrypted DNS is active and MagicDNS still resolves.\n'
+    printf 'PASS  Tailscale Quad9 DoH is active across mDNSResponder + /etc/resolv.conf, and MagicDNS resolves.\n'
 else
-    printf 'FAIL  remove the profile with: just mac-dns-off\n'
+    printf 'FAIL  see checks above (captive portal bypass: just mac-dns-off / just mac-dns-on)\n'
 fi
-printf 'Profile identifier: %s\n' "$profile_id"
 exit "$fail"

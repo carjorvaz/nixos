@@ -1,16 +1,3 @@
-# STATE: Media user migration (from shared `media` user to per-service users)
-#   After deploying, run on pius:
-#     chown -R sonarr:sonarr /persist/var/lib/sonarr
-#     chown -R radarr:radarr /persist/var/lib/radarr
-#     chown -R bazarr:bazarr /persist/var/lib/bazarr
-#     chown -R jellyfin:jellyfin /persist/var/lib/jellyfin
-#     chown -R transmission:transmission /persist/var/lib/transmission
-#     chown -R calibre-web:calibre-web /persist/var/lib/calibre-web
-#     chgrp -R media /persist/media
-#     chmod -R g+rwX /persist/media
-#     find /persist/media -type d -exec chmod g+s {} +
-#   Then restart affected services:
-#     systemctl restart sonarr radarr bazarr jellyfin transmission docker-calibre-web-automated
 {
   self,
   config,
@@ -57,8 +44,6 @@ in
     "${self}/profiles/nixos/zfs/email.nix"
     "${self}/profiles/nixos/zfs/backupTarget.nix"
     "${self}/profiles/nixos/zramSwap.nix"
-    # TODO: Enable after encryption migration (see ~/agents/nixos/pius-encryption-migration.md)
-    # "${self}/modules/nixos/zfsRemoteUnlock.nix"
 
     "${self}/profiles/nixos/acme/dns-vaz-ovh.nix"
     "${self}/profiles/nixos/audiobookshelf.nix"
@@ -80,7 +65,6 @@ in
     "${self}/profiles/nixos/darwin-file-backups.nix"
     "${self}/profiles/nixos/nextcloud.nix"
     "${self}/profiles/nixos/nginx/common.nix"
-    # "${self}/profiles/nixos/llama-server.nix"
     "${self}/profiles/nixos/open-webui.nix"
     "${self}/profiles/nixos/prowlarr.nix"
     "${self}/profiles/nixos/radarr.nix"
@@ -138,8 +122,6 @@ in
       "sd_mod"
     ];
 
-    # TODO: Enable after encryption migration (see ~/agents/nixos/pius-encryption-migration.md)
-    # zfs.requestEncryptionCredentials = true;
     zfs.requestEncryptionCredentials = false;
 
     # powersave governor (from cpu/intel.nix) already allows full turbo under
@@ -416,31 +398,6 @@ in
   };
 
   powerManagement.powertop.enable = true;
-
-  # AesSedai Q4_K_M: KLD champion (0.0102), 8.64 tok/s with all flags enabled.
-  # Flags benchmarked on 2025-03-02 — best combo: -fa auto -rtr -muge -mqkv --spec-type ngram-mod
-  #
-  # TODO: Check ubergarm's Qwen3.5-35B-A3B quants when released (IQ4_XSS etc).
-  #   https://huggingface.co/ubergarm
-  #
-  # TODO: When Qwen3.5-0.8B-GGUF is released, download a Q8_0 quant and set
-  #   draftModelPath for model-based speculative decoding (same family/tokenizer
-  #   = high acceptance rate). See llama-server.nix STATE comments for download.
-  #
-  # TODO: When ik-llama.cpp gains MTP (Multi-Token Prediction) support, switch
-  #   from ngram-mod to --spec-type mtp for ~1.8-2.5x speedup with <1% extra RAM.
-  #   Qwen3.5 already ships MTP heads but they're silently skipped today.
-  #   Track: https://github.com/ggml-org/llama.cpp/discussions/12130
-  # services.llm = {
-  #   # backend defaults to "ik-llama"
-  #   modelPath = "/persist/models/Qwen3.5-35B-A3B-Q4_K_M-00001-of-00002.gguf";
-  #   modelAlias = "qwen3.5-35b-a3b";
-  #   threads = 6;           # i5-8400: 6C/6T
-  #   contextSize = 65536;   # 64GB RAM with ~10GB used — room to spare
-  #   mlock = true;          # lock model in RAM, prevents swapping
-  #   enableNginx = true;    # expose via llm.vaz.ovh for opencode on trajanus
-  #   reasoningBudget = 0;   # disable thinking — agentic coding gains little from it on CPU
-  # };
 
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
 

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check paged FP16/INT8/INT4 attention against FP32 and live graph replay."""
 
 import itertools
@@ -10,7 +9,6 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 from vllm.v1.attention.ops import spec_decode_attn as spec
-
 
 D, HK, BLOCK = 256, 4, 832
 DEVICE = torch.device("cuda", 0)
@@ -250,19 +248,21 @@ class Case:
         error = self.reference_error()
         print(
             json.dumps(
-                dict(
-                    status="PASS",
-                    case=label,
-                    dtype="INT4"
-                    if self.packed
-                    else "INT8"
-                    if self.quantized
-                    else "FP16",
-                    G=self.group,
-                    lengths=self.lengths,
-                    queries=self.qlengths,
-                    max_abs=error,
-                )
+                {
+                    "status": "PASS",
+                    "case": label,
+                    "dtype": (
+                        "INT4"
+                        if self.packed
+                        else "INT8"
+                        if self.quantized
+                        else "FP16"
+                    ),
+                    "G": self.group,
+                    "lengths": self.lengths,
+                    "queries": self.qlengths,
+                    "max_abs": error,
+                }
             ),
             flush=True,
         )
@@ -316,7 +316,7 @@ def check_graph(quantized):
         ([8193, 833, 33], [8, 1, 5]),
     )
     case.set_state(*states[0])
-    graph = capture(lambda: case.att.run(*case.args()))
+    graph = capture(lambda c=case: c.att.run(*c.args()))
     for index, (lengths, queries) in enumerate(states):
         # Alternate NaN scratch with real prior-run scratch. In particular the
         # first shortening replay retains the previous long-context partials.
@@ -353,7 +353,7 @@ def check_packed():
         ([8193, 1633, 33], [8, 1, 5]),
     )
     case.set_state(*states[0])
-    graph = capture(lambda: case.att.run(*case.args()))
+    graph = capture(lambda c=case: c.att.run(*c.args()))
     for index, state in enumerate(states):
         case.set_state(*state, poison=index % 2 == 0)
         graph.replay()
@@ -401,12 +401,12 @@ def check_prefill_dispatch():
             num_computed_tokens_cpu=np.array(computed),
             num_prompt_tokens=np.array(prompts),
         )
-        args = dict(
-            max_num_scheduled_tokens=5,
-            uniform_decode_query_len=5,
-            num_tokens=5 * count,
-            num_reqs=count,
-        )
+        args = {
+            "max_num_scheduled_tokens": 5,
+            "uniform_decode_query_len": 5,
+            "num_tokens": 5 * count,
+            "num_reqs": count,
+        }
         assert runner._is_uniform_decode(**args) == expected, label
         assert runner._is_uniform_decode(**args, force_uniform_decode=True)
         assert not runner._is_uniform_decode(**args, force_uniform_decode=False)

@@ -4,94 +4,21 @@ let
   repoRoot = ../.;
 in
 {
-  repo-harness-docs = pkgs.runCommand "repo-harness-docs" { } ''
-    cd ${repoRoot}
-
-    missing=0
-    for path in \
-      .gitignore \
-      docs/README.md \
-      docs/ARCHITECTURE.md \
-      docs/VALIDATION.md \
-      docs/TOOLING.md \
-      docs/PUBLIC_BOUNDARY.md \
-      docs/PLANS.md \
-      justfile \
-      scripts/validate
-    do
-      if [ ! -e "$path" ]; then
-        echo "missing required harness file: $path" >&2
-        missing=1
-      fi
-    done
-
-    if [ "$missing" -ne 0 ]; then
-      exit 1
-    fi
-
-    if [ ! -x scripts/validate ]; then
-      echo "scripts/validate must be executable" >&2
-      exit 1
-    fi
-
-    if ! grep -Fxq ".jj/" .gitignore; then
-      echo ".gitignore must keep colocated Jujutsu state local with .jj/" >&2
-      exit 1
-    fi
-
-    for needle in \
-      jujutsu \
-      difftastic \
-      just
-    do
-      if ! grep -Fq "$needle" flake.nix; then
-        echo "dev shell should expose high-leverage tool: $needle" >&2
-        exit 1
-      fi
-    done
-
-    for needle in \
-      jj-status: \
-      jj-diff: \
-      jj-ops:
-    do
-      if ! grep -Fq "$needle" justfile; then
-        echo "justfile should expose JJ recipe: $needle" >&2
-        exit 1
-      fi
-    done
-
-    for needle in \
-      "jj status" \
-      "jj diff" \
-      "jj bookmark move" \
-      "Git/GitHub"
-    do
-      if ! grep -Fq "$needle" docs/TOOLING.md; then
-        echo "docs/TOOLING.md should document JJ/Git boundary: $needle" >&2
-        exit 1
-      fi
-    done
-
-    if grep -Fq 'WEBUI_AUTH = "False";' profiles/nixos/open-webui.nix \
-      && ! grep -Fq 'host = "127.0.0.1";' profiles/nixos/open-webui.nix; then
-      echo "open-webui WEBUI_AUTH=False requires loopback host guard" >&2
-      exit 1
-    fi
-
-    for needle in \
-      "searx-health = {" \
-      "timers.searx-health = {" \
-      /var/lib/searx-health/health.json \
-      unresponsive_engines
-    do
-      if ! grep -Fq "$needle" profiles/nixos/searx.nix; then
-        echo "searx health monitor missing: $needle" >&2
-        exit 1
-      fi
-    done
-
-    touch $out
-  '';
-
+  repo-swarm-harness =
+    pkgs.runCommand "repo-swarm-harness"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+      }
+      ''
+        export PYTHONDONTWRITEBYTECODE=1
+        cd ${repoRoot}
+        python3 scripts/repo_check.py --self-test
+        python3 scripts/repo_check.py --root ${repoRoot}
+        python3 scripts/bench_repo.py --self-test
+        python3 scripts/bench_repo.py check --root ${repoRoot}
+        python3 scripts/fleet_inbox.py --self-test
+        python3 tools/tiberius-bench/bench.py --self-test
+        python3 tools/strata-knob-screen/knob_screen.py --self-test
+        touch "$out"
+      '';
 }

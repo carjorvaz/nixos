@@ -4,12 +4,11 @@
 Why this exists
 ---------------
 The pin bump (pkgs/strata-sm75) is a perf event by itself: upstream moves defaults, and this
-lane runs an engine nobody upstream measures (sm_75, mmap experts from the Optane).  The plan's
-rule is that a knob is adopted on counterbalanced evidence, never on one run
-(docs/exec-plans/active/strata-tuning-next.md, "Acceptance criteria").  This script is the
-driver for that rule: it starts its own server + engine per (arm, rep), runs the same cells,
-reads the per-request record the serve layer keeps in GET /metrics, and emits a summary with
-paired deltas against the control of the same rep.
+lane runs an engine nobody upstream measures (sm_75, mmap experts from the Optane).  The
+acceptance rule is that a knob is adopted on counterbalanced evidence, never on one run.  This
+script is the driver for that rule: it starts its own server + engine per (arm, rep), runs the
+same cells, reads the per-request record the serve layer keeps in GET /metrics, and emits a
+summary with paired deltas against the control of the same rep.
 
 It never touches the production service or its state:
   * its own port (default 8099), its own cwd, slot-save path, park/session dirs under --workdir;
@@ -190,9 +189,8 @@ ARMS = {
         "answer_changing": False, "invert": False,
         "why": "bisect: pin the old adaptive defaults (disables #4870 mid-coverage)",
     },
-    # Queue window 2 (docs/exec-plans/active/strata-revisit-queue.md): the
-    # bitwise drafter-GEMM variants, the suffix-draft widths, the draft stream's
-    # priority and the aux-thread placement.
+    # Queue window 2: the bitwise drafter-GEMM variants, the suffix-draft
+    # widths, the draft stream's priority and the aux-thread placement.
     "df2_gemm_off": {
         "env": {"STRATA_DF2_GEMM": "0"},
         "args": [], "answer_changing": False, "invert": False,
@@ -326,16 +324,26 @@ ARMS = {
 # prompts per cell: no cell may reuse another's prefix, and `reused` is recorded as evidence.
 CELLS = [("p1", 4252), ("p2", 3477), ("llive", 26134), ("xlive", 38000)]
 
-WORDS = (
-    "harbor ledger quartz meadow lantern copper river silently narrow winter fabric marble "
-    "garden orchard tunnel beacon cinder valley pepper anchor basket hollow prairie saddle "
-    "timber meadow granite pelican compass fable ripple saffron thistle umbrella vessel "
-    "window yellow zephyr almond bramble canyon drizzle ember fathom gravel heron ivory "
-    "juniper kettle lattice mitten nugget oyster pebble quiver rafter stencil tundra "
-    "upper vivid willow xenon yarrow zinnia amber basalt cobalt dune elm flint grove "
-    "hazel inlet jetty knoll loam moss nook opal pine quill reed shale tide umber vine "
-    "wren yard zenith acorn birch cedar dock elder fern gully heath iris junco kelp"
-).split()
+WORDS = [
+    "harbor", "ledger", "quartz", "meadow", "lantern", "copper", "river", "silently", "narrow", "winter", "fabric", "marble",
+    "garden", "orchard", "tunnel", "beacon", "cinder", "valley", "pepper", "anchor", "basket", "hollow", "prairie", "saddle",
+    "timber", "meadow", "granite", "pelican", "compass", "fable", "ripple", "saffron", "thistle", "umbrella", "vessel",
+    "window", "yellow", "zephyr", "almond", "bramble", "canyon", "drizzle", "ember", "fathom", "gravel", "heron", "ivory",
+    "juniper", "kettle", "lattice", "mitten", "nugget", "oyster", "pebble", "quiver", "rafter", "stencil", "tundra",
+    "upper", "vivid", "willow", "xenon", "yarrow", "zinnia", "amber", "basalt", "cobalt", "dune", "elm", "flint", "grove",
+    "hazel", "inlet", "jetty", "knoll", "loam", "moss", "nook", "opal", "pine", "quill", "reed", "shale", "tide", "umber", "vine",
+    "wren", "yard", "zenith", "acorn", "birch", "cedar", "dock", "elder", "fern", "gully", "heath", "iris", "junco", "kelp",
+]
+
+_ARM_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+    json.JSONDecodeError,
+    urllib.error.URLError,
+    subprocess.SubprocessError,
+)
 
 
 # ------------------------------------------------------------------------------------ helpers
@@ -438,7 +446,6 @@ class Engine:
         self.log_path = workdir / "logs" / f"{arm}-{rep}.log"
         self.engine_log_path = workdir / "logs" / f"{arm}-{rep}.engine.log"
         self.config_path = workdir / "config" / f"{arm}-{rep}.json"
-        self.log_fh = None
         self.cfg = self._prepare_config(cfg)
 
     @staticmethod
@@ -513,7 +520,6 @@ class Engine:
 
     def start(self) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log_fh = open(self.log_path, "wb")
         cmd = [
             self.args.python,
             str(Path(self.args.server_py).resolve()),
@@ -535,14 +541,15 @@ class Engine:
         env["PYTHONUNBUFFERED"] = "1"
         cwd = self.cfg.get("cwd") or str(Path(self.args.server_py).resolve().parent.parent)
         (self.workdir / "sessions").mkdir(parents=True, exist_ok=True)
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdout=self.log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with open(self.log_path, "wb") as log_fh:
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         try:
             self._wait_ready()
         except BaseException:
@@ -570,7 +577,6 @@ class Engine:
                     metrics = http_json(f"http://{self.host}:{self.port}/metrics", timeout=10)
                     if (metrics.get("engine") or {}).get("version"):
                         # a real request proves the engine loop, not just the HTTP server
-                        warm = synthetic_text(64, 999, self.args.chars_per_token)
                         remaining = max(5.0, deadline - time.time())
                         self.chat("Warm up. Reply with one short sentence.", 8, timeout=min(60.0, remaining))
                         return
@@ -595,9 +601,6 @@ class Engine:
                 pass
             self.proc.wait(timeout=15)
         self.proc = None
-        if self.log_fh is not None:
-            self.log_fh.close()
-            self.log_fh = None
 
     def restart(self) -> None:
         self.stop()
@@ -608,7 +611,7 @@ class Engine:
     def metrics(self) -> dict:
         return http_json(f"http://{self.host}:{self.port}/metrics", timeout=30, api_key=self.args.api_key)
 
-    def chat(self, prompt: str, max_tokens: int, timeout: float = None) -> dict:
+    def chat(self, prompt: str, max_tokens: int, timeout: float | None = None) -> dict:
         model = self.cfg.get("model_name") or "strata"
         payload = {
             "model": model,
@@ -741,7 +744,7 @@ def summarize(results: list, arms: list, meta: dict) -> str:
     lines.append(f"- reps: {meta.get('reps')}  arms: {', '.join(arms)}")
     if meta.get("expected") and len(results) < meta["expected"]:
         lines.append(f"- **INCOMPLETE: {len(results)}/{meta['expected']} cell records; see failures.json**")
-    lines.append(f"- cells: " + ", ".join(f"{c} ({n} tok)" for c, n in cells))
+    lines.append("- cells: " + ", ".join(f"{c} ({n} tok)" for c, n in cells))
     lines.append("")
     lines.append("Paired deltas are arm minus control of the SAME rep (so engine-to-engine drift cancels).")
     lines.append("Mean [min-max] over reps. No magnitude bar: adoption is reproducibility (the same sign")
@@ -933,7 +936,7 @@ def run_throughput(engine_args, cfg: dict, workdir: Path, arms: list, reps: int,
                     rec.update({"arm": arm, "rep": rep, "engine_start_line": start_line})
                     results.append(rec)
                     flush()
-            except Exception as exc:  # one bad arm must not take the screen's measurements with it
+            except _ARM_ERRORS as exc:  # one bad arm must not take the screen's measurements with it
                 failures.append({"arm": arm, "rep": rep, "error": f"{type(exc).__name__}: {exc}"})
                 print(f"    FAILED {arm} rep {rep}: {exc}", file=sys.stderr, flush=True)
                 flush()
@@ -976,7 +979,7 @@ def run_persist(engine_args, cfg: dict, workdir: Path, reps: int, cells, results
                 results.append({**rec, "arm": arm, "rep": rep, "phase": "repeat",
                                 "engine_start_line": engine.engine_start_line()})
                 flush()
-            except Exception as exc:
+            except _ARM_ERRORS as exc:
                 failures.append({"arm": arm, "rep": rep, "error": f"{type(exc).__name__}: {exc}"})
                 print(f"    FAILED {arm} rep {rep}: {exc}", file=sys.stderr, flush=True)
                 flush()
@@ -1008,16 +1011,20 @@ def run_park(engine_args, cfg: dict, workdir: Path, arms: list, reps: int, cells
                 park_lines = []
                 for line in log.splitlines():
                     low = line.lower()
-                    if "park" in low and any(k in low for k in ("skip parking", "parked", "restor", "admission")):
-                        if line.strip() not in park_lines:
-                            park_lines.append(line.strip()[:300])
+                    stripped = line.strip()
+                    if (
+                        "park" in low
+                        and any(k in low for k in ("skip parking", "parked", "restor", "admission"))
+                        and stripped not in park_lines
+                    ):
+                        park_lines.append(stripped[:300])
                 results.append({**a2, "arm": arm, "rep": rep, "phase": "A2",
                                 "a1_prompt_tokens": a1.get("prompt_tokens"),
                                 "a1_prompt_ms": a1.get("prompt_ms"), "a1_reused": a1.get("reused"),
                                 "b_reused": b.get("reused"),
                                 "a2_reused": a2.get("reused"), "park_lines": park_lines[-8:]})
                 flush()
-            except Exception as exc:
+            except _ARM_ERRORS as exc:
                 failures.append({"arm": arm, "rep": rep, "error": f"{type(exc).__name__}: {exc}"})
                 print(f"    FAILED {arm} rep {rep}: {exc}", file=sys.stderr, flush=True)
                 flush()
@@ -1042,19 +1049,19 @@ def run_eval(engine_args, cfg: dict, workdir: Path, arms: list, reps: int, cells
             cmd = [engine_args.python, script, arm, "--url",
                    f"http://{engine_args.host}:{engine_args.port}", "--items", items,
                    "--max-tokens", str(engine_args.eval_max_tokens)]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=engine_args.request_timeout)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=engine_args.request_timeout, check=False)
             score = None
             for line in proc.stdout.splitlines():
                 if line.startswith("SCORE "):
                     score = json.loads(line[6:])
-            if score is None:
+            if proc.returncode != 0 or score is None:
                 raise RuntimeError(f"eval produced no SCORE (rc={proc.returncode}); stderr: {proc.stderr[-300:]}")
             results.append({"arm": arm, "rep": 0, "eval": score,
                             "eval_log": proc.stdout[-4000:],
                             "engine_start_line": engine.engine_start_line()})
             print(f"    {arm}: {score.get('ok')}/{score.get('of')} in {score.get('wall_s')}s", flush=True)
             flush()
-        except Exception as exc:
+        except _ARM_ERRORS as exc:
             failures.append({"arm": arm, "rep": 0, "error": f"{type(exc).__name__}: {exc}"})
             print(f"    FAILED {arm}: {exc}", file=sys.stderr, flush=True)
             flush()
@@ -1295,7 +1302,7 @@ def main(argv=None) -> int:
     if any(c not in dict(CELLS) for c, _ in cells):
         ap.error(f"unknown cells: {[c for c, _ in cells if c not in dict(CELLS)]}")
 
-    workdir = Path(args.workdir or f"/data/knob-screen-{datetime.now():%Y%m%d-%H%M}")
+    workdir = Path(args.workdir or f"/data/knob-screen-{datetime.now(timezone.utc):%Y%m%d-%H%M}")
     if args.dry_run:
         print(f"mode: {args.mode}")
         print(f"workdir: {workdir}")
@@ -1457,6 +1464,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except SystemExit:
         raise
-    except Exception as exc:  # a screen must fail loudly and leave the unit restored (atexit)
+    except _ARM_ERRORS as exc:  # a screen must fail loudly and leave the unit restored (atexit)
         print(f"knob_screen: ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

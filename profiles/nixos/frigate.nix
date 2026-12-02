@@ -47,19 +47,23 @@ in
       enable = true;
       hostname = domain;
       vaapiDriver = "iHD";
+      # Supply a placeholder so build-time `frigate --validate-config` succeeds in the Nix sandbox.
+      preCheckConfig = ''
+        export FRIGATE_RTSP_PASSWORD=placeholder
+      '';
       settings = {
         cameras = {
-          # Passwords are in plain text for simplicity because the cameras are
-          # inside a VLAN that can't talk to the outside world.
+          # RTSP password is injected at runtime via FRIGATE_RTSP_PASSWORD from
+          # /run/agenix/frigate-rtsp-env rather than stored in the public repo.
           Dahua = {
             ffmpeg = {
               inputs = [
                 {
-                  path = "rtsp://admin:Unkempt-Distinct@192.168.1.11:554/cam/realmonitor?channel=1&subtype=0";
+                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.11:554/cam/realmonitor?channel=1&subtype=0";
                   roles = [ "record" ];
                 }
                 {
-                  path = "rtsp://admin:Unkempt-Distinct@192.168.1.11:554/cam/realmonitor?channel=1&subtype=1";
+                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.11:554/cam/realmonitor?channel=1&subtype=1";
                   roles = [ "detect" ];
                 }
               ];
@@ -79,11 +83,11 @@ in
             ffmpeg = {
               inputs = [
                 {
-                  path = "rtsp://admin:Unkempt-Distinct@192.168.1.12:554/Streaming/channels/101";
+                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.12:554/Streaming/channels/101";
                   roles = [ "record" ];
                 }
                 {
-                  path = "rtsp://admin:Unkempt-Distinct@192.168.1.12:554/Streaming/channels/102";
+                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.12:554/Streaming/channels/102";
                   roles = [ "detect" ];
                 }
               ];
@@ -137,6 +141,8 @@ in
       };
     };
   };
+
+  systemd.services.frigate.serviceConfig.EnvironmentFile = [ "-/run/agenix/frigate-rtsp-env" ];
 
   environment.persistence."/persist".directories = [ "/var/lib/frigate" ];
 }

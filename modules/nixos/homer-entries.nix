@@ -49,6 +49,24 @@ let
     name = groupLabels.${key} or key;
     items = sortedItems grouped.${key};
   }) orderedGroups;
+
+  emptyNameEntries = builtins.filter (e: e.name == "") cfg.entries;
+  emptyGroupEntries = builtins.filter (e: e.group == "") cfg.entries;
+  hasValidUrlScheme = url: builtins.match "^https?://[^[:space:]/][^[:space:]]*$" url != null;
+  invalidUrlEntries = builtins.filter (e: !(hasValidUrlScheme e.url)) cfg.entries;
+
+  duplicateNamesInGroup =
+    items:
+    let
+      counts = lib.foldl' (
+        acc: item: if item.name == "" then acc else acc // { ${item.name} = (acc.${item.name} or 0) + 1; }
+      ) { } items;
+    in
+    lib.filter (name: counts.${name} > 1) (builtins.attrNames counts);
+
+  duplicateGroupEntries = lib.concatMap (
+    group: map (name: "${group}/${name}") (duplicateNamesInGroup grouped.${group})
+  ) (builtins.attrNames grouped);
 in
 {
   options.services.homer.entries = lib.mkOption {
@@ -58,6 +76,27 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = emptyNameEntries == [ ];
+        message = "services.homer.entries items must have a non-empty name.";
+      }
+      {
+        assertion = emptyGroupEntries == [ ];
+        message = "services.homer.entries items must have a non-empty group.";
+      }
+      {
+        assertion = invalidUrlEntries == [ ];
+        message = "services.homer.entries items must use an http:// or https:// url: ${
+          lib.concatStringsSep ", " (map (e: "${e.name} (${e.url})") invalidUrlEntries)
+        }";
+      }
+      {
+        assertion = duplicateGroupEntries == [ ];
+        message = "services.homer.entries must not contain duplicate entry names within a group: ${lib.concatStringsSep ", " duplicateGroupEntries}";
+      }
+    ];
+
     services.homer.settings.services = toHomerServices;
   };
 }
