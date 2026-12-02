@@ -394,6 +394,8 @@ pub struct Dsv41RuntimeConfig {
     pub r4_prewarm_mib: usize,
     pub r4_prewarm_ms: u64,
     pub r4_bg_prewarm_mib: usize,
+    pub r4_evict_min_age_epochs: u64,
+    pub r4_evict_cooldown_epochs: u64,
     pub numa_node0: NumaNode0Policy,
     pub vcache_mode: VcacheMode,
     pub vcache_floor: usize,
@@ -456,6 +458,8 @@ impl Default for Dsv41RuntimeConfig {
             r4_prewarm_mib: 0,
             r4_prewarm_ms: 2000,
             r4_bg_prewarm_mib: 0,
+            r4_evict_min_age_epochs: 16_000,
+            r4_evict_cooldown_epochs: 200,
             numa_node0: NumaNode0Policy::Bind,
             vcache_mode: VcacheMode::Global,
             vcache_floor: DEFAULT_MIN_SLOTS_PER_LAYER,
@@ -471,7 +475,7 @@ impl Default for Dsv41RuntimeConfig {
             dspark_graphs: true,
             dspark_profile: false,
             dspark_prefault: true,
-            dspark_woa_f16: true,
+            dspark_woa_f16: false,
             dspark_lazy_head_thresh: 0.42,
         }
     }
@@ -672,6 +676,12 @@ impl Dsv41RuntimeConfig {
         } else if cfg.deterministic {
             cfg.r4_bg_prewarm_mib = 0;
         }
+        if let Some(v) = get_ne("TI_DSV41_R4_EVICT_AGE") {
+            cfg.r4_evict_min_age_epochs = parse_env_u64("TI_DSV41_R4_EVICT_AGE", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_EVICT_COOLDOWN") {
+            cfg.r4_evict_cooldown_epochs = parse_env_u64("TI_DSV41_R4_EVICT_COOLDOWN", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_NUMA_NODE0") {
             cfg.numa_node0 = NumaNode0Policy::parse(&v)
                 .ok_or_else(|| format!("invalid TI_DSV41_NUMA_NODE0: {v:?}"))?;
@@ -765,6 +775,9 @@ impl Dsv41RuntimeConfig {
         }
         if self.r4_min_hits == 0 {
             return Err("TI_DSV41_R4_MIN_HITS must be >= 1".to_string());
+        }
+        if self.r4_evict_min_age_epochs == 0 {
+            return Err("TI_DSV41_R4_EVICT_AGE must be >= 1".to_string());
         }
         if self.vcache_max_swaps == 0 || self.vcache_max_swaps > 6 {
             return Err(format!(

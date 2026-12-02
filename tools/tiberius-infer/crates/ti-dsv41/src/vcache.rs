@@ -947,10 +947,25 @@ impl Dsv41Vcache {
         self.tick = self.tick.wrapping_add(1);
         let cur_tick = self.tick;
         let mode = self.mode;
-        let ema_decay = self.ema_decay_override.unwrap_or(match mode {
+        let base_ema_decay = self.ema_decay_override.unwrap_or(match mode {
             VcacheMode::Uniform => decay,
-            VcacheMode::Global => decay.min(0.995),
+            VcacheMode::Global => decay.min(0.992),
         });
+        let batch_toks = if eids.len() <= 48 {
+            (eids.len() / 6).clamp(1, 8) as i32
+        } else {
+            1
+        };
+        let ema_decay = if batch_toks > 1 {
+            base_ema_decay.powi(batch_toks)
+        } else {
+            base_ema_decay
+        };
+        let freq_decay = if batch_toks > 1 {
+            0.996f32.powi(batch_toks)
+        } else {
+            0.996f32
+        };
         let pidx = self.layers[il].pool_idx;
 
         let mut active_mask = [0u64; 8];
@@ -963,7 +978,7 @@ impl Dsv41Vcache {
             }
             if mode == VcacheMode::Global {
                 for fr in &mut lm.freq_score {
-                    *fr *= 0.999;
+                    *fr *= freq_decay;
                 }
             }
             for &eid in eids {

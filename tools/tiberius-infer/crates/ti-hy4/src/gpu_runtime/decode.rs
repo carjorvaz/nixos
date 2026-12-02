@@ -21,6 +21,58 @@ use super::{
 };
 
 impl Hy4GpuRuntime {
+    fn stage_embed_tokens(
+        &mut self,
+        tokens: &[i32],
+        host_slot_base: usize,
+    ) -> Result<usize, String> {
+        let m = tokens.len();
+        if m == 0 {
+            return Ok(0);
+        }
+        if let (Some(ref table), Some(ref mut stage)) =
+            (&self.embed_host_table, &mut self.h_embed_stage)
+        {
+            let row_b = self.embed_row_bytes;
+            let vocab = self.weights.manifest.config.vocab;
+            let byte_off = host_slot_base
+                .checked_mul(row_b)
+                .ok_or_else(|| "embed stage offset overflow".to_string())?;
+            let byte_len = m
+                .checked_mul(row_b)
+                .ok_or_else(|| "embed stage len overflow".to_string())?;
+            if byte_off + byte_len > stage.as_slice().len() || byte_len > self.d_z_cpu.bytes() {
+                return Err(format!(
+                    "embed stage overflow slot_base={host_slot_base} m={m} row_b={row_b}"
+                ));
+            }
+            {
+                let dst = &mut stage.as_mut_slice()[byte_off..byte_off + byte_len];
+                for (i, &tok) in tokens.iter().enumerate() {
+                    if tok < 0 || (tok as usize) >= vocab {
+                        return Err(format!("token id {tok} out of vocab range 0..{vocab}"));
+                    }
+                    let src_off = (tok as usize) * row_b;
+                    dst[i * row_b..(i + 1) * row_b]
+                        .copy_from_slice(&table[src_off..src_off + row_b]);
+                }
+            }
+            self.d_z_cpu.upload_async(
+                &stage.as_slice()[byte_off..byte_off + byte_len],
+                &self.stream,
+            )?;
+            Ok(byte_len)
+        } else {
+            // SAFETY: h_ids holds at least max_chunk >= m i32 elements.
+            let ids_s = unsafe {
+                core::slice::from_raw_parts_mut(self.h_ids.as_mut_ptr() as *mut i32, m)
+            };
+            ids_s.copy_from_slice(tokens);
+            self.d_ids.upload_async(ids_s, &self.stream)?;
+            Ok(m * 4)
+        }
+    }
+
     fn prefetch_engram_host(
         &mut self,
         step: &BatchTokenStep<'_>,
@@ -159,10 +211,7 @@ impl Hy4GpuRuntime {
         let bt_rows = if contig_prefill.is_some() { 1 } else { m };
         {
             let t_h2d_in = Instant::now();
-            // SAFETY: pinned staging buffers are sized for max_chunk and ATTN_SUBCHUNK * max_dsa_blocks i32s.
-            let ids_s = unsafe {
-                core::slice::from_raw_parts_mut(self.h_ids.as_mut_ptr() as *mut i32, m)
-            };
+            let embed_bytes = self.stage_embed_tokens(step.tokens, 0)?;
             // SAFETY: pinned staging buffer h_pos holds at least m i32 elements.
             let pos_s = unsafe {
                 core::slice::from_raw_parts_mut(self.h_pos.as_mut_ptr() as *mut i32, m)
@@ -191,7 +240,6 @@ impl Hy4GpuRuntime {
                 )
             };
             for i in 0..m {
-                ids_s[i] = step.tokens[i];
                 pos_s[i] = step.positions[i];
                 pd_s[i] = step.phys_slots[i].0 as i32;
                 ps_s[i] = step.phys_slots[i].1 as i32;
@@ -206,7 +254,6 @@ impl Hy4GpuRuntime {
                     }
                 }
             }
-            self.d_ids.upload_async(ids_s, &self.stream)?;
             self.d_pos.upload_async(pos_s, &self.stream)?;
             self.d_phys_dsa.upload_async(pd_s, &self.stream)?;
             self.d_phys_swa.upload_async(ps_s, &self.stream)?;
@@ -218,7 +265,7 @@ impl Hy4GpuRuntime {
                 .saturating_add(t_h2d_in.elapsed().as_micros() as u64);
             step_telem.pcie_bytes_moved = step_telem
                 .pcie_bytes_moved
-                .saturating_add(((m * 6 + bt_rows * max_blocks) * 4) as u64);
+                .saturating_add(((m * 5 + bt_rows * max_blocks) * 4 + embed_bytes) as u64);
         }
 
         let t_emb = Instant::now();
@@ -736,6 +783,24 @@ impl Hy4GpuRuntime {
                 None
             };
 
+            let pcie_prequeued = if is_prefill && !self.scratch_pcie_eids.is_empty() {
+                let t_pcie_pre = Instant::now();
+                let first_eid = self.scratch_pcie_eids[0];
+                let b0 = self.enqueue_pcie_upload(0, ml, first_eid)?;
+                step_telem.pcie_bytes_moved = step_telem.pcie_bytes_moved.saturating_add(b0);
+                if self.scratch_pcie_eids.len() > 1 {
+                    let second_eid = self.scratch_pcie_eids[1];
+                    let b1 = self.enqueue_pcie_upload(1, ml, second_eid)?;
+                    step_telem.pcie_bytes_moved = step_telem.pcie_bytes_moved.saturating_add(b1);
+                }
+                step_telem.pcie_dma_us = step_telem
+                    .pcie_dma_us
+                    .saturating_add(t_pcie_pre.elapsed().as_micros() as u64);
+                true
+            } else {
+                false
+            };
+
             if is_prefill && self.vcache.n_slots > 0 {
                 let large_prefill = m >= ATTN_SUBCHUNK;
                 for (e, &cnt) in pf_vcache_cnt.iter().enumerate() {
@@ -811,23 +876,29 @@ impl Hy4GpuRuntime {
                         self.scratch_gpu_cursors[e] = off;
                         off += self.scratch_miss_counts[e];
                     }
-                    self.scratch_gpu_q_flat.resize(total_gpu_pairs, 0);
-                    for q in 0..n_pairs {
-                        if self.scratch_cpu_eids[q] < 0 {
-                            let e = eids_host[q] as usize;
-                            let dst = self.scratch_gpu_cursors[e];
-                            self.scratch_gpu_q_flat[dst] = q;
-                            self.scratch_gpu_cursors[e] = dst + 1;
-                        }
-                    }
-                    self.scratch_gpu_tok_idx.resize(total_gpu_pairs, 0);
                     if is_prefill {
+                        self.scratch_gpu_tok_idx.resize(total_gpu_pairs, 0);
                         self.scratch_gpu_tok_w.resize(total_gpu_pairs, 0.0);
-                        for (p_cur, &q) in self.scratch_gpu_q_flat.iter().enumerate() {
-                            self.scratch_gpu_tok_idx[p_cur] = (q / HY4_TOPK) as i32;
-                            self.scratch_gpu_tok_w[p_cur] = ew_host[q];
+                        for q in 0..n_pairs {
+                            if self.scratch_cpu_eids[q] < 0 {
+                                let e = eids_host[q] as usize;
+                                let dst = self.scratch_gpu_cursors[e];
+                                self.scratch_gpu_tok_idx[dst] = (q / HY4_TOPK) as i32;
+                                self.scratch_gpu_tok_w[dst] = ew_host[q];
+                                self.scratch_gpu_cursors[e] = dst + 1;
+                            }
                         }
                     } else {
+                        self.scratch_gpu_q_flat.resize(total_gpu_pairs, 0);
+                        for q in 0..n_pairs {
+                            if self.scratch_cpu_eids[q] < 0 {
+                                let e = eids_host[q] as usize;
+                                let dst = self.scratch_gpu_cursors[e];
+                                self.scratch_gpu_q_flat[dst] = q;
+                                self.scratch_gpu_cursors[e] = dst + 1;
+                            }
+                        }
+                        self.scratch_gpu_tok_idx.resize(total_gpu_pairs, 0);
                         for (p_cur, &q) in self.scratch_gpu_q_flat.iter().enumerate() {
                             self.scratch_pos_of[q] = p_cur as i32;
                             self.scratch_gpu_tok_idx[p_cur] = (q / HY4_TOPK) as i32;
@@ -951,14 +1022,17 @@ impl Hy4GpuRuntime {
                 let y_base = self.d_y_pairs.as_device_ptr();
                 if n_pcie > 0 {
                     let t_pcie_loop = Instant::now();
-                    let first_eid = self.scratch_pcie_eids[0];
-                    let b0 = self.enqueue_pcie_upload(0, ml, first_eid)?;
-                    step_telem.pcie_bytes_moved = step_telem.pcie_bytes_moved.saturating_add(b0);
-                    if n_pcie > 1 {
-                        let second_eid = self.scratch_pcie_eids[1];
-                        let b1 = self.enqueue_pcie_upload(1, ml, second_eid)?;
+                    if !pcie_prequeued {
+                        let first_eid = self.scratch_pcie_eids[0];
+                        let b0 = self.enqueue_pcie_upload(0, ml, first_eid)?;
                         step_telem.pcie_bytes_moved =
-                            step_telem.pcie_bytes_moved.saturating_add(b1);
+                            step_telem.pcie_bytes_moved.saturating_add(b0);
+                        if n_pcie > 1 {
+                            let second_eid = self.scratch_pcie_eids[1];
+                            let b1 = self.enqueue_pcie_upload(1, ml, second_eid)?;
+                            step_telem.pcie_bytes_moved =
+                                step_telem.pcie_bytes_moved.saturating_add(b1);
+                        }
                     }
                     let mut gi = 0usize;
                     if vram_base_opt.is_none() {
@@ -2679,21 +2753,17 @@ impl Hy4GpuRuntime {
         let theta_sparse = cfg.theta_sparse as f32;
 
         {
-            // SAFETY: h_ids holds at least b <= DFLY_BMAX i32 elements.
-            let ids_s = unsafe {
-                core::slice::from_raw_parts_mut(self.h_ids.as_mut_ptr() as *mut i32, b)
-            };
+            let mut body_toks = [DFLY_MASK_ID; DFLY_BMAX];
+            body_toks[0] = anchor_tok;
+            let _ = self.stage_embed_tokens(&body_toks[..b], 0)?;
             // SAFETY: h_pos holds at least b <= DFLY_BMAX i32 elements.
             let pos_s = unsafe {
                 core::slice::from_raw_parts_mut(self.h_pos.as_mut_ptr() as *mut i32, b)
             };
-            ids_s[0] = anchor_tok;
             pos_s[0] = anchor_pos as i32;
             for j in 1..b {
-                ids_s[j] = DFLY_MASK_ID;
                 pos_s[j] = (anchor_pos + j) as i32;
             }
-            self.d_ids.upload_async(ids_s, &self.stream)?;
             self.d_pos.upload_async(pos_s, &self.stream)?;
 
             let bt_len = seq.block_table.len().min(max_blocks);
@@ -2800,14 +2870,7 @@ impl Hy4GpuRuntime {
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
         let conf_enabled = self.dfly_conf_threshold > 0.0;
         for j in 1..=k_req {
-            {
-                // SAFETY: h_ids holds at least 1 i32 element.
-                let ids_s = unsafe {
-                    core::slice::from_raw_parts_mut(self.h_ids.as_mut_ptr() as *mut i32, 1)
-                };
-                ids_s[0] = prev_tok;
-                self.d_ids.upload_async(ids_s, &self.stream)?;
-            }
+            let _ = self.stage_embed_tokens(&[prev_tok], DFLY_BMAX + j - 1)?;
             let check_conf = conf_enabled;
             let hc_graph_ready = self.use_cuda_graphs
                 && self

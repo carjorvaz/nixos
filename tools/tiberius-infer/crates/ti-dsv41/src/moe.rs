@@ -32,6 +32,63 @@ struct SubBatch {
 }
 
 #[derive(Clone, Copy)]
+struct DownRowPlan {
+    n_chunks: usize,
+    q_rg: usize,
+    rem_rg: usize,
+    fixed_chunk: usize,
+    d: usize,
+}
+
+impl DownRowPlan {
+    #[inline]
+    fn new(d: usize, n_workers: usize, max_chunk: usize) -> Self {
+        if d % 4 == 0 && n_workers > 1 && max_chunk >= 4 {
+            let ng = d / 4;
+            let min_chunks = (d + max_chunk - 1) / max_chunk;
+            let aligned = ((min_chunks + n_workers - 1) / n_workers) * n_workers;
+            if aligned > 0 && aligned <= ng {
+                let q_rg = ng / aligned;
+                let rem_rg = ng % aligned;
+                let max_rows = (q_rg + usize::from(rem_rg > 0)) * 4;
+                if max_rows <= max_chunk {
+                    return Self {
+                        n_chunks: aligned,
+                        q_rg,
+                        rem_rg,
+                        fixed_chunk: 0,
+                        d,
+                    };
+                }
+            }
+        }
+        Self {
+            n_chunks: (d + max_chunk - 1) / max_chunk,
+            q_rg: 0,
+            rem_rg: 0,
+            fixed_chunk: max_chunk,
+            d,
+        }
+    }
+
+    #[inline]
+    fn range(&self, ci: usize) -> (usize, usize) {
+        if self.fixed_chunk > 0 {
+            let r0 = ci * self.fixed_chunk;
+            (r0, (r0 + self.fixed_chunk).min(self.d))
+        } else {
+            let (rg0, rg1) = if ci < self.rem_rg {
+                (ci * (self.q_rg + 1), (ci + 1) * (self.q_rg + 1))
+            } else {
+                let base = self.rem_rg * (self.q_rg + 1) + (ci - self.rem_rg) * self.q_rg;
+                (base, base + self.q_rg)
+            };
+            (rg0 * 4, rg1 * 4)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum ExecPool<'a> {
     Fg(&'a Dsv41CpuPool),
     Bg(&'a PoolRef),
@@ -381,7 +438,11 @@ impl CpuMoeExperts {
         iq1m_nolut: bool,
     ) {
         self.stop_r4_prewarm();
-        self.r4_cache = Some(R4ExpertCache::with_limits_mode_ext(
+        let prev_evict = self
+            .r4_cache
+            .as_ref()
+            .map(|c| (c.evict_min_age_epochs(), c.evict_cooldown_epochs()));
+        let mut cache = R4ExpertCache::with_limits_mode_ext(
             self.layers.len(),
             self.n_expert,
             self.n_embd,
@@ -391,7 +452,24 @@ impl CpuMoeExperts {
             max_repack_nt,
             async_repack,
             iq1m_nolut,
-        ));
+        );
+        if let Some((min_age, cd)) = prev_evict {
+            cache.set_evict_policy(min_age, cd);
+        }
+        self.r4_cache = Some(cache);
+    }
+
+    pub fn set_r4_evict_policy(&mut self, min_age_epochs: u64, cooldown_epochs: u64) {
+        if let Some(ref mut cache) = self.r4_cache {
+            cache.set_evict_policy(min_age_epochs, cooldown_epochs);
+        }
+    }
+
+    #[inline]
+    pub fn recycle_r4_expert(&self, il: usize, eid: usize) -> bool {
+        self.r4_cache
+            .as_ref()
+            .is_some_and(|c| c.recycle_slot_if_ready(il, eid))
     }
 
     pub fn stop_r4_prewarm(&mut self) {
@@ -618,7 +696,8 @@ impl CpuMoeExperts {
         }
 
         let need_bytes = cache.expert_r4_bytes(&desc).unwrap_or(usize::MAX);
-        let in_evict_mode = cache.arena_bytes().saturating_add(need_bytes) > cache.budget_bytes();
+        let in_evict_mode = cache.arena_bytes().saturating_add(need_bytes) > cache.budget_bytes()
+            && !cache.has_free_slots();
         let max_stage = if nt == 1 || in_evict_mode { 1usize } else { 2usize };
 
         self.r4_ptrs.clear();
@@ -938,9 +1017,13 @@ impl CpuMoeExperts {
         }
         let use_fused_down_mt = nt <= 8 && max_sb_m <= 8;
         let n_workers = exec_pool.n_workers();
+        let total_gu_blks_est = self.sub_batches.len() * nb_ff;
         let use_stage1_sub64 = fuse_stage1
             && max_sb_m <= 8
-            && self.sub_batches.len() * nb_ff < 3 * n_workers;
+            && (total_gu_blks_est < 3 * n_workers
+                || (nt <= 8
+                    && total_gu_blks_est <= 256
+                    && total_gu_blks_est % n_workers != 0));
         if slot_toks * nb_ff > self.q8_mid.len() {
             self.q8_mid.resize(slot_toks * nb_ff, BlockQ8K::default());
         }
@@ -1017,7 +1100,30 @@ impl CpuMoeExperts {
         if fuse_stage1 {
             let r4_gate_blk = r4_block_bytes_ext(lr.gate_ty, iq1m_nolut).unwrap_or(0);
             let r4_up_blk = r4_block_bytes_ext(lr.up_ty, iq1m_nolut).unwrap_or(0);
-            let total_gu_blks = self.sub_batches.len() * nb_ff;
+            let n_sb = self.sub_batches.len();
+            let total_gu_blks = n_sb * nb_ff;
+            let mut stack_ord = [0usize; 64];
+            let mut heap_ord = if n_sb > 64 { vec![0usize; n_sb] } else { Vec::new() };
+            let ord_mut: &mut [usize] = if n_sb <= 64 {
+                &mut stack_ord[..n_sb]
+            } else {
+                &mut heap_ord[..n_sb]
+            };
+            for (i, slot) in ord_mut.iter_mut().enumerate() {
+                *slot = i;
+            }
+            if use_r4_layer && n_sb > 1 {
+                let r4_ptrs_ref = &self.r4_ptrs;
+                let sbs_ref = &self.sub_batches;
+                ord_mut.sort_unstable_by(|&a, &b| {
+                    let a_r4 = r4_ptrs_ref[a].is_valid();
+                    let b_r4 = r4_ptrs_ref[b].is_valid();
+                    a_r4.cmp(&b_r4)
+                        .then_with(|| sbs_ref[b].m.cmp(&sbs_ref[a].m))
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            let stage1_order: &[usize] = ord_mut;
             if use_stage1_sub64 {
                 const CHUNK_GU: usize = 64;
                 const SUB_PER_BLK: usize = QK_K / CHUNK_GU;
@@ -1045,6 +1151,7 @@ impl CpuMoeExperts {
                     nb_x: usize,
                     nb_ff: usize,
                     clamp: f32,
+                    stage1_order: &'a [usize],
                     sub_batches: &'a [SubBatch],
                     flat_pairs: &'a [(usize, f32)],
                     q8_x_ptr: usize,
@@ -1066,6 +1173,7 @@ impl CpuMoeExperts {
                     nb_x,
                     nb_ff,
                     clamp,
+                    stage1_order,
                     sub_batches: &self.sub_batches,
                     flat_pairs: &self.flat_pairs,
                     q8_x_ptr: self.q8_x.as_ptr() as usize,
@@ -1077,7 +1185,8 @@ impl CpuMoeExperts {
                 exec_pool.parallel_for(total_gu_blks * SUB_PER_BLK, &sctx, |c, item| {
                     let blk_global = item / SUB_PER_BLK;
                     let sub = item % SUB_PER_BLK;
-                    let sb_idx = blk_global / c.nb_ff;
+                    let ord = blk_global / c.nb_ff;
+                    let sb_idx = c.stage1_order[ord];
                     let blk = blk_global % c.nb_ff;
                     let sb = &c.sub_batches[sb_idx];
                     let m = sb.m;
@@ -1159,6 +1268,7 @@ impl CpuMoeExperts {
                     nb_x: usize,
                     nb_ff: usize,
                     clamp: f32,
+                    stage1_order: &'a [usize],
                     sub_batches: &'a [SubBatch],
                     flat_pairs: &'a [(usize, f32)],
                     q8_x_ptr: usize,
@@ -1177,6 +1287,7 @@ impl CpuMoeExperts {
                     nb_x,
                     nb_ff,
                     clamp,
+                    stage1_order,
                     sub_batches: &self.sub_batches,
                     flat_pairs: &self.flat_pairs,
                     q8_x_ptr: self.q8_x.as_ptr() as usize,
@@ -1184,7 +1295,8 @@ impl CpuMoeExperts {
                     q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
                 };
                 exec_pool.parallel_for(total_gu_blks, &gu_ctx, |c, item| {
-                    let sb_idx = item / c.nb_ff;
+                    let ord = item / c.nb_ff;
+                    let sb_idx = c.stage1_order[ord];
                     let blk = item % c.nb_ff;
                     let sb = &c.sub_batches[sb_idx];
                     let m = sb.m;
@@ -1443,7 +1555,7 @@ impl CpuMoeExperts {
 
         if use_fused_down_mt {
             const DN_CHUNK: usize = 32;
-            let n_d_chunks = (d + DN_CHUNK - 1) / DN_CHUNK;
+            let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK);
             let r4_down_blk = r4_block_bytes_ext(lr.down_ty, iq1m_nolut).unwrap_or(0);
             struct FusedDownMtCtx<'a> {
                 lr: &'a LayerMoERef,
@@ -1455,6 +1567,7 @@ impl CpuMoeExperts {
                 nt: usize,
                 d: usize,
                 nb_ff: usize,
+                down_plan: DownRowPlan,
                 sub_batches: &'a [SubBatch],
                 flat_pairs: &'a [(usize, f32)],
                 q8_mid_ptr: usize,
@@ -1470,14 +1583,14 @@ impl CpuMoeExperts {
                 nt,
                 d,
                 nb_ff,
+                down_plan,
                 sub_batches: &self.sub_batches,
                 flat_pairs: &self.flat_pairs,
                 q8_mid_ptr: self.q8_mid.as_ptr() as usize,
                 out_ptr: out_f32.as_mut_ptr() as usize,
             };
-            exec_pool.parallel_for(n_d_chunks, &dctx, |c, ci| {
-                let r0 = ci * DN_CHUNK;
-                let r1 = (r0 + DN_CHUNK).min(c.d);
+            exec_pool.parallel_for(down_plan.n_chunks, &dctx, |c, ci| {
+                let (r0, r1) = c.down_plan.range(ci);
                 let len = r1 - r0;
                 let mut acc = [[0.0f32; DN_CHUNK]; 8];
                 let mut tmp = [0.0f32; 8 * DN_CHUNK];
@@ -1798,6 +1911,19 @@ impl CpuMoeExperts {
 
         let use_r4_layer = self.prepare_r4_for_reqs(il, 1, exec_pool);
         let iq1m_nolut = self.r4_iq1m_nolut();
+        let mut stage1_order = [0usize; 16];
+        for j in 0..n_cpu {
+            stage1_order[j] = j;
+        }
+        if use_r4_layer && n_cpu > 1 {
+            let r4_ptrs_ref = &self.r4_ptrs;
+            stage1_order[..n_cpu].sort_unstable_by(|&a, &b| {
+                r4_ptrs_ref[a]
+                    .is_valid()
+                    .cmp(&r4_ptrs_ref[b].is_valid())
+                    .then_with(|| a.cmp(&b))
+            });
+        }
 
         let n_workers = exec_pool.n_workers();
         let total_blks = n_cpu * nb_ff;
@@ -1825,6 +1951,7 @@ impl CpuMoeExperts {
                 nb_x: usize,
                 nb_ff: usize,
                 clamp: f32,
+                stage1_order: [usize; 16],
                 exp_list: [(usize, f32); 16],
                 q8_x: &'a [BlockQ8K],
                 q8_mid_ptr: usize,
@@ -1839,12 +1966,14 @@ impl CpuMoeExperts {
                 nb_x,
                 nb_ff,
                 clamp,
+                stage1_order,
                 exp_list,
                 q8_x: &self.q8_x[..nb_x],
                 q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
             };
             exec_pool.parallel_for(total_blks, &ctx, |c, item| unsafe {
-                let j = item / c.nb_ff;
+                let ord = item / c.nb_ff;
+                let j = c.stage1_order[ord];
                 let blk = item % c.nb_ff;
                 let r0 = blk * QK_K;
                 let r1 = r0 + QK_K;
@@ -1885,13 +2014,8 @@ impl CpuMoeExperts {
                     matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, c.q8_x, &mut g_tmp);
                     matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, c.q8_x, &mut u_tmp);
                 }
-                for k in 0..QK_K {
-                    let g = g_tmp[k];
-                    let silu = (g / (1.0f32 + (-g).exp())).min(c.clamp);
-                    let u = u_tmp[k].clamp(-c.clamp, c.clamp);
-                    g_tmp[k] = silu * u;
-                }
-                let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(item);
+                swiglu_clamp_inplace(&mut g_tmp, &u_tmp, c.clamp);
+                let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(j * c.nb_ff + blk);
                 quantize_row_q8_k(&g_tmp, core::slice::from_mut(q_dst));
             });
         } else {
@@ -1922,6 +2046,7 @@ impl CpuMoeExperts {
                 nb_x: usize,
                 nb_ff: usize,
                 clamp: f32,
+                stage1_order: [usize; 16],
                 exp_list: [(usize, f32); 16],
                 q8_x: &'a [BlockQ8K],
                 gate_ptr: usize,
@@ -1939,6 +2064,7 @@ impl CpuMoeExperts {
                 nb_x,
                 nb_ff,
                 clamp,
+                stage1_order,
                 exp_list,
                 q8_x: &self.q8_x[..nb_x],
                 gate_ptr: self.gate_buf.as_mut_ptr() as usize,
@@ -1948,7 +2074,8 @@ impl CpuMoeExperts {
             exec_pool.parallel_for(total_blks * SUB_PER_BLK, &ctx, |c, item| unsafe {
                 let blk_global = item / SUB_PER_BLK;
                 let sub = item % SUB_PER_BLK;
-                let j = blk_global / c.nb_ff;
+                let ord = blk_global / c.nb_ff;
+                let j = c.stage1_order[ord];
                 let blk = blk_global % c.nb_ff;
                 let r0 = blk * QK_K + sub * CHUNK_GU;
                 let r1 = r0 + CHUNK_GU;
@@ -1989,35 +2116,29 @@ impl CpuMoeExperts {
                     matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, c.q8_x, &mut g_tmp);
                     matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, c.q8_x, &mut u_tmp);
                 }
+                swiglu_clamp_inplace(&mut g_tmp, &u_tmp, c.clamp);
                 let dst = (c.gate_ptr as *mut f32).add(j * c.ff + r0);
-                for k in 0..CHUNK_GU {
-                    let g = g_tmp[k];
-                    let silu = (g / (1.0f32 + (-g).exp())).min(c.clamp);
-                    let u = u_tmp[k].clamp(-c.clamp, c.clamp);
-                    *dst.add(k) = silu * u;
-                }
+                core::ptr::copy_nonoverlapping(g_tmp.as_ptr(), dst, CHUNK_GU);
                 if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
                     let blk_sl = core::slice::from_raw_parts(
                         (c.gate_ptr as *const f32).add(j * c.ff + blk * QK_K),
                         QK_K,
                     );
-                    let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(blk_global);
+                    let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(j * c.nb_ff + blk);
                     quantize_row_q8_k(blk_sl, core::slice::from_mut(q_dst));
                 }
             });
         }
 
-        let chunk_d = 32usize;
-        let n_d_chunks = (d + chunk_d - 1) / chunk_d;
+        let down_plan = DownRowPlan::new(d, n_workers, 32);
         struct FusedDownCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
             iq1m_nolut: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
             rb_down: usize,
-            d: usize,
             nb_ff: usize,
-            chunk_d: usize,
+            down_plan: DownRowPlan,
             n_cpu: usize,
             exp_list: [(usize, f32); 16],
             q8_mid_ptr: usize,
@@ -2029,20 +2150,18 @@ impl CpuMoeExperts {
             iq1m_nolut,
             r4_ptrs: &self.r4_ptrs,
             rb_down,
-            d,
             nb_ff,
-            chunk_d,
+            down_plan,
             n_cpu,
             exp_list,
             q8_mid_ptr: self.q8_mid.as_ptr() as usize,
             out_ptr: out_f32.as_mut_ptr() as usize,
         };
-        exec_pool.parallel_for(n_d_chunks, &dctx, |c, ci| unsafe {
-            let r0 = ci * c.chunk_d;
-            let r1 = (r0 + c.chunk_d).min(c.d);
+        exec_pool.parallel_for(down_plan.n_chunks, &dctx, |c, ci| unsafe {
+            let (r0, r1) = c.down_plan.range(ci);
             let len = r1 - r0;
-            let mut acc = [0.0f32; 64];
-            let mut tmp = [0.0f32; 64];
+            let mut acc = [0.0f32; 32];
+            let mut tmp = [0.0f32; 32];
             for j in 0..c.n_cpu {
                 let (eid, w) = c.exp_list[j];
                 let y_mid = core::slice::from_raw_parts(
@@ -2077,13 +2196,9 @@ impl CpuMoeExperts {
                     );
                 }
                 if j == 0 {
-                    for k in 0..len {
-                        acc[k] = w * tmp[k];
-                    }
+                    scale_copy_f32(acc.as_mut_ptr(), tmp.as_ptr(), w, len);
                 } else {
-                    for k in 0..len {
-                        acc[k] += w * tmp[k];
-                    }
+                    fmadd_scaled_f32(acc.as_mut_ptr(), tmp.as_ptr(), w, len);
                 }
             }
             let dst = (c.out_ptr as *mut f32).add(r0);

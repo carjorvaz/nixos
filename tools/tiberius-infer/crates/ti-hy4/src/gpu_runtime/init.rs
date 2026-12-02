@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -75,8 +75,76 @@ fn parse_deterministic_env() -> Result<bool, String> {
     }
 }
 
+fn required_gpu_trunk_tensors(
+    weights: &Hy4Weights,
+    cfg: &Hy4Config,
+    has_engram: bool,
+    host_staged_embed: bool,
+) -> BTreeSet<String> {
+    let mut req = BTreeSet::new();
+    if has_engram {
+        for &layer_id in &weights.manifest.engram.layers {
+            let p_eng = format!("model.layers.{layer_id}.engram_layer");
+            for j in 0..4 {
+                req.insert(format!("{p_eng}.key_projs.{j}.weight"));
+            }
+            req.insert(format!("{p_eng}.value_proj.weight"));
+        }
+    }
+    for il in 0..cfg.n_layers {
+        let l_p = format!("model.layers.{il}");
+        let pa = format!("{l_p}.self_attn");
+        let pm = format!("{l_p}.mlp");
+        for p in [
+            format!("{l_p}.hc_attn_layer.hc_pre"),
+            format!("{l_p}.hc_mlp_layer.hc_pre"),
+        ] {
+            req.insert(format!("{p}.hc_fn"));
+            req.insert(format!("{p}.hc_scale"));
+            req.insert(format!("{p}.hc_base"));
+        }
+        req.insert(format!("{l_p}.input_layernorm.weight"));
+        req.insert(format!("{pa}.q_a_proj.weight"));
+        req.insert(format!("{pa}.q_a_layernorm.weight"));
+        req.insert(format!("{pa}.q_b_proj.weight"));
+        req.insert(format!("{pa}.linear_gate.weight"));
+        req.insert(format!("{pa}.kv_a_proj_with_mqa.weight"));
+        req.insert(format!("{pa}.kv_a_layernorm.weight"));
+        req.insert(format!("{pa}.kv_b_proj.weight"));
+        req.insert(format!("{pa}.learnable_sink_param"));
+        req.insert(format!("{pa}.o_proj.weight"));
+        req.insert(format!("{pa}.post_proj_norm.weight"));
+        req.insert(format!("{l_p}.post_attention_layernorm.weight"));
+        if il == 0 {
+            req.insert(format!("{pm}.gate_proj.weight"));
+            req.insert(format!("{pm}.up_proj.weight"));
+            req.insert(format!("{pm}.down_proj.weight"));
+            req.insert(format!("{pm}.post_fc2_norm.weight"));
+        } else {
+            req.insert(format!("{pm}.gate.weight"));
+            req.insert(format!("{pm}.gate.e_score_correction_bias"));
+            req.insert(format!("{pm}.routed_expert_down_proj.weight"));
+            req.insert(format!("{pm}.shared_experts.gate_proj.weight"));
+            req.insert(format!("{pm}.shared_experts.up_proj.weight"));
+            req.insert(format!("{pm}.shared_experts.down_proj.weight"));
+            req.insert(format!("{pm}.routed_expert_up_proj.weight"));
+            req.insert(format!("{pm}.combine_output_norm.weight"));
+        }
+    }
+    if !host_staged_embed {
+        req.insert("model.embed_tokens.weight".to_string());
+    }
+    req.insert("model.hc_head.hc_head_fn".to_string());
+    req.insert("model.hc_head.hc_head_scale".to_string());
+    req.insert("model.hc_head.hc_head_base".to_string());
+    req.insert("model.norm.weight".to_string());
+    req.insert("lm_head.weight".to_string());
+    req
+}
+
 fn upload_trunk_tensors(
     weights: &Hy4Weights,
+    required: &BTreeSet<String>,
     ctx: &CudaContext,
     stream: &CudaStream,
 ) -> Result<(CudaBuffer, BTreeMap<String, TrunkDevTensor>, usize), String> {
@@ -84,7 +152,7 @@ fn upload_trunk_tensors(
         .manifest
         .trunk_tensors
         .keys()
-        .filter(|n| !n.starts_with("model.dfly_layers."))
+        .filter(|n| required.contains(n.as_str()))
         .cloned()
         .collect();
     names.sort();
@@ -238,6 +306,7 @@ fn build_layer_handles(
     d_swa_kv: &CudaBuffer,
     dsa_layer_stride: usize,
     swa_layer_stride: usize,
+    host_staged_embed: bool,
 ) -> Result<(Vec<LayerDevHandles>, Vec<u64>, HeadDevHandles), String> {
     let req_t = |k: &str| -> Result<TrunkDevTensor, String> {
         trunk_map
@@ -392,8 +461,13 @@ fn build_layer_handles(
         });
     }
 
+    let embed_ptr = if host_staged_embed {
+        0u64
+    } else {
+        req_t("model.embed_tokens.weight")?.dev_ptr
+    };
     let head = HeadDevHandles {
-        embed_ptr: req_t("model.embed_tokens.weight")?.dev_ptr,
+        embed_ptr,
         hc_head: HcTriple {
             fn_ptr: req_t("model.hc_head.hc_head_fn")?.dev_ptr,
             scale_ptr: req_t("model.hc_head.hc_head_scale")?.dev_ptr,
@@ -697,8 +771,24 @@ impl Hy4GpuRuntime {
         let has_cublas = cublas.is_some();
 
         let kernels = Kernels::load(&ctx)?;
+        let embed_row_bytes = (cfg.hidden / 256) * 262;
+        let embed_host_table = match weights.trunk_tensor("model.embed_tokens.weight") {
+            Ok((tt, raw))
+                if tt.format == WeightFormat::S8K
+                    && (cfg.hidden & 255) == 0
+                    && embed_row_bytes > 0
+                    && embed_row_bytes <= HY4_D * 4
+                    && raw.len() == cfg.vocab * embed_row_bytes =>
+            {
+                Some(raw.to_vec())
+            }
+            _ => None,
+        };
+        let host_staged_embed = embed_host_table.is_some();
+        let required_trunk =
+            required_gpu_trunk_tensors(&weights, &cfg, engram.is_some(), host_staged_embed);
         let (d_trunk, trunk_map, max_w_f16_elems) =
-            upload_trunk_tensors(&weights, &ctx, &stream)?;
+            upload_trunk_tensors(&weights, &required_trunk, &ctx, &stream)?;
 
         let max_dsa_blocks = (opts.max_kv_tokens + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
         let max_swa_rings = opts.max_swa_slots.max(1);
@@ -724,13 +814,14 @@ impl Hy4GpuRuntime {
             &ctx,
             &stream,
         )?;
-        let (layers, trunk_layer_bytes, head) = build_layer_handles(
+        let (layers, trunk_layer_bytes, mut head) = build_layer_handles(
             &cfg,
             &trunk_map,
             &d_dsa_kv,
             &d_swa_kv,
             dsa_layer_stride,
             swa_layer_stride,
+            host_staged_embed,
         )?;
 
         let max_k = 16_384usize;
@@ -832,6 +923,15 @@ impl Hy4GpuRuntime {
             ctx.alloc_pinned_bytes(MAX_GPU_MOE_TASKS * std::mem::size_of::<GpuMoeTask>())?;
         let h_moe_pair_task = ctx.alloc_pinned_bytes(ATTN_SUBCHUNK * 4)?;
         let h_logits = ctx.alloc_pinned_bytes(MAX_LOGIT_ROWS * cfg.vocab * 4)?;
+        let h_embed_stage = if host_staged_embed {
+            let iota_ids: Vec<i32> = (0..max_chunk as i32).collect();
+            d_ids.upload_async(&iota_ids, &stream)?;
+            stream.synchronize()?;
+            head.embed_ptr = d_z_cpu.as_device_ptr();
+            Some(ctx.alloc_pinned_bytes(max_chunk * embed_row_bytes)?)
+        } else {
+            None
+        };
 
         let scratch_bytes = d_w_f16.bytes()
             + d_x_f16.bytes()
@@ -945,22 +1045,20 @@ impl Hy4GpuRuntime {
                 let mut profile_counts: Option<Vec<u64>> = None;
                 if let Some(ref prof_path) = opts.expert_profile_path {
                     let counts = load_expert_profile(prof_path)?;
-                    let mut ranked: Vec<(f64, u64, usize, usize, usize)> = candidates
+                    let mut ranked: Vec<(u64, usize, usize, usize)> = candidates
                         .iter()
                         .map(|&(ml, eid, body_bytes, _, _, _)| {
                             let c = counts.get(ml * HY4_E + eid).copied().unwrap_or(0);
-                            let density = (c as f64) / (body_bytes.max(1) as f64);
-                            (density, c, body_bytes, ml, eid)
+                            (c, body_bytes, ml, eid)
                         })
                         .collect();
                     ranked.sort_by(|a, b| {
-                        b.0.total_cmp(&a.0)
-                            .then_with(|| b.1.cmp(&a.1))
+                        b.0.cmp(&a.0)
+                            .then_with(|| a.1.cmp(&b.1))
                             .then_with(|| a.2.cmp(&b.2))
                             .then_with(|| a.3.cmp(&b.3))
-                            .then_with(|| a.4.cmp(&b.4))
                     });
-                    ordered_pairs = ranked.into_iter().map(|(_, _, _, ml, eid)| (ml, eid)).collect();
+                    ordered_pairs = ranked.into_iter().map(|(_, _, ml, eid)| (ml, eid)).collect();
                     profile_counts = Some(counts);
                 } else {
                     let vorder = weights.sf.vram_load_order();
@@ -1028,8 +1126,8 @@ impl Hy4GpuRuntime {
                                 let w = profile_counts
                                     .as_ref()
                                     .and_then(|c| c.get(idx).copied())
-                                    .map(|c| c.max(1) as f64)
-                                    .unwrap_or(1.0);
+                                    .map(|c| (c.max(1) as f64) * (cap as f64))
+                                    .unwrap_or(cap as f64);
                                 *class_weights.entry(cap).or_insert(0.0) += w;
                                 total_non_static_w += w;
                             }
@@ -1126,11 +1224,17 @@ impl Hy4GpuRuntime {
                         vcache_base,
                     );
                     vcache.decay = opts.vcache_decay.clamp(0.5, 0.99999);
-                    let max_prof_count = profile_counts
-                        .as_ref()
-                        .and_then(|c| c.iter().copied().max())
-                        .unwrap_or(1)
-                        .max(1) as f32;
+                    let mut layer_max = vec![1.0f32; moe_layers];
+                    if let Some(ref counts) = profile_counts {
+                        for (ml, lm) in layer_max.iter_mut().enumerate() {
+                            let start = ml * HY4_E;
+                            let end = (start + HY4_E).min(counts.len());
+                            if start < end {
+                                *lm = counts[start..end].iter().copied().max().unwrap_or(1).max(1)
+                                    as f32;
+                            }
+                        }
+                    }
                     for (slot, (ml, eid, dev_off, _cap, dn_off, gu_code, dn_code)) in
                         vcache_plan.into_iter().enumerate()
                     {
@@ -1147,8 +1251,8 @@ impl Hy4GpuRuntime {
                             if let Some(ref counts) = profile_counts {
                                 let norm = (counts.get(ml * HY4_E + eid).copied().unwrap_or(0)
                                     as f32)
-                                    / max_prof_count;
-                                vcache.seed_expert(ml, eid, 1.0 + 3.0 * norm, 2);
+                                    / layer_max[ml];
+                                vcache.seed_expert(ml, eid, 0.35 + 0.65 * norm, 1);
                             } else {
                                 vcache.seed_expert(ml, eid, 0.5, 1);
                             }
@@ -1313,6 +1417,9 @@ impl Hy4GpuRuntime {
             h_moe_tasks,
             h_moe_pair_task,
             h_logits,
+            embed_host_table,
+            embed_row_bytes,
+            h_embed_stage,
             scratch_cpu_eids: vec![-1; max_chunk * HY4_TOPK],
             scratch_pos_of: vec![-1; ATTN_SUBCHUNK * HY4_TOPK],
             scratch_gpu_tok_idx: Vec::with_capacity(max_chunk * HY4_TOPK),

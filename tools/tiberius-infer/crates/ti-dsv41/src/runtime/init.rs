@@ -220,20 +220,20 @@ impl Dsv41Runtime {
         }
         let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
-        let dspark_r4_preload = if rt_cfg.dspark_q2k_r4 {
-            let spec_wants_dspark = match std::env::var("TI_DSV41_SPEC_MODE") {
-                Ok(m) => matches!(m.trim().to_ascii_lowercase().as_str(), "dspark" | "hybrid"),
-                Err(_) => true,
-            };
-            if spec_wants_dspark {
-                rt_cfg
-                    .dspark_gguf
-                    .as_ref()
-                    .filter(|p| !p.as_os_str().is_empty() && p.is_file())
-                    .map(|p| crate::dspark::spawn_dspark_r4_preload(p.clone()))
-            } else {
-                None
-            }
+        let spec_wants_dspark = match std::env::var("TI_DSV41_SPEC_MODE") {
+            Ok(m) => matches!(m.trim().to_ascii_lowercase().as_str(), "dspark" | "hybrid"),
+            Err(_) => true,
+        };
+        let dspark_gguf_present = spec_wants_dspark
+            && rt_cfg
+                .dspark_gguf
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty() && p.is_file());
+        let dspark_r4_preload = if rt_cfg.dspark_q2k_r4 && dspark_gguf_present {
+            rt_cfg
+                .dspark_gguf
+                .as_ref()
+                .map(|p| crate::dspark::spawn_dspark_r4_preload(p.clone()))
         } else {
             None
         };
@@ -589,6 +589,27 @@ impl Dsv41Runtime {
                 t_soa.elapsed().as_secs_f64() * 1000.0
             );
         }
+        if dspark_gguf_present
+            && rt_cfg.cpu_r4
+            && !rt_cfg.r4_eager
+            && rt_cfg.r4_max_mib == crate::cpu_iq::repack_r4::DEFAULT_R4_MAX_MIB
+        {
+            moe.set_r4_limits_mode_ext(
+                crate::dspark::DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024,
+                rt_cfg.r4_min_hits.max(1),
+                rt_cfg.r4_max_repack_nt,
+                rt_cfg.r4_async,
+                rt_cfg.r4_iq1m_nolut,
+            );
+            eprintln!(
+                "[ti-dsv41] pre-capped target CPU R4 arena to {} MiB for hybrid host-RAM headroom",
+                crate::dspark::DSPARK_HYBRID_TARGET_R4_MAX_MIB
+            );
+        }
+        moe.set_r4_evict_policy(
+            rt_cfg.r4_evict_min_age_epochs,
+            rt_cfg.r4_evict_cooldown_epochs,
+        );
         if !rt_cfg.deterministic
             && rt_cfg.cpu_r4
             && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0)
@@ -912,7 +933,7 @@ impl Dsv41Runtime {
     }
 
     pub(super) fn repack_pending_vcache_slots(&mut self) -> Result<(), String> {
-        if !self.opt_gpu_soa || !self.vcache.enabled {
+        if !self.vcache.enabled {
             return Ok(());
         }
         let newly = self.vcache.drain_newly_resident();
@@ -922,16 +943,19 @@ impl Dsv41Runtime {
         let ff_exp = self.cfg.n_ff_exp;
         let d = self.cfg.n_embd;
         for (il, eid) in newly {
-            if let Some(loc) = self.vcache.lookup(il, eid, &self.moe) {
-                Self::launch_repack_expert_soa(
-                    &self.kernels,
-                    loc,
-                    ff_exp,
-                    d,
-                    &self.stream_soa_repack,
-                )?;
-                self.vcache_soa_repacks += 1;
-                self.soa_repack_in_flight = true;
+            let _ = self.moe.recycle_r4_expert(il, eid);
+            if self.opt_gpu_soa {
+                if let Some(loc) = self.vcache.lookup(il, eid, &self.moe) {
+                    Self::launch_repack_expert_soa(
+                        &self.kernels,
+                        loc,
+                        ff_exp,
+                        d,
+                        &self.stream_soa_repack,
+                    )?;
+                    self.vcache_soa_repacks += 1;
+                    self.soa_repack_in_flight = true;
+                }
             }
         }
         Ok(())
@@ -962,7 +986,7 @@ impl Dsv41Runtime {
     ) -> Result<(), String> {
         let eff_promote = allow_promote && !self.deterministic;
         if !self.opt_gpu_soa || !self.vcache.enabled {
-            return self.vcache.record_and_maybe_promote(
+            self.vcache.record_and_maybe_promote(
                 il,
                 eids,
                 &self.moe,
@@ -971,7 +995,8 @@ impl Dsv41Runtime {
                 eff_promote,
                 decay,
                 hysteresis,
-            );
+            )?;
+            return self.repack_pending_vcache_slots();
         }
         self.vcache.poll_completions(&self.moe)?;
         self.repack_pending_vcache_slots()?;

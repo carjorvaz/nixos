@@ -153,12 +153,7 @@ impl Dsv41Runtime {
         gguf_path: &std::path::Path,
     ) -> Option<crate::dspark::DsparkPreloadBundle> {
         let handle = self.dspark_r4_preload.take()?;
-        let (loaded_path, bundle) = handle.join().ok()??;
-        if loaded_path == gguf_path {
-            Some(bundle)
-        } else {
-            None
-        }
+        handle.take_for_path(gguf_path)
     }
 
     pub(crate) fn dspark_inject_scratch(&self) -> (u64, usize, u64, usize, u64, usize, u64, usize) {

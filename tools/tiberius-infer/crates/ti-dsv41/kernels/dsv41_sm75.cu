@@ -6595,6 +6595,79 @@ __global__ void k_gemv_q8_0_soa_q8_1_mt(
     }
 }
 
+}
+
+template <int MT>
+__device__ __forceinline__ void grouped_gemv_q8_0_soa_q8_1_mt_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int out_idx, int total_out, int n_groups, int out_per_group, int in_per_group
+) {
+    const int lane = threadIdx.x & 31;
+    const int g = out_idx / out_per_group;
+    const int row_in_g = out_idx - g * out_per_group;
+    const int nb = in_per_group >> 5;
+    const size_t n_blks_g = (size_t)out_per_group * (size_t)nb;
+    const size_t grp_bytes = n_blks_g * 34;
+    const uint8_t* wg = W + (size_t)g * grp_bytes;
+    const int4* qs_row4 = reinterpret_cast<const int4*>(wg) + (size_t)row_in_g * (size_t)(nb << 1);
+    const __half* d_row = reinterpret_cast<const __half*>(wg + n_blks_g * 32) + (size_t)row_in_g * (size_t)nb;
+    const block_q8_1_dsv* y_base = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+
+    const int b_off = lane >> 1;
+    const int half_b = lane & 1;
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int b = b_off; b < nb; b += 16) {
+        const int4 w16 = __ldg(qs_row4 + b * 2 + half_b);
+        const float dw = __half2float(__ldg(d_row + b));
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const block_q8_1_dsv* yb = y_base + ((size_t)m * n_groups + g) * nb + b;
+            const float dy = __ldg(&yb->ds.x);
+            const int2* y2 = reinterpret_cast<const int2*>(yb->qs) + (half_b << 1);
+            const int2 y_lo = __ldg(y2);
+            const int2 y_hi = __ldg(y2 + 1);
+            const int dp = __dp4a(w16.x, y_lo.x, __dp4a(w16.y, y_lo.y, __dp4a(w16.z, y_hi.x, __dp4a(w16.w, y_hi.y, 0))));
+            acc[m] = fmaf(dw * dy, (float)dp, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = warp_reduce_sum(acc[m]);
+        if (lane == 0) Y[(size_t)m * total_out + out_idx] = v;
+    }
+}
+
+extern "C" {
+
+__global__ void k_grouped_gemv_q8_0_soa_q8_1_mt(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int out_idx = blockIdx.x * 4 + warp;
+    const int total_out = n_groups * out_per_group;
+    if (out_idx >= total_out) return;
+    switch (M) {
+        case 1: grouped_gemv_q8_0_soa_q8_1_mt_impl<1>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 2: grouped_gemv_q8_0_soa_q8_1_mt_impl<2>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 3: grouped_gemv_q8_0_soa_q8_1_mt_impl<3>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 4: grouped_gemv_q8_0_soa_q8_1_mt_impl<4>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 5: grouped_gemv_q8_0_soa_q8_1_mt_impl<5>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 6: grouped_gemv_q8_0_soa_q8_1_mt_impl<6>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 7: grouped_gemv_q8_0_soa_q8_1_mt_impl<7>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 8: grouped_gemv_q8_0_soa_q8_1_mt_impl<8>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        default: break;
+    }
+}
+
 __device__ __forceinline__ float q5k_dp_block_fast(
     uint4 hdr, uint32_t qs, uint32_t qh, int j, int q8_off,
     float2 ds_lo, float2 ds_hi, int q8_lo, int q8_hi

@@ -257,6 +257,7 @@ impl ModelRunner for Dsv41ModelRunner {
                 self.rt.max_ctx
             ));
         }
+        let prefer_slot0 = self.dspark.is_some() && self.active_slot_count() == 0;
         let mut chosen: Option<(usize, usize)> = None;
         for (sid, slot) in self.slots.iter().enumerate() {
             if slot.in_use {
@@ -275,7 +276,12 @@ impl ModelRunner for Dsv41ModelRunner {
                     }
                 }
             }
-            if chosen.map_or(true, |(_, best_r)| reuse > best_r) {
+            let better = match chosen {
+                None => true,
+                Some((0, best_r)) if prefer_slot0 => reuse > best_r.max(32),
+                Some((_, best_r)) => reuse > best_r,
+            };
+            if better {
                 chosen = Some((sid, reuse));
             }
         }
@@ -422,6 +428,9 @@ impl ModelRunner for Dsv41ModelRunner {
                     return Ok(Vec::new());
                 };
                 if ds.model.committed_seq_len != anchor_pos {
+                    return Ok(Vec::new());
+                }
+                if !self.rt.deterministic && !ds.poll_r4_ready() {
                     return Ok(Vec::new());
                 }
                 let mut out = ds.draft_block_5_with_live_costs(
@@ -616,7 +625,11 @@ impl ModelRunner for Dsv41ModelRunner {
                     .forward_chunk_for_slot(0, tokens, full_history, pos0, want_logits)?;
                 let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
                 if let Some(ref mut ds) = self.dspark {
-                    ds.inject_committed_kv_async(&self.rt, pos0, tokens.len())?;
+                    if ds.model.committed_seq_len == pos0 || pos0 == 0 {
+                        ds.inject_committed_kv_async(&self.rt, pos0, tokens.len())?;
+                    } else {
+                        ds.invalidate_kv();
+                    }
                 }
                 (lg, dt)
             } else {

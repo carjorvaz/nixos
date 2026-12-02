@@ -1027,7 +1027,7 @@ impl Drop for R4RepackBatch<'_> {
 
 pub struct R4PrewarmBatch<'a> {
     cache: &'a R4ExpertCache,
-    claimed: Vec<(usize, usize, R4ExpertPtrs)>,
+    claimed: Vec<(usize, usize, R4ExpertPtrs, usize, usize)>,
     chunks: Vec<RepackChunk>,
     published: bool,
 }
@@ -1072,10 +1072,17 @@ impl R4PrewarmBatch<'_> {
 impl Drop for R4PrewarmBatch<'_> {
     fn drop(&mut self) {
         if !self.published && !self.claimed.is_empty() {
-            for &(il, eid, _) in &self.claimed {
+            let mut ev = self.cache.table.evict_mu.lock().unwrap();
+            for &(il, eid, _, base_ptr, cap_bytes) in &self.claimed {
                 let slot = self.cache.slot(il, eid);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
+                if base_ptr != 0 && cap_bytes > 0 {
+                    ev.free_slots.push((base_ptr, cap_bytes));
+                    self.cache.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
+                    self.cache.table.next_evict_epoch.store(0, Ordering::Relaxed);
+                }
             }
+            drop(ev);
             let _lk = self.cache.table.wait_mu.lock().unwrap();
             self.cache.table.wait_cv.notify_all();
         }
@@ -1109,6 +1116,7 @@ struct R4SlotTable {
     layer_epoch: AtomicU64,
     next_evict_epoch: AtomicU64,
     evictions: AtomicUsize,
+    free_slot_count: AtomicUsize,
     evict_mu: Mutex<R4EvictState>,
 }
 
@@ -1132,6 +1140,7 @@ impl R4SlotTable {
             layer_epoch: AtomicU64::new(0),
             next_evict_epoch: AtomicU64::new(0),
             evictions: AtomicUsize::new(0),
+            free_slot_count: AtomicUsize::new(0),
             evict_mu: Mutex::new(R4EvictState::default()),
         }
     }
@@ -1240,6 +1249,7 @@ impl Drop for AsyncRepackJob {
             if self.base_ptr != 0 && self.cap_bytes > 0 {
                 let mut ev = self.table.evict_mu.lock().unwrap();
                 ev.free_slots.push((self.base_ptr, self.cap_bytes));
+                self.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
                 self.table.next_evict_epoch.store(0, Ordering::Relaxed);
             }
             self.in_flight.fetch_sub(1, Ordering::Release);
@@ -1251,6 +1261,31 @@ impl Drop for AsyncRepackJob {
 
 static IDLE_PENDING_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 static PROFILE_PREWARM_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static IDLE_REPACK_PAUSED: AtomicUsize = AtomicUsize::new(0);
+
+pub struct R4IdlePauseGuard;
+
+impl R4IdlePauseGuard {
+    #[inline]
+    pub fn new() -> Self {
+        IDLE_REPACK_PAUSED.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Default for R4IdlePauseGuard {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for R4IdlePauseGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IDLE_REPACK_PAUSED.fetch_sub(1, Ordering::Release);
+    }
+}
 
 fn idle_queue() -> &'static Mutex<VecDeque<Arc<AsyncRepackJob>>> {
     static Q: OnceLock<Mutex<VecDeque<Arc<AsyncRepackJob>>>> = OnceLock::new();
@@ -1261,6 +1296,8 @@ struct DirectPrewarmJob {
     il: usize,
     eid: usize,
     ptrs: R4ExpertPtrs,
+    base_ptr: usize,
+    cap_bytes: usize,
     chunks: Vec<RepackChunk>,
     next_chunk: AtomicUsize,
     remaining_chunks: AtomicUsize,
@@ -1298,6 +1335,15 @@ impl DirectPrewarmJob {
                 *slot.ptrs.get() = self.ptrs;
             }
             slot.state.store(SLOT_READY, Ordering::Release);
+            {
+                let mut ev = self.table.evict_mu.lock().unwrap();
+                ev.resident.push(ResidentR4Entry {
+                    il: self.il as u16,
+                    eid: self.eid as u16,
+                    base_ptr: self.base_ptr,
+                    cap_bytes: self.cap_bytes,
+                });
+            }
             self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
             let _lk = self.table.wait_mu.lock().unwrap();
             self.table.wait_cv.notify_all();
@@ -1311,6 +1357,12 @@ impl Drop for DirectPrewarmJob {
             let slot = self.table.slot(self.il, self.eid);
             if slot.state.load(Ordering::Acquire) == SLOT_BUILDING {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
+            }
+            if self.base_ptr != 0 && self.cap_bytes > 0 {
+                let mut ev = self.table.evict_mu.lock().unwrap();
+                ev.free_slots.push((self.base_ptr, self.cap_bytes));
+                self.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
+                self.table.next_evict_epoch.store(0, Ordering::Relaxed);
             }
             let _lk = self.table.wait_mu.lock().unwrap();
             self.table.wait_cv.notify_all();
@@ -1347,7 +1399,7 @@ impl ProfilePrewarmState {
         }
     }
 
-    fn alloc_expert(&self, lr: &RawLayerDesc) -> Option<R4ExpertPtrs> {
+    fn alloc_expert(&self, lr: &RawLayerDesc) -> Option<(R4ExpertPtrs, usize, usize)> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
         let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
@@ -1368,14 +1420,18 @@ impl ProfilePrewarmState {
                 base.add(gate_stride + up_stride) as *const u8,
             )
         };
-        Some(R4ExpertPtrs {
-            gate_ptr,
-            up_ptr,
-            down_ptr,
-            gate_bytes,
-            up_bytes,
-            down_bytes,
-        })
+        Some((
+            R4ExpertPtrs {
+                gate_ptr,
+                up_ptr,
+                down_ptr,
+                gate_bytes,
+                up_bytes,
+                down_bytes,
+            },
+            base as usize,
+            total,
+        ))
     }
 
     fn build_direct_job(
@@ -1384,8 +1440,10 @@ impl ProfilePrewarmState {
         eid: usize,
         lr: &RawLayerDesc,
         ptrs: R4ExpertPtrs,
+        base_ptr: usize,
+        cap_bytes: usize,
     ) -> DirectPrewarmJob {
-        const BG_RG_CHUNK: usize = 4;
+        const BG_RG_CHUNK: usize = 2;
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
         let ng_ff = r4_n_groups(self.n_ff_exp);
@@ -1427,6 +1485,8 @@ impl ProfilePrewarmState {
             il,
             eid,
             ptrs,
+            base_ptr,
+            cap_bytes,
             chunks,
             next_chunk: AtomicUsize::new(0),
             remaining_chunks: AtomicUsize::new(n_chunks),
@@ -1546,7 +1606,7 @@ fn run_one_profile_prewarm_chunk() -> bool {
             {
                 continue;
             }
-            let Some(ptrs) = state.alloc_expert(&lr) else {
+            let Some((ptrs, base_ptr, cap_bytes)) = state.alloc_expert(&lr) else {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 {
                     let _lk = state.table.wait_mu.lock().unwrap();
@@ -1558,7 +1618,7 @@ fn run_one_profile_prewarm_chunk() -> bool {
                 return false;
             };
             state.prefetch_pair(p_idx + 4);
-            let job = Arc::new(state.build_direct_job(il, eid, &lr, ptrs));
+            let job = Arc::new(state.build_direct_job(il, eid, &lr, ptrs, base_ptr, cap_bytes));
             *cur_lk = Some(job);
         }
     };
@@ -1577,11 +1637,17 @@ fn run_one_profile_prewarm_chunk() -> bool {
 
 #[inline]
 pub fn has_idle_repack_work() -> bool {
+    if IDLE_REPACK_PAUSED.load(Ordering::Relaxed) > 0 {
+        return false;
+    }
     IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0
         || PROFILE_PREWARM_ACTIVE.load(Ordering::Relaxed) > 0
 }
 
 pub fn run_one_idle_repack_chunk() -> bool {
+    if IDLE_REPACK_PAUSED.load(Ordering::Relaxed) > 0 {
+        return false;
+    }
     if IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0 {
         let claimed = {
             let mut q = idle_queue().lock().unwrap();
@@ -1827,6 +1893,55 @@ impl R4ExpertCache {
         self
     }
 
+    pub fn set_evict_policy(&mut self, min_age_epochs: u64, cooldown_epochs: u64) {
+        self.evict_min_age_epochs = min_age_epochs.max(1);
+        self.evict_cooldown_epochs = cooldown_epochs;
+    }
+
+    #[inline]
+    pub fn has_free_slots(&self) -> bool {
+        self.table.free_slot_count.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn recycle_slot_if_ready(&self, il: usize, eid: usize) -> bool {
+        if il >= self.table.n_layers || eid >= self.table.n_expert {
+            return false;
+        }
+        let slot = self.slot(il, eid);
+        if slot.state.load(Ordering::Acquire) != SLOT_READY {
+            return false;
+        }
+        let mut ev = self.table.evict_mu.lock().unwrap();
+        let Some(idx) = ev
+            .resident
+            .iter()
+            .position(|e| e.il as usize == il && e.eid as usize == eid)
+        else {
+            return false;
+        };
+        if slot
+            .state
+            .compare_exchange(
+                SLOT_READY,
+                SLOT_EMPTY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let entry = ev.resident.swap_remove(idx);
+        slot.hits.store(0, Ordering::Relaxed);
+        self.table.repacked_experts.fetch_sub(1, Ordering::Relaxed);
+        if entry.base_ptr != 0 && entry.cap_bytes > 0 {
+            ev.free_slots.push((entry.base_ptr, entry.cap_bytes));
+            self.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
+            self.table.next_evict_epoch.store(0, Ordering::Relaxed);
+        }
+        true
+    }
+
     #[inline]
     pub fn evict_min_age_epochs(&self) -> u64 {
         self.evict_min_age_epochs
@@ -1974,6 +2089,7 @@ impl R4ExpertCache {
                 .iter()
                 .position(|&(_, cap)| cap >= total && cap <= max_cap)
             {
+                self.table.free_slot_count.fetch_sub(1, Ordering::Relaxed);
                 Some(ev.free_slots.swap_remove(pos))
             } else if self.arena.allocated_bytes().saturating_add(total) <= self.arena.max_bytes() {
                 drop(ev);
@@ -2101,7 +2217,9 @@ impl R4ExpertCache {
         if self.async_in_flight.load(Ordering::Relaxed) >= MAX_ASYNC_IN_FLIGHT {
             return false;
         }
-        if self.arena.allocated_bytes().saturating_add(need_bytes) <= self.arena.max_bytes() {
+        if self.arena.allocated_bytes().saturating_add(need_bytes) <= self.arena.max_bytes()
+            || self.has_free_slots()
+        {
             true
         } else {
             hits_now >= evict_req && self.can_recycle_async_slot()
@@ -2111,6 +2229,7 @@ impl R4ExpertCache {
     pub fn prepare_async_stage(&self, il: usize, eid: usize, lr: RawLayerDesc) -> Option<AsyncStagePlan> {
         let need_bytes = self.expert_r4_bytes(&lr)?;
         if self.arena.allocated_bytes().saturating_add(need_bytes) > self.arena.max_bytes()
+            && !self.has_free_slots()
             && !self.can_recycle_async_slot()
         {
             return None;
@@ -2161,7 +2280,7 @@ impl R4ExpertCache {
             raw_buf.resize(raw_total, 0u8);
         }
 
-        const ASYNC_RG_CHUNK: usize = 8;
+        const ASYNC_RG_CHUNK: usize = 4;
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
         let ng_ff = r4_n_groups(self.n_ff_exp);
@@ -2237,7 +2356,7 @@ impl R4ExpertCache {
         Some(gate_stride + up_stride + align_up(down_bytes, 64))
     }
 
-    fn try_alloc_expert(&self, lr: &RawLayerDesc) -> Option<R4ExpertPtrs> {
+    fn try_alloc_expert_with_cap(&self, lr: &RawLayerDesc) -> Option<(R4ExpertPtrs, usize, usize)> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
         let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
@@ -2249,16 +2368,29 @@ impl R4ExpertCache {
         let total = gate_stride + up_stride + align_up(down_bytes, 64);
         let base = self.arena.try_alloc_aligned64(total)?;
         let gate_ptr = base as *const u8;
-        let up_ptr = unsafe { base.add(gate_stride) as *const u8 };
-        let down_ptr = unsafe { base.add(gate_stride + up_stride) as *const u8 };
-        Some(R4ExpertPtrs {
-            gate_ptr,
-            up_ptr,
-            down_ptr,
-            gate_bytes,
-            up_bytes,
-            down_bytes,
-        })
+        // SAFETY: base holds total >= gate_stride + up_stride + down_bytes in ThpArena.
+        let (up_ptr, down_ptr) = unsafe {
+            (
+                base.add(gate_stride) as *const u8,
+                base.add(gate_stride + up_stride) as *const u8,
+            )
+        };
+        Some((
+            R4ExpertPtrs {
+                gate_ptr,
+                up_ptr,
+                down_ptr,
+                gate_bytes,
+                up_bytes,
+                down_bytes,
+            },
+            base as usize,
+            total,
+        ))
+    }
+
+    fn try_alloc_expert(&self, lr: &RawLayerDesc) -> Option<R4ExpertPtrs> {
+        self.try_alloc_expert_with_cap(lr).map(|(p, _, _)| p)
     }
 
     fn push_expert_chunks(&self, eid: usize, lr: &RawLayerDesc, ptrs: &R4ExpertPtrs, out: &mut Vec<RepackChunk>) {
@@ -2653,9 +2785,9 @@ impl R4ExpertCache {
             {
                 continue;
             }
-            if let Some(ptrs) = self.try_alloc_expert(&lr) {
+            if let Some((ptrs, base_ptr, cap_bytes)) = self.try_alloc_expert_with_cap(&lr) {
                 self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
-                claimed.push((il, eid, ptrs));
+                claimed.push((il, eid, ptrs, base_ptr, cap_bytes));
             } else {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 let _lk = self.table.wait_mu.lock().unwrap();
@@ -2677,13 +2809,22 @@ impl R4ExpertCache {
             return;
         }
         let n = batch.claimed.len();
-        for &(il, eid, ptrs) in &batch.claimed {
-            let slot = self.slot(il, eid);
-            // SAFETY: slot is owned in SLOT_BUILDING and all chunks finished before publishing SLOT_READY.
-            unsafe {
-                *slot.ptrs.get() = ptrs;
+        {
+            let mut ev = self.table.evict_mu.lock().unwrap();
+            for &(il, eid, ptrs, base_ptr, cap_bytes) in &batch.claimed {
+                let slot = self.slot(il, eid);
+                // SAFETY: slot is owned in SLOT_BUILDING and all chunks finished before publishing SLOT_READY.
+                unsafe {
+                    *slot.ptrs.get() = ptrs;
+                }
+                slot.state.store(SLOT_READY, Ordering::Release);
+                ev.resident.push(ResidentR4Entry {
+                    il: il as u16,
+                    eid: eid as u16,
+                    base_ptr,
+                    cap_bytes,
+                });
             }
-            slot.state.store(SLOT_READY, Ordering::Release);
         }
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
         batch.published = true;

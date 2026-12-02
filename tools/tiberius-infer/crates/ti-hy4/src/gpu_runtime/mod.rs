@@ -469,6 +469,9 @@ pub struct Hy4GpuRuntime {
     pub(super) h_moe_tasks: CudaPinnedBuffer,
     pub(super) h_moe_pair_task: CudaPinnedBuffer,
     pub(super) h_logits: CudaPinnedBuffer,
+    pub(super) embed_host_table: Option<Vec<u8>>,
+    pub(super) embed_row_bytes: usize,
+    pub(super) h_embed_stage: Option<CudaPinnedBuffer>,
 
     pub(super) scratch_cpu_eids: Vec<i32>,
     pub(super) scratch_pos_of: Vec<i32>,

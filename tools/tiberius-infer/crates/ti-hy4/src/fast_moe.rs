@@ -11,14 +11,13 @@ use ti_cpu::{
 };
 
 const HY4_RB: usize = 64;
-const HY4_RB4: usize = HY4_RB / 4;
 const HY4_NUNIT: usize = HY4_D / HY4_RB;
 const HY4_NSB: usize = HY4_D / 256;
 const SWIGLU_LIMIT: f32 = 10.0;
 const PREFILL_FUSED_MIN_TOKENS: usize = 257;
 const EARLY_QUANT_MAX_TOKENS: usize = 64;
 const DEC_TOK_ACT_CAP: usize = 256;
-const TOK_LOCK_BUCKETS: usize = 256;
+const TOK_LOCK_BUCKETS: usize = 1024;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -1046,11 +1045,13 @@ mod avx512 {
         let signed_u8 = CODE == CODE_S8K;
         let m = xs.len();
         let n4 = nrows / 4;
-        debug_assert!(unpacked.len() >= n4);
+        debug_assert!(!unpacked.is_empty());
 
         let pf_step = pf_rows.max(4);
+        let ub = &mut unpacked[0];
         for b4 in 0..n4 {
             let r = b4 * 4;
+            unpack_4rows_to_l2::<CODE>(w.add(r * rbytes), rbytes, ub, &c);
             if pf_rows > 0 && r + pf_step < nrows {
                 let pf_r = r + pf_step;
                 let pp = w.add(pf_r * rbytes);
@@ -1061,83 +1062,34 @@ mod avx512 {
                     o += 64;
                 }
             }
-            unpack_4rows_to_l2::<CODE>(w.add(r * rbytes), rbytes, &mut unpacked[b4], &c);
-        }
-
-        let mut g0 = 0usize;
-        while g0 + 3 <= m {
-            let arr = [xs[g0], xs[g0 + 1], xs[g0 + 2]];
-            let row_out = out.add(g0 * nrows);
-            if signed_u8 {
-                for b4 in 0..n4 {
-                    dot_unpacked_4r_m::<true, 3, HI>(
-                        &unpacked[b4],
-                        &arr,
-                        row_out.add(b4 * 4),
-                        nrows,
-                        c.ones,
-                    );
+            let out_col = out.add(r);
+            let mut g0 = 0usize;
+            while g0 + 3 <= m {
+                let arr = [xs[g0], xs[g0 + 1], xs[g0 + 2]];
+                let row_out = out_col.add(g0 * nrows);
+                if signed_u8 {
+                    dot_unpacked_4r_m::<true, 3, HI>(ub, &arr, row_out, nrows, c.ones);
+                } else {
+                    dot_unpacked_4r_m::<false, 3, HI>(ub, &arr, row_out, nrows, c.ones);
                 }
-            } else {
-                for b4 in 0..n4 {
-                    dot_unpacked_4r_m::<false, 3, HI>(
-                        &unpacked[b4],
-                        &arr,
-                        row_out.add(b4 * 4),
-                        nrows,
-                        c.ones,
-                    );
-                }
+                g0 += 3;
             }
-            g0 += 3;
-        }
-        let rem = m - g0;
-        if rem == 2 {
-            let arr = [xs[g0], xs[g0 + 1]];
-            let row_out = out.add(g0 * nrows);
-            if signed_u8 {
-                for b4 in 0..n4 {
-                    dot_unpacked_4r_m::<true, 2, HI>(
-                        &unpacked[b4],
-                        &arr,
-                        row_out.add(b4 * 4),
-                        nrows,
-                        c.ones,
-                    );
+            let rem = m - g0;
+            if rem == 2 {
+                let arr = [xs[g0], xs[g0 + 1]];
+                let row_out = out_col.add(g0 * nrows);
+                if signed_u8 {
+                    dot_unpacked_4r_m::<true, 2, HI>(ub, &arr, row_out, nrows, c.ones);
+                } else {
+                    dot_unpacked_4r_m::<false, 2, HI>(ub, &arr, row_out, nrows, c.ones);
                 }
-            } else {
-                for b4 in 0..n4 {
-                    dot_unpacked_4r_m::<false, 2, HI>(
-                        &unpacked[b4],
-                        &arr,
-                        row_out.add(b4 * 4),
-                        nrows,
-                        c.ones,
-                    );
-                }
-            }
-        } else if rem == 1 {
-            let arr = [xs[g0]];
-            let row_out = out.add(g0 * nrows);
-            if signed_u8 {
-                for b4 in 0..n4 {
-                    dot_unpacked_4r_m::<true, 1, HI>(
-                        &unpacked[b4],
-                        &arr,
-                        row_out.add(b4 * 4),
-                        nrows,
-                        c.ones,
-                    );
-                }
-            } else {
-                for b4 in 0..n4 {
-                    dot_unpacked_4r_m::<false, 1, HI>(
-                        &unpacked[b4],
-                        &arr,
-                        row_out.add(b4 * 4),
-                        nrows,
-                        c.ones,
-                    );
+            } else if rem == 1 {
+                let arr = [xs[g0]];
+                let row_out = out_col.add(g0 * nrows);
+                if signed_u8 {
+                    dot_unpacked_4r_m::<true, 1, HI>(ub, &arr, row_out, nrows, c.ones);
+                } else {
+                    dot_unpacked_4r_m::<false, 1, HI>(ub, &arr, row_out, nrows, c.ones);
                 }
             }
         }
@@ -1747,7 +1699,7 @@ impl WorkerScratch {
             tg: Vec::new(),
             tu: Vec::new(),
             ptrs: Vec::with_capacity(64),
-            unpacked: vec![UnpackedBlock4::default(); HY4_RB4],
+            unpacked: vec![UnpackedBlock4::default(); 1],
         }
     }
 }
@@ -2579,7 +2531,7 @@ fn run_decode_deterministic(
         return;
     }
 
-    let (units_per_exp, blocks_per_unit) = if nact <= 5 && sh.n_threads >= 8 {
+    let (units_per_exp, blocks_per_unit) = if nact <= 12 && sh.n_threads >= 8 {
         (12usize, 2usize)
     } else {
         (HY4_NSB, 4usize)
@@ -2888,8 +2840,11 @@ fn run_fused_prefill(
         let dn_row_b = HY4_NSB * meta.dn_code.superblock_bytes();
         let wgu = &body[3072..];
 
-        if ws.tg.len() < m * HY4_RB {
-            ws.tg.resize(m * HY4_RB, 0.0);
+        let dn_chunk = 4 * HY4_RB;
+        if ws.tg.len() < m * dn_chunk {
+            ws.tg.resize(m * dn_chunk, 0.0);
+        }
+        if ws.tu.len() < m * HY4_RB {
             ws.tu.resize(m * HY4_RB, 0.0);
         }
         ws.ptrs.clear();
@@ -3018,32 +2973,33 @@ fn run_fused_prefill(
             }
         }
 
-        for c in 0..HY4_NUNIT {
-            let wd = &body[meta.dn_off + c * HY4_RB * dn_row_b
-                ..meta.dn_off + (c + 1) * HY4_RB * dn_row_b];
+        for sb in 0..HY4_NSB {
+            let c_off = sb * dn_chunk;
+            let wd = &body
+                [meta.dn_off + c_off * dn_row_b..meta.dn_off + (c_off + dn_chunk) * dn_row_b];
             rows_gemm_fast_dispatch(
                 meta.dn_code,
                 wd,
-                HY4_RB,
+                dn_chunk,
                 &ws.ptrs[..m],
-                &mut ws.tg[..m * HY4_RB],
+                &mut ws.tg[..m * dn_chunk],
                 hi,
                 pf_rows,
                 &mut ws.unpacked,
             );
-            let c_off = c * HY4_RB;
             for i in 0..m {
                 // SAFETY: p0 + i < total_pairs; tok < tokens; PadLock serializes writers to z_out[tok].
                 unsafe {
                     let tok = *ptrs.pair_tok.add(p0 + i);
                     let wt = *ptrs.pair_w.add(p0 + i);
                     let lk = &sh.tok_locks[tok & (TOK_LOCK_BUCKETS - 1)];
+                    let src_base = ws.tg.as_ptr().add(i * dn_chunk);
+                    let dst_base = job.z_out.add(tok * HY4_D + c_off);
                     lk.lock();
-                    fma_accum_64_dispatch(
-                        job.z_out.add(tok * HY4_D + c_off),
-                        ws.tg.as_ptr().add(i * HY4_RB),
-                        wt,
-                    );
+                    for sub in 0..4 {
+                        let off = sub * HY4_RB;
+                        fma_accum_64_dispatch(dst_base.add(off), src_base.add(off), wt);
+                    }
                     lk.unlock();
                 }
             }

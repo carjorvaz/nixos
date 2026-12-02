@@ -406,6 +406,114 @@ unsafe fn prefetch_sb_lines(p: *const u8, sb: usize) {
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
+unsafe fn dpbusd4_tree_reg(
+    p: [__m512i; 4],
+    x0: __m512i,
+    x1: __m512i,
+    x2: __m512i,
+    x3: __m512i,
+) -> __m512i {
+    let mut lo = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
+    let mut hi = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[2], x2);
+    lo = _mm512_dpbusd_epi32(lo, p[1], x1);
+    hi = _mm512_dpbusd_epi32(hi, p[3], x3);
+    _mm512_add_epi32(lo, hi)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[inline]
+unsafe fn dpbusd4_tree_mem(p: [__m512i; 4], xj: &[[i8; 64]; 4]) -> __m512i {
+    let mut lo = _mm512_dpbusd_epi32(
+        _mm512_setzero_si512(),
+        p[0],
+        _mm512_load_si512(xj[0].as_ptr() as *const __m512i),
+    );
+    let mut hi = _mm512_dpbusd_epi32(
+        _mm512_setzero_si512(),
+        p[2],
+        _mm512_load_si512(xj[2].as_ptr() as *const __m512i),
+    );
+    lo = _mm512_dpbusd_epi32(
+        lo,
+        p[1],
+        _mm512_load_si512(xj[1].as_ptr() as *const __m512i),
+    );
+    hi = _mm512_dpbusd_epi32(
+        hi,
+        p[3],
+        _mm512_load_si512(xj[3].as_ptr() as *const __m512i),
+    );
+    _mm512_add_epi32(lo, hi)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[inline]
+unsafe fn sumx4_tree_reg(
+    ones: __m512i,
+    x0: __m512i,
+    x1: __m512i,
+    x2: __m512i,
+    x3: __m512i,
+) -> __m512i {
+    let mut lo = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, x0);
+    let mut hi = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ones, x2);
+    lo = _mm512_dpbusd_epi32(lo, ones, x1);
+    hi = _mm512_dpbusd_epi32(hi, ones, x3);
+    _mm512_add_epi32(lo, hi)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[inline]
+unsafe fn accum_planes_m<const CODE: u8, const M: usize, const HI: bool>(
+    s: usize,
+    p: [__m512i; 4],
+    effv: __m512,
+    effh: __m512,
+    xs: &[ActPtrs; M],
+    facc: &mut [__m512; M],
+    c: &UnpackConsts,
+) {
+    let signed_u8_bias = CODE == CODE_S8K || CODE == CODE_S1_5;
+    for t in 0..M {
+        let a = &xs[t];
+        let xj_s = &*a.xj.add(s);
+        let acc = if signed_u8_bias {
+            let x0 = _mm512_load_si512(xj_s[0].as_ptr() as *const __m512i);
+            let x1 = _mm512_load_si512(xj_s[1].as_ptr() as *const __m512i);
+            let x2 = _mm512_load_si512(xj_s[2].as_ptr() as *const __m512i);
+            let x3 = _mm512_load_si512(xj_s[3].as_ptr() as *const __m512i);
+            let raw = dpbusd4_tree_reg(p, x0, x1, x2, x3);
+            let sumx = sumx4_tree_reg(c.ones, x0, x1, x2, x3);
+            _mm512_sub_epi32(raw, _mm512_slli_epi32::<7>(sumx))
+        } else {
+            dpbusd4_tree_mem(p, xj_s)
+        };
+        let sc = _mm512_mul_ps(effv, _mm512_load_ps((*a.xd.add(s)).as_ptr()));
+        facc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), sc, facc[t]);
+        if HI {
+            let xjb_s = &*a.xjb.add(s);
+            let accb = if signed_u8_bias {
+                let xb0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
+                let xb1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
+                let xb2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
+                let xb3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
+                let rawb = dpbusd4_tree_reg(p, xb0, xb1, xb2, xb3);
+                let sumxb = sumx4_tree_reg(c.ones, xb0, xb1, xb2, xb3);
+                _mm512_sub_epi32(rawb, _mm512_slli_epi32::<7>(sumxb))
+            } else {
+                dpbusd4_tree_mem(p, xjb_s)
+            };
+            let scb = _mm512_mul_ps(effv, _mm512_load_ps((*a.xdb.add(s)).as_ptr()));
+            facc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(accb), scb, facc[t]);
+        }
+        if !signed_u8_bias {
+            facc[t] = _mm512_fnmadd_ps(effh, _mm512_load_ps((*a.xs4.add(s)).as_ptr()), facc[t]);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
@@ -417,7 +525,6 @@ unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool, const DO_PF
     inner_pf: bool,
 ) {
     let sb = sk_sb_bytes_c(CODE);
-    let signed_u8_bias = CODE == CODE_S8K || CODE == CODE_S1_5;
     let mut facc = [_mm512_setzero_ps(); M];
 
     for s in 0..n_sb {
@@ -429,51 +536,7 @@ unsafe fn row_dot_1r<const CODE: u8, const M: usize, const HI: bool, const DO_PF
         let blk = row.add(s * sb);
         let (effv, effh) = decode_blk_scales::<CODE>(blk, c);
         let p = unpack_planes_no_vbmi::<CODE>(blk.add(6), c);
-
-        for t in 0..M {
-            let a = &xs[t];
-            let xj_s = &*a.xj.add(s);
-            let x0 = _mm512_load_si512(xj_s[0].as_ptr() as *const __m512i);
-            let x1 = _mm512_load_si512(xj_s[1].as_ptr() as *const __m512i);
-            let x2 = _mm512_load_si512(xj_s[2].as_ptr() as *const __m512i);
-            let x3 = _mm512_load_si512(xj_s[3].as_ptr() as *const __m512i);
-            let mut acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
-            acc = _mm512_dpbusd_epi32(acc, p[1], x1);
-            acc = _mm512_dpbusd_epi32(acc, p[2], x2);
-            acc = _mm512_dpbusd_epi32(acc, p[3], x3);
-            if signed_u8_bias {
-                let mut sumx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, x0);
-                sumx = _mm512_dpbusd_epi32(sumx, c.ones, x1);
-                sumx = _mm512_dpbusd_epi32(sumx, c.ones, x2);
-                sumx = _mm512_dpbusd_epi32(sumx, c.ones, x3);
-                acc = _mm512_sub_epi32(acc, _mm512_slli_epi32::<7>(sumx));
-            }
-            let sc = _mm512_mul_ps(effv, _mm512_load_ps((*a.xd.add(s)).as_ptr()));
-            facc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), sc, facc[t]);
-            if HI {
-                let xjb_s = &*a.xjb.add(s);
-                let xb0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
-                let xb1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
-                let xb2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
-                let xb3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
-                let mut accb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], xb0);
-                accb = _mm512_dpbusd_epi32(accb, p[1], xb1);
-                accb = _mm512_dpbusd_epi32(accb, p[2], xb2);
-                accb = _mm512_dpbusd_epi32(accb, p[3], xb3);
-                if signed_u8_bias {
-                    let mut sumxb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, xb0);
-                    sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, xb1);
-                    sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, xb2);
-                    sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, xb3);
-                    accb = _mm512_sub_epi32(accb, _mm512_slli_epi32::<7>(sumxb));
-                }
-                let scb = _mm512_mul_ps(effv, _mm512_load_ps((*a.xdb.add(s)).as_ptr()));
-                facc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(accb), scb, facc[t]);
-            }
-            if !signed_u8_bias {
-                facc[t] = _mm512_fnmadd_ps(effh, _mm512_load_ps((*a.xs4.add(s)).as_ptr()), facc[t]);
-            }
-        }
+        accum_planes_m::<CODE, M, HI>(s, p, effv, effh, xs, &mut facc, c);
     }
 
     for t in 0..M {
@@ -496,7 +559,6 @@ unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool, const DO_PF
     pf1: *const u8,
 ) {
     let sb = sk_sb_bytes_c(CODE);
-    let signed_u8_bias = CODE == CODE_S8K || CODE == CODE_S1_5;
     let mut facc0 = [_mm512_setzero_ps(); M];
     let mut facc1 = [_mm512_setzero_ps(); M];
 
@@ -506,81 +568,14 @@ unsafe fn row_dot_2r<const CODE: u8, const M: usize, const HI: bool, const DO_PF
             prefetch_sb_lines(pf1.add(s * sb), sb);
         }
         let b0 = row0.add(s * sb);
-        let b1 = row1.add(s * sb);
         let (effv0, effh0) = decode_blk_scales::<CODE>(b0, c);
-        let (effv1, effh1) = decode_blk_scales::<CODE>(b1, c);
         let p0 = unpack_planes_no_vbmi::<CODE>(b0.add(6), c);
+        accum_planes_m::<CODE, M, HI>(s, p0, effv0, effh0, xs, &mut facc0, c);
+
+        let b1 = row1.add(s * sb);
+        let (effv1, effh1) = decode_blk_scales::<CODE>(b1, c);
         let p1 = unpack_planes_no_vbmi::<CODE>(b1.add(6), c);
-
-        for t in 0..M {
-            let a = &xs[t];
-            let xj_s = &*a.xj.add(s);
-            let x0 = _mm512_load_si512(xj_s[0].as_ptr() as *const __m512i);
-            let x1 = _mm512_load_si512(xj_s[1].as_ptr() as *const __m512i);
-            let x2 = _mm512_load_si512(xj_s[2].as_ptr() as *const __m512i);
-            let x3 = _mm512_load_si512(xj_s[3].as_ptr() as *const __m512i);
-            let xd_s = _mm512_load_ps((*a.xd.add(s)).as_ptr());
-
-            let mut a0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p0[0], x0);
-            a0 = _mm512_dpbusd_epi32(a0, p0[1], x1);
-            a0 = _mm512_dpbusd_epi32(a0, p0[2], x2);
-            a0 = _mm512_dpbusd_epi32(a0, p0[3], x3);
-
-            let mut a1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p1[0], x0);
-            a1 = _mm512_dpbusd_epi32(a1, p1[1], x1);
-            a1 = _mm512_dpbusd_epi32(a1, p1[2], x2);
-            a1 = _mm512_dpbusd_epi32(a1, p1[3], x3);
-
-            if signed_u8_bias {
-                let mut sumx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, x0);
-                sumx = _mm512_dpbusd_epi32(sumx, c.ones, x1);
-                sumx = _mm512_dpbusd_epi32(sumx, c.ones, x2);
-                sumx = _mm512_dpbusd_epi32(sumx, c.ones, x3);
-                let sbias = _mm512_slli_epi32::<7>(sumx);
-                a0 = _mm512_sub_epi32(a0, sbias);
-                a1 = _mm512_sub_epi32(a1, sbias);
-            }
-
-            facc0[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), _mm512_mul_ps(effv0, xd_s), facc0[t]);
-            facc1[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1), _mm512_mul_ps(effv1, xd_s), facc1[t]);
-
-            if HI {
-                let xjb_s = &*a.xjb.add(s);
-                let xb0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
-                let xb1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
-                let xb2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
-                let xb3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
-                let xdb_s = _mm512_load_ps((*a.xdb.add(s)).as_ptr());
-
-                let mut b0acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p0[0], xb0);
-                b0acc = _mm512_dpbusd_epi32(b0acc, p0[1], xb1);
-                b0acc = _mm512_dpbusd_epi32(b0acc, p0[2], xb2);
-                b0acc = _mm512_dpbusd_epi32(b0acc, p0[3], xb3);
-
-                let mut b1acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p1[0], xb0);
-                b1acc = _mm512_dpbusd_epi32(b1acc, p1[1], xb1);
-                b1acc = _mm512_dpbusd_epi32(b1acc, p1[2], xb2);
-                b1acc = _mm512_dpbusd_epi32(b1acc, p1[3], xb3);
-
-                if signed_u8_bias {
-                    let mut sumxb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, xb0);
-                    sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, xb1);
-                    sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, xb2);
-                    sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, xb3);
-                    let sbb = _mm512_slli_epi32::<7>(sumxb);
-                    b0acc = _mm512_sub_epi32(b0acc, sbb);
-                    b1acc = _mm512_sub_epi32(b1acc, sbb);
-                }
-
-                facc0[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(b0acc), _mm512_mul_ps(effv0, xdb_s), facc0[t]);
-                facc1[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(b1acc), _mm512_mul_ps(effv1, xdb_s), facc1[t]);
-            }
-            if !signed_u8_bias {
-                let xs4_s = _mm512_load_ps((*a.xs4.add(s)).as_ptr());
-                facc0[t] = _mm512_fnmadd_ps(effh0, xs4_s, facc0[t]);
-                facc1[t] = _mm512_fnmadd_ps(effh1, xs4_s, facc1[t]);
-            }
-        }
+        accum_planes_m::<CODE, M, HI>(s, p1, effv1, effh1, xs, &mut facc1, c);
     }
 
     for t in 0..M {
@@ -624,40 +619,25 @@ unsafe fn row_dot_4r_m1<const CODE: u8, const HI: bool, const DO_PF: bool>(
         let x3 = _mm512_load_si512(xj_s[3].as_ptr() as *const __m512i);
         let xd_s = _mm512_load_ps((*a.xd.add(s)).as_ptr());
         let sbias = if signed_u8_bias {
-            let mut sumx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, x0);
-            sumx = _mm512_dpbusd_epi32(sumx, c.ones, x1);
-            sumx = _mm512_dpbusd_epi32(sumx, c.ones, x2);
-            sumx = _mm512_dpbusd_epi32(sumx, c.ones, x3);
-            _mm512_slli_epi32::<7>(sumx)
+            _mm512_slli_epi32::<7>(sumx4_tree_reg(c.ones, x0, x1, x2, x3))
         } else {
             _mm512_setzero_si512()
         };
-        let (xb0, xb1, xb2, xb3, xdb_s, sbb) = if HI {
-            let xjb_s = &*a.xjb.add(s);
-            let b0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
-            let b1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
-            let b2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
-            let b3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
+        let (xdb_s, sbb) = if HI {
             let db = _mm512_load_ps((*a.xdb.add(s)).as_ptr());
             let bb = if signed_u8_bias {
-                let mut sumxb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c.ones, b0);
-                sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, b1);
-                sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, b2);
-                sumxb = _mm512_dpbusd_epi32(sumxb, c.ones, b3);
-                _mm512_slli_epi32::<7>(sumxb)
+                let xjb_s = &*a.xjb.add(s);
+                let b0 = _mm512_load_si512(xjb_s[0].as_ptr() as *const __m512i);
+                let b1 = _mm512_load_si512(xjb_s[1].as_ptr() as *const __m512i);
+                let b2 = _mm512_load_si512(xjb_s[2].as_ptr() as *const __m512i);
+                let b3 = _mm512_load_si512(xjb_s[3].as_ptr() as *const __m512i);
+                _mm512_slli_epi32::<7>(sumx4_tree_reg(c.ones, b0, b1, b2, b3))
             } else {
                 _mm512_setzero_si512()
             };
-            (b0, b1, b2, b3, db, bb)
+            (db, bb)
         } else {
-            (
-                _mm512_setzero_si512(),
-                _mm512_setzero_si512(),
-                _mm512_setzero_si512(),
-                _mm512_setzero_si512(),
-                _mm512_setzero_ps(),
-                _mm512_setzero_si512(),
-            )
+            (_mm512_setzero_ps(), _mm512_setzero_si512())
         };
         let xs4_s = if !signed_u8_bias {
             _mm512_load_ps((*a.xs4.add(s)).as_ptr())
@@ -670,10 +650,7 @@ unsafe fn row_dot_4r_m1<const CODE: u8, const HI: bool, const DO_PF: bool>(
                 let blk = $rptr.add(s * sb);
                 let (effv, effh) = decode_blk_scales::<CODE>(blk, c);
                 let p = unpack_planes_no_vbmi::<CODE>(blk.add(6), c);
-                let mut acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
-                acc = _mm512_dpbusd_epi32(acc, p[1], x1);
-                acc = _mm512_dpbusd_epi32(acc, p[2], x2);
-                acc = _mm512_dpbusd_epi32(acc, p[3], x3);
+                let mut acc = dpbusd4_tree_reg(p, x0, x1, x2, x3);
                 if signed_u8_bias {
                     acc = _mm512_sub_epi32(acc, sbias);
                 }
@@ -683,10 +660,7 @@ unsafe fn row_dot_4r_m1<const CODE: u8, const HI: bool, const DO_PF: bool>(
                     $facc,
                 );
                 if HI {
-                    let mut accb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], xb0);
-                    accb = _mm512_dpbusd_epi32(accb, p[1], xb1);
-                    accb = _mm512_dpbusd_epi32(accb, p[2], xb2);
-                    accb = _mm512_dpbusd_epi32(accb, p[3], xb3);
+                    let mut accb = dpbusd4_tree_mem(p, &*a.xjb.add(s));
                     if signed_u8_bias {
                         accb = _mm512_sub_epi32(accb, sbb);
                     }

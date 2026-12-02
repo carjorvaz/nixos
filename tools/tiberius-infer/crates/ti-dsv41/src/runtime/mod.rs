@@ -269,9 +269,7 @@ pub struct Dsv41Runtime {
     decode_graphs: [Option<DecodeGraphs>; 9],
     gpu_breakdown: Option<GpuBreakdown>,
     dspark_main_hidden: Option<CudaBuffer>,
-    dspark_r4_preload: Option<
-        std::thread::JoinHandle<Option<(std::path::PathBuf, crate::dspark::DsparkPreloadBundle)>>,
-    >,
+    dspark_r4_preload: Option<crate::dspark::DsparkPreloadHandle>,
     _cublas: CublasHandle,
     stream: CudaStream,
     stream_d2h: CudaStream,

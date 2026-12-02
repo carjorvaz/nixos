@@ -4754,6 +4754,613 @@ fn run_dsv41_w4_moe_lpt_scatter_diff(seed: u64, exhaustive: bool) -> Result<u64,
     Ok(checks)
 }
 
+#[derive(Clone, Copy)]
+struct OracleDownRowPlan {
+    n_chunks: usize,
+    q_rg: usize,
+    rem_rg: usize,
+    fixed_chunk: usize,
+    d: usize,
+}
+
+impl OracleDownRowPlan {
+    fn new(d: usize, n_workers: usize, max_chunk: usize) -> Self {
+        if d.is_multiple_of(4) && n_workers > 1 && max_chunk >= 4 {
+            let ng = d / 4;
+            let min_chunks = d.div_ceil(max_chunk);
+            let aligned = min_chunks.div_ceil(n_workers) * n_workers;
+            if aligned > 0 && aligned <= ng {
+                let q_rg = ng / aligned;
+                let rem_rg = ng % aligned;
+                let max_rows = (q_rg + usize::from(rem_rg > 0)) * 4;
+                if max_rows <= max_chunk {
+                    return Self {
+                        n_chunks: aligned,
+                        q_rg,
+                        rem_rg,
+                        fixed_chunk: 0,
+                        d,
+                    };
+                }
+            }
+        }
+        Self {
+            n_chunks: d.div_ceil(max_chunk),
+            q_rg: 0,
+            rem_rg: 0,
+            fixed_chunk: max_chunk,
+            d,
+        }
+    }
+
+    fn range(&self, ci: usize) -> (usize, usize) {
+        if self.fixed_chunk > 0 {
+            let r0 = ci * self.fixed_chunk;
+            (r0, (r0 + self.fixed_chunk).min(self.d))
+        } else {
+            let (rg0, rg1) = if ci < self.rem_rg {
+                (ci * (self.q_rg + 1), (ci + 1) * (self.q_rg + 1))
+            } else {
+                let base = self.rem_rg * (self.q_rg + 1) + (ci - self.rem_rg) * self.q_rg;
+                (base, base + self.q_rg)
+            };
+            (rg0 * 4, rg1 * 4)
+        }
+    }
+}
+
+fn check_down_row_plan_invariants(
+    scenario: &'static str,
+    seed: u64,
+    tick: u64,
+    d: usize,
+    n_workers: usize,
+    max_chunk: usize,
+) -> Result<OracleDownRowPlan, SimFailure> {
+    let plan = OracleDownRowPlan::new(d, n_workers, max_chunk);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        tick,
+        plan.n_chunks >= 1 && plan.n_chunks <= d,
+        "DownRowPlan chunk count stays within [1, d]",
+        || format!("d={d} nw={n_workers} max_chunk={max_chunk} n_chunks={}", plan.n_chunks),
+    )?;
+    let mut prev_r1 = 0usize;
+    let mut min_len = usize::MAX;
+    let mut max_len = 0usize;
+    for ci in 0..plan.n_chunks {
+        let (r0, r1) = plan.range(ci);
+        let len = r1.saturating_sub(r0);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            r0 == prev_r1 && r0 < r1 && r1 <= d && len <= max_chunk,
+            "DownRowPlan chunks are contiguous, non-empty, <= max_chunk, with zero gaps or overlaps",
+            || format!("d={d} nw={n_workers} max_chunk={max_chunk} ci={ci} prev={prev_r1} r=({r0},{r1})"),
+        )?;
+        if plan.fixed_chunk == 0 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                r0.is_multiple_of(4) && len.is_multiple_of(4),
+                "balanced DownRowPlan chunks stay aligned to 4-row R4 groups",
+                || format!("d={d} nw={n_workers} ci={ci} r=({r0},{r1})"),
+            )?;
+        }
+        min_len = min_len.min(len);
+        max_len = max_len.max(len);
+        prev_r1 = r1;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        tick,
+        prev_r1 == d
+            && (plan.fixed_chunk > 0
+                || (plan.n_chunks.is_multiple_of(n_workers) && max_len - min_len <= 4)),
+        "DownRowPlan covers exact [0..d) and balances row-groups within <=4 rows across worker-aligned chunks",
+        || {
+            format!(
+                "d={d} nw={n_workers} max_chunk={max_chunk} prev_r1={prev_r1} n_chunks={} min={min_len} max={max_len}",
+                plan.n_chunks
+            )
+        },
+    )?;
+    Ok(plan)
+}
+
+fn write_single_layer_moe_gguf(
+    guard: &TempFileGuard,
+    scenario: &'static str,
+    seed: u64,
+    n_exp: usize,
+    weights: &MoeRawWeights<'_>,
+) -> Result<(), SimFailure> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&3u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 3] = [
+        (
+            "blk.0.ffn_gate_exps.weight",
+            [weights.d as u64, weights.ff as u64, n_exp as u64],
+            weights.gate_ty as u32,
+            weights.gate_all,
+        ),
+        (
+            "blk.0.ffn_up_exps.weight",
+            [weights.d as u64, weights.ff as u64, n_exp as u64],
+            weights.up_ty as u32,
+            weights.up_all,
+        ),
+        (
+            "blk.0.ffn_down_exps.weight",
+            [weights.ff as u64, weights.d as u64, n_exp as u64],
+            weights.down_ty as u32,
+            weights.down_all,
+        ),
+    ];
+    let mut offsets = [0usize; 3];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+    std::fs::write(guard.path(), &buf)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "write w5 moe gguf", e.to_string()))
+}
+
+fn run_dsv41_w5_down_row_plan_and_stage1_order_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w5_down_row_plan_and_stage1_order_diff";
+    let mut rng = SimRng::new(seed ^ 0xD545_1680);
+    let mut checks = 0u64;
+
+    let prod_plan = check_down_row_plan_invariants(scenario, seed, 0, 5120, 12, 32)?;
+    let mut cnt_32 = 0usize;
+    let mut cnt_28 = 0usize;
+    for ci in 0..prod_plan.n_chunks {
+        let (r0, r1) = prod_plan.range(ci);
+        let len = r1 - r0;
+        if len == 32 {
+            cnt_32 += 1;
+        } else if len == 28 {
+            cnt_28 += 1;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        prod_plan.n_chunks == 168
+            && prod_plan.fixed_chunk == 0
+            && prod_plan.q_rg == 7
+            && prod_plan.rem_rg == 104
+            && cnt_32 == 104
+            && cnt_28 == 64
+            && cnt_32 * 32 + cnt_28 * 28 == 5120,
+        "DSv4.1 production DownRowPlan(5120, 12, 32) yields exact 168 balanced chunks (104x32 + 64x28)",
+        || {
+            format!(
+                "n_chunks={} q={} rem={} cnt32={cnt_32} cnt28={cnt_28}",
+                prod_plan.n_chunks, prod_plan.q_rg, prod_plan.rem_rg
+            )
+        },
+    )?;
+    checks += 1;
+
+    let grid_d = [4usize, 16, 32, 34, 63, 256, 512, 768, 1024, 1536, 5120, 7168];
+    let grid_nw = [1usize, 2, 3, 4, 6, 8, 12, 16];
+    let grid_mc = [1usize, 3, 4, 16, 32, 64];
+    for (di, &d) in grid_d.iter().enumerate() {
+        for &nw in &grid_nw {
+            let mc = grid_mc[(di + nw + (seed as usize)) % grid_mc.len()];
+            let _ = check_down_row_plan_invariants(scenario, seed, 10 + di as u64, d, nw, mc)?;
+        }
+    }
+    for r in 0..32u64 {
+        let d = if rng.chance(3, 4) {
+            rng.range_usize(1, 2048) * 4
+        } else {
+            rng.range_usize(1, 4096)
+        };
+        let nw = rng.range_usize(1, 24);
+        let mc = rng.range_usize(1, 64);
+        let _ = check_down_row_plan_invariants(scenario, seed, 50 + r, d, nw, mc)?;
+    }
+    checks += 2;
+
+    for case in 0..16u64 {
+        let n_sb = rng.range_usize(2, 24);
+        let r4_flags: Vec<bool> = (0..n_sb).map(|_| rng.chance(1, 2)).collect();
+        let ms: Vec<usize> = (0..n_sb).map(|_| rng.range_usize(1, 16)).collect();
+        let mut ord: Vec<usize> = (0..n_sb).collect();
+        ord.sort_unstable_by(|&a, &b| {
+            r4_flags[a]
+                .cmp(&r4_flags[b])
+                .then_with(|| ms[b].cmp(&ms[a]))
+                .then_with(|| a.cmp(&b))
+        });
+        let seen: BTreeSet<usize> = ord.iter().copied().collect();
+        let mut seen_r4 = false;
+        let mut ordered_ok = seen.len() == n_sb;
+        for w in ord.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            if r4_flags[a] {
+                seen_r4 = true;
+            }
+            if seen_r4 && !r4_flags[b] {
+                ordered_ok = false;
+            }
+            if r4_flags[a] == r4_flags[b] && (ms[a] < ms[b] || (ms[a] == ms[b] && a >= b)) {
+                ordered_ok = false;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + case,
+            ordered_ok,
+            "raw-first LPT stage1_order forms an exact bijection with raw strictly before R4 and descending m",
+            || format!("case={case} n_sb={n_sb} ord={ord:?}"),
+        )?;
+    }
+    checks += 1;
+
+    if !is_heavy {
+        return Ok(checks);
+    }
+
+    let d = 512usize;
+    let ff = 256usize;
+    let n_exp = 6usize;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+    let g_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let u_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+    let d_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+
+    let mut g_all = Vec::with_capacity(n_exp * ff * g_rb);
+    let mut u_all = Vec::with_capacity(n_exp * ff * u_rb);
+    let mut d_all = Vec::with_capacity(n_exp * d * d_rb);
+    for _ in 0..n_exp * ff {
+        g_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
+        u_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_x, &mut rng));
+    }
+    for _ in 0..n_exp * d {
+        d_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ff, &mut rng));
+    }
+
+    let weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_all,
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_all,
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_all,
+        clamp: 7.0,
+    };
+    let guard = TempFileGuard::new("dsv41_w5_stage1_order", seed, "gguf");
+    write_single_layer_moe_gguf(&guard, scenario, seed, n_exp, &weights)?;
+
+    let mut cfg = dummy_dsv41_engram_cfg(&mut rng);
+    cfg.block_count = 1;
+    cfg.n_embd = d;
+    cfg.n_ff_exp = ff;
+    cfg.n_expert = n_exp;
+    cfg.n_expert_used = 6;
+    cfg.swiglu_clamp_exp = vec![7.0];
+    cfg.swiglu_clamp_shexp = vec![7.0];
+
+    let gm = GgufModel::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 200, "open w5 stage1 gguf", e.to_string())
+    })?;
+    let mut moe_mixed = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 200, "from_gguf mixed", e.to_string())
+    })?;
+    moe_mixed.set_use_r4(true);
+    let exp_bytes = moe_mixed.r4_expert_bytes(0).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 200, "r4_expert_bytes", "None".to_string())
+    })?;
+    let half_cap = exp_bytes * 3;
+    moe_mixed.set_r4_evict_policy(16_000, 200);
+    moe_mixed.set_r4_limits_mode_ext(half_cap, 1, 16, true, false);
+
+    let pool4 = Dsv41CpuPool::new(4);
+    let pool3 = Dsv41CpuPool::new(3);
+    let profile_even = [100u64, 0, 90, 0, 80, 0];
+    let vram_mask = [false; 6];
+    let (pw_cnt, _) =
+        moe_mixed.prewarm_r4_from_profile(&profile_even, &vram_mask, half_cap, 2_000, 0, &pool4);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        201,
+        pw_cnt == 3
+            && moe_mixed.r4_repacked_experts() == 3
+            && moe_mixed.r4_arena_bytes() == half_cap,
+        "mixed raw+R4 setup prewarms exact 3 even experts (0,2,4) leaving (1,3,5) raw",
+        || {
+            format!(
+                "pw_cnt={pw_cnt} repacked={} arena={}/{half_cap}",
+                moe_mixed.r4_repacked_experts(),
+                moe_mixed.r4_arena_bytes()
+            )
+        },
+    )?;
+
+    for &nt in &[1usize, 2, 4, 6, 8] {
+        let cur: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(1.25)).collect();
+        let mut jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
+        for eid in 0..n_exp {
+            let m = if nt == 1 {
+                1
+            } else {
+                ((eid % 3) + 1).min(nt)
+            };
+            let mut pairs = Vec::with_capacity(m);
+            let mut used_t = BTreeSet::new();
+            for j in 0..m {
+                let mut tok = (eid * 2 + j * 3 + (seed as usize)) % nt;
+                while !used_t.insert(tok) {
+                    tok = (tok + 1) % nt;
+                }
+                let wt = 0.14 + 0.05 * ((eid + j) % 5) as f32;
+                pairs.push((tok, wt));
+            }
+            jobs.push((eid, pairs));
+        }
+
+        let oracle_out = oracle_eval_moe_jobs_scalar(&weights, &cur, nt, &jobs);
+        let mut out_fg4 = vec![0.0f32; nt * d];
+        let mut out_bg4 = vec![0.0f32; nt * d];
+        let mut out_fg3 = vec![0.0f32; nt * d];
+        let mut out_bg3 = vec![0.0f32; nt * d];
+        moe_mixed.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg4, &pool4);
+        moe_mixed.eval_cpu_jobs_bg_sync(0, &cur, nt, &jobs, 7.0, &mut out_bg4, &pool4);
+        moe_mixed.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg3, &pool3);
+        moe_mixed.eval_cpu_jobs_bg_sync(0, &cur, nt, &jobs, 7.0, &mut out_bg3, &pool3);
+
+        for i in 0..out_fg4.len() {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                210 + nt as u64,
+                out_fg4[i].to_bits() == out_bg4[i].to_bits()
+                    && out_fg3[i].to_bits() == out_bg3[i].to_bits()
+                    && out_fg4[i].to_bits() == out_fg3[i].to_bits(),
+                "mixed raw+R4 raw-first stage1_order preserves bit-exact fg == bg_sync across 3/4-worker DownRowPlan and sub64 paths",
+                || {
+                    format!(
+                        "nt={nt} i={i} fg4={} bg4={} fg3={} bg3={}",
+                        out_fg4[i], out_bg4[i], out_fg3[i], out_bg3[i]
+                    )
+                },
+            )?;
+        }
+
+        if nt == 1 {
+            let mut out_m1 = vec![0.0f32; d];
+            moe_mixed.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_m1, &pool4);
+            for i in 0..d {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    220,
+                    out_m1[i].to_bits() == out_fg4[i].to_bits(),
+                    "eval_cpu_jobs_m1_fused_fg matches eval_cpu_jobs bit-exact under mixed raw+R4 stage1_order",
+                    || format!("i={i} m1={} fg={}", out_m1[i], out_fg4[i]),
+                )?;
+            }
+        }
+
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            230 + nt as u64,
+            &format!("nt={nt} mixed raw+R4 raw-first LPT matches independent scalar oracle"),
+            &weights,
+            &cur,
+            nt,
+            &jobs,
+            &out_fg4,
+            &oracle_out,
+            5e-4,
+            5e-4,
+        )?;
+        checks += 2;
+    }
+
+    drop(moe_mixed);
+    drop(gm);
+
+    if exhaustive {
+        let d_prod = 5120usize;
+        let ff_prod = 256usize;
+        let ne_prod = 4usize;
+        let nb_xp = d_prod / QK_K;
+        let nb_ffp = ff_prod / QK_K;
+        let g_rbp = GgmlType::IQ2_XXS.nbytes(d_prod).unwrap();
+        let u_rbp = GgmlType::IQ2_XS.nbytes(d_prod).unwrap();
+        let d_rbp = GgmlType::IQ1_M.nbytes(ff_prod).unwrap();
+
+        let mut gp_all = Vec::with_capacity(ne_prod * ff_prod * g_rbp);
+        let mut up_all = Vec::with_capacity(ne_prod * ff_prod * u_rbp);
+        let mut dp_all = Vec::with_capacity(ne_prod * d_prod * d_rbp);
+        for _ in 0..ne_prod * ff_prod {
+            gp_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_xp, &mut rng));
+            up_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_xp, &mut rng));
+        }
+        for _ in 0..ne_prod * d_prod {
+            dp_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ffp, &mut rng));
+        }
+
+        let wp = MoeRawWeights {
+            d: d_prod,
+            ff: ff_prod,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &gp_all,
+            up_ty: GgmlType::IQ2_XS,
+            up_all: &up_all,
+            down_ty: GgmlType::IQ1_M,
+            down_all: &dp_all,
+            clamp: 7.0,
+        };
+        let guard_p = TempFileGuard::new("dsv41_w5_down168", seed, "gguf");
+        write_single_layer_moe_gguf(&guard_p, scenario, seed, ne_prod, &wp)?;
+        let mut cfg_p = dummy_dsv41_engram_cfg(&mut rng);
+        cfg_p.block_count = 1;
+        cfg_p.n_embd = d_prod;
+        cfg_p.n_ff_exp = ff_prod;
+        cfg_p.n_expert = ne_prod;
+        cfg_p.n_expert_used = 4;
+        cfg_p.swiglu_clamp_exp = vec![7.0];
+        cfg_p.swiglu_clamp_shexp = vec![7.0];
+
+        let gm_p = GgufModel::open(guard_p.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 300, "open 5120 gguf", e.to_string())
+        })?;
+        let mut moe_p = CpuMoeExperts::from_gguf(&gm_p, &cfg_p, 8).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 300, "from_gguf 5120", e.to_string())
+        })?;
+        moe_p.set_use_r4(true);
+        let eb_p = moe_p.r4_expert_bytes(0).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 300, "r4_expert_bytes 5120", "None".to_string())
+        })?;
+        let cap_p = eb_p * 2;
+        moe_p.set_r4_evict_policy(16_000, 200);
+        moe_p.set_r4_limits_mode_ext(cap_p, 1, 8, true, false);
+
+        let pool12 = Dsv41CpuPool::new(12);
+        let (pw_p, _) = moe_p.prewarm_r4_from_profile(
+            &[100, 0, 80, 0],
+            &[false; 4],
+            cap_p,
+            4_000,
+            0,
+            &pool12,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            301,
+            pw_p == 2 && moe_p.r4_repacked_experts() == 2,
+            "5120-wide 12-worker test prewarms exact (0,2) leaving (1,3) raw",
+            || format!("pw_p={pw_p} repacked={}", moe_p.r4_repacked_experts()),
+        )?;
+
+        for &nt in &[1usize, 4] {
+            let cur_p: Vec<f32> = (0..nt * d_prod).map(|_| rng.signed_f32(1.2)).collect();
+            let jobs_p: Vec<(usize, Vec<(usize, f32)>)> = if nt == 1 {
+                vec![
+                    (0, vec![(0, 0.30)]),
+                    (1, vec![(0, 0.25)]),
+                    (2, vec![(0, 0.20)]),
+                    (3, vec![(0, 0.25)]),
+                ]
+            } else {
+                vec![
+                    (0, vec![(0, 0.30), (2, 0.22)]),
+                    (1, vec![(0, 0.25), (1, 0.40), (3, 0.18)]),
+                    (2, vec![(1, 0.35)]),
+                    (3, vec![(2, 0.28), (3, 0.32)]),
+                ]
+            };
+            let oracle_p = oracle_eval_moe_jobs_scalar(&wp, &cur_p, nt, &jobs_p);
+            let mut out_fg = vec![0.0f32; nt * d_prod];
+            let mut out_bg = vec![0.0f32; nt * d_prod];
+            moe_p.eval_cpu_jobs(0, &cur_p, nt, &jobs_p, 7.0, &mut out_fg, &pool12);
+            moe_p.eval_cpu_jobs_bg_sync(0, &cur_p, nt, &jobs_p, 7.0, &mut out_bg, &pool12);
+            for i in 0..out_fg.len() {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    310 + nt as u64,
+                    out_fg[i].to_bits() == out_bg[i].to_bits(),
+                    "5120-wide 12-worker 168-chunk DownRowPlan matches fg == bg_sync bit-exact under mixed raw+R4 stage1_order",
+                    || format!("nt={nt} i={i} fg={} bg={}", out_fg[i], out_bg[i]),
+                )?;
+            }
+            if nt == 1 {
+                let mut out_m1 = vec![0.0f32; d_prod];
+                moe_p.eval_cpu_jobs_m1_fused_fg(0, &cur_p, &jobs_p, 7.0, &mut out_m1, &pool12);
+                for i in 0..d_prod {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        315,
+                        out_m1[i].to_bits() == out_fg[i].to_bits(),
+                        "5120-wide 12-worker m1_fused_fg matches eval_cpu_jobs bit-exact",
+                        || format!("i={i} m1={} fg={}", out_m1[i], out_fg[i]),
+                    )?;
+                }
+            }
+            check_moe_r4_vs_raw_with_tie_slack(
+                SUITE,
+                scenario,
+                seed,
+                320 + nt as u64,
+                &format!("5120-wide 12-worker nt={nt} matches scalar oracle across all 168 chunks"),
+                &wp,
+                &cur_p,
+                nt,
+                &jobs_p,
+                &out_fg,
+                &oracle_p,
+                5e-4,
+                5e-4,
+            )?;
+            checks += 2;
+        }
+        drop(moe_p);
+        drop(gm_p);
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
@@ -4770,13 +5377,14 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_dsv41_w3_fused_2row_and_q2k_r4_diff(seed, exhaustive, is_heavy)?;
         checks += run_dsv41_w4_compact_sampler_and_live_roi_diff(seed)?;
         checks += run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(seed, exhaustive, is_heavy)?;
+        checks += run_dsv41_w5_down_row_plan_and_stage1_order_diff(seed, exhaustive, is_heavy)?;
         if is_heavy {
             checks += run_moe_r4_batch_and_f64_oracle_diff(seed)?;
             checks += run_moe_fused_m1_and_nolut_diff(seed)?;
             checks += run_dsv41_w4_moe_lpt_scatter_diff(seed, exhaustive)?;
         }
         report.seeds_run += 1;
-        report.ticks_total += 32;
+        report.ticks_total += 48;
         report.checks_passed += checks;
     }
 
