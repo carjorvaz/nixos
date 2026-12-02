@@ -378,20 +378,16 @@ in
       "karabiner-elements" # STATE: Rebind right-command to right-option
       "keepingyouawake"
       "microsoft-teams"
-      "orcaslicer"
       "orion"
       "stremio"
       "stillcolor"
       "syncthing-app"
-      "telegram"
       "telegram-desktop"
       "transmission"
       "trader-workstation"
       "ukelele"
       "unnaturalscrollwheels"
-      "utm"
       "whatsapp"
-      "zen"
       "zoom"
     ];
 
@@ -586,7 +582,6 @@ in
       "${self}/profiles/home-manager/neovim.nix"
       "${self}/profiles/home-manager/ssh.nix"
       "${self}/profiles/home-manager/yt-dlp.nix"
-      "${self}/profiles/home-manager/zen.nix"
     ];
 
     home = {
