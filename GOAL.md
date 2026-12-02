@@ -56,11 +56,11 @@ score = 50 * min(1, vm_tests_passed / 6)
 | Rung | Track | Objective & Machine-Checkable Exit Criterion | Target Score | Status |
 | --- | --- | --- | ---: | --- |
 | `R0` | `air-eval-hygiene` | Measured baseline (`validate_s=215.4`, `checks_eval_s=67.7`, `lock=68`, `strict=59.8%`, `unverified=6`, `ruff=272`, `vm=2`) | `36.8` | BASELINE |
-| `R1` | `air-eval-hygiene` | Batch `checks.x86_64-linux.*.drvPath` (`67.7s -> ~15s`) + parallel host evals (`-P 4`) + expand `shellcheck` -> `validate_s <= 75s` | `>= 47.0` | IN PROGRESS |
-| `R2` | `air-eval-hygiene` | Prune parked inputs/profiles (`hermes-agent`, `ik-llama`, `llmClusterLive`), scope overlays to `trajanus`, deduplicate `.follows` -> `flake_lock_nodes <= 42`, `nixpkgs_dups <= 5`, `validate_s <= 45s` | `>= 60.0` | IN PROGRESS |
-| `R3` | `air-eval-hygiene` | Fix live profile bugs (`strata-lease`, `strata-telemetry`, `valetudo`, quoting), add assertions to all 6 unverified profiles + `checks/fleet-invariants.nix` -> `unverified_active_profiles == 0`, `strict_option_pct >= 85%` | `>= 76.0` | IN PROGRESS |
-| `R4` | `air-eval-hygiene` | Fast `evalModules` preset matrix in `checks/tiberius-infer.nix` (`16.25s -> <= 3s`), zero `ruff` errors + wire `ruff check` into `validate --strict` -> `ruff_errors == 0`, `validate_s <= 35s` | `>= 92.0` | IN PROGRESS |
-| `R5` | `linux-closure` | Run all 6 `runNixOSTest` VM checks on `trajanus`/`pius` (`vm_tests: 2 -> 6`) and record per-host `nix path-info` closure baselines + `dix` regression gate | `>= 85.0` | OPEN |
+| `R1` | `air-eval-hygiene` | Batch `checks.x86_64-linux.*.drvPath` (`67.7s -> ~15s`) + parallel host evals (`-P 4`) + expand `shellcheck` -> `validate_s <= 75s` | `>= 47.0` | DONE (`air-eval-hygiene = 99.8 / 100.0`, `validate_s = 22.93s`, `checks_eval_s = 17.65s`, `009399f`) |
+| `R2` | `air-eval-hygiene` | Prune parked inputs/profiles (`hermes-agent`, `ik-llama`, `llmClusterLive`), scope overlays to `trajanus`, deduplicate `.follows` -> `flake_lock_nodes <= 42`, `nixpkgs_dups <= 5`, `validate_s <= 45s` | `>= 60.0` | DONE (`air-eval-hygiene = 99.8 / 100.0`, `lock = 32`, `dups = 5`, `validate_s = 22.93s`, `009399f`) |
+| `R3` | `air-eval-hygiene` | Fix live profile bugs (`strata-lease`, `strata-telemetry`, `valetudo`, quoting), add assertions to all 6 unverified profiles + `checks/fleet-invariants.nix` -> `unverified_active_profiles == 0`, `strict_option_pct >= 85%` | `>= 76.0` | DONE (`air-eval-hygiene = 99.8 / 100.0`, `strict = 99.4%` [`166/167`], `unverified = 0`, `009399f`) |
+| `R4` | `air-eval-hygiene` | Fast `evalModules` preset matrix in `checks/tiberius-infer.nix` (`16.25s -> <= 3s`), zero `ruff` errors + wire `ruff check` into `validate --strict` -> `ruff_errors == 0`, `validate_s <= 35s` | `>= 92.0` | DONE (`air-eval-hygiene = 99.8 / 100.0`, `validate_s = 22.93s`, `lock = 32`, `dups = 5`, `strict = 99.4%`, `unverified = 0`, `ruff = 0`, `009399f`) |
+| `R5` | `linux-closure` | Run all 6 `runNixOSTest` VM checks on `trajanus`/`pius` (`vm_tests: 2 -> 6`) and record per-host `nix path-info` closure baselines + `dix` regression gate | `>= 85.0` | BASELINE (`85.7 >= 85.0`; `6/6` VM tests PASS & `5/5` closures measured on `trajanus`; `hadrianus` `3730.27 MiB` & `pius-unlock-bridge` `1714.51 MiB` firmware+registry diet open to clear `<= 2048 / <= 1024 MiB` `accepted` caps; `009399f`) |
 
 ## 5. Commands
 
