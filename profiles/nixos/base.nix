@@ -10,38 +10,13 @@ args@{
 
 let
   isUnstableChannel = args.isUnstableChannel or false;
+  sharedPkgs = args.sharedPkgs or null;
+  allowedUnfree = args.allowedUnfree or [ ];
   bootstrapPassword = config.cjv.bootstrap.initialHashedPassword;
   loginPasswordFile = config.age.secrets.cjvHashedPassword.path;
   hasCoredumpSettings = options.systemd.coredump ? settings;
   hasJournaldSettings = options.services.journald ? settings;
   hasManCacheEnable = lib.versionAtLeast lib.version "26.05pre";
-
-  allowedUnfree = [
-    "claude-code"
-    # CUDA toolkit/runtime pieces for Beellama, NInfer and the Turing vLLM port.
-    # FlashInfer's JIT also includes cuRAND headers.
-    # All unfree under the same NVIDIA EULA.
-    "cuda_cccl"
-    "cuda_cudart"
-    "cuda_nvcc"
-    "cuda_nvtx"
-    "discord"
-    "discord-unwrapped"
-    "ib-tws"
-    "ib-tws-unwrapped"
-    "libcublas"
-    "libcurand"
-    "libnvjitlink"
-    "libnvvm"
-    "nvidia-kernel-modules"
-    # NVIDIA 610.43.03 firmware images fetched at build time for the volatile
-    # TU102 tensor-core unlock (pkgs/turing-unlock; never committed).
-    "turing-unlock-firmware"
-    "nvidia-persistenced"
-    "nvidia-settings"
-    "nvidia-x11"
-    "open-webui"
-  ];
 
   # Automatically import all .nix files from modules/nixos
   nixosModules =
@@ -220,25 +195,31 @@ in
     daemonIOSchedPriority = 7;
   };
 
-  nixpkgs = {
-    config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
+  nixpkgs =
+    if sharedPkgs != null then
+      {
+        pkgs = sharedPkgs;
+      }
+    else
+      {
+        config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
 
-    overlays = [
-      (_final: prev: {
-        # Hosts already evaluated from nixpkgs-unstable (e.g. trajanus) reuse
-        # `prev` directly instead of instantiating a second full nixpkgs-unstable
-        # fixpoint; using `prev` (not `final`) avoids self-referential recursion.
-        unstable =
-          if isUnstableChannel then
-            prev
-          else
-            import inputs.nixpkgs-unstable {
-              system = prev.stdenv.hostPlatform.system;
-              config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
-            };
-      })
-    ];
-  };
+        overlays = [
+          (_final: prev: {
+            # Hosts already evaluated from nixpkgs-unstable (e.g. trajanus) reuse
+            # `prev` directly instead of instantiating a second full nixpkgs-unstable
+            # fixpoint; using `prev` (not `final`) avoids self-referential recursion.
+            unstable =
+              if isUnstableChannel then
+                prev
+              else
+                import inputs.nixpkgs-unstable {
+                  system = prev.stdenv.hostPlatform.system;
+                  config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
+                };
+          })
+        ];
+      };
 
   programs = {
     htop.enable = true;

@@ -188,19 +188,19 @@ in
     package = lib.mkPackageOption pkgs "firecrawl" { };
 
     user = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[a-z_][a-z0-9_-]*$";
       default = "firecrawl";
       description = "User account running the Firecrawl services.";
     };
 
     group = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[a-z_][a-z0-9_-]*$";
       default = "firecrawl";
       description = "Group account running the Firecrawl services.";
     };
 
     bindAddress = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[^[:space:]]+$";
       default = "127.0.0.1";
       description = "Address the Firecrawl API server binds to.";
     };
@@ -245,13 +245,13 @@ in
     };
 
     publicUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching "^[A-Za-z0-9.-]+$");
       default = null;
       description = "Public/private DNS name for FIRECRAWL_APP_* environment values.";
     };
 
     playwrightMicroserviceUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching "^https?://[^[:space:]]+$");
       default = null;
       description = "Optional Firecrawl Playwright microservice URL.";
     };
@@ -281,7 +281,9 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (
+        lib.types.either lib.types.path (lib.types.strMatching "^-?/[^[:space:]]+$")
+      );
       default = null;
       description = "Optional systemd EnvironmentFile for secrets such as upstream API keys.";
     };
@@ -294,19 +296,19 @@ in
       };
 
       database = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.strMatching "^[a-zA-Z_][a-zA-Z0-9_-]*$";
         default = "firecrawl";
         description = "PostgreSQL database used by Firecrawl NUQ queues.";
       };
 
       user = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "firecrawl";
         description = "PostgreSQL user used by Firecrawl NUQ queues.";
       };
 
       bind = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.strMatching "^[^[:space:]]+$";
         default = "127.0.0.1";
         description = "PostgreSQL TCP listen/connect address used when postgresql.socketDirectory is null and postgresql.url is not set.";
       };
@@ -318,7 +320,7 @@ in
       };
 
       socketDirectory = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr (lib.types.strMatching "^/[^[:space:]]+$");
         default = "/run/postgresql";
         description = ''
           Local PostgreSQL Unix socket directory used when postgresql.url is not
@@ -327,7 +329,7 @@ in
       };
 
       url = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr (lib.types.strMatching "^postgres(ql)?://[^[:space:]]+$");
         default = null;
         description = "External NUQ PostgreSQL connection URL. When set, Firecrawl uses this and the local PostgreSQL setup may be disabled.";
       };
@@ -341,7 +343,7 @@ in
       };
 
       bind = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.strMatching "^[^[:space:]]+$";
         default = "127.0.0.1";
         description = "RabbitMQ bind address used when rabbitmq.url is not set.";
       };
@@ -353,7 +355,7 @@ in
       };
 
       url = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr (lib.types.strMatching "^amqps?://[^[:space:]]+$");
         default = null;
         description = "External RabbitMQ AMQP URL. When set, Firecrawl uses this and the local RabbitMQ server may be disabled.";
       };
@@ -367,13 +369,13 @@ in
       };
 
       serverName = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.strMatching "^[a-zA-Z0-9_-]*$";
         default = "firecrawl";
         description = "Name of the NixOS Redis server instance.";
       };
 
       bind = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.strMatching "^[^[:space:]]+$";
         default = "127.0.0.1";
         description = "Redis bind address used when redis.url is not set.";
       };
@@ -385,7 +387,7 @@ in
       };
 
       url = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr (lib.types.strMatching "^rediss?://[^[:space:]]+$");
         default = null;
         description = "External Redis URL. When set, Firecrawl uses this and the local Redis server may be disabled.";
       };

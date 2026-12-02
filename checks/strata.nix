@@ -30,14 +30,59 @@ let
   dflash2LinkExec = lib.findFirst (lib.hasInfix "strata-link-dflash2") "" (
     strataTiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStartPre or [ ]
   );
-  udIq2Tiberius = strataTiberius.extendModules {
+  udIq2Eval = lib.evalModules {
+    specialArgs = { inherit pkgs; };
     modules = [
-      { services.tiberius-strata.lane = lib.mkForce "ud-iq2_xs"; }
+      ../profiles/nixos/strata.nix
+      {
+        options = {
+          assertions = lib.mkOption {
+            type = lib.types.listOf lib.types.anything;
+            default = [ ];
+          };
+          warnings = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+          };
+          hardware.nvidia.package = lib.mkOption {
+            type = lib.types.anything;
+            default = tiberius.config.hardware.nvidia.package;
+          };
+          environment.systemPackages = lib.mkOption {
+            type = lib.types.listOf lib.types.anything;
+            default = [ ];
+          };
+          fileSystems = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+          systemd.services = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+          services.logrotate.settings = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
+        };
+        config.services.tiberius-strata = {
+          enable = true;
+          package = tiberius.config.services.tiberius-strata.package;
+          lane = "ud-iq2_xs";
+          context = 262144;
+          formatOptane = false;
+          kv = "int8";
+          mmapExperts = false;
+          conversationCacheMib = 16384;
+          parallel = 1;
+        };
+      }
     ];
   };
-  udIq2StrataUnit = udIq2Tiberius.config.systemd.units."tiberius-strata.service".text or "";
-  udIq2ExecStart =
-    udIq2Tiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
+  udIq2WantsMounts = lib.toList (
+    udIq2Eval.config.systemd.services.tiberius-strata.unitConfig.WantsMountsFor or [ ]
+  );
+  udIq2ExecStart = udIq2Eval.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
 
   # The rendered unit file separates sections with a blank line, so the body of a
   # section runs from its header line up to the first blank or "[Header]" line.
@@ -135,7 +180,7 @@ let
       lib.optional (!(lib.hasInfix "strata-link-dflash2" serviceSection))
         "tiberius-strata.service [Service] ExecStartPre= must link /optane-pool/dflash2 via strata-link-dflash2"
     ++ lib.optional (
-      !(lib.hasInfix "/data/strata-models" (sectionOf "Unit" udIq2StrataUnit))
+      !(builtins.elem "/data/strata-models" udIq2WantsMounts)
     ) "ud-iq2_xs lane must include /data/strata-models in WantsMountsFor="
     ++ lib.optional (
       !(lib.hasInfix "StartLimitIntervalSec=600" unitSection)
@@ -170,6 +215,11 @@ let
     ++ lib.optional (
       !(lib.hasInfix "PartOf=tiberius-strata.service" leaseUnitSection)
     ) "tiberius-strata-lease.service [Unit] must set PartOf=tiberius-strata.service"
+    ++ lib.optional (lib.hasInfix "WantedBy=" leaseUnit) "tiberius-strata-lease.service must not set WantedBy= (avoids Wants/BindsTo restart-storm loop on ExecStartPre failure)"
+    ++
+      lib.optional
+        (!(lib.hasInfix "systemctl start --no-block tiberius-strata-lease.service" serviceSection))
+        "tiberius-strata.service [Service] ExecStartPost= must start tiberius-strata-lease.service after ExecStartPre passes"
     ++ lib.optional (
       !(lib.hasInfix "tiberius-infer.service" leaseConflictsLine)
       || !(lib.hasInfix "tiberius-qwen38.service" leaseConflictsLine)

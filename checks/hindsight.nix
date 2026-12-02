@@ -30,26 +30,6 @@ let
   defaultPackageSupportsLocalMl = pkgs.hindsight.passthru.supportsLocalMl or null;
   localOnnxPackageSupportsLocalMl = localOnnxHindsightPackage.passthru.supportsLocalMl or null;
 
-  mkHindsightConfig =
-    hindsightConfig:
-    lib.nixosSystem {
-      system = pkgs.stdenv.hostPlatform.system;
-      modules = [
-        hindsightModule
-        {
-          nixpkgs.pkgs = pkgs;
-          services.hindsight = {
-            enable = true;
-            package = pkgs.hindsight;
-            databaseUrl = expectedLocalDatabaseUrl;
-            embeddingsOpenAIApiKeyFile = "/run/keys/hindsight-embeddings-openai";
-          }
-          // hindsightConfig;
-          system.stateVersion = "25.11";
-        }
-      ];
-    };
-
   mkHindsightAssertionConfig =
     hindsightConfig:
     lib.evalModules {
@@ -85,6 +65,10 @@ let
                 type = lib.types.attrsOf lib.types.anything;
                 default = { };
               };
+              services.postgresql.enable = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+              };
               systemd.tmpfiles.rules = lib.mkOption {
                 type = lib.types.listOf lib.types.str;
                 default = [ ];
@@ -109,6 +93,8 @@ let
         )
       ];
     };
+
+  mkHindsightConfig = mkHindsightAssertionConfig;
 
   minimalConfig = mkHindsightConfig { };
 

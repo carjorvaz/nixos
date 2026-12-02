@@ -31,7 +31,7 @@
     # Keep nixpkgs unfollowed to preserve lantian binary cache hits.
     nix-cachyos-kernel = {
       url = "github:xddxdd/nix-cachyos-kernel/release";
-      inputs.flake-compat.follows = "simple-nixos-mailserver/flake-compat";
+      inputs.flake-compat.follows = "";
       inputs.flake-parts.follows = "llm-agents/flake-parts";
     };
 
@@ -51,23 +51,34 @@
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs-unstable";
 
-    home-manager-darwin.url = "github:nix-community/home-manager";
-    home-manager-darwin.inputs.nixpkgs.follows = "nixpkgs-darwin";
-
     impermanence = {
       url = "github:nix-community/impermanence";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
     };
 
+    # Host uses nixpkgs pkgs.niri and pkgs.xwayland-satellite; only KDL modules are imported.
     niri = {
       url = "github:sodiboo/niri-flake";
-      inputs.nixpkgs.follows = "nixpkgs-unstable";
-      inputs.nixpkgs-stable.follows = "nixpkgs";
+      inputs = {
+        nixpkgs.follows = "nixpkgs-unstable";
+        nixpkgs-stable.follows = "nixpkgs";
+        niri-stable.follows = "";
+        niri-unstable.follows = "";
+        xwayland-satellite-stable.follows = "";
+        xwayland-satellite-unstable.follows = "";
+      };
     };
 
-    simple-nixos-mailserver.url = "gitlab:simple-nixos-mailserver/nixos-mailserver/nixos-26.05";
-    simple-nixos-mailserver.inputs.nixpkgs.follows = "nixpkgs";
+    simple-nixos-mailserver = {
+      url = "gitlab:simple-nixos-mailserver/nixos-mailserver/nixos-26.05";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        blobs.follows = "";
+        flake-compat.follows = "";
+        git-hooks.follows = "";
+      };
+    };
 
     olx-scraper.url = "github:carjorvaz/olx-scraper-rs";
     olx-scraper.inputs.nixpkgs.follows = "nixpkgs-unstable";
@@ -95,12 +106,20 @@
       inputs.flake-utils.follows = "ott-rs/flake-utils";
     };
 
-    llm-agents.url = "github:numtide/llm-agents.nix";
+    # Hosts consume overlays.shared-nixpkgs with non-bun packages only.
+    llm-agents = {
+      url = "github:numtide/llm-agents.nix";
+      inputs = {
+        nixpkgs.follows = "nixpkgs-unstable";
+        bun2nix.follows = "";
+        treefmt-nix.follows = "";
+      };
+    };
 
     tuxedo-nixos = {
       url = "github:sund3RRR/tuxedo-nixos";
       inputs.nixpkgs.follows = "nixpkgs-unstable";
-      inputs.flake-compat.follows = "simple-nixos-mailserver/flake-compat";
+      inputs.flake-compat.follows = "";
     };
   };
 
@@ -149,6 +168,23 @@
 
       localPackagesOverlay = final: _: mkLocalPackages final;
 
+      mkLocalPackagesPkgs =
+        system:
+        import (localPackagesNixpkgs system) {
+          inherit system;
+          config = localPackagesNixpkgsConfig;
+          overlays = [ localPackagesOverlay ];
+        };
+
+      # Memoize per-system local-package nixpkgs across checks, devShells, and packages.
+      localPkgsBySystem = inputs.nixpkgs.lib.genAttrs [
+        "aarch64-darwin"
+        "x86_64-darwin"
+        "x86_64-linux"
+      ] mkLocalPackagesPkgs;
+
+      getLocalPackagesPkgs = system: localPkgsBySystem.${system} or (mkLocalPackagesPkgs system);
+
       # Allow the unfree runtimes required by exposed local packages, without
       # broadening host-level package policy.
       localPackagesNixpkgsConfig = {
@@ -170,15 +206,79 @@
           ];
       };
 
-      baseModules = [
+      # Host-level unfree allowlist shared across base NixOS hosts so stable
+      # x86_64-linux hosts can reuse one memoized nixpkgs fixpoint instead of
+      # evaluating separate nixpkgs + nixpkgs-unstable instances per host.
+      hostAllowedUnfree = [
+        "claude-code"
+        # CUDA toolkit/runtime pieces for Beellama, NInfer and the Turing vLLM port.
+        # FlashInfer's JIT also includes cuRAND headers.
+        # All unfree under the same NVIDIA EULA.
+        "cuda_cccl"
+        "cuda_cudart"
+        "cuda_nvcc"
+        "cuda_nvtx"
+        "discord"
+        "discord-unwrapped"
+        "ib-tws"
+        "ib-tws-unwrapped"
+        "libcublas"
+        "libcurand"
+        "libnvjitlink"
+        "libnvvm"
+        "nvidia-kernel-modules"
+        # NVIDIA 610.43.03 firmware images fetched at build time for the volatile
+        # TU102 tensor-core unlock (pkgs/turing-unlock; never committed).
+        "turing-unlock-firmware"
+        "nvidia-persistenced"
+        "nvidia-settings"
+        "nvidia-x11"
+        "open-webui"
+      ];
+
+      sharedUnstableX86Pkgs = import inputs.nixpkgs-unstable {
+        system = "x86_64-linux";
+        config.allowUnfreePredicate = pkg: builtins.elem (inputs.nixpkgs.lib.getName pkg) hostAllowedUnfree;
+      };
+
+      sharedStableX86Pkgs = import inputs.nixpkgs {
+        system = "x86_64-linux";
+        config.allowUnfreePredicate = pkg: builtins.elem (inputs.nixpkgs.lib.getName pkg) hostAllowedUnfree;
+        overlays = [
+          localPackagesOverlay
+          (_final: _prev: { unstable = sharedUnstableX86Pkgs; })
+        ];
+      };
+
+      sharedTrajanusPkgs = import inputs.nixpkgs-unstable {
+        system = "x86_64-linux";
+        config.allowUnfreePredicate = pkg: builtins.elem (inputs.nixpkgs.lib.getName pkg) hostAllowedUnfree;
+        overlays = [
+          localPackagesOverlay
+          inputs.llm-agents.overlays.shared-nixpkgs
+          # `pinned` keeps cachyosKernels on the kernel flake's own nixpkgs — the
+          # revision its Hydra/Attic builds were made against. The default overlay
+          # drifts onto our nixpkgs, which turns cache hits into local kernel
+          # builds. The `release` input only advances to revisions whose CI jobs
+          # succeeded; bumping to master can force local LTO builds.
+          inputs.nix-cachyos-kernel.overlays.pinned
+          inputs.tuxedo-nixos.overlays.default
+          inputs.niri.overlays.niri
+          (_self: super: {
+            vscodium = super.vscodium.override {
+              commandLineArgs = "--password-store=gnome-libsecret";
+            };
+          })
+          (_final: prev: { unstable = prev; })
+        ];
+      };
+
+      sharedStableBaseModules = [
         inputs.agenix.nixosModules.default
         inputs.disko.nixosModules.disko
         inputs.lanzaboote.nixosModules.lanzaboote
         inputs.impermanence.nixosModule
         {
-          nixpkgs.overlays = [
-            localPackagesOverlay
-          ];
           programs = {
             command-not-found.enable = false;
           };
@@ -186,14 +286,17 @@
         }
       ];
 
+      sharedStableSpecialArgs = {
+        inherit inputs self;
+        allowedUnfree = hostAllowedUnfree;
+        sharedPkgs = sharedStableX86Pkgs;
+      };
+
       desktopModules = [
         inputs.niri.nixosModules.niri
         inputs.nix-flatpak.nixosModules.nix-flatpak
         inputs.home-manager.nixosModules.home-manager
         {
-          nixpkgs.overlays = [
-            inputs.llm-agents.overlays.shared-nixpkgs
-          ];
           home-manager = {
             useGlobalPkgs = true;
             useUserPackages = true;
@@ -226,8 +329,8 @@
       nixosConfigurations = {
         hadrianus = inputs.nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
-          specialArgs = { inherit inputs self; };
-          modules = baseModules ++ [
+          specialArgs = sharedStableSpecialArgs;
+          modules = sharedStableBaseModules ++ [
             ./hosts/hadrianus.nix
             ./disko/base.nix
             ./disko/encryption.nix
@@ -241,8 +344,8 @@
 
         pius = inputs.nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
-          specialArgs = { inherit inputs self; };
-          modules = baseModules ++ [
+          specialArgs = sharedStableSpecialArgs;
+          modules = sharedStableBaseModules ++ [
             inputs.ott-rs.nixosModules.ott-rs
             inputs.strava-trophy-rs.nixosModules.terreno
             inputs.olx-scraper.nixosModules.default
@@ -282,8 +385,8 @@
 
         julius = inputs.nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
-          specialArgs = { inherit inputs self; };
-          modules = baseModules ++ [
+          specialArgs = sharedStableSpecialArgs;
+          modules = sharedStableBaseModules ++ [
             ./hosts/julius.nix
             ./disko/base.nix
             impermanenceBaseModule
@@ -295,8 +398,8 @@
 
         tiberius = inputs.nixpkgs.lib.nixosSystem {
           system = "x86_64-linux";
-          specialArgs = { inherit inputs self; };
-          modules = baseModules ++ [
+          specialArgs = sharedStableSpecialArgs;
+          modules = sharedStableBaseModules ++ [
             ./hosts/tiberius.nix
             ./disko/tiberius.nix
             impermanenceBaseModule
@@ -313,24 +416,19 @@
           system = "x86_64-linux";
           specialArgs = {
             inherit inputs self;
+            allowedUnfree = hostAllowedUnfree;
             isUnstableChannel = true;
+            sharedPkgs = sharedTrajanusPkgs;
           };
           modules =
-            baseModules
+            sharedStableBaseModules
             ++ desktopModules
             ++ [
-              {
-                nixpkgs.overlays = [
-                  # `pinned` keeps cachyosKernels on the kernel flake's own nixpkgs — the
-                  # revision its Hydra/Attic builds were made against. The default overlay
-                  # drifts onto our nixpkgs, which turns cache hits into local kernel
-                  # builds. The `release` input only advances to revisions whose CI jobs
-                  # succeeded; bumping to master can force local LTO builds.
-                  inputs.nix-cachyos-kernel.overlays.pinned
-                ];
-              }
               inputs.nixos-hardware.nixosModules.tuxedo-infinitybook-pro14-gen9-amd
-              inputs.tuxedo-nixos.nixosModules.default
+              # Import the hardware module directly because its overlay is already
+              # applied in sharedTrajanusPkgs (avoids re-evaluating nixpkgs-unstable
+              # for each specialisation).
+              "${inputs.tuxedo-nixos}/modules/tuxedo-control-center.nix"
               ./hosts/trajanus.nix
               ./disko/base.nix
               ./disko/desktop.nix
@@ -349,7 +447,7 @@
         specialArgs = { inherit inputs self; };
         modules = [
           inputs.agenix.darwinModules.default
-          inputs.home-manager-darwin.darwinModules.home-manager
+          inputs.home-manager.darwinModules.home-manager
           {
             home-manager = {
               useGlobalPkgs = true;
@@ -372,11 +470,7 @@
           mkRepoHarnessChecks =
             system:
             let
-              pkgs = import (localPackagesNixpkgs system) {
-                inherit system;
-                config = localPackagesNixpkgsConfig;
-                overlays = [ localPackagesOverlay ];
-              };
+              pkgs = getLocalPackagesPkgs system;
             in
             (import ./checks/repository-harness.nix {
               inherit pkgs;
@@ -394,12 +488,7 @@
         // {
           x86_64-linux =
             let
-              system = "x86_64-linux";
-              pkgs = import inputs.nixpkgs {
-                inherit system;
-                config = localPackagesNixpkgsConfig;
-                overlays = [ localPackagesOverlay ];
-              };
+              pkgs = getLocalPackagesPkgs "x86_64-linux";
             in
             (import ./checks/repository-harness.nix {
               inherit pkgs;
@@ -438,6 +527,7 @@
             // (import ./checks/vm-hadrianus-edge.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
+              blockyPackage = sharedUnstableX86Pkgs.blocky;
             })
             // (import ./checks/vm-tiberius-gpu-lanes.nix {
               inherit pkgs;
@@ -463,11 +553,7 @@
           (
             system:
             let
-              pkgs = import (localPackagesNixpkgs system) {
-                inherit system;
-                config = localPackagesNixpkgsConfig;
-                overlays = [ localPackagesOverlay ];
-              };
+              pkgs = getLocalPackagesPkgs system;
             in
             {
               default = pkgs.mkShellNoCC {
@@ -494,14 +580,7 @@
           );
 
       packages = inputs.nixpkgs.lib.genAttrs inputs.nixpkgs.lib.systems.flakeExposed (
-        system:
-        let
-          pkgs = import (localPackagesNixpkgs system) {
-            inherit system;
-            config = localPackagesNixpkgsConfig;
-          };
-        in
-        availableLocalPackages pkgs
+        system: availableLocalPackages (getLocalPackagesPkgs system)
       );
     };
 }

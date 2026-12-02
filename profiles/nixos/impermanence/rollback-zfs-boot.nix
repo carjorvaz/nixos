@@ -7,9 +7,10 @@
 let
   cfg = config.cjv.impermanence.zfsBootRollback;
   shutdownRollbackActive = config.cjv.impermanence.zfsShutdownRollback.enable or false;
-  isValidDataset = ds: builtins.match "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$" ds != null;
-  isValidSnapshot =
-    snap: builtins.match "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+@[a-zA-Z0-9._:-]+$" snap != null;
+  datasetPattern = "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$";
+  snapshotPattern = "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+@[a-zA-Z0-9._:-]+$";
+  isValidDataset = ds: builtins.match datasetPattern ds != null;
+  isValidSnapshot = snap: builtins.match snapshotPattern snap != null;
   pool =
     if cfg.rootDataset == null then null else builtins.elemAt (lib.splitString "/" cfg.rootDataset) 0;
   snapshot =
@@ -24,7 +25,7 @@ in
 {
   options.cjv.impermanence.zfsBootRollback = {
     rootDataset = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching datasetPattern);
       default = null;
       example = "zlocal/root";
       description = ''
@@ -34,7 +35,7 @@ in
     };
 
     blankSnapshot = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching snapshotPattern);
       default = null;
       example = "zlocal/root@blank";
       description = ''

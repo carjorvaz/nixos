@@ -1,6 +1,7 @@
 {
   pkgs,
   lib,
+  blockyPackage ? pkgs.unstable.blocky,
 }:
 
 let
@@ -69,7 +70,7 @@ let
         qname, qtype, qclass, qend = parse_question(data)
         question = data[12:qend]
         resp_flags = 0x8400 | (flags & 0x0100) | 0x0080
-        if qname == "split.test" and qtype == 1 and qclass == 1:
+        if qname == "split-dns.vaz.one" and qtype == 1 and qclass == 1:
             answer = (
                 b"\xc0\x0c"
                 + struct.pack("!HHIH", 1, 1, 60, 4)
@@ -301,7 +302,7 @@ in
 
         services = {
           blocky = {
-            package = pkgs.blocky;
+            package = blockyPackage;
             settings = {
               conditional.mapping = lib.mkForce { };
               upstreams.groups.default = lib.mkForce [ "${piusTailnetIp}:5353" ];
@@ -475,9 +476,9 @@ in
     testScript = ''
       import json
 
-      start_all()
-
       try:
+          # Boot piusStub first so blocky's startup upstream probe sees live DNS/HTTP listeners.
+          piusStub.start()
           piusStub.wait_for_unit("multi-user.target", timeout=120)
           for unit in [
               "pius-http-stub.service",
@@ -486,7 +487,12 @@ in
           ]:
               piusStub.wait_for_unit(unit, timeout=60)
           piusStub.wait_until_succeeds("ss -ltn | grep -F '${piusTailnetIp}:80'", timeout=30)
+          piusStub.wait_until_succeeds("ss -lun | grep -F '${piusTailnetIp}:5353'", timeout=30)
+          piusStub.wait_until_succeeds("ss -ltn | grep -F '${piusTailnetIp}:5353'", timeout=30)
+          piusStub.wait_until_succeeds("ss -lun | grep -F '${piusTailnetIp}:5354'", timeout=30)
+          piusStub.wait_until_succeeds("ss -ltn | grep -F '${piusTailnetIp}:5354'", timeout=30)
 
+          bastion.start()
           for unit in [
               "systemd-resolved.service",
               "blocky.service",
@@ -502,9 +508,9 @@ in
           with subtest("blocky and unbound coexist on port 53 with split resolution"):
               bastion.wait_until_succeeds("ss -lun | grep -F '127.0.0.1:53'", timeout=30)
               bastion.wait_until_succeeds("ss -lun | grep -F '127.0.0.4:53'", timeout=30)
-              assert bastion.succeed("dig +short +time=3 @127.0.0.1 split.test A").strip() == "${blockyAnswerIp}"
-              assert bastion.succeed("dig +short +time=3 @127.0.0.4 split.test A").strip() == "${unboundAnswerIp}"
-              assert bastion.succeed("dig +short +time=3 split.test A").strip() == "${blockyAnswerIp}"
+              assert bastion.succeed("dig +short +time=3 @127.0.0.1 split-dns.vaz.one A").strip() == "${blockyAnswerIp}"
+              assert bastion.succeed("dig +short +time=3 @127.0.0.4 split-dns.vaz.one A").strip() == "${unboundAnswerIp}"
+              assert bastion.succeed("dig +short +time=3 split-dns.vaz.one A").strip() == "${blockyAnswerIp}"
 
               postfix_pid = bastion.succeed("systemctl show -p MainPID --value postfix.service").strip()
               assert postfix_pid.isdigit() and int(postfix_pid) > 1
@@ -512,13 +518,22 @@ in
                   f"nsenter -t {postfix_pid} -m grep -Fx 'nameserver 127.0.0.4' /run/systemd/resolve/stub-resolv.conf"
               )
               ns_answer = bastion.succeed(
-                  f"nsenter -t {postfix_pid} -m dig +short +time=3 split.test A"
+                  f"nsenter -t {postfix_pid} -m dig +short +time=3 split-dns.vaz.one A"
               ).strip()
               assert ns_answer == "${unboundAnswerIp}", f"expected postfix namespace to resolve via unbound, got {ns_answer!r}"
 
           with subtest("mail stack OOM kill recovery on redis-rspamd and rspamd"):
+              smtp_probe = (
+                  "${pkgs.python3}/bin/python3 -c "
+                  "\"import socket; "
+                  "s = socket.create_connection(('127.0.0.1', 25), timeout=5); "
+                  "b = s.recv(1024).decode('ascii', 'replace'); "
+                  "assert b.startswith('220 '), repr(b); "
+                  "s.sendall(b'QUIT' + bytes([13, 10])); "
+                  "s.recv(1024); s.close()\""
+              )
               bastion.wait_until_succeeds("ss -ltn | grep -F '127.0.0.1:25'", timeout=30)
-              bastion.succeed("printf 'QUIT\\r\\n' | nc -w 5 127.0.0.1 25 | grep -q '^220 '")
+              bastion.succeed(smtp_probe)
 
               redis_pid_before = bastion.succeed("systemctl show -p MainPID --value redis-rspamd.service").strip()
               bastion.succeed("systemctl kill -s KILL redis-rspamd.service")
@@ -529,7 +544,7 @@ in
               )
               bastion.wait_for_unit("rspamd.service", timeout=60)
               bastion.wait_for_unit("postfix.service", timeout=60)
-              bastion.wait_until_succeeds("printf 'QUIT\\r\\n' | nc -w 5 127.0.0.1 25 | grep -q '^220 '", timeout=30)
+              bastion.wait_until_succeeds(smtp_probe, timeout=30)
 
               rspamd_pid_before = bastion.succeed("systemctl show -p MainPID --value rspamd.service").strip()
               bastion.succeed("systemctl kill -s KILL rspamd.service")
@@ -539,7 +554,7 @@ in
                   timeout=60,
               )
               bastion.wait_for_unit("postfix.service", timeout=60)
-              bastion.wait_until_succeeds("printf 'QUIT\\r\\n' | nc -w 5 127.0.0.1 25 | grep -q '^220 '", timeout=30)
+              bastion.wait_until_succeeds(smtp_probe, timeout=30)
 
           with subtest("nginx bastion enforces auth, method, traversal, and Host rewrite"):
               bastion.wait_until_succeeds("ss -ltn | grep -F ':443'", timeout=30)

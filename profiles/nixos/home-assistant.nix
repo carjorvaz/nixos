@@ -2,7 +2,7 @@
 
 let
   cfg = config.cjv.homeAssistant;
-  fqdnType = lib.types.strMatching "^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$";
+  fqdnPattern = "^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$";
   serverHosts = if builtins.isList cfg.serverHost then cfg.serverHost else [ cfg.serverHost ];
   loopbackReachable = builtins.any (h: h == "127.0.0.1" || h == "0.0.0.0") serverHosts;
   extraHttp = cfg.extraConfig.http or { };
@@ -10,7 +10,7 @@ in
 {
   options.cjv.homeAssistant = {
     domain = lib.mkOption {
-      type = fqdnType;
+      type = lib.types.strMatching fqdnPattern;
       default = "home-assistant.${config.networking.hostName}.vaz.ovh";
       description = "External DNS name used for this host's Home Assistant instance.";
     };

@@ -11,31 +11,31 @@ let
   inherit (cfg) privatePath;
   tmPath = cfg.timeMachinePath;
   tmDataset = cfg.timeMachineDataset;
-  zfsDatasetType = lib.types.strMatching "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$";
-  absPathType = lib.types.strMatching "^/[^[:space:]]+$";
+  zfsDatasetPattern = "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$";
+  absPathPattern = "^/[^[:space:]]+$";
 in
 {
   options.cjv.storage.pius.samba = {
     privateDataset = lib.mkOption {
-      type = zfsDatasetType;
+      type = lib.types.strMatching zfsDatasetPattern;
       default = "zsafe/samba";
       description = "ZFS dataset backing the private Samba share.";
     };
 
     privatePath = lib.mkOption {
-      type = absPathType;
+      type = lib.types.strMatching absPathPattern;
       default = "/mnt/samba/private";
       description = "Mountpoint and exported path for the private Samba share.";
     };
 
     timeMachineDataset = lib.mkOption {
-      type = zfsDatasetType;
+      type = lib.types.strMatching zfsDatasetPattern;
       default = "zsafe/timemachine";
       description = "ZFS dataset backing the Time Machine Samba share.";
     };
 
     timeMachinePath = lib.mkOption {
-      type = absPathType;
+      type = lib.types.strMatching absPathPattern;
       default = "/mnt/samba/tm_share";
       description = "Mountpoint and exported path for the Time Machine Samba share.";
     };

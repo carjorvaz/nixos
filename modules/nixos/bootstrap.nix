@@ -6,7 +6,7 @@ let
 in
 {
   options.cjv.bootstrap.initialHashedPassword = lib.mkOption {
-    type = lib.types.nullOr lib.types.str;
+    type = lib.types.nullOr lib.types.nonEmptyStr;
     default = null;
     description = ''
       Temporary hashed password for bootstrapping a new system before age

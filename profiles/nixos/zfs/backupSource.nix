@@ -49,7 +49,7 @@ in
         lib.types.submodule {
           options = {
             target = lib.mkOption {
-              type = lib.types.str;
+              type = lib.types.strMatching "^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$";
               description = "Target in the format user@host:pool/dataset/hostname";
               example = "syncoid@pius:zsafe/backups/trajanus";
             };
@@ -61,13 +61,13 @@ in
             };
 
             sendOptions = lib.mkOption {
-              type = lib.types.str;
+              type = lib.types.strMatching "^[a-zA-Z0-9 -]*$";
               default = "w";
               description = "ZFS send options (default 'w' for raw send to preserve encryption)";
             };
 
             recvOptions = lib.mkOption {
-              type = lib.types.str;
+              type = lib.types.strMatching "^[a-zA-Z0-9 =._/-]*$";
               default = "-o canmount=noauto";
               description = "ZFS receive options (default sets canmount=noauto to avoid mount permission issues)";
             };
@@ -85,7 +85,7 @@ in
     };
 
     targetHosts = lib.mkOption {
-      type = lib.types.attrsOf lib.types.str;
+      type = lib.types.attrsOf lib.types.nonEmptyStr;
       default = { };
       description = "Map of hostname to SSH public key for declarative known_hosts";
       example = {
@@ -94,13 +94,13 @@ in
     };
 
     interval = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nonEmptyStr;
       default = "hourly";
       description = "How often to run syncoid replication";
     };
 
     includeSnapshots = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.nonEmptyStr;
       default = [ ];
       description = ''
         Regular expressions passed to `syncoid --include-snaps`.
@@ -110,7 +110,7 @@ in
     };
 
     excludeSnapshots = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.nonEmptyStr;
       default = [ ];
       description = ''
         Regular expressions passed to `syncoid --exclude-snaps`.

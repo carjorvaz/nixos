@@ -305,7 +305,6 @@ in
               )
 
               tiberius.wait_for_unit("tiberius-strata.service", timeout=45)
-              tiberius.succeed("systemctl is-active tiberius-strata-lease.service || systemctl start tiberius-strata-lease.service")
               tiberius.wait_for_unit("tiberius-strata-lease.service", timeout=30)
 
               assert_health(8081, "strata")

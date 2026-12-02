@@ -3,19 +3,6 @@
 let
   cfg = config.services.homer;
 
-  entrySubmodule = lib.types.submodule {
-    freeformType = lib.types.attrsOf lib.types.anything;
-    options = {
-      name = lib.mkOption { type = lib.types.str; };
-      url = lib.mkOption { type = lib.types.str; };
-      group = lib.mkOption {
-        type = lib.types.str;
-        default = "services";
-        description = "Group key for categorizing the entry on the dashboard.";
-      };
-    };
-  };
-
   # Controls display order on the dashboard; unlisted groups appear at the end.
   groupOrder = [
     "arr"
@@ -70,7 +57,26 @@ let
 in
 {
   options.services.homer.entries = lib.mkOption {
-    type = lib.types.listOf entrySubmodule;
+    type = lib.types.listOf (
+      lib.types.submodule {
+        freeformType = lib.types.attrsOf lib.types.anything;
+        options = {
+          name = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            description = "Display name of the service entry.";
+          };
+          url = lib.mkOption {
+            type = lib.types.strMatching "^https?://[^[:space:]/][^[:space:]]*$";
+            description = "HTTP(S) URL for the dashboard entry.";
+          };
+          group = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            default = "services";
+            description = "Group key for categorizing the entry on the dashboard.";
+          };
+        };
+      }
+    );
     default = [ ];
     description = "Service entries for the Homer dashboard, auto-collected from profiles.";
   };

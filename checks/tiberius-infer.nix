@@ -56,27 +56,64 @@ let
   mkModuleCheck =
     tiberiusCfg:
     let
-      strataEnabledCfg = tiberiusCfg.extendModules {
+      strataEnabledEval = lib.evalModules {
+        specialArgs = { inherit pkgs; };
         modules = [
+          ../profiles/nixos/strata.nix
           {
-            services = {
-              tiberius-infer.enable = lib.mkForce false;
-              tiberius-strata.enable = lib.mkForce true;
+            options = {
+              assertions = lib.mkOption {
+                type = lib.types.listOf lib.types.anything;
+                default = [ ];
+              };
+              warnings = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+              };
+              hardware.nvidia.package = lib.mkOption {
+                type = lib.types.anything;
+                default = "/stub/nvidia";
+              };
+              environment.systemPackages = lib.mkOption {
+                type = lib.types.listOf lib.types.anything;
+                default = [ ];
+              };
+              fileSystems = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+              systemd.services = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+              services.logrotate.settings = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+            };
+            config.services.tiberius-strata = {
+              enable = true;
+              package = pkgs.emptyDirectory;
+              mmapExperts = false;
+              mountOptane = false;
+              formatOptane = false;
             };
           }
         ];
       };
       inferUnit = tiberiusCfg.config.systemd.units."tiberius-infer.service".text or "";
       inferLeaseUnit = tiberiusCfg.config.systemd.units."tiberius-infer-lease.service".text or "";
-      strataUnit = strataEnabledCfg.config.systemd.units."tiberius-strata.service".text or "";
+      strataSvc = strataEnabledEval.config.systemd.services.tiberius-strata;
+      strataConflicts = strataSvc.conflicts or [ ];
+      strataAfter = strataSvc.after or [ ];
       qwenUnit = tiberiusCfg.config.systemd.units."tiberius-qwen38.service".text or "";
       qwenUncensoredUnit =
         tiberiusCfg.config.systemd.units."tiberius-qwen38-uncensored.service".text or "";
 
       inferUnitSec = sectionOf "Unit" inferUnit;
+      inferSvcSec = sectionOf "Service" inferUnit;
       inferLeaseUnitSec = sectionOf "Unit" inferLeaseUnit;
       inferLeaseSvcSec = sectionOf "Service" inferLeaseUnit;
-      strataUnitSec = sectionOf "Unit" strataUnit;
       qwenUnitSec = sectionOf "Unit" qwenUnit;
       qwenUncensoredUnitSec = sectionOf "Unit" qwenUncensoredUnit;
 
@@ -281,6 +318,10 @@ let
               || !(lib.hasInfix "--block-web-ui" inferLeaseSvcSec)
             )
             "tiberius-infer-lease.service must bind to tiberius-infer, run DynamicUser, and front :8080 -> 127.0.0.1:8081 with --background-host pius"
+        ++ lib.optional (lib.hasInfix "WantedBy=" inferLeaseUnit) "tiberius-infer-lease.service must not set WantedBy= (avoids Wants/BindsTo restart-storm loop on ExecStartPre failure)"
+        ++
+          lib.optional (!(lib.hasInfix "systemctl start --no-block tiberius-infer-lease.service" inferSvcSec))
+            "tiberius-infer.service [Service] ExecStartPost= must start tiberius-infer-lease.service after ExecStartPre passes"
         ++ lib.optional (
           !(lib.hasInfix "tiberius-strata-lease.service" (lineWith "Conflicts=" inferUnitSec))
         ) "tiberius-infer.service [Unit] Conflicts= must include tiberius-strata-lease.service"
@@ -292,15 +333,15 @@ let
         ++
           lib.optional
             (
-              !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" strataUnitSec))
-              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "Conflicts=" strataUnitSec))
+              !(builtins.elem "tiberius-infer.service" strataConflicts)
+              || !(builtins.elem "tiberius-infer-lease.service" strataConflicts)
             )
             "tiberius-strata.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
         ++
           lib.optional
             (
-              !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" strataUnitSec))
-              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "After=" strataUnitSec))
+              !(builtins.elem "tiberius-infer.service" strataAfter)
+              || !(builtins.elem "tiberius-infer-lease.service" strataAfter)
             )
             "tiberius-strata.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
         ++

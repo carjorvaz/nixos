@@ -714,6 +714,15 @@ let
       driver = "";
     };
   };
+  zfsUnlockBadStaticAddress = evalZfsRemoteUnlock {
+    cjv.zfsRemoteUnlock = {
+      enable = true;
+      static = {
+        enable = true;
+        address = "not-an-ip";
+      };
+    };
+  };
 
   # colorscheme fixtures
   colorschemeValid = evalColorscheme {
@@ -771,6 +780,12 @@ let
       NUQ_POD_NAME = "override";
     };
   };
+  firecrawlBadPublicUrl = evalFirecrawl {
+    publicUrl = "https://firecrawl.example.invalid";
+  };
+  firecrawlBadRedisUrl = evalFirecrawl {
+    redis.url = "http://127.0.0.1:6379";
+  };
 
   # hindsight provider fixtures
   hindsightValidDefault = evalHindsight { };
@@ -783,6 +798,9 @@ let
   };
   hindsightInvalidEmbeddingsProvider = evalHindsight {
     embeddingsProvider = "bad provider";
+  };
+  hindsightBadTenantExt = evalHindsight {
+    tenantExtension = "not-a-dotted-extension";
   };
 
   # homer-entries fixtures
@@ -812,6 +830,15 @@ let
         name = "";
         url = "https://example.invalid";
         group = "services";
+      }
+    ];
+  };
+  homerEmptyGroup = evalHomerEntries {
+    entries = [
+      {
+        name = "BadGroup";
+        url = "https://example.invalid";
+        group = "";
       }
     ];
   };
@@ -856,6 +883,9 @@ let
   bootstrapShadowColon = evalBootstrap {
     cjv.bootstrap.initialHashedPassword = "$6$salt$hash:0:0";
   };
+  bootstrapEmptyPassword = evalBootstrap {
+    cjv.bootstrap.initialHashedPassword = "";
+  };
 
   moduleFailures =
     # zfsRemoteUnlock
@@ -874,6 +904,9 @@ let
     ++ lib.optional (
       !(evalFails zfsUnlockEmptyDriver.config.cjv.zfsRemoteUnlock.driver)
     ) "zfsRemoteUnlock must reject empty driver string"
+    ++ lib.optional (
+      !(evalFails zfsUnlockBadStaticAddress.config.cjv.zfsRemoteUnlock.static.address)
+    ) "zfsRemoteUnlock must reject malformed static IPv4 address"
     ++ lib.optional (!(allAssertionsPass hosts.hadrianus)) "hosts.hadrianus must pass all assertions"
     ++ lib.optional (!(allAssertionsPass hosts.trajanus)) "hosts.trajanus must pass all assertions"
     # colorscheme
@@ -923,6 +956,12 @@ let
     ++ lib.optional (
       !(hasFailedAssertion "module-owned environment keys" firecrawlOwnedEnvOverride)
     ) "firecrawl must reject overrides of module-owned environment keys"
+    ++ lib.optional (
+      !(evalFails firecrawlBadPublicUrl.config.services.firecrawl.publicUrl)
+    ) "firecrawl must reject publicUrl containing scheme or invalid characters"
+    ++ lib.optional (
+      !(evalFails firecrawlBadRedisUrl.config.services.firecrawl.redis.url)
+    ) "firecrawl must reject non-redis:// external Redis URL"
     # hindsight
     ++ lib.optional (
       !(allAssertionsPass hindsightValidDefault)
@@ -931,11 +970,14 @@ let
       !(allAssertionsPass hindsightValidOpenRouter)
     ) "hindsight must remain compatible with upstream provider names"
     ++ lib.optional (
-      !(hasFailedAssertion "llmProvider" hindsightEmptyLlmProvider)
+      !(evalFails hindsightEmptyLlmProvider.config.services.hindsight.llmProvider)
     ) "hindsight must reject empty llmProvider"
     ++ lib.optional (
-      !(hasFailedAssertion "embeddingsProvider" hindsightInvalidEmbeddingsProvider)
+      !(evalFails hindsightInvalidEmbeddingsProvider.config.services.hindsight.embeddingsProvider)
     ) "hindsight must reject whitespace/invalid embeddingsProvider"
+    ++ lib.optional (
+      !(evalFails hindsightBadTenantExt.config.services.hindsight.tenantExtension)
+    ) "hindsight must reject malformed tenantExtension module:Class path"
     # homer-entries
     ++ lib.optional (!(allAssertionsPass homerValid)) "homer-entries valid config must pass assertions"
     ++ lib.optional (
@@ -945,10 +987,13 @@ let
       (builtins.head (builtins.head homerValid.config.services.homer.settings.services).items) ? logo
     ) "homer-entries must strip empty logo strings"
     ++ lib.optional (
-      !(hasFailedAssertion "non-empty name" homerEmptyName)
+      !(evalFails homerEmptyName.config.services.homer.entries)
     ) "homer-entries must reject empty entry name"
     ++ lib.optional (
-      !(hasFailedAssertion "http:// or https://" homerBadUrlScheme)
+      !(evalFails homerEmptyGroup.config.services.homer.entries)
+    ) "homer-entries must reject empty entry group"
+    ++ lib.optional (
+      !(evalFails homerBadUrlScheme.config.services.homer.entries)
     ) "homer-entries must reject non-http(s) url schemes"
     ++ lib.optional (
       !(hasFailedAssertion "duplicate entry names" homerDuplicateInGroup)
@@ -975,7 +1020,10 @@ let
     ) "bootstrap must reject truncated crypt hash"
     ++ lib.optional (
       !(hasFailedAssertion "crypt(3)" bootstrapShadowColon)
-    ) "bootstrap must reject shadow-colon injection";
+    ) "bootstrap must reject shadow-colon injection"
+    ++ lib.optional (
+      !(evalFails bootstrapEmptyPassword.config.cjv.bootstrap.initialHashedPassword)
+    ) "bootstrap must reject empty initialHashedPassword";
 
   # rollback-zfs-boot & rollback-zfs-shutdown fixtures
   bootRollbackValid = evalRollback {
@@ -1069,6 +1117,12 @@ let
       snapshotMode = "existing";
       keepSyncSnapshots = true;
     };
+  };
+  backupSourceBadTarget = evalBackupSource {
+    sourceCfg.datasets."zroot/safe".target = "not-a-syncoid-target";
+  };
+  backupSourceBadSendOpts = evalBackupSource {
+    sourceCfg.datasets."zroot/safe".sendOptions = "w; rm -rf /";
   };
   trajanusSyncoidUnit = hosts.trajanus.config.systemd.units."syncoid-zroot-safe.service".text or "";
   hadrianusSyncoidUnit = hosts.hadrianus.config.systemd.units."syncoid-zroot-safe.service".text or "";
@@ -1202,10 +1256,10 @@ let
       !(allAssertionsPass bootRollbackDisabled)
     ) "rollback-zfs-boot disabled (null rootDataset) must pass assertions"
     ++ lib.optional (
-      !(hasFailedAssertion "rootDataset" bootRollbackEmptyDataset)
+      !(evalFails bootRollbackEmptyDataset.config.cjv.impermanence.zfsBootRollback.rootDataset)
     ) "rollback-zfs-boot must reject empty rootDataset"
     ++ lib.optional (
-      !(hasFailedAssertion "rootDataset" bootRollbackPoolOnlyDataset)
+      !(evalFails bootRollbackPoolOnlyDataset.config.cjv.impermanence.zfsBootRollback.rootDataset)
     ) "rollback-zfs-boot must reject pool-only rootDataset"
     ++ lib.optional (
       !(hasFailedAssertion "blankSnapshot" bootRollbackMismatchedSnapshot)
@@ -1217,7 +1271,7 @@ let
       !(allAssertionsPass shutdownRollbackValid)
     ) "rollback-zfs-shutdown default config must pass assertions"
     ++ lib.optional (
-      !(hasFailedAssertion "zfsShutdownRollback.blankSnapshot" shutdownRollbackBadSnapshot)
+      !(evalFails shutdownRollbackBadSnapshot.config.cjv.impermanence.zfsShutdownRollback.blankSnapshot)
     ) "rollback-zfs-shutdown must reject invalid blankSnapshot"
     ++ lib.optional (
       !(hasFailedAssertion "cannot both be active simultaneously" rollbackBothActive)
@@ -1242,10 +1296,10 @@ let
       !(hasFailedAssertion "sshPublicKeys" backupTargetNoKeys)
     ) "backupTarget must reject empty sshPublicKeys"
     ++ lib.optional (
-      !(hasFailedAssertion "dataset" backupTargetEmptyDataset)
+      !(evalFails backupTargetEmptyDataset.config.services.zfsBackup.target.dataset)
     ) "backupTarget must reject empty dataset"
     ++ lib.optional (
-      !(hasFailedAssertion "absolute path" backupTargetRelativeMountpoint)
+      !(evalFails backupTargetRelativeMountpoint.config.services.zfsBackup.target.mountpoint)
     ) "backupTarget must reject relative mountpoint"
     ++ lib.optional (
       !(lib.hasInfix "zsafe/backups" piusBackupTargetScript)
@@ -1278,6 +1332,14 @@ let
     ++ lib.optional (
       !(hasFailedAssertion "keepSyncSnapshots" backupSourceBadKeepSnaps)
     ) "backupSource must reject keepSyncSnapshots with existing mode"
+    ++ lib.optional (
+      !(evalFails backupSourceBadTarget.config.services.zfsBackup.source.datasets."zroot/safe".target)
+    ) "backupSource must reject malformed syncoid target"
+    ++ lib.optional (
+      !(evalFails
+        backupSourceBadSendOpts.config.services.zfsBackup.source.datasets."zroot/safe".sendOptions
+      )
+    ) "backupSource must reject shell metacharacters in sendOptions"
     ++ lib.optional (
       hosts.trajanus.config.networking.networkmanager.enable != false
     ) "hosts.trajanus must keep networking.networkmanager.enable = false"

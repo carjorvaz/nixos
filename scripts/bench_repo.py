@@ -91,6 +91,18 @@ INFER_TRACKS: dict[str, dict[str, Any]] = {
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS (763B)",
     },
+    "dsv41-http-off": {
+        "group": "tiberius-infer",
+        "ceiling_score": 54.500,
+        "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP off-ms4)",
+        "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (off-ms4)",
+    },
+    "dsv41-http-hybrid": {
+        "group": "tiberius-infer",
+        "ceiling_score": 33.500,
+        "ceiling_desc": "c1=35.0, prefill=1600 tok/s (live HTTP base ceiling; DSpark spec lifts c1, c4=n/a)",
+        "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid)",
+    },
 }
 
 STRICT_OPTION_TYPE_RE = re.compile(

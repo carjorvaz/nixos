@@ -13,7 +13,7 @@
 let
   cfg = config.services.tiberius-strata;
   strataModel = import ./strata-model.nix;
-  absPathType = lib.types.strMatching "^/[^[:space:]]+$";
+  absPathPattern = "^/[^[:space:]]+$";
 
   inherit (cfg) upstreamPort;
 
@@ -245,19 +245,19 @@ in
     };
 
     dataDir = lib.mkOption {
-      type = absPathType;
+      type = lib.types.strMatching absPathPattern;
       default = "/optane/strata-data";
       description = "Prepared model data root: packs/, ple/, dflash2/, sessions/.";
     };
 
     modelsRoot = lib.mkOption {
-      type = absPathType;
+      type = lib.types.strMatching absPathPattern;
       default = "/data/strata-models";
       description = "Root of raw split GGUF shards linked into stateDir/native/ on start.";
     };
 
     stateDir = lib.mkOption {
-      type = absPathType;
+      type = lib.types.strMatching absPathPattern;
       default = "/persist/strata";
       description = "Persistent engine log and symlink directory.";
     };
@@ -495,12 +495,18 @@ in
             "--slot-save-path"
             "${cfg.dataDir}/sessions"
           ];
+          # Start the bound lease proxy only after ExecStartPre succeeds and
+          # server.py has exec'd; WantedBy=tiberius-strata.service + BindsTo=
+          # forms a cycle that bypasses RestartSec on ExecStartPre failure.
+          ExecStartPost = [
+            "${pkgs.systemd}/bin/systemctl start --no-block tiberius-strata-lease.service"
+          ];
         };
       };
 
       tiberius-strata-lease = {
         description = "Lease front end for Strata (:${toString cfg.port})";
-        wantedBy = config.systemd.services.tiberius-strata.wantedBy ++ [ "tiberius-strata.service" ];
+        wantedBy = [ ];
         bindsTo = [ "tiberius-strata.service" ];
         partOf = [ "tiberius-strata.service" ];
         after = [

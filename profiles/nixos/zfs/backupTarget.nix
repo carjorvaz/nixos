@@ -28,13 +28,13 @@ in
     };
 
     dataset = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nonEmptyStr;
       default = "zsafe/backups";
       description = "ZFS dataset where backups will be stored (syncoid user gets permissions on this dataset and descendants)";
     };
 
     mountpoint = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^/.+$";
       default = "/mnt/backups";
       description = "Where to mount the backup dataset";
     };

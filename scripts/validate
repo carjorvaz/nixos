@@ -107,37 +107,113 @@ fi
 cd "$repo_root"
 
 tmp_dir=$(mktemp -d)
-trap 'rm -rf "${tmp_dir:-}"' EXIT
+bg_pids=()
+cleanup() {
+  local pid
+  for pid in "${bg_pids[@]+"${bg_pids[@]}"}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  rm -rf "${tmp_dir:-}"
+}
+trap cleanup EXIT
 
 require git
 require nix
 
-if [[ ${#hosts[@]} -eq 0 ]]; then
-  step "discover NixOS hosts"
-  while IFS= read -r host || [[ -n "$host" ]]; do
-    [[ -n "$host" ]] || continue
-    hosts+=("$host")
-  done < <(
-    nix eval --raw '.#nixosConfigurations' \
-      --apply 'attrs: builtins.concatStringsSep "\n" (builtins.attrNames attrs)'
-  )
-  printf '%s\n' "${hosts[@]}"
-fi
-
-run git diff --check HEAD --
+has_python3=0
+has_shellcheck=0
+has_ruff=0
+has_deadnix=0
+has_nixfmt=0
+has_statix=0
 
 if command -v python3 >/dev/null 2>&1; then
-  run ./scripts/repo_check.py --self-test
-  if [[ "$strict" -eq 1 ]]; then
-    run ./scripts/repo_check.py --strict
-  else
-    run ./scripts/repo_check.py
-  fi
+  has_python3=1
 else
   missing_tool python3 "repo_check.py static harness checks"
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
+  has_shellcheck=1
+else
+  missing_tool shellcheck "shellcheck lint on tracked shell scripts"
+fi
+
+if command -v ruff >/dev/null 2>&1; then
+  has_ruff=1
+else
+  missing_tool ruff "ruff check on tracked *.py files"
+fi
+
+if command -v deadnix >/dev/null 2>&1; then
+  has_deadnix=1
+else
+  missing_tool deadnix "dead-code check"
+fi
+
+if command -v nixfmt >/dev/null 2>&1; then
+  has_nixfmt=1
+else
+  missing_tool nixfmt "format check"
+fi
+
+if command -v statix >/dev/null 2>&1; then
+  has_statix=1
+else
+  missing_tool statix "lint check"
+fi
+
+detect_current_system() {
+  case "$(uname -s):$(uname -m)" in
+    Darwin:arm64|Darwin:aarch64) printf 'aarch64-darwin\n' ;;
+    Darwin:x86_64) printf 'x86_64-darwin\n' ;;
+    Linux:x86_64) printf 'x86_64-linux\n' ;;
+    Linux:aarch64|Linux:arm64) printf 'aarch64-linux\n' ;;
+    *) nix eval --raw --impure --expr 'builtins.currentSystem' ;;
+  esac
+}
+
+current_system=$(detect_current_system)
+
+# Run lightweight static checks in parallel first so lint/formatting/policy
+# regressions fail fast (~2s) without contending with the Nix evaluators.
+static_dir="${tmp_dir}/static"
+mkdir -p "$static_dir"
+static_names=()
+static_titles=()
+static_pids=()
+static_hints=()
+
+start_static() {
+  local name="$1"
+  local title="$2"
+  local hint="$3"
+  shift 3
+  "$@" >"${static_dir}/${name}.out" 2>"${static_dir}/${name}.err" &
+  local pid=$!
+  bg_pids+=("$pid")
+  static_names+=("$name")
+  static_titles+=("$title")
+  static_pids+=("$pid")
+  static_hints+=("$hint")
+}
+
+start_static "git_diff" "git diff --check HEAD --" "" \
+  git diff --check HEAD --
+
+if [[ "$has_python3" -eq 1 ]]; then
+  start_static "repo_selftest" "./scripts/repo_check.py --self-test" "" \
+    ./scripts/repo_check.py --self-test
+  if [[ "$strict" -eq 1 ]]; then
+    start_static "repo_check" "./scripts/repo_check.py --strict" "" \
+      ./scripts/repo_check.py --strict
+  else
+    start_static "repo_check" "./scripts/repo_check.py" "" \
+      ./scripts/repo_check.py
+  fi
+fi
+
+if [[ "$has_shellcheck" -eq 1 ]]; then
   shell_scripts=()
   while IFS= read -r -d '' file; do
     if [[ -f "$file" ]] && ! array_contains "$file" "${shell_scripts[@]+"${shell_scripts[@]}"}"; then
@@ -172,14 +248,13 @@ if command -v shellcheck >/dev/null 2>&1; then
       [[ -n "$file" ]] || continue
       sorted_shell_scripts+=("$file")
     done < <(printf '%s\n' "${shell_scripts[@]}" | LC_ALL=C sort)
-    step "shellcheck (${#sorted_shell_scripts[@]} tracked shell scripts)"
-    shellcheck "${sorted_shell_scripts[@]}"
+    start_static "shellcheck" \
+      "shellcheck (${#sorted_shell_scripts[@]} tracked shell scripts)" "" \
+      shellcheck "${sorted_shell_scripts[@]}"
   fi
-else
-  missing_tool shellcheck "shellcheck lint on tracked shell scripts"
 fi
 
-if command -v ruff >/dev/null 2>&1; then
+if [[ "$has_ruff" -eq 1 ]]; then
   py_files=()
   while IFS= read -r -d '' file; do
     case "$file" in
@@ -192,27 +267,20 @@ if command -v ruff >/dev/null 2>&1; then
     fi
   done < <(git ls-files -z -- '*.py')
   if ((${#py_files[@]} > 0)); then
-    step "ruff check (${#py_files[@]} tracked .py files, excluding tools/tiberius-infer/)"
-    if ! ruff check --no-cache "${py_files[@]}"; then
-      echo "error: ruff found Python lint issues. Run: ruff check ${py_files[*]}" >&2
-      exit 1
-    fi
+    start_static "ruff" \
+      "ruff check (${#py_files[@]} tracked .py files, excluding tools/tiberius-infer/)" \
+      "error: ruff found Python lint issues. Run: ruff check ${py_files[*]}" \
+      ruff check --no-cache "${py_files[@]}"
   fi
-else
-  missing_tool ruff "ruff check on tracked *.py files"
 fi
 
-if command -v deadnix >/dev/null 2>&1; then
-  step "deadnix --fail ."
-  if ! deadnix --fail .; then
-    echo "error: deadnix found unused declarations. Run: deadnix --fail ." >&2
-    exit 1
-  fi
-else
-  missing_tool deadnix "dead-code check"
+if [[ "$has_deadnix" -eq 1 ]]; then
+  start_static "deadnix" "deadnix --fail ." \
+    "error: deadnix found unused declarations. Run: deadnix --fail ." \
+    deadnix --fail .
 fi
 
-if command -v nixfmt >/dev/null 2>&1; then
+if [[ "$has_nixfmt" -eq 1 ]]; then
   nix_files=()
   while IFS= read -r -d '' file; do
     if [[ -f "$file" ]]; then
@@ -220,127 +288,174 @@ if command -v nixfmt >/dev/null 2>&1; then
     fi
   done < <(git ls-files -z -- '*.nix')
   if ((${#nix_files[@]} > 0)); then
-    step "nixfmt --check (${#nix_files[@]} tracked .nix files)"
-    if ! nixfmt --check "${nix_files[@]}"; then
-      echo "error: nixfmt found unformatted files. Run nixfmt on the reported files." >&2
-      exit 1
+    start_static "nixfmt" \
+      "nixfmt --check (${#nix_files[@]} tracked .nix files)" \
+      "error: nixfmt found unformatted files. Run nixfmt on the reported files." \
+      nixfmt --check "${nix_files[@]}"
+  fi
+fi
+
+if [[ "$has_statix" -eq 1 ]]; then
+  start_static "statix" "statix check ." \
+    "error: statix found Nix anti-patterns. Run: statix check ." \
+    statix check .
+fi
+
+# Run flake metadata check alongside the static checks so the Nix store source
+# snapshot is populated once before the two heavy Nix evaluators start.
+start_static "flake_show" \
+  "nix flake show --allow-import-from-derivation --no-write-lock-file" "" \
+  nix flake show --allow-import-from-derivation --no-write-lock-file
+
+static_failed=0
+for i in "${!static_pids[@]}"; do
+  s_name="${static_names[$i]}"
+  s_title="${static_titles[$i]}"
+  s_pid="${static_pids[$i]}"
+  s_hint="${static_hints[$i]}"
+  rc=0
+  wait "$s_pid" || rc=$?
+  step "$s_title"
+  if [[ -s "${static_dir}/${s_name}.out" ]]; then
+    cat "${static_dir}/${s_name}.out"
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ -s "${static_dir}/${s_name}.err" ]]; then
+      cat "${static_dir}/${s_name}.err" >&2
     fi
+    if [[ -n "$s_hint" ]]; then
+      echo "$s_hint" >&2
+    fi
+    static_failed=1
+  elif [[ "$s_name" != "flake_show" && -s "${static_dir}/${s_name}.err" ]]; then
+    cat "${static_dir}/${s_name}.err" >&2
   fi
-else
-  missing_tool nixfmt "format check"
+done
+
+if [[ "$static_failed" -ne 0 ]]; then
+  exit 1
 fi
 
-if command -v statix >/dev/null 2>&1; then
-  step "statix check ."
-  if ! statix check .; then
-    echo "error: statix found Nix anti-patterns. Run: statix check ." >&2
-    exit 1
-  fi
-else
-  missing_tool statix "lint check"
+# Evaluate all requested NixOS host toplevels, darwinConfigurations.air,
+# current-system check names, packages.x86_64-linux.tiberius-infer, and all
+# checks.x86_64-linux derivations in a single Nix process so flake, nixpkgs,
+# and host thunks are shared once instead of re-evaluated across processes.
+hosts_env=""
+if [[ ${#hosts[@]} -gt 0 ]]; then
+  hosts_env=$(printf '%s\n' "${hosts[@]}")
 fi
 
-run nix flake show --allow-import-from-derivation --no-write-lock-file
-
-eval_hosts_parallel() {
-  local max_jobs=4
-  local host_dir="${tmp_dir}/hosts"
-  mkdir -p "$host_dir"
-
-  local active_pids=()
-  local all_pids=()
-  local all_hosts=()
-  local idx=0
-  local host
-
-  step "nix eval NixOS toplevel.drvPath (${#hosts[@]} host(s), max ${max_jobs} parallel)"
-  for host in "${hosts[@]}"; do
-    while ((${#active_pids[@]} >= max_jobs)); do
-      local next_active=()
-      local pid
-      for pid in "${active_pids[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-          next_active+=("$pid")
-        fi
-      done
-      active_pids=("${next_active[@]+"${next_active[@]}"}")
-      if ((${#active_pids[@]} >= max_jobs)); then
-        sleep 0.1
-      fi
-    done
-
-    local out_file="${host_dir}/${idx}.out"
-    local err_file="${host_dir}/${idx}.err"
-    (
-      nix eval --raw ".#nixosConfigurations.${host}.config.system.build.toplevel.drvPath" \
-        >"$out_file" 2>"$err_file"
-    ) &
-    local job_pid=$!
-    active_pids+=("$job_pid")
-    all_pids+=("$job_pid")
-    all_hosts+=("$host")
-    idx=$((idx + 1))
-  done
-
-  local failed=0
-  local i
-  for i in "${!all_pids[@]}"; do
-    local cur_host="${all_hosts[$i]}"
-    local cur_pid="${all_pids[$i]}"
-    local cur_out="${host_dir}/${i}.out"
-    local cur_err="${host_dir}/${i}.err"
-    local rc=0
-    wait "$cur_pid" || rc=$?
-    if [[ "$rc" -ne 0 ]]; then
-      echo "error: nix eval failed for nixosConfigurations.${cur_host} (exit ${rc}):" >&2
-      if [[ -s "$cur_err" ]]; then
-        cat "$cur_err" >&2
-      fi
-      if [[ -s "$cur_out" ]]; then
-        cat "$cur_out" >&2
-      fi
-      failed=1
+batch_nix_file="${tmp_dir}/batch.nix"
+cat <<'NIX' >"$batch_nix_file"
+let
+  self = builtins.getFlake ("git+file://" + builtins.getEnv "VALIDATE_REPO_ROOT");
+  rawHosts = builtins.getEnv "VALIDATE_HOSTS";
+  requestedHosts = builtins.filter (s: s != "") (
+    builtins.filter builtins.isString (builtins.split "\n" rawHosts)
+  );
+  allHosts = builtins.attrNames self.nixosConfigurations;
+  targetHosts = if requestedHosts == [ ] then allHosts else requestedHosts;
+  evalHost =
+    h:
+    if self.nixosConfigurations ? ${h} then
+      self.nixosConfigurations.${h}.config.system.build.toplevel.drvPath
     else
-      local drv_path
-      drv_path=$(cat "$cur_out")
-      printf '  %-22s %s\n' "$cur_host" "$drv_path"
-    fi
-  done
-
-  return "$failed"
+      throw "flake does not provide attribute 'nixosConfigurations.${h}'";
+in
+{
+  inherit allHosts;
+  hosts = builtins.listToAttrs (
+    map (h: {
+      name = h;
+      value = evalHost h;
+    }) targetHosts
+  );
+  air = toString self.darwinConfigurations.air.system;
+  currentSystem = builtins.currentSystem;
+  currentChecks = builtins.attrNames (self.checks.${builtins.currentSystem} or { });
+  tiberiusInferPkg = self.packages.x86_64-linux.tiberius-infer.drvPath;
+  checks = builtins.mapAttrs (_: v: v.drvPath) self.checks.x86_64-linux;
 }
+NIX
 
-eval_hosts_parallel
-
-run nix eval --raw '.#darwinConfigurations.air.system'
-current_system=$(nix eval --raw --impure --expr 'builtins.currentSystem')
-run nix eval --json ".#checks.${current_system}" --apply 'builtins.attrNames'
-run nix build --no-link ".#checks.${current_system}.repo-swarm-harness"
-run nix build --no-link ".#checks.${current_system}.tiberius-infer-swarm-harness"
-run nix eval --raw '.#packages.x86_64-linux.tiberius-infer.drvPath'
-
-step "nix eval --json .#checks.x86_64-linux.*.drvPath (batched)"
-checks_json_file="${tmp_dir}/checks.json"
-nix eval --json '.#checks.x86_64-linux' \
-  --apply 'builtins.mapAttrs (_: v: v.drvPath)' >"$checks_json_file"
+batch_out="${tmp_dir}/batch.json"
+batch_err="${tmp_dir}/batch.err"
+rc=0
+# Boehm GC defaults to GC_FREE_SPACE_DIVISOR=3, which triggers repeated
+# stop-the-world full-heap marks across multi-GiB NixOS evaluations; setting
+# divisor=1 cuts cold eval time nearly in half with minimal RSS overhead.
+VALIDATE_REPO_ROOT="$repo_root" \
+  VALIDATE_HOSTS="$hosts_env" \
+  GC_FREE_SPACE_DIVISOR="${GC_FREE_SPACE_DIVISOR:-1}" \
+  nix eval --no-write-lock-file --impure --json --file "$batch_nix_file" \
+  >"$batch_out" 2>"$batch_err" || rc=$?
+if [[ "$rc" -ne 0 ]]; then
+  echo "error: batched nix eval failed (exit ${rc}):" >&2
+  [[ -s "$batch_err" ]] && cat "$batch_err" >&2
+  [[ -s "$batch_out" ]] && cat "$batch_out" >&2
+  exit 1
+fi
 
 linux_checks=()
-if command -v python3 >/dev/null 2>&1; then
+if [[ "$has_python3" -eq 1 ]]; then
   checks_list_file="${tmp_dir}/linux_checks.txt"
-  python3 - "$checks_json_file" "$checks_list_file" <<'PY'
+  VALIDATE_HOSTS="$hosts_env" \
+    python3 - "$batch_out" "$checks_list_file" <<'PY'
 import json
+import os
 import sys
 
 json_path, list_path = sys.argv[1], sys.argv[2]
 with open(json_path, encoding="utf-8") as fh:
     data = json.load(fh)
-if not isinstance(data, dict) or not data:
+
+all_hosts = data.get("allHosts") or []
+raw_requested = [h for h in os.environ.get("VALIDATE_HOSTS", "").splitlines() if h]
+if not raw_requested:
+    print("\n==> discover NixOS hosts")
+    for h in all_hosts:
+        print(h)
+    ordered_hosts = all_hosts
+else:
+    ordered_hosts = raw_requested
+
+host_drvs = dict(data.get("hosts") or {})
+
+print(f"\n==> nix eval NixOS toplevel.drvPath ({len(ordered_hosts)} host(s), batched)")
+for h in ordered_hosts:
+    drv = host_drvs.get(h)
+    if not isinstance(drv, str) or not drv.endswith(".drv"):
+        raise SystemExit(f"error: invalid drvPath for host {h!r}: {drv!r}")
+    print(f"  {h:22s} {drv}")
+
+air_sys = data.get("air")
+if not isinstance(air_sys, str) or not air_sys.startswith("/nix/store/"):
+    raise SystemExit(f"error: invalid darwinConfigurations.air.system: {air_sys!r}")
+print("\n==> nix eval --raw .#darwinConfigurations.air.system")
+print(air_sys)
+
+cur_sys = data.get("currentSystem", "")
+cur_checks = data.get("currentChecks")
+if not isinstance(cur_checks, list):
+    raise SystemExit(f"error: invalid checks.{cur_sys}: {cur_checks!r}")
+print(f"\n==> nix eval --json .#checks.{cur_sys} --apply builtins.attrNames")
+print(json.dumps(cur_checks))
+
+ti_pkg = data.get("tiberiusInferPkg")
+if not isinstance(ti_pkg, str) or not ti_pkg.endswith(".drv"):
+    raise SystemExit(f"error: invalid packages.x86_64-linux.tiberius-infer.drvPath: {ti_pkg!r}")
+print("\n==> nix eval --raw .#packages.x86_64-linux.tiberius-infer.drvPath")
+print(ti_pkg)
+
+checks = data.get("checks")
+if not isinstance(checks, dict) or not checks:
     raise SystemExit("error: expected non-empty JSON map from checks.x86_64-linux")
-names = sorted(data)
+names = sorted(checks)
+print("\n==> nix eval --json .#checks.x86_64-linux.*.drvPath (batched)")
 print(f"Evaluated {len(names)} checks.x86_64-linux derivations:")
 with open(list_path, "w", encoding="utf-8") as fh:
     for name in names:
-        drv = data[name]
+        drv = checks[name]
         if not isinstance(drv, str) or not drv.endswith(".drv"):
             raise SystemExit(f"error: invalid drvPath for check {name!r}: {drv!r}")
         print(f"  {name:34s} {drv}")
@@ -351,7 +466,7 @@ PY
     linux_checks+=("$check")
   done <"$checks_list_file"
 else
-  cat "$checks_json_file"
+  cat "$batch_out"
   printf '\n'
   if [[ "$run_dry_checks" -eq 1 ]]; then
     while IFS= read -r check || [[ -n "$check" ]]; do
@@ -363,6 +478,11 @@ else
     )
   fi
 fi
+
+step "nix build --no-link .#checks.${current_system}.{repo-swarm-harness,tiberius-infer-swarm-harness}"
+nix build --no-link \
+  ".#checks.${current_system}.repo-swarm-harness" \
+  ".#checks.${current_system}.tiberius-infer-swarm-harness"
 
 if [[ "$run_verify_infer" -eq 1 ]]; then
   if [[ ! -x tools/tiberius-infer/scripts/verify.sh ]]; then

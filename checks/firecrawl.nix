@@ -8,19 +8,67 @@ let
 
   mkFirecrawlConfig =
     firecrawlConfig:
-    lib.nixosSystem {
-      system = pkgs.stdenv.hostPlatform.system;
+    lib.evalModules {
+      specialArgs = { inherit pkgs; };
       modules = [
         firecrawlModule
-        {
-          nixpkgs.pkgs = pkgs;
-          services.firecrawl = {
-            enable = true;
-            package = pkgs.firecrawl;
+        (
+          { lib, ... }:
+          {
+            options = {
+              assertions = lib.mkOption {
+                type = lib.types.listOf (
+                  lib.types.submodule {
+                    options = {
+                      assertion = lib.mkOption { type = lib.types.bool; };
+                      message = lib.mkOption { type = lib.types.str; };
+                    };
+                  }
+                );
+                default = [ ];
+              };
+              users = {
+                users = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.anything;
+                  default = { };
+                };
+                groups = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.anything;
+                  default = { };
+                };
+              };
+              services = {
+                redis.servers = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.anything;
+                  default = { };
+                };
+                rabbitmq = lib.mkOption {
+                  type = lib.types.attrsOf lib.types.anything;
+                  default = { };
+                };
+                postgresql = lib.mkOption {
+                  type = lib.types.submodule {
+                    freeformType = lib.types.attrsOf lib.types.anything;
+                    options.package = lib.mkOption {
+                      type = lib.types.anything;
+                      default = pkgs.postgresql;
+                    };
+                  };
+                  default = { };
+                };
+              };
+              systemd.services = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+            };
+            config.services.firecrawl = {
+              enable = true;
+              package = pkgs.firecrawl;
+            }
+            // firecrawlConfig;
           }
-          // firecrawlConfig;
-          system.stateVersion = "25.11";
-        }
+        )
       ];
     };
 
@@ -38,12 +86,16 @@ let
     value: value == null || value == "false"
   ) defaultLocalWebhooksValues;
 
-  unsafeBindEval =
-    builtins.tryEval
-      (mkFirecrawlConfig {
-        bindAddress = "0.0.0.0";
-        useDbAuthentication = false;
-      }).config.system.build.toplevel.drvPath;
+  unsafeBindCfg = mkFirecrawlConfig {
+    bindAddress = "0.0.0.0";
+    useDbAuthentication = false;
+  };
+  unsafeBindEval = builtins.tryEval (
+    let
+      failed = builtins.filter (a: !a.assertion) unsafeBindCfg.config.assertions;
+    in
+    if failed == [ ] then true else throw (lib.concatMapStringsSep "\n" (a: a.message) failed)
+  );
 in
 {
   firecrawl-module-generic-quality = pkgs.runCommand "firecrawl-module-generic-quality" { } ''

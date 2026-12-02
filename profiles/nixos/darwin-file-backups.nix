@@ -11,26 +11,26 @@ let
   # Keep the existing dataset and mountpoint names to avoid moving live backup
   # data around on pius just for nomenclature.
   inherit (cfg) dataset mountpoint hosts;
-  zfsDatasetType = lib.types.strMatching "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$";
-  absPathType = lib.types.strMatching "^/[^[:space:]]+$";
-  hostSegmentType = lib.types.strMatching "^[A-Za-z0-9._-]+$";
+  zfsDatasetPattern = "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$";
+  absPathPattern = "^/[^[:space:]]+$";
+  hostSegmentPattern = "^[A-Za-z0-9._-]+$";
 in
 {
   options.cjv.storage.pius.darwinFileBackups = {
     dataset = lib.mkOption {
-      type = zfsDatasetType;
+      type = lib.types.strMatching zfsDatasetPattern;
       default = "zsafe/mac-backups";
       description = "ZFS dataset for plain-file Darwin backups.";
     };
 
     mountpoint = lib.mkOption {
-      type = absPathType;
+      type = lib.types.strMatching absPathPattern;
       default = "/mnt/mac-backups";
       description = "Mountpoint for plain-file Darwin backups.";
     };
 
     hosts = lib.mkOption {
-      type = lib.types.nonEmptyListOf hostSegmentType;
+      type = lib.types.nonEmptyListOf (lib.types.strMatching hostSegmentPattern);
       default = [ "air" ];
       description = "Darwin host directories to ensure under the backup mountpoint.";
     };

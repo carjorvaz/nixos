@@ -1,7 +1,7 @@
 { config, lib, ... }:
 
 let
-  hexColor = lib.types.strMatching "^[0-9a-fA-F]{6}$";
+  hexColorPattern = "^[0-9a-fA-F]{6}$";
 in
 {
   options.graphical.theme = {
@@ -20,42 +20,42 @@ in
       type = lib.types.submodule {
         options = {
           bg = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Background color (6-char hex, no #).";
           };
 
           fg = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Foreground color (6-char hex, no #).";
           };
 
           softFg = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Softer foreground/accent text color (6-char hex, no #).";
           };
 
           border = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Border and chrome color (6-char hex, no #).";
           };
 
           accent = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Primary accent color (6-char hex, no #).";
           };
 
           info = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Informational/verification color (6-char hex, no #).";
           };
 
           warning = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Warning/check color (6-char hex, no #).";
           };
 
           critical = lib.mkOption {
-            type = hexColor;
+            type = lib.types.strMatching hexColorPattern;
             description = "Critical/error color (6-char hex, no #).";
           };
         };

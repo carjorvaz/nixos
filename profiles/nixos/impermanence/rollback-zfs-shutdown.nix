@@ -11,8 +11,8 @@ let
   cfg = config.cjv.impermanence.zfsShutdownRollback;
   cfgZfs = config.boot.zfs;
   bootRollbackActive = (config.cjv.impermanence.zfsBootRollback.rootDataset or null) != null;
-  isValidSnapshot =
-    snap: builtins.match "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+@[a-zA-Z0-9._:-]+$" snap != null;
+  snapshotPattern = "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+@[a-zA-Z0-9._:-]+$";
+  isValidSnapshot = snap: builtins.match snapshotPattern snap != null;
 in
 {
   options.cjv.impermanence.zfsShutdownRollback = {
@@ -23,7 +23,7 @@ in
     };
 
     blankSnapshot = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching snapshotPattern;
       default = "zroot/local/root@blank";
       description = "ZFS snapshot to roll back to during clean shutdown.";
     };

@@ -273,7 +273,7 @@ in
               disabled = true;
             }
             {
-              name = "local_fixture";
+              name = "localfixture";
               engine = "json_engine";
               shortcut = "lf";
               categories = [
@@ -281,6 +281,7 @@ in
                 "web"
               ];
               disabled = false;
+              enable_http = true;
               search_url = "http://127.0.0.1:18080/search?q={query}";
               results_query = "results";
               url_query = "url";
@@ -371,7 +372,7 @@ in
               machine.wait_until_succeeds("systemctl show searx-gen-secret.service -P Result | grep -Fx success", timeout=30)
               assert machine.succeed("stat -c '%a' /run/searx-secret").strip() == "400"
               secret_line = machine.succeed("cat /run/searx-secret").strip()
-              assert re.fullmatch(r"SEARX_SECRET_KEY=[0-9a-f]{64}", secret_line), f"unexpected /run/searx-secret format"
+              assert re.fullmatch(r"SEARX_SECRET_KEY=[0-9a-f]{64}", secret_line), "unexpected /run/searx-secret format"
               machine.fail("grep -F '$SEARX_SECRET_KEY' /run/searx/settings.yml")
 
           with subtest("loopback-only binds, nginx tailnet gate, and open-webui -> searx search"):
@@ -406,7 +407,7 @@ in
               ip_allow = machine.succeed("systemctl show searx-health.service -P IPAddressAllow").strip()
               ip_deny = machine.succeed("systemctl show searx-health.service -P IPAddressDeny").strip()
               assert "127.0.0.1/32" in ip_allow, f"unexpected IPAddressAllow: {ip_allow}"
-              assert ip_deny == "any", f"unexpected IPAddressDeny: {ip_deny}"
+              assert ip_deny == "any" or set(ip_deny.split()) == {"0.0.0.0/0", "::/0"}, f"unexpected IPAddressDeny: {ip_deny}"
 
               machine.systemctl("start --wait searx-health.service")
               assert machine.succeed("stat -c '%a' /var/lib/searx-health/health.json").strip() == "640"
@@ -420,7 +421,7 @@ in
               for entry in health["queries"]:
                   assert entry["ok"] is True, f"query failed: {entry}"
                   assert entry["result_count"] >= 1, f"empty query results: {entry}"
-                  assert "local_fixture" in entry["engine_counts"]
+                  assert "localfixture" in entry["engine_counts"]
                   assert "nix.dev" in entry["top_domains"]
               assert health["unresponsive_engines"] == []
 

@@ -3,6 +3,7 @@
   config,
   lib,
   pkgs,
+  sharedPkgs ? null,
   ...
 }:
 
@@ -14,14 +15,6 @@
 
   # Enable nix-ld for standard ~Common Lisp~ and Julia development.
   programs.nix-ld.enable = true;
-
-  nixpkgs.overlays = [
-    (_self: super: {
-      vscodium = super.vscodium.override {
-        commandLineArgs = "--password-store=gnome-libsecret";
-      };
-    })
-  ];
 
   security.rtkit.enable = true;
 
@@ -376,4 +369,13 @@
 
     persistence."/persist".directories = [ "/var/lib/flatpak" ];
   };
+}
+// lib.optionalAttrs (sharedPkgs == null) {
+  nixpkgs.overlays = [
+    (_self: super: {
+      vscodium = super.vscodium.override {
+        commandLineArgs = "--password-store=gnome-libsecret";
+      };
+    })
+  ];
 }

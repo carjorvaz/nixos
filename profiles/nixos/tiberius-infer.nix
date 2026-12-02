@@ -136,13 +136,13 @@ in
     };
 
     dsparkGgufPath = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching "^/[^[:space:]]+$");
       default = null;
       description = "Path to the DSpark-1017 GGUF drafter when `model = \"dsv41\"` and `draftMode` is `dspark` or `hybrid`.";
     };
 
     host = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[^[:space:]]+$";
       default = "127.0.0.1";
       description = "Listen address for ti-server.";
     };
@@ -190,7 +190,7 @@ in
       };
 
       backgroundHosts = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
+        type = lib.types.listOf (lib.types.strMatching "^[A-Za-z0-9._-]+$");
         default = [ "pius" ];
         description = "Hostnames classified as background traffic on the front door.";
       };
@@ -203,13 +203,13 @@ in
     };
 
     engramPath = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^/[^[:space:]]+$";
       default = "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata";
       description = "Path to the Hy4-Flash Engram shard.";
     };
 
     extraArgs = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.nonEmptyStr;
       default = [ ];
       description = "Extra CLI arguments appended to ti-server.";
     };
@@ -378,12 +378,16 @@ in
             ]
             ++ cfg.extraArgs
           );
+          # Start the bound lease proxy only after ExecStartPre succeeds and
+          # ti-server has exec'd; WantedBy=tiberius-infer.service + BindsTo=
+          # forms a cycle that bypasses RestartSec on ExecStartPre failure.
+          ExecStartPost = lib.optional cfg.leaseProxy.enable "+${pkgs.systemd}/bin/systemctl start --no-block tiberius-infer-lease.service";
         };
       };
 
       tiberius-infer-lease = lib.mkIf cfg.leaseProxy.enable {
         description = "Lease front end for tiberius-infer (:${toString cfg.leaseProxy.port})";
-        wantedBy = config.systemd.services.tiberius-infer.wantedBy ++ [ "tiberius-infer.service" ];
+        wantedBy = [ ];
         bindsTo = [ "tiberius-infer.service" ];
         partOf = [ "tiberius-infer.service" ];
         after = [

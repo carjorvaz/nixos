@@ -136,19 +136,19 @@ in
     package = lib.mkPackageOption pkgs "hindsight" { };
 
     user = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[a-z_][a-z0-9_-]*$";
       default = "hindsight";
       description = "User account that runs the Hindsight API service.";
     };
 
     group = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[a-z_][a-z0-9_-]*$";
       default = "hindsight";
       description = "Group account that runs the Hindsight API service.";
     };
 
     bindAddress = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[^[:space:]]+$";
       default = "127.0.0.1";
       description = "Address the Hindsight API service binds to.";
     };
@@ -191,7 +191,7 @@ in
     };
 
     databaseUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching "^[^[:space:]]+$");
       default = null;
       description = "Plain Hindsight API PostgreSQL connection URL for local or passwordless deployments. The database must have the pgvector extension available, which the application validates at start.";
     };
@@ -203,13 +203,13 @@ in
     };
 
     llmProvider = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[a-zA-Z0-9._-]+$";
       default = "openai";
       description = "Hindsight API LLM provider name.";
     };
 
     llmModel = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nonEmptyStr;
       default = "gpt-5-mini";
       description = "Hindsight API LLM model name.";
     };
@@ -221,7 +221,7 @@ in
     };
 
     llmBaseUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching "^https?://[^[:space:]]+$");
       default = null;
       description = ''
         Base URL for the LLM API endpoint (sets HINDSIGHT_API_LLM_BASE_URL, the
@@ -234,7 +234,7 @@ in
     };
 
     embeddingsProvider = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "^[a-zA-Z0-9._-]+$";
       default = "openai";
       description = "Hindsight API embeddings provider name.";
     };
@@ -252,7 +252,7 @@ in
     };
 
     tenantExtension = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.strMatching "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$");
       default = null;
       example = "hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension";
       description = "Dotted Hindsight tenant extension path, or null to leave tenant auth disabled.";

@@ -273,8 +273,17 @@ in
                   "printf 'gen2-root\\n' > /mnt/zroot/safe/data.txt",
                   "printf 'gen2-child\\n' > /mnt/zroot/safe/app/child.txt",
                   "sleep 2",
+                  # Clear sanoid's 20-minute snapshot cache after manual zfs destroy so --cron rescans ZFS.
+                  "systemctl clean --what=cache sanoid.service || rm -rf /var/cache/sanoid/* /var/cache/private/sanoid/*",
               )
               source.systemctl("start --wait sanoid.service")
+              src_snaps_2 = source.succeed("zfs list -H -t snapshot -o name -r zroot/safe").splitlines()
+              assert any(s.startswith("zroot/safe@autosnap_") and s.endswith("_hourly") for s in src_snaps_2), (
+                  f"expected fresh hourly snapshot on root after cache clear, got {src_snaps_2}"
+              )
+              assert any(s.startswith("zroot/safe/app@autosnap_") and s.endswith("_hourly") for s in src_snaps_2), (
+                  f"expected fresh hourly snapshot on child after cache clear, got {src_snaps_2}"
+              )
               source.systemctl("start --wait syncoid-zroot-safe.service")
 
               dst_snaps_root_2 = target.succeed("zfs list -H -t snapshot -o name zsafe/backups/source").splitlines()

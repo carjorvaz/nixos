@@ -3,6 +3,7 @@
   lib,
   pkgs,
   config,
+  sharedPkgs ? null,
   ...
 }:
 
@@ -34,7 +35,6 @@ in
     ./wayland.nix
   ];
 
-  nixpkgs.overlays = [ inputs.niri.overlays.niri ];
   niri-flake.cache.enable = true;
 
   programs = {
@@ -282,4 +282,7 @@ in
       wpaperd.enable = true;
     };
   };
+}
+// lib.optionalAttrs (sharedPkgs == null) {
+  nixpkgs.overlays = [ inputs.niri.overlays.niri ];
 }

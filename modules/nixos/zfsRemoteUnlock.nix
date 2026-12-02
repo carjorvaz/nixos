@@ -87,25 +87,25 @@ in
         enable = lib.mkEnableOption "Static IP configuration";
 
         address = lib.mkOption {
-          type = types.str;
+          type = types.strMatching "^(([0-9]{1,3}\\.){3}[0-9]{1,3})?$";
           default = "";
           description = "The static IPv4 address to be used.";
         };
 
         gateway = lib.mkOption {
-          type = types.str;
+          type = types.strMatching "^(([0-9]{1,3}\\.){3}[0-9]{1,3})?$";
           default = "";
           description = "The gateway IPv4 address to be used.";
         };
 
         netmask = lib.mkOption {
-          type = types.str;
+          type = types.strMatching "^(([0-9]{1,3}\\.){3}[0-9]{1,3})?$";
           default = "";
           description = "The network mask to be used.";
         };
 
         interface = lib.mkOption {
-          type = types.str;
+          type = types.strMatching "^([a-zA-Z0-9._-]+)?$";
           default = "";
           description = "The network interface device to be used.";
         };
