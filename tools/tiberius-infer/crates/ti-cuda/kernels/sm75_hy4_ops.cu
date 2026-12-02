@@ -1120,12 +1120,13 @@ extern "C" __global__ __launch_bounds__(256) void k_mla_vup_gate_f32(
 }
 
 template <int CODE_ID, int M_EXACT, int M_CAP>
-__device__ __forceinline__ void mla_vup_accum(
+__device__ __forceinline__ void mla_vup_accum_2r(
     const float* sctx,
     const uint8_t* __restrict__ kv_b_raw,
-    float acc[M_CAP],
+    float acc0[M_CAP],
+    float acc1[M_CAP],
     int h,
-    int j,
+    int j0,
     int M
 ) {
     const int lane = (int)threadIdx.x & 31;
@@ -1135,20 +1136,25 @@ __device__ __forceinline__ void mla_vup_accum(
     const int d1 = d0 + 32;
 
     if (CODE_ID == 0) {
-        const float* wv = reinterpret_cast<const float*>(kv_b_raw) + ((size_t)h * 448 + 192 + j) * 512;
+        const float* wv0 = reinterpret_cast<const float*>(kv_b_raw) + ((size_t)h * 448 + 192 + j0) * 512;
+        const float* wv1 = wv0 + 512;
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
             const int s_off = s * 256;
-            float4 w0 = __ldg(reinterpret_cast<const float4*>(wv + s_off + d0));
-            float4 w1 = __ldg(reinterpret_cast<const float4*>(wv + s_off + d1));
+            float4 w0_0 = __ldg(reinterpret_cast<const float4*>(wv0 + s_off + d0));
+            float4 w0_1 = __ldg(reinterpret_cast<const float4*>(wv0 + s_off + d1));
+            float4 w1_0 = __ldg(reinterpret_cast<const float4*>(wv1 + s_off + d0));
+            float4 w1_1 = __ldg(reinterpret_cast<const float4*>(wv1 + s_off + d1));
 #pragma unroll
             for (int m = 0; m < M_CAP; ++m) {
                 if (M_EXACT > 0 || m < M) {
                     const float* sm = sctx + m * 512 + s_off;
                     float4 a0 = *reinterpret_cast<const float4*>(sm + d0);
                     float4 a1 = *reinterpret_cast<const float4*>(sm + d1);
-                    acc[m] += w0.x * a0.x + w0.y * a0.y + w0.z * a0.z + w0.w * a0.w
-                            + w1.x * a1.x + w1.y * a1.y + w1.z * a1.z + w1.w * a1.w;
+                    acc0[m] += w0_0.x * a0.x + w0_0.y * a0.y + w0_0.z * a0.z + w0_0.w * a0.w
+                             + w0_1.x * a1.x + w0_1.y * a1.y + w0_1.z * a1.z + w0_1.w * a1.w;
+                    acc1[m] += w1_0.x * a0.x + w1_0.y * a0.y + w1_0.z * a0.z + w1_0.w * a0.w
+                             + w1_1.x * a1.x + w1_1.y * a1.y + w1_1.z * a1.z + w1_1.w * a1.w;
                 }
             }
         }
@@ -1159,26 +1165,39 @@ __device__ __forceinline__ void mla_vup_accum(
                            : (CODE_ID == 6) ? 198
                            : 262;
         const size_t row_bytes = (size_t)2 * sb_bytes;
-        const uint8_t* wrow = kv_b_raw + ((size_t)h * 448 + 192 + j) * row_bytes;
+        const uint8_t* wrow0 = kv_b_raw + ((size_t)h * 448 + 192 + j0) * row_bytes;
+        const uint8_t* wrow1 = wrow0 + row_bytes;
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
-            const uint8_t* blk = wrow + (size_t)s * sb_bytes;
-            float base_d = 0.0f;
-            uint32_t sc4 = 0u;
+            const uint8_t* blk0 = wrow0 + (size_t)s * sb_bytes;
+            const uint8_t* blk1 = wrow1 + (size_t)s * sb_bytes;
+            float base_d0 = 0.0f;
+            uint32_t sc4_0 = 0u;
+            float base_d1 = 0.0f;
+            uint32_t sc4_1 = 0u;
             if (lane == 0) {
-                uint16_t dh = *reinterpret_cast<const uint16_t*>(blk);
-                base_d = fp16_bits_to_f32(dh) * (1.0f / 255.0f);
-                sc4 = (uint32_t)blk[2]
-                    | ((uint32_t)blk[3] << 8)
-                    | ((uint32_t)blk[4] << 16)
-                    | ((uint32_t)blk[5] << 24);
+                base_d0 = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(blk0)) * (1.0f / 255.0f);
+                sc4_0 = (uint32_t)blk0[2]
+                      | ((uint32_t)blk0[3] << 8)
+                      | ((uint32_t)blk0[4] << 16)
+                      | ((uint32_t)blk0[5] << 24);
+                base_d1 = fp16_bits_to_f32(*reinterpret_cast<const uint16_t*>(blk1)) * (1.0f / 255.0f);
+                sc4_1 = (uint32_t)blk1[2]
+                      | ((uint32_t)blk1[3] << 8)
+                      | ((uint32_t)blk1[4] << 16)
+                      | ((uint32_t)blk1[5] << 24);
             }
-            base_d = __shfl_sync(0xFFFFFFFFu, base_d, 0);
-            sc4 = __shfl_sync(0xFFFFFFFFu, sc4, 0);
-            float eff = base_d * (float)((sc4 >> (g * 8)) & 0xFFu);
+            base_d0 = __shfl_sync(0xFFFFFFFFu, base_d0, 0);
+            sc4_0 = __shfl_sync(0xFFFFFFFFu, sc4_0, 0);
+            base_d1 = __shfl_sync(0xFFFFFFFFu, base_d1, 0);
+            sc4_1 = __shfl_sync(0xFFFFFFFFu, sc4_1, 0);
+            float eff0 = base_d0 * (float)((sc4_0 >> (g * 8)) & 0xFFu);
+            float eff1 = base_d1 * (float)((sc4_1 >> (g * 8)) & 0xFFu);
 
-            float4 w0 = sk_load_4_f32<CODE_ID>(blk, d0);
-            float4 w1 = sk_load_4_f32<CODE_ID>(blk, d1);
+            float4 w0_0 = sk_load_4_f32<CODE_ID>(blk0, d0);
+            float4 w0_1 = sk_load_4_f32<CODE_ID>(blk0, d1);
+            float4 w1_0 = sk_load_4_f32<CODE_ID>(blk1, d0);
+            float4 w1_1 = sk_load_4_f32<CODE_ID>(blk1, d1);
             const int s_off = s * 256;
 #pragma unroll
             for (int m = 0; m < M_CAP; ++m) {
@@ -1186,9 +1205,12 @@ __device__ __forceinline__ void mla_vup_accum(
                     const float* sm = sctx + m * 512 + s_off;
                     float4 a0 = *reinterpret_cast<const float4*>(sm + d0);
                     float4 a1 = *reinterpret_cast<const float4*>(sm + d1);
-                    float dot = w0.x * a0.x + w0.y * a0.y + w0.z * a0.z + w0.w * a0.w
-                              + w1.x * a1.x + w1.y * a1.y + w1.z * a1.z + w1.w * a1.w;
-                    acc[m] += dot * eff;
+                    float dot0 = w0_0.x * a0.x + w0_0.y * a0.y + w0_0.z * a0.z + w0_0.w * a0.w
+                               + w0_1.x * a1.x + w0_1.y * a1.y + w0_1.z * a1.z + w0_1.w * a1.w;
+                    float dot1 = w1_0.x * a0.x + w1_0.y * a0.y + w1_0.z * a0.z + w1_0.w * a0.w
+                               + w1_1.x * a1.x + w1_1.y * a1.y + w1_1.z * a1.z + w1_1.w * a1.w;
+                    acc0[m] += dot0 * eff0;
+                    acc1[m] += dot1 * eff1;
                 }
             }
         }
@@ -1202,49 +1224,60 @@ __device__ __forceinline__ void mla_vup_dispatch_code(
     const float* __restrict__ gate,
     float* __restrict__ o_out,
     int h,
-    int j,
+    int j_base,
     int NH,
     int M,
     int fp16_round,
     int code_id
 ) {
     const int lane = (int)threadIdx.x & 31;
-    float acc[M_CAP];
+    for (int rp = 0; rp < 2; ++rp) {
+        const int j0 = j_base + rp * 2;
+        float acc0[M_CAP];
+        float acc1[M_CAP];
 #pragma unroll
-    for (int m = 0; m < M_CAP; ++m) acc[m] = 0.0f;
+        for (int m = 0; m < M_CAP; ++m) {
+            acc0[m] = 0.0f;
+            acc1[m] = 0.0f;
+        }
 
-    if (code_id == 8) {
-        mla_vup_accum<8, M_EXACT, M_CAP>(sctx, kv_b_raw, acc, h, j, M);
-    } else if (code_id == 6) {
-        mla_vup_accum<6, M_EXACT, M_CAP>(sctx, kv_b_raw, acc, h, j, M);
-    } else if (code_id == 4) {
-        mla_vup_accum<4, M_EXACT, M_CAP>(sctx, kv_b_raw, acc, h, j, M);
-    } else if (code_id == 5) {
-        mla_vup_accum<5, M_EXACT, M_CAP>(sctx, kv_b_raw, acc, h, j, M);
-    } else if (code_id == 3) {
-        mla_vup_accum<3, M_EXACT, M_CAP>(sctx, kv_b_raw, acc, h, j, M);
-    } else {
-        mla_vup_accum<0, M_EXACT, M_CAP>(sctx, kv_b_raw, acc, h, j, M);
-    }
+        if (code_id == 8) {
+            mla_vup_accum_2r<8, M_EXACT, M_CAP>(sctx, kv_b_raw, acc0, acc1, h, j0, M);
+        } else if (code_id == 6) {
+            mla_vup_accum_2r<6, M_EXACT, M_CAP>(sctx, kv_b_raw, acc0, acc1, h, j0, M);
+        } else if (code_id == 4) {
+            mla_vup_accum_2r<4, M_EXACT, M_CAP>(sctx, kv_b_raw, acc0, acc1, h, j0, M);
+        } else if (code_id == 5) {
+            mla_vup_accum_2r<5, M_EXACT, M_CAP>(sctx, kv_b_raw, acc0, acc1, h, j0, M);
+        } else if (code_id == 3) {
+            mla_vup_accum_2r<3, M_EXACT, M_CAP>(sctx, kv_b_raw, acc0, acc1, h, j0, M);
+        } else {
+            mla_vup_accum_2r<0, M_EXACT, M_CAP>(sctx, kv_b_raw, acc0, acc1, h, j0, M);
+        }
 
 #pragma unroll
-    for (int m = 0; m < M_CAP; ++m) {
-        if (M_EXACT > 0 || m < M) {
-            float v = acc[m];
+        for (int m = 0; m < M_CAP; ++m) {
+            if (M_EXACT > 0 || m < M) {
+                float v0 = acc0[m];
+                float v1 = acc1[m];
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
-            }
-            if (lane == 0) {
-                size_t gi = ((size_t)m * NH + h) * 256 + j;
-                float val = v * sigmoidf_(gate[gi]);
-                o_out[gi] = fp16_round ? round_f16_f32(val) : val;
+                for (int o = 16; o > 0; o >>= 1) {
+                    v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, o);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, o);
+                }
+                if (lane == 0) {
+                    size_t gi0 = ((size_t)m * NH + h) * 256 + j0;
+                    float val0 = v0 * sigmoidf_(gate[gi0]);
+                    float val1 = v1 * sigmoidf_(gate[gi0 + 1]);
+                    o_out[gi0] = fp16_round ? round_f16_f32(val0) : val0;
+                    o_out[gi0 + 1] = fp16_round ? round_f16_f32(val1) : val1;
+                }
             }
         }
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 8) void k_mla_vup_gate_sk(
+extern "C" __global__ __launch_bounds__(128, 4) void k_mla_vup_gate_sk(
     const float* __restrict__ ctx,
     const uint8_t* __restrict__ kv_b_raw,
     const float* __restrict__ gate,
@@ -1258,7 +1291,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void k_mla_vup_gate_sk(
     int h = (int)blockIdx.y;
     int tid = (int)threadIdx.x;
     int warp_id = tid >> 5;
-    int j = (int)blockIdx.x * 4 + warp_id;
+    int j_base = (int)blockIdx.x * 16 + warp_id * 4;
     if (h >= NH || M <= 0 || M > 8) return;
 
     for (int m = 0; m < M; ++m) {
@@ -1266,22 +1299,22 @@ extern "C" __global__ __launch_bounds__(128, 8) void k_mla_vup_gate_sk(
         reinterpret_cast<float4*>(sctx + m * 512)[tid] = __ldg(ch4 + tid);
     }
     __syncthreads();
-    if (j >= 256) return;
+    if (j_base >= 256) return;
 
     if (M == 1) {
-        mla_vup_dispatch_code<1, 1>(sctx, kv_b_raw, gate, o_out, h, j, NH, 1, fp16_round, code_id);
+        mla_vup_dispatch_code<1, 1>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, 1, fp16_round, code_id);
     } else if (M == 4) {
-        mla_vup_dispatch_code<4, 4>(sctx, kv_b_raw, gate, o_out, h, j, NH, 4, fp16_round, code_id);
+        mla_vup_dispatch_code<4, 4>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, 4, fp16_round, code_id);
     } else if (M == 8) {
-        mla_vup_dispatch_code<8, 8>(sctx, kv_b_raw, gate, o_out, h, j, NH, 8, fp16_round, code_id);
+        mla_vup_dispatch_code<8, 8>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, 8, fp16_round, code_id);
     } else if (M == 5) {
-        mla_vup_dispatch_code<5, 5>(sctx, kv_b_raw, gate, o_out, h, j, NH, 5, fp16_round, code_id);
+        mla_vup_dispatch_code<5, 5>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, 5, fp16_round, code_id);
     } else if (M == 2) {
-        mla_vup_dispatch_code<2, 2>(sctx, kv_b_raw, gate, o_out, h, j, NH, 2, fp16_round, code_id);
+        mla_vup_dispatch_code<2, 2>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, 2, fp16_round, code_id);
     } else if (M == 3) {
-        mla_vup_dispatch_code<3, 3>(sctx, kv_b_raw, gate, o_out, h, j, NH, 3, fp16_round, code_id);
+        mla_vup_dispatch_code<3, 3>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, 3, fp16_round, code_id);
     } else {
-        mla_vup_dispatch_code<0, 8>(sctx, kv_b_raw, gate, o_out, h, j, NH, M, fp16_round, code_id);
+        mla_vup_dispatch_code<0, 8>(sctx, kv_b_raw, gate, o_out, h, j_base, NH, M, fp16_round, code_id);
     }
 }
 

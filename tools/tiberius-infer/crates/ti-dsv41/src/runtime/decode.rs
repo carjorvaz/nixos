@@ -206,13 +206,19 @@ impl Dsv41Runtime {
             GgmlType::Q5_K => {
                 if w.n_out <= 2048 {
                     (&self.kernels.gemv_q5_k_q8_1_splitk, w.n_out as u32)
+                } else if (2..=5).contains(&m) {
+                    (&self.kernels.gemv_q5_k_q8_1_mt_2rows, div_ceil(w.n_out, 8))
                 } else {
                     (&self.kernels.gemv_q5_k_q8_1, div_ceil(w.n_out, 4))
                 }
             }
             GgmlType::Q8_0 => {
                 if w.is_q8_0_soa {
-                    (&self.kernels.gemv_q8_0_soa_q8_1_mt, div_ceil(w.n_out, 4))
+                    if (2..=5).contains(&m) && w.n_out >= 2048 {
+                        (&self.kernels.gemv_q8_0_soa_q8_1_mt_2rows, div_ceil(w.n_out, 8))
+                    } else {
+                        (&self.kernels.gemv_q8_0_soa_q8_1_mt, div_ceil(w.n_out, 4))
+                    }
                 } else if w.n_out <= 2048 {
                     (&self.kernels.gemv_q8_0_q8_1_splitk, w.n_out as u32)
                 } else {
@@ -2298,6 +2304,22 @@ impl Dsv41Runtime {
                             &mut w_p as *mut _ as *mut c_void,
                             &mut xq as *mut _ as *mut c_void,
                             &mut y_p as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                } else if (2..=5).contains(&sub_m) && (out_g & 1) == 0 {
+                    self.kernels.grouped_gemv_q5_k_q8_1_mt_2rows.launch(
+                        (div_ceil(ng * out_g, 8), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut w_p as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut y_p as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
                             &mut ng_i as *mut _ as *mut c_void,
                             &mut og_i as *mut _ as *mut c_void,
                             &mut ig_i as *mut _ as *mut c_void,

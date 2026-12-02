@@ -1431,6 +1431,26 @@ impl Hy4GpuRuntime {
             }
             prof.gpu_moe_us += t_gpu_moe.elapsed().as_micros() as u64;
 
+            step_d2d_swaps = step_d2d_swaps.saturating_add(d2d_swaps);
+            let rem_swaps = self.vcache_max_swaps.saturating_sub(d2d_swaps);
+            if self.vcache.n_slots > 0
+                && !is_prefill
+                && rem_swaps > 0
+                && !self.scratch_layer_misses.is_empty()
+            {
+                let t_vprom = Instant::now();
+                let prom_bytes = self.schedule_vcache_decode_promotes_with_active(
+                    ml,
+                    rem_swaps,
+                    &active_mask,
+                )?;
+                step_telem.pcie_bytes_moved =
+                    step_telem.pcie_bytes_moved.saturating_add(prom_bytes);
+                step_telem.pcie_dma_us = step_telem
+                    .pcie_dma_us
+                    .saturating_add(t_vprom.elapsed().as_micros() as u64);
+            }
+
             if let Some(g) = cpu_gen {
                 self.moe_pool.wait_layer(g);
                 self.weights
@@ -1583,26 +1603,6 @@ impl Hy4GpuRuntime {
             let up_us = t_up.elapsed().as_micros() as u64;
             prof.up_post_us += up_us;
             step_telem.gpu_trunk_us = step_telem.gpu_trunk_us.saturating_add(up_us);
-
-            step_d2d_swaps = step_d2d_swaps.saturating_add(d2d_swaps);
-            let rem_swaps = self.vcache_max_swaps.saturating_sub(d2d_swaps);
-            if self.vcache.n_slots > 0
-                && !is_prefill
-                && rem_swaps > 0
-                && !self.scratch_layer_misses.is_empty()
-            {
-                let t_vprom = Instant::now();
-                let prom_bytes = self.schedule_vcache_decode_promotes_with_active(
-                    ml,
-                    rem_swaps,
-                    &active_mask,
-                )?;
-                step_telem.pcie_bytes_moved =
-                    step_telem.pcie_bytes_moved.saturating_add(prom_bytes);
-                step_telem.pcie_dma_us = step_telem
-                    .pcie_dma_us
-                    .saturating_add(t_vprom.elapsed().as_micros() as u64);
-            }
         }
 
         if let Some(cs) = capture_set {
@@ -2106,7 +2106,7 @@ impl Hy4GpuRuntime {
                     &mut cid as *mut _ as *mut c_void,
                 ];
                 self.kernels.k_mla_vup_gate_sk.launch(
-                    (64, DFLY_NH as u32, 1),
+                    (16, DFLY_NH as u32, 1),
                     (128, 1, 1),
                     (b * 512 * 4) as u32,
                     &self.stream,

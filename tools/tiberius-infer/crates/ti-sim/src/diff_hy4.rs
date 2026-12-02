@@ -11,7 +11,7 @@ use ti_format::Hy4Config;
 use ti_hy4::attn::rope64_interleaved;
 use ti_hy4::dfly2::{
     dfly_should_accept_conf, dfly_tensor_candidates, resolve_dfly_tensor, DraftMode, DFLY_BMAX,
-    DFLY_KMAX, DFLY_MASK_ID, DFLY_TARGET_KV_LAYERS,
+    DFLY_KMAX, DFLY_MASK_ID, DFLY_NH, DFLY_TARGET_KV_LAYERS,
 };
 use ti_hy4::fast_moe::{
     decode_schedule_mode, has_fast_avx512, DecodeScheduleMode, FastMoePool,
@@ -19,7 +19,8 @@ use ti_hy4::fast_moe::{
 use ti_hy4::gpu_runtime::{
     audit_ptx, choose_hy4_prefill_pcie_take, load_or_compile_ptx, use_4w_f32_gemv, use_4w_sk_gemv,
     GpuRuntimeOptions, Hy4PhaseTelemetry, ATTN_SUBCHUNK, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
-    MAX_PREFILL_CHUNK, PCIE_ROOFLINE_BPS, PREFILL_D2D_MAX_SWAPS_PER_LAYER,
+    HC_PRE_SPLITS, MAX_LOGIT_ROWS, MAX_PREFILL_CHUNK, PCIE_ROOFLINE_BPS,
+    PREFILL_D2D_MAX_SWAPS_PER_LAYER,
 };
 use ti_hy4::mhc::{add_rms_post, hc_pre_mix_norm};
 use ti_hy4::moe_layer::route_topk;
@@ -5667,6 +5668,599 @@ fn run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(
     Ok(checks)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hy4SkGemvKernel {
+    W1,
+    R2,
+    R4,
+    W4,
+    W4R2,
+    W4R4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hy4F32GemvKernel {
+    W1,
+    W4,
+    W4R2,
+}
+
+fn oracle_hy4_sk_gemv_dispatch(mc: usize, n: usize, k: usize) -> (Hy4SkGemvKernel, u32, usize) {
+    let use_4w = use_4w_sk_gemv(n, k);
+    if use_4w {
+        if mc >= 2 && n >= 2048 && (n & 3) == 0 {
+            (Hy4SkGemvKernel::W4R4, (n / 4) as u32, 4)
+        } else if mc >= 2 && n >= 512 && (n & 1) == 0 {
+            (Hy4SkGemvKernel::W4R2, (n / 2) as u32, 2)
+        } else {
+            (Hy4SkGemvKernel::W4, n as u32, 1)
+        }
+    } else if mc >= 2 && n >= 8192 && (n & 15) == 0 {
+        (Hy4SkGemvKernel::R4, (n / 16) as u32, 16)
+    } else if ((mc >= 2 && n >= 1024) || n >= 65536) && (n & 7) == 0 {
+        (Hy4SkGemvKernel::R2, (n / 8) as u32, 8)
+    } else {
+        (Hy4SkGemvKernel::W1, ((n + 3) / 4) as u32, 4)
+    }
+}
+
+fn oracle_hy4_f32_gemv_dispatch(mc: usize, n: usize, k: usize) -> (Hy4F32GemvKernel, u32, usize) {
+    let use_4w = use_4w_f32_gemv(n, k);
+    if use_4w && mc >= 2 && n >= 256 && (n & 1) == 0 {
+        (Hy4F32GemvKernel::W4R2, (n / 2) as u32, 2)
+    } else if use_4w {
+        (Hy4F32GemvKernel::W4, n as u32, 1)
+    } else {
+        (Hy4F32GemvKernel::W1, ((n + 3) / 4) as u32, 4)
+    }
+}
+
+fn run_hy4_w6_c4_multirow_gemv_and_launch_geometry_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w6_c4_multirow_gemv_and_launch_geometry_diff";
+    let mut rng = SimRng::new(seed ^ 0x4746_C403);
+    let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        HC_PRE_SPLITS == 12
+            && MAX_LOGIT_ROWS == 16
+            && PREFILL_D2D_MAX_SWAPS_PER_LAYER == 20
+            && DFLY_NH == 32,
+        "Hy4 C4 constants pin HC_PRE_SPLITS=12, MAX_LOGIT_ROWS=16, PREFILL_D2D_MAX_SWAPS_PER_LAYER=20, DFLY_NH=32",
+        || {
+            format!(
+                "splits={HC_PRE_SPLITS} max_logit={MAX_LOGIT_ROWS} d2d={PREFILL_D2D_MAX_SWAPS_PER_LAYER} dfly_nh={DFLY_NH}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    if exhaustive {
+        let prefill_src = include_str!("../../ti-hy4/src/gpu_runtime/prefill.rs");
+        let decode_src = include_str!("../../ti-hy4/src/gpu_runtime/decode.rs");
+        let ptx_src = include_str!("../../ti-hy4/src/gpu_runtime/ptx.rs");
+        let sk_cu = include_str!("../../ti-cuda/kernels/sm75_sk_gemv.cu");
+        let ops_cu = include_str!("../../ti-cuda/kernels/sm75_hy4_ops.cu");
+        let mhc_cu = include_str!("../../ti-cuda/kernels/sm75_mhc_attn.cu");
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            prefill_src.contains("if mc >= 2 && n >= 2048 && (n & 3) == 0")
+                && prefill_src.contains("else if mc >= 2 && n >= 512 && (n & 1) == 0")
+                && prefill_src.contains("else if mc >= 2 && n >= 8192 && (n & 15) == 0")
+                && prefill_src.contains("else if ((mc >= 2 && n >= 1024) || n >= 65536) && (n & 7) == 0")
+                && prefill_src.contains("if use_4w && mc >= 2 && n >= 256 && (n & 1) == 0")
+                && prefill_src.contains("if sub_m <= MAX_LOGIT_ROWS && cfg.hidden == 3072 && (nout == 4 || nout == 8)")
+                && prefill_src.contains("self.kernels.k_hc_pre_dot_split.launch(\n                    (HC_PRE_SPLITS as u32, sub_m as u32, 1),\n                    (256, 1, 1),")
+                && prefill_src.contains("self.kernels.k_mla_vup_gate_sk.launch(\n                        (16, l.nh as u32, 1),\n                        (128, 1, 1),\n                        (sub_m * 512 * 4) as u32,"),
+            "prefill.rs pins exact Hy4 C4 multi-row SK/F32 GEMV thresholds and HC/MLA launch geometries",
+            || "prefill.rs missing Wave-6 C4 dispatch or launch marker".to_string(),
+        )?;
+
+        let vprom_pos = decode_src.find("let prom_bytes = self.schedule_vcache_decode_promotes_with_active(");
+        let wait_pos = decode_src.find("self.moe_pool.wait_layer(g);");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            decode_src.contains("self.kernels.k_mla_vup_gate_sk.launch(\n                    (16, DFLY_NH as u32, 1),\n                    (128, 1, 1),\n                    (b * 512 * 4) as u32,")
+                && vprom_pos.is_some()
+                && wait_pos.is_some()
+                && vprom_pos.unwrap() < wait_pos.unwrap(),
+            "decode.rs pins DFly2 k_mla_vup_gate_sk grid=(16, DFLY_NH, 1) and vprom overlap before moe_pool.wait_layer",
+            || format!("vprom_pos={vprom_pos:?} wait_pos={wait_pos:?}"),
+        )?;
+
+        let mut ptx_and_cu_ok = ptx_src.contains("mod_sk.function(\"k_gemv_f32_row_4w_r2\")?")
+            && sk_cu.contains("extern \"C\" __global__ __launch_bounds__(128, 6) void k_gemv_f32_row_4w_r2(")
+            && ops_cu.contains("extern \"C\" __global__ __launch_bounds__(128, 4) void k_mla_vup_gate_sk(")
+            && ops_cu.contains("int j_base = (int)blockIdx.x * 16 + warp_id * 4;")
+            && ops_cu.contains("mla_vup_accum_2r")
+            && mhc_cu.contains("extern \"C\" __global__ __launch_bounds__(256, 2) void k_hc_pre_dot_split(");
+        for code in ["s3k", "s4k", "s5k", "s6k", "s8k"] {
+            let syms = [
+                (format!("k_gemv_{code}_p_r2_dp4a"), "(128, 6)"),
+                (format!("k_gemv_{code}_p_r4_dp4a"), "(128, 4)"),
+                (format!("k_gemv_{code}_p_4w_r2_dp4a"), "(128, 6)"),
+                (format!("k_gemv_{code}_p_4w_r4_dp4a"), "(128, 4)"),
+            ];
+            for (sym, lb) in syms {
+                if !ptx_src.contains(&format!("mod_sk.function(\"{sym}\")?"))
+                    || !sk_cu.contains(&format!(
+                        "extern \"C\" __global__ __launch_bounds__{lb} void {sym}("
+                    ))
+                {
+                    ptx_and_cu_ok = false;
+                }
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            ptx_and_cu_ok,
+            "ptx.rs and sm75_{sk_gemv,hy4_ops,mhc_attn}.cu pin all 21 multi-row GEMV + HC/MLA launch bounds",
+            || "missing multi-row PTX symbol or __launch_bounds__ mismatch".to_string(),
+        )?;
+        checks += 3;
+    }
+
+    const CLIFF_CASES: [(usize, usize, usize, Hy4SkGemvKernel, Hy4F32GemvKernel); 28] = [
+        (1, 256, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (1, 512, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (1, 1536, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (1, 2048, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (1, 3072, 4096, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (1, 1024, 1536, Hy4SkGemvKernel::W1, Hy4F32GemvKernel::W4),
+        (1, 8192, 1536, Hy4SkGemvKernel::W1, Hy4F32GemvKernel::W1),
+        (1, 18432, 1536, Hy4SkGemvKernel::W1, Hy4F32GemvKernel::W1),
+        (1, 65528, 3072, Hy4SkGemvKernel::W1, Hy4F32GemvKernel::W1),
+        (1, 65536, 3072, Hy4SkGemvKernel::R2, Hy4F32GemvKernel::W1),
+        (1, 65540, 3072, Hy4SkGemvKernel::W1, Hy4F32GemvKernel::W1),
+        (1, 120832, 3072, Hy4SkGemvKernel::R2, Hy4F32GemvKernel::W1),
+        (1, 131072, 3072, Hy4SkGemvKernel::R2, Hy4F32GemvKernel::W1),
+        (2, 254, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (2, 256, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4R2),
+        (2, 257, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (2, 510, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4R2),
+        (2, 512, 3072, Hy4SkGemvKernel::W4R2, Hy4F32GemvKernel::W4R2),
+        (2, 513, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (2, 2044, 3072, Hy4SkGemvKernel::W4R2, Hy4F32GemvKernel::W4R2),
+        (2, 2048, 3072, Hy4SkGemvKernel::W4R4, Hy4F32GemvKernel::W4R2),
+        (2, 2050, 3072, Hy4SkGemvKernel::W4R2, Hy4F32GemvKernel::W4R2),
+        (2, 2049, 3072, Hy4SkGemvKernel::W4, Hy4F32GemvKernel::W4),
+        (2, 1016, 1536, Hy4SkGemvKernel::W1, Hy4F32GemvKernel::W4R2),
+        (2, 1024, 1536, Hy4SkGemvKernel::R2, Hy4F32GemvKernel::W4R2),
+        (2, 8184, 1536, Hy4SkGemvKernel::R2, Hy4F32GemvKernel::W1),
+        (2, 8192, 1536, Hy4SkGemvKernel::R4, Hy4F32GemvKernel::W1),
+        (2, 8200, 1536, Hy4SkGemvKernel::R2, Hy4F32GemvKernel::W1),
+    ];
+    for (ci, &(mc, n, k, exp_sk, exp_f32)) in CLIFF_CASES.iter().enumerate() {
+        let (got_sk, gx_sk, rpc_sk) = oracle_hy4_sk_gemv_dispatch(mc, n, k);
+        let (got_f32, gx_f32, rpc_f32) = oracle_hy4_f32_gemv_dispatch(mc, n, k);
+        let exact_div_sk = got_sk == Hy4SkGemvKernel::W1 || (gx_sk as usize) * rpc_sk == n;
+        let exact_div_f32 = got_f32 == Hy4F32GemvKernel::W1 || (gx_f32 as usize) * rpc_f32 == n;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + ci as u64,
+            got_sk == exp_sk && got_f32 == exp_f32 && exact_div_sk && exact_div_f32,
+            "Hy4 C4 multi-row SK and F32 GEMV cliff boundaries match exact predicates",
+            || {
+                format!(
+                    "mc={mc} n={n} k={k} sk={got_sk:?}/{exp_sk:?} f32={got_f32:?}/{exp_f32:?}"
+                )
+            },
+        )?;
+    }
+
+    const TRUNK_C4_SHAPES: [(&str, usize, usize, Hy4SkGemvKernel, u32, Hy4SkGemvKernel, u32); 12] = [
+        ("router", 512, 3072, Hy4SkGemvKernel::W4, 512, Hy4SkGemvKernel::W4R2, 256),
+        ("kv_a", 576, 3072, Hy4SkGemvKernel::W4, 576, Hy4SkGemvKernel::W4R2, 288),
+        ("q_a", 1536, 3072, Hy4SkGemvKernel::W4, 1536, Hy4SkGemvKernel::W4R2, 768),
+        ("shared_gu", 1536, 3072, Hy4SkGemvKernel::W4, 1536, Hy4SkGemvKernel::W4R2, 768),
+        ("o_proj_4k", 3072, 4096, Hy4SkGemvKernel::W4, 3072, Hy4SkGemvKernel::W4R4, 768),
+        ("o_proj_16k", 3072, 16384, Hy4SkGemvKernel::W4, 3072, Hy4SkGemvKernel::W4R4, 768),
+        ("shared_dn", 3072, 1536, Hy4SkGemvKernel::W1, 768, Hy4SkGemvKernel::R2, 384),
+        ("dfly_q_b", 8192, 1536, Hy4SkGemvKernel::W1, 2048, Hy4SkGemvKernel::R4, 512),
+        ("q_b", 18432, 1536, Hy4SkGemvKernel::W1, 4608, Hy4SkGemvKernel::R4, 1152),
+        ("dfly_mtp_256", 256, 3072, Hy4SkGemvKernel::W4, 256, Hy4SkGemvKernel::W4, 256),
+        ("lm_head_120k", 120832, 3072, Hy4SkGemvKernel::R2, 15104, Hy4SkGemvKernel::R4, 7552),
+        ("lm_head_131k", 131072, 3072, Hy4SkGemvKernel::R2, 16384, Hy4SkGemvKernel::R4, 8192),
+    ];
+    for (si, &(name, n, k, exp_k1, exp_g1, exp_k2, exp_g2)) in TRUNK_C4_SHAPES.iter().enumerate() {
+        for &m in &[1usize, 2, 3, 4, 5, 8, 9, 16] {
+            let mut m0 = 0usize;
+            while m0 < m {
+                let mc = (m - m0).min(8);
+                let (got_k, got_g, _) = oracle_hy4_sk_gemv_dispatch(mc, n, k);
+                let (ek, eg) = if mc == 1 { (exp_k1, exp_g1) } else { (exp_k2, exp_g2) };
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    200 + (si * 32 + m) as u64,
+                    got_k == ek && got_g == eg && got_g >= 68,
+                    "Hy4/DFly2 concrete trunk shapes dispatch exact C4 kernel & >=68-CTA TU102 occupancy across M chunks",
+                    || format!("shape={name} m={m} mc={mc} got=({got_k:?},{got_g}) exp=({ek:?},{eg})"),
+                )?;
+                m0 += mc;
+            }
+        }
+    }
+
+    for case in 0..64u64 {
+        let mc = rng.range_usize(1, 8);
+        let n = match case % 5 {
+            0 => rng.range_usize(1, 3200),
+            1 => rng.range_usize(65_520, 65_600),
+            2 => rng.range_usize(1, 16) * 512,
+            3 => rng.range_usize(1, 32) * 1024,
+            _ => rng.range_usize(1, 131_072),
+        };
+        let k = match case % 4 {
+            0 => rng.range_usize(1, 20) * 1024,
+            1 => rng.range_usize(1, 40) * 256,
+            2 => rng.range_usize(1, 4096) * 4,
+            _ => rng.range_usize(1, 16384),
+        };
+        let (sk_k, sk_g, sk_rpc) = oracle_hy4_sk_gemv_dispatch(mc, n, k);
+        let (f32_k, f32_g, f32_rpc) = oracle_hy4_f32_gemv_dispatch(mc, n, k);
+        let mc1_ok = mc != 1
+            || (f32_k != Hy4F32GemvKernel::W4R2
+                && match sk_k {
+                    Hy4SkGemvKernel::R2 => !use_4w_sk_gemv(n, k) && n >= 65536 && (n & 7) == 0,
+                    Hy4SkGemvKernel::W1 | Hy4SkGemvKernel::W4 => true,
+                    _ => false,
+                });
+        let div_ok = (sk_k == Hy4SkGemvKernel::W1 || (sk_g as usize) * sk_rpc == n)
+            && (f32_k == Hy4F32GemvKernel::W1 || (f32_g as usize) * f32_rpc == n);
+        let smem_ok = (4usize * 2 * 8 * 4) <= 16_384 && (4usize * 4 * 8 * 4) <= 16_384;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1000 + case,
+            mc1_ok && div_ok && smem_ok,
+            "randomized (mc, n, k) preserves mc==1 gating, exact multi-row divisibility, and <=16 KiB SMEM",
+            || format!("mc={mc} n={n} k={k} sk=({sk_k:?},{sk_g}) f32=({f32_k:?},{f32_g})"),
+        )?;
+    }
+
+    for &(kind, n_check) in &[
+        (Hy4SkGemvKernel::R2, 1024usize),
+        (Hy4SkGemvKernel::R4, 8192usize),
+        (Hy4SkGemvKernel::W4R2, 512usize),
+        (Hy4SkGemvKernel::W4R4, 2048usize),
+    ] {
+        let mut seen = vec![0u8; n_check];
+        match kind {
+            Hy4SkGemvKernel::R2 => {
+                for bx in 0..(n_check / 8) {
+                    for warp in 0..4usize {
+                        let row0 = (bx * 4 + warp) * 2;
+                        seen[row0] += 1;
+                        seen[row0 + 1] += 1;
+                    }
+                }
+            }
+            Hy4SkGemvKernel::R4 => {
+                for bx in 0..(n_check / 16) {
+                    for warp in 0..4usize {
+                        let row0 = (bx * 4 + warp) * 4;
+                        for r in 0..4usize {
+                            seen[row0 + r] += 1;
+                        }
+                    }
+                }
+            }
+            Hy4SkGemvKernel::W4R2 => {
+                for bx in 0..(n_check / 2) {
+                    let row0 = bx * 2;
+                    seen[row0] += 1;
+                    seen[row0 + 1] += 1;
+                }
+            }
+            Hy4SkGemvKernel::W4R4 => {
+                for bx in 0..(n_check / 4) {
+                    let row0 = bx * 4;
+                    for r in 0..4usize {
+                        seen[row0 + r] += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1500 + n_check as u64,
+            seen.iter().all(|&c| c == 1),
+            "multi-row SK GEMV (r2/r4/4w_r2/4w_r4) row mapping bijects 0..N with zero gaps or OOB",
+            || format!("kind={kind:?} n={n_check}"),
+        )?;
+    }
+
+    for &sb_bytes in &[102usize, 134, 166, 198, 262] {
+        for n_sb in [1usize, 2, 3, 4, 6, 12, 16] {
+            let row_bytes = n_sb * sb_bytes;
+            let same_parity = (row_bytes & 2) == 0;
+            let row0 = rng.range_usize(0, 4096) & !3;
+            let base = if rng.chance(1, 2) { 0usize } else { 2usize };
+            let p0 = base + row0 * row_bytes;
+            let p1 = p0 + row_bytes;
+            let p2 = p1 + row_bytes;
+            let p3 = p2 + row_bytes;
+            let al0 = (p0 & 2) == 0;
+            let al1 = if same_parity { al0 } else { !al0 };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                1600 + (sb_bytes + n_sb) as u64,
+                ((p1 & 2) == 0) == al1 && ((p2 & 2) == 0) == al0 && ((p3 & 2) == 0) == al1,
+                "SK multi-row 2-row and 4-row pointer parity alternates strictly with (row_bytes & 2)",
+                || format!("sb={sb_bytes} n_sb={n_sb} same={same_parity} base={base}"),
+            )?;
+        }
+    }
+    checks += 4;
+
+    {
+        let splits = HC_PRE_SPLITS;
+        let hid_full = 3072usize;
+        let mut cov_full = vec![0u8; hid_full];
+        let mut uniform_256 = true;
+        for sp in 0..splits {
+            let k0 = (hid_full * sp) / splits;
+            let k1 = (hid_full * (sp + 1)) / splits;
+            if k1 - k0 != 256 {
+                uniform_256 = false;
+            }
+            for k in k0..k1 {
+                cov_full[k] += 1;
+            }
+        }
+        let rand_k4 = rng.range_usize(17, 4096);
+        let rand_sp = rng.range_usize(1, 24);
+        let mut cov_rand = vec![0u8; rand_k4];
+        for sp in 0..rand_sp {
+            let k0 = (rand_k4 * sp) / rand_sp;
+            let k1 = (rand_k4 * (sp + 1)) / rand_sp;
+            for k in k0..k1 {
+                cov_rand[k] += 1;
+            }
+        }
+        let partials_elems = MAX_LOGIT_ROWS * HC_PRE_SPLITS * 9;
+        let max_part_idx = ((MAX_LOGIT_ROWS - 1) * HC_PRE_SPLITS + (HC_PRE_SPLITS - 1)) * 9 + 8;
+        let hc_smem_bytes = 9usize * 8 * 4;
+        let hc_threads_per_sm = 256usize * 2;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2000,
+            uniform_256
+                && cov_full.iter().all(|&c| c == 1)
+                && cov_rand.iter().all(|&c| c == 1)
+                && max_part_idx < partials_elems
+                && partials_elems * 4 == 6_912
+                && hc_smem_bytes == 288
+                && hc_smem_bytes <= 16_384
+                && hc_threads_per_sm <= 1024,
+            "k_hc_pre_dot_split launch_bounds(256,2), K4 split partition, SMEM, and d_hc_partials bounds exact",
+            || format!("unif={uniform_256} max_idx={max_part_idx}/{partials_elems} smem={hc_smem_bytes}"),
+        )?;
+
+        let hid_num = if is_heavy { 3072usize } else { 256usize };
+        let sub_m = rng.range_usize(1, 3);
+        let x: Vec<f32> = (0..sub_m * 4 * hid_num).map(|_| rng.signed_f32(1.5)).collect();
+        for &nout in &[4usize, 8usize] {
+            let fn_w: Vec<f32> = (0..nout * 4 * hid_num).map(|_| rng.signed_f32(1.0)).collect();
+            for t in 0..sub_m {
+                let mut ref_vals = [0.0f64; 9];
+                for k in 0..(4 * hid_num) {
+                    let xv = x[t * 4 * hid_num + k] as f64;
+                    ref_vals[0] += xv * xv;
+                    for o in 0..nout {
+                        ref_vals[1 + o] += xv * (fn_w[o * 4 * hid_num + k] as f64);
+                    }
+                }
+                let mut split_sum = [0.0f32; 9];
+                for sp in 0..splits {
+                    let k0 = (hid_num * sp) / splits;
+                    let k1 = (hid_num * (sp + 1)) / splits;
+                    let mut sh9 = [[0.0f32; 8]; 9];
+                    for tid in 0..256usize {
+                        let warp = tid >> 5;
+                        let mut acc = [0.0f32; 9];
+                        let mut k = k0 + tid;
+                        while k < k1 {
+                            for c in 0..4usize {
+                                let idx = k * 4 + c;
+                                let v = x[t * 4 * hid_num + idx];
+                                acc[0] += v * v;
+                                for o in 0..nout {
+                                    acc[1 + o] += v * fn_w[o * 4 * hid_num + idx];
+                                }
+                            }
+                            k += 256;
+                        }
+                        for r in 0..=nout {
+                            sh9[r][warp] += acc[r];
+                        }
+                    }
+                    for r in 0..=nout {
+                        let mut p = 0.0f32;
+                        for w in 0..8usize {
+                            p += sh9[r][w];
+                        }
+                        split_sum[r] += p;
+                    }
+                }
+                for r in 0..=nout {
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        2100 + ((nout << 6) | (t << 4) | r) as u64,
+                        "k_hc_pre_dot_split 12-split reduction matches unsplit f64 oracle",
+                        split_sum[r] as f64,
+                        ref_vals[r],
+                        2e-3,
+                        1e-4,
+                    )?;
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    {
+        let mut j_seen = [0u8; 256];
+        let mut j_bounds_ok = true;
+        for bx in 0..16usize {
+            for warp_id in 0..4usize {
+                let j_base = bx * 16 + warp_id * 4;
+                if j_base >= 256 {
+                    j_bounds_ok = false;
+                }
+                for rp in 0..2usize {
+                    let j0 = j_base + rp * 2;
+                    if j0 + 1 >= 256 || 192 + j0 + 1 >= 448 {
+                        j_bounds_ok = false;
+                    } else {
+                        j_seen[j0] += 1;
+                        j_seen[j0 + 1] += 1;
+                    }
+                }
+            }
+        }
+        let mut d_seen = [0u8; 512];
+        let mut subblock_align_ok = true;
+        for s in 0..2usize {
+            for lane in 0..32usize {
+                let g = lane >> 3;
+                let l = lane & 7;
+                let d0 = g * 64 + l * 4;
+                let d1 = d0 + 32;
+                if d0 / 64 != g || d1 / 64 != g {
+                    subblock_align_ok = false;
+                }
+                for c in 0..4usize {
+                    d_seen[s * 256 + d0 + c] += 1;
+                    d_seen[s * 256 + d1 + c] += 1;
+                }
+            }
+        }
+        let max_vup_smem = 8usize * 512 * 4;
+        let vup_threads_per_sm = 128usize * 4;
+        let sctx_coop_exact = 128usize * 4 == 512;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3000,
+            j_bounds_ok
+                && j_seen.iter().all(|&c| c == 1)
+                && subblock_align_ok
+                && d_seen.iter().all(|&c| c == 1)
+                && max_vup_smem == 16_384
+                && vup_threads_per_sm <= 1024
+                && sctx_coop_exact,
+            "k_mla_vup_gate_sk grid=(16,NH,1) block=(128,1,1) launch_bounds(128,4) 2-row-pair and 512-dim bijections exact",
+            || format!("jb={j_bounds_ok} sb={subblock_align_ok} smem={max_vup_smem}"),
+        )?;
+
+        let ms_check: &[usize] = if is_heavy { &[1, 2, 3, 4, 5, 8] } else { &[1, 4, 8] };
+        let m_max = 8usize;
+        let sctx: Vec<f32> = (0..m_max * 512).map(|_| rng.signed_f32(1.2)).collect();
+        let wv_pair: Vec<f32> = (0..4 * 512).map(|_| rng.signed_f32(0.8)).collect();
+        let gate_pair: Vec<f32> = (0..m_max * 4).map(|_| rng.signed_f32(2.0)).collect();
+        for &m in ms_check {
+            for &fp16_round in &[false, true] {
+                for rp in 0..2usize {
+                    let j0 = rp * 2;
+                    let mut acc0 = [0.0f32; 8];
+                    let mut acc1 = [0.0f32; 8];
+                    for lane in 0..32usize {
+                        let g = lane >> 3;
+                        let l = lane & 7;
+                        let d0 = g * 64 + l * 4;
+                        let d1 = d0 + 32;
+                        for s in 0..2usize {
+                            let s_off = s * 256;
+                            for mi in 0..m {
+                                let mut p0 = 0.0f32;
+                                let mut p1 = 0.0f32;
+                                for c in 0..4usize {
+                                    let a0 = sctx[mi * 512 + s_off + d0 + c];
+                                    let a1 = sctx[mi * 512 + s_off + d1 + c];
+                                    p0 += wv_pair[j0 * 512 + s_off + d0 + c] * a0
+                                        + wv_pair[j0 * 512 + s_off + d1 + c] * a1;
+                                    p1 += wv_pair[(j0 + 1) * 512 + s_off + d0 + c] * a0
+                                        + wv_pair[(j0 + 1) * 512 + s_off + d1 + c] * a1;
+                                }
+                                acc0[mi] += p0;
+                                acc1[mi] += p1;
+                            }
+                        }
+                    }
+                    for mi in 0..m {
+                        for (r_off, got_dot) in [(0usize, acc0[mi]), (1usize, acc1[mi])] {
+                            let jr = j0 + r_off;
+                            let mut ref_dot = 0.0f64;
+                            for d in 0..512usize {
+                                ref_dot +=
+                                    (wv_pair[jr * 512 + d] as f64) * (sctx[mi * 512 + d] as f64);
+                            }
+                            let gv = gate_pair[mi * 4 + jr];
+                            let sig = 1.0f32 / (1.0f32 + (-gv).exp());
+                            let raw_got = got_dot * sig;
+                            let got = if fp16_round { round_f16(raw_got) } else { raw_got };
+                            let ref_sig = 1.0f64 / (1.0f64 + (-(gv as f64)).exp());
+                            let raw_ref = ref_dot * ref_sig;
+                            let exp = if fp16_round {
+                                round_f16(raw_ref as f32) as f64
+                            } else {
+                                raw_ref
+                            };
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                3200 + ((m << 6) | (mi << 3) | jr) as u64,
+                                "mla_vup_accum_2r gated output matches single-row f64 oracle",
+                                got as f64,
+                                exp,
+                                if fp16_round { 5e-3 } else { 1e-4 },
+                                if fp16_round { 2e-3 } else { 1e-4 },
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vc_hash: Option<(u64, u64)> = None;
@@ -5684,6 +6278,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_dfly2_ptx_npy_profile_checks(seed, is_heavy)?;
         checks += run_hy4_w4_dfly_conf_and_schedule_mode_diff(seed)?;
         checks += run_hy4_w4_c2_4w_gemv_dispatch_diff(seed)?;
+        checks += run_hy4_w6_c4_multirow_gemv_and_launch_geometry_diff(seed, idx == 0, is_heavy)?;
         checks += run_hy4_phase_telemetry_dst(seed)?;
         let (vc_checks, vc_hash) = run_hy4_vcache_dst(seed)?;
         checks += vc_checks;
@@ -5731,7 +6326,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             + 16
             + cfg.ticks.clamp(32, 64)
             + cfg.ticks.clamp(64, 140)
-            + cfg.ticks.clamp(24, 48);
+            + cfg.ticks.clamp(24, 48)
+            + 16;
         report.checks_passed += checks;
     }
 

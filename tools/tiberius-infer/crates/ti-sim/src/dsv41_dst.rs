@@ -2852,6 +2852,9 @@ impl MockDsparkKvRing {
     }
 
     fn can_rewind_kv(&self, new_seq_len: usize, slot_seq_len: usize) -> bool {
+        if self.kv_history_valid_from == usize::MAX {
+            return false;
+        }
         if self.committed_seq_len != slot_seq_len || new_seq_len > slot_seq_len {
             return false;
         }
@@ -6944,6 +6947,979 @@ fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
+fn run_dsv41_w6_multislot_hybrid_and_spec_sync_dst(
+    seed: u64,
+    ticks: u64,
+    exhaustive: bool,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_w6_multislot_hybrid_and_spec_sync_dst";
+    let mut rng = SimRng::new(seed ^ 0xD546_C401);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x5746_D541_C401_0001;
+
+    if exhaustive {
+        let dspark_src = include_str!("../../ti-dsv41/src/dspark.rs");
+        let runner_src = include_str!("../../ti-server/src/dsv41_runner.rs");
+        let cfg_ms4_src = include_str!("../../../configs/best-dsv41-hybrid-ms4.json");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            dspark_src.contains("const DSPARK_PRELOAD_SYNC_BUDGET_MS: u64 = 8_750;")
+                && dspark_src.contains("if self.kv_history_valid_from == usize::MAX {\n            return false;\n        }"),
+            "dspark.rs pins DSPARK_PRELOAD_SYNC_BUDGET_MS=8750 and can_rewind_kv usize::MAX sentinel",
+            || "missing DSPARK_PRELOAD_SYNC_BUDGET_MS=8750 or usize::MAX sentinel in dspark.rs".to_string(),
+        )?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            runner_src.contains("suffix_sync_state: Option<(usize, usize)>,")
+                && runner_src.contains("fn sync_single_slot_spec_state(&mut self, slot_id: usize)")
+                && runner_src.contains("let start = cur_len.saturating_sub(4096);")
+                && runner_src.contains("let saved_dspark_enabled = self.cascade.dspark_enabled;")
+                && runner_src.contains("self.cascade.dspark_enabled = saved_dspark_enabled && dspark_ready_now;")
+                && runner_src.contains("if ds.model.committed_seq_len == start_pos || start_pos == 0 {")
+                && runner_src.contains("let is_sole_active = self.active_slot_count() == 1;")
+                && cfg_ms4_src.contains("\"--max-slots\", \"4\"")
+                && cfg_ms4_src.contains("\"TI_DSV41_SPEC_MODE\": \"hybrid\""),
+            "dsv41_runner.rs and best-dsv41-hybrid-ms4.json enforce Wave-6 unified multi-slot hybrid invariants",
+            || "missing Wave-6 runner or hybrid-ms4 config contract".to_string(),
+        )?;
+        checks += 2;
+    }
+
+    {
+        let mut ds = MockDsparkKvRing::new(DSPARK_SLIDING_WINDOW);
+        let init_ok = ds.kv_history_valid_from == 0
+            && ds.committed_seq_len == 0
+            && ds.can_rewind_kv(0, 0)
+            && !ds.can_rewind_kv(1, 0)
+            && !ds.can_rewind_kv(0, 1);
+        ds.invalidate_kv();
+        let inv_zero_blocked = ds.kv_history_valid_from == usize::MAX
+            && ds.committed_seq_len == 0
+            && !ds.can_rewind_kv(0, 0)
+            && !ds.can_rewind_kv(0, 16)
+            && !ds.can_rewind_kv(16, 16);
+        let probe_len = rng.range_usize(1, 512);
+        let probe_new = rng.range_usize(0, probe_len);
+        let inv_rand_blocked = !ds.can_rewind_kv(probe_new, probe_len)
+            && !ds.can_rewind_kv(0, probe_len)
+            && ds.rewind_kv(probe_len).is_err();
+        ds.reset();
+        let reset_restored = ds.kv_history_valid_from == 0
+            && ds.committed_seq_len == 0
+            && ds.can_rewind_kv(0, 0);
+        let seg: Vec<i32> = (0..12).map(|i| 100 + i + (seed as i32 & 63)).collect();
+        ds.invalidate_kv();
+        ds.inject_committed_kv(&seg, 0);
+        let pos0_recovered = ds.kv_history_valid_from == 0
+            && ds.committed_seq_len == seg.len()
+            && ds.can_rewind_kv(seg.len(), seg.len())
+            && ds.can_rewind_kv(6, seg.len());
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            init_ok && inv_zero_blocked && inv_rand_blocked && reset_restored && pos0_recovered,
+            "can_rewind_kv usize::MAX sentinel blocks (0, 0) and all stale rewinds until reset or pos0==0 inject",
+            || {
+                format!(
+                    "init={init_ok} inv0={inv_zero_blocked} invr={inv_rand_blocked} rst={reset_restored} rec={pos0_recovered}"
+                )
+            },
+        )?;
+        ds.assert_live_swa_exact(&seg, seed, 2)?;
+        checks += 2;
+    }
+
+    {
+        let mut cascade = HybridDraftCascade::new(
+            SuffixDrafter::new(SuffixDraftConfig {
+                cost_model: VerifyCostModel::tiberius_regime_b(),
+                ..Default::default()
+            }),
+            DsparkConfidenceScheduler::regime_b(),
+            true,
+        );
+        let mut suffix_sync_state: Option<(usize, usize)> = None;
+        let base_tok = rng.range_i32(2000, 12_000);
+        let mut slot_a: Vec<i32> = Vec::with_capacity(4224);
+        for i in 0..4224i32 {
+            slot_a.push(base_tok + i);
+        }
+        let old_pat_anchor = base_tok + 45;
+        let old_pat_ctx: Vec<i32> = (40..45).map(|i| base_tok + i).collect();
+        let recent_pat_anchor = base_tok + 4125;
+        let recent_pat_ctx: Vec<i32> = (4120..4125).map(|i| base_tok + i).collect();
+
+        let sync_state = |cascade: &mut HybridDraftCascade,
+                          sync_st: &mut Option<(usize, usize)>,
+                          slot_id: usize,
+                          toks: &[i32]|
+         -> bool {
+            let cur_len = toks.len();
+            let full_resync = match *sync_st {
+                Some((prev_slot, prev_len)) if prev_slot == slot_id && cur_len >= prev_len => {
+                    if cur_len > prev_len {
+                        cascade.suffix.extend_tokens(&toks[prev_len..cur_len]);
+                    }
+                    false
+                }
+                _ => {
+                    cascade.suffix.begin_sequence();
+                    let start = cur_len.saturating_sub(4096);
+                    if cur_len > start {
+                        cascade.suffix.extend_tokens(&toks[start..cur_len]);
+                    }
+                    cascade.entropy_gate.reset();
+                    true
+                }
+            };
+            *sync_st = Some((slot_id, cur_len));
+            full_resync
+        };
+
+        cascade.entropy_gate.observe_target_entropy(3.5);
+        cascade.entropy_gate.trigger_low_roi_cooldown();
+        let dirty_cd = cascade.entropy_gate.cooldown_remaining;
+        let did_full_4k = sync_state(&mut cascade, &mut suffix_sync_state, 2, &slot_a);
+        let plan_old = cascade.suffix.draft(&old_pat_ctx, old_pat_anchor, 4, 0.0, 0);
+        let plan_recent = cascade.suffix.draft(&recent_pat_ctx, recent_pat_anchor, 4, 0.0, 0);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            dirty_cd > 0
+                && did_full_4k
+                && suffix_sync_state == Some((2, slot_a.len()))
+                && cascade.entropy_gate.cooldown_remaining == 0
+                && cascade.entropy_gate.ema_entropy == 0.0
+                && cascade.entropy_gate.consecutive_triggers == 0
+                && plan_old.tokens.is_empty()
+                && !plan_recent.tokens.is_empty()
+                && plan_recent.tokens[0].token_id == recent_pat_anchor + 1,
+            "sync_single_slot_spec_state full resync caps replay to trailing 4096 tokens and resets TargetEntropyGate",
+            || {
+                format!(
+                    "dirty_cd={dirty_cd} full={did_full_4k} cd={} old_k={} rec_k={}",
+                    cascade.entropy_gate.cooldown_remaining,
+                    plan_old.tokens.len(),
+                    plan_recent.tokens.len()
+                )
+            },
+        )?;
+
+        cascade.entropy_gate.observe_target_entropy(2.8);
+        cascade.entropy_gate.trigger_low_roi_cooldown();
+        let cd_before_inc = cascade.entropy_gate.cooldown_remaining;
+        let ema_before_inc = cascade.entropy_gate.ema_entropy;
+        slot_a.push(base_tok + 4224);
+        slot_a.push(base_tok + 4225);
+        let did_full_inc = sync_state(&mut cascade, &mut suffix_sync_state, 2, &slot_a);
+        let did_full_idem = sync_state(&mut cascade, &mut suffix_sync_state, 2, &slot_a);
+        let preserved_inc = !did_full_inc
+            && !did_full_idem
+            && suffix_sync_state == Some((2, slot_a.len()))
+            && cascade.entropy_gate.cooldown_remaining == cd_before_inc
+            && cascade.entropy_gate.ema_entropy.to_bits() == ema_before_inc.to_bits();
+
+        slot_a.truncate(4150);
+        let did_full_trunc = sync_state(&mut cascade, &mut suffix_sync_state, 2, &slot_a);
+        let resync_trunc_ok = did_full_trunc
+            && suffix_sync_state == Some((2, 4150))
+            && cascade.entropy_gate.cooldown_remaining == 0
+            && cascade.entropy_gate.ema_entropy == 0.0;
+
+        cascade.entropy_gate.trigger_low_roi_cooldown();
+        let slot_b = vec![90_001, 90_002, 90_003, 90_004, 90_005, 90_006, 90_007];
+        let did_full_switch = sync_state(&mut cascade, &mut suffix_sync_state, 1, &slot_b);
+        let switch_ok = did_full_switch
+            && suffix_sync_state == Some((1, slot_b.len()))
+            && cascade.entropy_gate.cooldown_remaining == 0;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            preserved_inc && resync_trunc_ok && switch_ok,
+            "sync_single_slot_spec_state preserves gate on incremental/idempotent steps and resets on truncation or slot switch",
+            || format!("inc={preserved_inc} trunc={resync_trunc_ok} switch={switch_ok}"),
+        )?;
+
+        let mut mask_cascade = HybridDraftCascade::new(
+            SuffixDrafter::new(SuffixDraftConfig {
+                cost_model: VerifyCostModel::tiberius_regime_b(),
+                ..Default::default()
+            }),
+            DsparkConfidenceScheduler::regime_b(),
+            true,
+        );
+        let one_tok_seq = [40_000, 40_001, 40_002, 40_003, 40_004, 40_005, 40_099];
+        mask_cascade.suffix.begin_sequence();
+        mask_cascade.suffix.extend_tokens(&one_tok_seq);
+        mask_cascade.suffix.begin_sequence();
+        let dec_unmasked = mask_cascade.plan_step(&one_tok_seq[..5], 40_005, 1, 0.0, 0);
+        let saved = mask_cascade.dspark_enabled;
+        mask_cascade.dspark_enabled = saved && false;
+        let dec_masked_hit = mask_cascade.plan_step(&one_tok_seq[..5], 40_005, 1, 0.0, 0);
+        let dec_masked_miss = mask_cascade.plan_step(&[70_001, 70_002, 70_003, 70_004, 70_005], 70_006, 4, 0.0, 0);
+        mask_cascade.dspark_enabled = saved;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            matches!(dec_unmasked, CascadeDecision::RunDspark)
+                && matches!(dec_masked_hit, CascadeDecision::UseSuffix(ref p) if p.tokens.len() == 1 && p.tokens[0].token_id == 40_099)
+                && matches!(dec_masked_miss, CascadeDecision::SkipToBaseline)
+                && mask_cascade.dspark_enabled,
+            "masking cascade.dspark_enabled suppresses RunDspark while allowing 1-token UseSuffix fallback and restoring flag",
+            || {
+                format!(
+                    "unmasked={dec_unmasked:?} masked_hit={dec_masked_hit:?} masked_miss={dec_masked_miss:?} restored={}",
+                    mask_cascade.dspark_enabled
+                )
+            },
+        )?;
+        checks += 3;
+    }
+
+    const N_SLOTS: usize = 4;
+    let dim = 4usize;
+    let max_ctx = 1024usize;
+    let swa = 128usize;
+    let ring_sz = 384usize;
+    let mut slots: Vec<MockKvR2Model> = (0..N_SLOTS)
+        .map(|_| MockKvR2Model::new(max_ctx, ring_sz, swa, dim))
+        .collect();
+    let mut slot_tokens: Vec<Vec<i32>> = vec![Vec::new(); N_SLOTS];
+    let mut slot_in_use = [false; N_SLOTS];
+    let mut dspark = MockDsparkKvRing::new(DSPARK_SLIDING_WINDOW);
+    let mut dspark_synced = true;
+    let mut r4_ready = false;
+    let mut suffix_sync_state: Option<(usize, usize)> = None;
+    let mut cascade = HybridDraftCascade::new(
+        SuffixDrafter::new(SuffixDraftConfig {
+            cost_model: VerifyCostModel::tiberius_regime_b(),
+            ..Default::default()
+        }),
+        DsparkConfidenceScheduler::regime_b(),
+        true,
+    );
+    cascade.entropy_gate.high_entropy_nats = 2.10;
+    cascade.entropy_gate.wake_entropy_nats = 0.95;
+    cascade.entropy_gate.base_cooldown_steps = 2;
+    cascade.entropy_gate.max_cooldown_steps = 12;
+
+    let rebuild_oracle = |toks: &[i32]| -> MockKvR2Model {
+        let mut o = MockKvR2Model::new(max_ctx, ring_sz, swa, dim);
+        if !toks.is_empty() {
+            o.forward_chunk(toks, false);
+        }
+        o
+    };
+
+    let sync_spec = |cascade: &mut HybridDraftCascade,
+                     sync_st: &mut Option<(usize, usize)>,
+                     slot_id: usize,
+                     toks: &[i32]|
+     -> bool {
+        let cur_len = toks.len();
+        let full = match *sync_st {
+            Some((ps, pl)) if ps == slot_id && cur_len >= pl => {
+                if cur_len > pl {
+                    cascade.suffix.extend_tokens(&toks[pl..cur_len]);
+                }
+                false
+            }
+            _ => {
+                cascade.suffix.begin_sequence();
+                let start = cur_len.saturating_sub(4096);
+                if cur_len > start {
+                    cascade.suffix.extend_tokens(&toks[start..cur_len]);
+                }
+                cascade.entropy_gate.reset();
+                true
+            }
+        };
+        *sync_st = Some((slot_id, cur_len));
+        full
+    };
+
+    let mut cnt_m1_to_multi = 0u64;
+    let mut cnt_multi_to_m1_slot0 = 0u64;
+    let mut cnt_multi_to_m1_peer = 0u64;
+    let mut cnt_finish_spec_invalidated_guard = 0u64;
+    let mut cnt_finish_spec_pos0_recover = 0u64;
+    let mut cnt_masked_non_slot0 = 0u64;
+    let mut cnt_masked_invalidated_slot0 = 0u64;
+    let mut cnt_full_resync = 0u64;
+    let mut cnt_dspark_fired = 0u64;
+    let mut cnt_non_sole_slot0_inv = 0u64;
+    let mut cnt_dspark_recovered = 0u64;
+
+    let sim_ticks = ticks.clamp(80, 160);
+    let r4_ready_tick = 12u64;
+
+    let pat_base = rng.range_i32(3000, 9000);
+    let make_repeating_prompt = |base: i32, extra: i32| -> Vec<i32> {
+        let mut p = Vec::with_capacity(28);
+        for rep in 0..2 {
+            for j in 0..10 {
+                p.push(base + j);
+            }
+            if rep == 0 {
+                p.push(base + 10);
+                p.push(base + 11);
+            }
+        }
+        p.push(base + extra);
+        p
+    };
+
+    for tick in 0..sim_ticks {
+        if tick == r4_ready_tick {
+            r4_ready = true;
+        }
+        let prev_active = slot_in_use.iter().filter(|&&u| u).count();
+
+        let action = match tick {
+            0 => 0usize,
+            1 => 1usize,
+            2 => 2usize,
+            3 => 3usize,
+            4 => 4usize,
+            5 => 5usize,
+            6 => 6usize,
+            7 => 7usize,
+            8 => 8usize,
+            9 => 9usize,
+            10 => 10usize,
+            11 => 11usize,
+            12 => 12usize,
+            _ => 20 + rng.next_usize(100),
+        };
+
+        if action == 0 {
+            let p0 = make_repeating_prompt(pat_base, 1);
+            slots[0].reset();
+            slot_tokens[0].clear();
+            dspark.reset();
+            dspark_synced = true;
+            slot_in_use[0] = true;
+            slots[0].forward_chunk(&p0, false);
+            dspark.inject_committed_kv(&p0, 0);
+            slot_tokens[0].extend_from_slice(&p0);
+            cascade.suffix.begin_sequence();
+            cascade.suffix.extend_tokens(&slot_tokens[0]);
+            cascade.entropy_gate.reset();
+            suffix_sync_state = Some((0, slot_tokens[0].len()));
+        } else if action == 1 {
+            let p1 = make_repeating_prompt(pat_base + 500, 2);
+            let p2 = make_repeating_prompt(pat_base + 1000, 3);
+            let p3 = make_repeating_prompt(pat_base + 1500, 4);
+            for (sid, pr) in [(1usize, &p1), (2usize, &p2), (3usize, &p3)] {
+                slots[sid].reset();
+                slot_tokens[sid].clear();
+                slot_in_use[sid] = true;
+                slots[sid].forward_chunk(pr, false);
+                slot_tokens[sid].extend_from_slice(pr);
+            }
+            suffix_sync_state = None;
+            cnt_m1_to_multi += 1;
+        } else if action == 2 {
+            let pos0 = slots[0].seq_len;
+            let extra_tok = pat_base + 77;
+            slots[0].forward_chunk(&[extra_tok], false);
+            slot_tokens[0].push(extra_tok);
+            let is_sole_active = slot_in_use.iter().filter(|&&u| u).count() == 1;
+            if is_sole_active && (dspark.committed_seq_len == pos0 || pos0 == 0) {
+                dspark.inject_committed_kv(&[extra_tok], pos0);
+                dspark_synced = true;
+            } else {
+                dspark.invalidate_kv();
+                dspark_synced = false;
+                cnt_non_sole_slot0_inv += 1;
+            }
+            suffix_sync_state = None;
+        } else if action == 3 {
+            suffix_sync_state = None;
+            for sid in 0..N_SLOTS {
+                if slot_in_use[sid] && slots[sid].seq_len + 1 < max_ctx {
+                    let tok = pat_base + (sid as i32) * 500 + 5;
+                    slots[sid].forward_chunk(&[tok], false);
+                    slot_tokens[sid].push(tok);
+                }
+            }
+            dspark.invalidate_kv();
+            dspark_synced = false;
+        } else if action == 4 {
+            for sid in [0usize, 1, 3] {
+                slot_in_use[sid] = false;
+                if suffix_sync_state.is_some_and(|(s, _)| s == sid) {
+                    suffix_sync_state = None;
+                }
+            }
+            cascade.entropy_gate.observe_target_entropy(3.4);
+            cascade.entropy_gate.trigger_low_roi_cooldown();
+            cnt_multi_to_m1_peer += 1;
+        } else if action == 5 {
+            let sid = 2usize;
+            let anchor_pos = slots[sid].seq_len;
+            let full = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+            if full {
+                cnt_full_resync += 1;
+            }
+            let dspark_ready_now = sid == 0 && dspark.committed_seq_len == anchor_pos && r4_ready;
+            let saved = cascade.dspark_enabled;
+            cascade.dspark_enabled = saved && dspark_ready_now;
+            let anchor_tok = *slot_tokens[sid].last().unwrap();
+            let dec = cascade.plan_step(&slot_tokens[sid], anchor_tok, 4, 0.0, 0);
+            cascade.dspark_enabled = saved;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                full
+                    && cascade.entropy_gate.cooldown_remaining == 0
+                    && !matches!(dec, CascadeDecision::RunDspark)
+                    && cascade.dspark_enabled == saved,
+                "M>1 -> M=1 on peer slot 2 resyncs suffix/entropy gate and masks RunDspark cleanly",
+                || format!("full={full} cd={} dec={dec:?}", cascade.entropy_gate.cooldown_remaining),
+            )?;
+            cnt_masked_non_slot0 += 1;
+            let next_tok = pat_base + 1000 + 6;
+            slots[sid].forward_chunk(&[next_tok], false);
+            slot_tokens[sid].push(next_tok);
+            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+        } else if action == 6 {
+            slot_in_use[0] = true;
+            slot_in_use[2] = false;
+            if suffix_sync_state.is_some_and(|(s, _)| s == 2) {
+                suffix_sync_state = None;
+            }
+            cascade.entropy_gate.observe_target_entropy(3.2);
+            cascade.entropy_gate.trigger_low_roi_cooldown();
+            cnt_multi_to_m1_slot0 += 1;
+        } else if action == 7 {
+            let sid = 0usize;
+            let anchor_pos = slots[sid].seq_len;
+            let full = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+            if full {
+                cnt_full_resync += 1;
+            }
+            let dspark_ready_now = sid == 0 && dspark.committed_seq_len == anchor_pos && r4_ready;
+            let saved = cascade.dspark_enabled;
+            cascade.dspark_enabled = saved && dspark_ready_now;
+            let anchor_tok = pat_base + 5;
+            let dec = cascade.plan_step(&slot_tokens[sid], anchor_tok, 4, 0.0, 0);
+            cascade.dspark_enabled = saved;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                full
+                    && !dspark_ready_now
+                    && !matches!(dec, CascadeDecision::RunDspark)
+                    && cascade.dspark_enabled == saved
+                    && cascade.entropy_gate.cooldown_remaining == 0,
+                "invalidated slot 0 masks dspark_enabled to false and prevents RunDspark while restoring flag",
+                || format!("full={full} ready={dspark_ready_now} dec={dec:?}"),
+            )?;
+            cnt_masked_invalidated_slot0 += 1;
+
+            let start_pos = slots[0].seq_len;
+            let verify_batch = [pat_base + 6, pat_base + 7, pat_base + 8];
+            let accepted = 2usize;
+            slots[0].forward_chunk(&verify_batch, true);
+            slot_tokens[0].extend_from_slice(&verify_batch);
+            let new_len = start_pos + accepted;
+            slot_tokens[0].truncate(new_len);
+            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, 0, &slot_tokens[0]);
+            slots[0].commit_spec_kv(start_pos, new_len, seed, tick)?;
+            if new_len > start_pos {
+                if dspark.committed_seq_len == start_pos || start_pos == 0 {
+                    dspark.inject_committed_kv(&slot_tokens[0][start_pos..new_len], start_pos);
+                    dspark_synced = true;
+                } else {
+                    dspark.invalidate_kv();
+                    dspark_synced = false;
+                    cnt_finish_spec_invalidated_guard += 1;
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                !dspark_synced
+                    && dspark.committed_seq_len == 0
+                    && dspark.kv_history_valid_from == usize::MAX
+                    && !dspark.can_rewind_kv(0, 0),
+                "finish_spec_verify on invalidated slot 0 with start_pos > 0 keeps DSpark invalidated",
+                || {
+                    format!(
+                        "synced={dspark_synced} comm={} vf={}",
+                        dspark.committed_seq_len, dspark.kv_history_valid_from
+                    )
+                },
+            )?;
+        } else if action == 8 {
+            slot_in_use[0] = false;
+            if suffix_sync_state.is_some_and(|(s, _)| s == 0) {
+                suffix_sync_state = None;
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                suffix_sync_state.is_none(),
+                "free_seq clears suffix_sync_state when freeing synced slot",
+                || format!("suffix_sync_state={suffix_sync_state:?}"),
+            )?;
+        } else if action == 9 {
+            slots[0].reset();
+            slot_tokens[0].clear();
+            dspark.invalidate_kv();
+            let pre_invalid = dspark.kv_history_valid_from == usize::MAX && !dspark.can_rewind_kv(0, 0);
+            slot_in_use[0] = true;
+            let start_pos = 0usize;
+            let batch = [pat_base + 20, pat_base + 21, pat_base + 22];
+            slots[0].forward_chunk(&batch, true);
+            slot_tokens[0].extend_from_slice(&batch);
+            let new_len = 2usize;
+            slot_tokens[0].truncate(new_len);
+            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, 0, &slot_tokens[0]);
+            slots[0].commit_spec_kv(start_pos, new_len, seed, tick)?;
+            if dspark.committed_seq_len == start_pos || start_pos == 0 {
+                dspark.inject_committed_kv(&slot_tokens[0][start_pos..new_len], start_pos);
+                dspark_synced = true;
+                cnt_finish_spec_pos0_recover += 1;
+            } else {
+                dspark.invalidate_kv();
+                dspark_synced = false;
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                pre_invalid && dspark_synced && dspark.committed_seq_len == new_len && dspark.kv_history_valid_from == 0,
+                "finish_spec_verify at start_pos == 0 recovers DSpark KV coherence cleanly",
+                || {
+                    format!(
+                        "synced={dspark_synced} comm={} vf={}",
+                        dspark.committed_seq_len, dspark.kv_history_valid_from
+                    )
+                },
+            )?;
+        } else if action == 10 {
+            slot_in_use[0] = false;
+            suffix_sync_state = None;
+            dspark.invalidate_kv();
+            dspark_synced = false;
+        } else if action == 11 {
+            let mut prompt = slot_tokens[0].clone();
+            prompt.extend_from_slice(&make_repeating_prompt(pat_base + 2000, 9));
+            let raw_reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(
+                &slot_tokens[0],
+                &prompt,
+                swa,
+                ring_sz,
+            );
+            let mut reuse = raw_reuse;
+            if reuse > 0 && !dspark.can_rewind_kv(reuse, slot_tokens[0].len()) {
+                reuse = 0;
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                raw_reuse > 0 && reuse == 0,
+                "invalidated DSpark blocks non-zero prefix reuse on slot 0 and forces clean reset",
+                || format!("raw_reuse={raw_reuse} reuse={reuse}"),
+            )?;
+            slots[0].reset();
+            slot_tokens[0].clear();
+            dspark.reset();
+            dspark_synced = true;
+            cnt_dspark_recovered += 1;
+            slot_in_use[0] = true;
+            slots[0].forward_chunk(&prompt, false);
+            dspark.inject_committed_kv(&prompt, 0);
+            slot_tokens[0].extend_from_slice(&prompt);
+            cascade.suffix.begin_sequence();
+            cascade.suffix.extend_tokens(&slot_tokens[0]);
+            cascade.entropy_gate.reset();
+            suffix_sync_state = Some((0, slot_tokens[0].len()));
+        } else if action == 12 {
+            let sid = 0usize;
+            let anchor_pos = slots[sid].seq_len;
+            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+            let dspark_ready_now = sid == 0 && dspark.committed_seq_len == anchor_pos && r4_ready;
+            let saved = cascade.dspark_enabled;
+            cascade.dspark_enabled = saved && dspark_ready_now;
+            let dec = cascade.plan_step(&slot_tokens[sid], 88_888, 4, 0.0, 0);
+            cascade.dspark_enabled = saved;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                dspark_ready_now && matches!(dec, CascadeDecision::RunDspark) && cascade.dspark_enabled == saved,
+                "post-recovery ready slot 0 fires RunDspark cleanly",
+                || format!("ready={dspark_ready_now} dec={dec:?}"),
+            )?;
+            cnt_dspark_fired += 1;
+            let start_pos = slots[0].seq_len;
+            let batch = [88_889, 88_890, 88_891, 88_892];
+            let accepted = 3usize;
+            slots[0].forward_chunk(&batch, true);
+            slot_tokens[0].extend_from_slice(&batch);
+            let new_len = start_pos + accepted;
+            slot_tokens[0].truncate(new_len);
+            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, 0, &slot_tokens[0]);
+            slots[0].commit_spec_kv(start_pos, new_len, seed, tick)?;
+            if dspark.committed_seq_len == start_pos || start_pos == 0 {
+                dspark.inject_committed_kv(&slot_tokens[0][start_pos..new_len], start_pos);
+                dspark_synced = true;
+            } else {
+                dspark.invalidate_kv();
+                dspark_synced = false;
+            }
+        } else {
+            let op = action - 20;
+            let active_sids: Vec<usize> = (0..N_SLOTS).filter(|&s| slot_in_use[s]).collect();
+            let has_free = active_sids.len() < N_SLOTS;
+
+            if has_free && (active_sids.is_empty() || op < 26) {
+                let mut prompt = Vec::new();
+                let free_nonempty: Vec<usize> = (0..N_SLOTS)
+                    .filter(|&s| !slot_in_use[s] && !slot_tokens[s].is_empty())
+                    .collect();
+                if !free_nonempty.is_empty() && rng.chance(2, 3) {
+                    let src = free_nonempty[rng.next_usize(free_nonempty.len())];
+                    let take = rng.range_usize(1, slot_tokens[src].len().min(64));
+                    prompt.extend_from_slice(&slot_tokens[src][..take]);
+                    for _ in 0..rng.range_usize(2, 16) {
+                        prompt.push(rng.range_i32(1000, 60_000));
+                    }
+                } else {
+                    let base = pat_base + (rng.next_usize(6) as i32) * 300;
+                    prompt = make_repeating_prompt(base, rng.range_i32(1, 20));
+                }
+                if prompt.len() >= max_ctx - 24 {
+                    prompt.truncate(max_ctx - 24);
+                }
+
+                let prefer_slot0 = active_sids.is_empty();
+                let mut chosen: Option<(usize, usize)> = None;
+                for sid in 0..N_SLOTS {
+                    if slot_in_use[sid] {
+                        continue;
+                    }
+                    let mut reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(
+                        &slot_tokens[sid],
+                        &prompt,
+                        swa,
+                        ring_sz,
+                    );
+                    if sid == 0 && reuse > 0 && !dspark.can_rewind_kv(reuse, slot_tokens[0].len()) {
+                        reuse = 0;
+                    }
+                    let better = match chosen {
+                        None => true,
+                        Some((0, br)) if prefer_slot0 => reuse > br.max(32),
+                        Some((_, br)) => reuse > br,
+                    };
+                    if better {
+                        chosen = Some((sid, reuse));
+                    }
+                }
+                let (sid, reuse) = chosen.unwrap();
+                if reuse == 0 {
+                    slots[sid].reset();
+                    slot_tokens[sid].clear();
+                    if sid == 0 {
+                        dspark.reset();
+                        if !dspark_synced {
+                            cnt_dspark_recovered += 1;
+                        }
+                        dspark_synced = true;
+                    }
+                } else if reuse < slot_tokens[sid].len() {
+                    slots[sid].rewind_even(reuse).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, tick, "w6 rewind_even", e)
+                    })?;
+                    if sid == 0 {
+                        dspark.rewind_kv(reuse).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, seed, tick, "w6 dspark rewind", e)
+                        })?;
+                        dspark_synced = true;
+                    }
+                    slot_tokens[sid].truncate(reuse);
+                }
+                slot_in_use[sid] = true;
+                let suffix = &prompt[reuse..];
+                let pos0 = slots[sid].seq_len;
+                slots[sid].forward_chunk(suffix, false);
+                let is_sole_active = slot_in_use.iter().filter(|&&u| u).count() == 1;
+                if sid == 0 {
+                    if is_sole_active && (dspark.committed_seq_len == pos0 || pos0 == 0) {
+                        dspark.inject_committed_kv(suffix, pos0);
+                        dspark_synced = true;
+                    } else {
+                        dspark.invalidate_kv();
+                        dspark_synced = false;
+                        if !is_sole_active {
+                            cnt_non_sole_slot0_inv += 1;
+                        }
+                    }
+                }
+                slot_tokens[sid].extend_from_slice(suffix);
+                if is_sole_active {
+                    cascade.suffix.begin_sequence();
+                    cascade.suffix.extend_tokens(&slot_tokens[sid]);
+                    cascade.entropy_gate.reset();
+                    suffix_sync_state = Some((sid, slot_tokens[sid].len()));
+                } else {
+                    suffix_sync_state = None;
+                    if prev_active == 1 {
+                        cnt_m1_to_multi += 1;
+                    }
+                }
+            } else if active_sids.len() == 1 && op < 68 {
+                let sid = active_sids[0];
+                let start_pos = slots[sid].seq_len;
+                if start_pos + DSV41_MAX_SPEC_M < max_ctx && !slot_tokens[sid].is_empty() {
+                    let full = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+                    if full {
+                        cnt_full_resync += 1;
+                    }
+                    let dspark_ready_now =
+                        sid == 0 && dspark.committed_seq_len == start_pos && r4_ready;
+                    let saved = cascade.dspark_enabled;
+                    cascade.dspark_enabled = saved && dspark_ready_now;
+                    let anchor_tok = *slot_tokens[sid].last().unwrap();
+                    let dec = cascade.plan_step(&slot_tokens[sid], anchor_tok, 4, 0.0, 0);
+                    cascade.dspark_enabled = saved;
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        tick,
+                        cascade.dspark_enabled == saved
+                            && (dspark_ready_now || !matches!(dec, CascadeDecision::RunDspark)),
+                        "draft_tokens never leaks masked dspark_enabled or returns RunDspark when not ready",
+                        || format!("sid={sid} ready={dspark_ready_now} dec={dec:?}"),
+                    )?;
+                    if !dspark_ready_now {
+                        if sid == 0 {
+                            cnt_masked_invalidated_slot0 += 1;
+                        } else {
+                            cnt_masked_non_slot0 += 1;
+                        }
+                    }
+
+                    match dec {
+                        CascadeDecision::UseSuffix(plan) if !plan.tokens.is_empty() => {
+                            let k = plan.tokens.len().min(DSV41_MAX_SPEC_M - 1);
+                            let mut batch = Vec::with_capacity(1 + k);
+                            batch.push(rng.range_i32(1000, 60_000));
+                            for dt in plan.tokens.iter().take(k) {
+                                batch.push(dt.token_id);
+                            }
+                            let accepted = 1 + rng.range_usize(0, k);
+                            slots[sid].forward_chunk(&batch, true);
+                            slot_tokens[sid].extend_from_slice(&batch);
+                            let new_len = start_pos + accepted;
+                            slot_tokens[sid].truncate(new_len);
+                            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+                            slots[sid].commit_spec_kv(start_pos, new_len, seed, tick)?;
+                            if sid == 0 && new_len > start_pos {
+                                if dspark.committed_seq_len == start_pos || start_pos == 0 {
+                                    dspark.inject_committed_kv(
+                                        &slot_tokens[0][start_pos..new_len],
+                                        start_pos,
+                                    );
+                                    dspark_synced = true;
+                                } else {
+                                    dspark.invalidate_kv();
+                                    dspark_synced = false;
+                                    cnt_finish_spec_invalidated_guard += 1;
+                                }
+                            }
+                        }
+                        CascadeDecision::RunDspark => {
+                            cnt_dspark_fired += 1;
+                            let k = rng.range_usize(1, DSPARK_BLOCK_SIZE.min(DSV41_MAX_SPEC_M - 1));
+                            let mut batch = Vec::with_capacity(1 + k);
+                            for _ in 0..(1 + k) {
+                                batch.push(rng.range_i32(1000, 60_000));
+                            }
+                            let accepted = 1 + rng.range_usize(0, k);
+                            slots[0].forward_chunk(&batch, true);
+                            slot_tokens[0].extend_from_slice(&batch);
+                            let new_len = start_pos + accepted;
+                            slot_tokens[0].truncate(new_len);
+                            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, 0, &slot_tokens[0]);
+                            slots[0].commit_spec_kv(start_pos, new_len, seed, tick)?;
+                            if dspark.committed_seq_len == start_pos || start_pos == 0 {
+                                dspark.inject_committed_kv(
+                                    &slot_tokens[0][start_pos..new_len],
+                                    start_pos,
+                                );
+                                dspark_synced = true;
+                            } else {
+                                dspark.invalidate_kv();
+                                dspark_synced = false;
+                            }
+                            cascade.entropy_gate.observe_target_entropy(0.4 + rng.next_f32() * 2.2);
+                        }
+                        _ => {
+                            let tok = rng.range_i32(1000, 60_000);
+                            slots[sid].forward_chunk(&[tok], false);
+                            slot_tokens[sid].push(tok);
+                            if sid == 0 {
+                                if dspark.committed_seq_len == start_pos || start_pos == 0 {
+                                    dspark.inject_committed_kv(&[tok], start_pos);
+                                    dspark_synced = true;
+                                } else {
+                                    dspark.invalidate_kv();
+                                    dspark_synced = false;
+                                }
+                            }
+                            let _ = sync_spec(&mut cascade, &mut suffix_sync_state, sid, &slot_tokens[sid]);
+                            cascade.entropy_gate.observe_target_entropy(0.3 + rng.next_f32() * 2.0);
+                        }
+                    }
+                }
+            } else if active_sids.len() >= 2 && op < 84 {
+                suffix_sync_state = None;
+                let mut touched0 = false;
+                for &sid in &active_sids {
+                    if slots[sid].seq_len + 1 < max_ctx {
+                        let tok = rng.range_i32(1000, 60_000);
+                        slots[sid].forward_chunk(&[tok], false);
+                        slot_tokens[sid].push(tok);
+                        if sid == 0 {
+                            touched0 = true;
+                        }
+                    }
+                }
+                if touched0 {
+                    dspark.invalidate_kv();
+                    dspark_synced = false;
+                }
+            } else if !active_sids.is_empty() {
+                let sid = active_sids[rng.next_usize(active_sids.len())];
+                slot_in_use[sid] = false;
+                if suffix_sync_state.is_some_and(|(s, _)| s == sid) {
+                    suffix_sync_state = None;
+                }
+                let rem: Vec<usize> = (0..N_SLOTS).filter(|&s| slot_in_use[s]).collect();
+                if rem.is_empty() {
+                    suffix_sync_state = None;
+                } else if prev_active >= 2 && rem.len() == 1 {
+                    if rem[0] == 0 {
+                        cnt_multi_to_m1_slot0 += 1;
+                    } else {
+                        cnt_multi_to_m1_peer += 1;
+                    }
+                }
+            }
+        }
+
+        let active_now = slot_in_use.iter().filter(|&&u| u).count();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + tick,
+            cascade.dspark_enabled
+                && (active_now <= 1 || suffix_sync_state.is_none())
+                && (active_now > 0 || suffix_sync_state.is_none()),
+            "Wave-6 unified multi-slot hybrid maintains suffix_sync_state and dspark_enabled invariants every tick",
+            || format!("active={active_now} sync={suffix_sync_state:?} enabled={}", cascade.dspark_enabled),
+        )?;
+        if dspark_synced {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                200 + tick,
+                dspark.kv_history_valid_from != usize::MAX,
+                "synced DSpark never holds usize::MAX invalidation sentinel",
+                || format!("vf={} comm={}", dspark.kv_history_valid_from, dspark.committed_seq_len),
+            )?;
+            dspark.assert_live_swa_exact(&slot_tokens[0], seed, 200 + tick)?;
+        } else {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                200 + tick,
+                dspark.committed_seq_len == 0
+                    && dspark.kv_history_valid_from == usize::MAX
+                    && !dspark.can_rewind_kv(0, 0)
+                    && !dspark.can_rewind_kv(slot_tokens[0].len(), slot_tokens[0].len()),
+                "invalidated DSpark stays sentinel-locked until reset or pos0==0 inject",
+                || format!("comm={} vf={}", dspark.committed_seq_len, dspark.kv_history_valid_from),
+            )?;
+        }
+        for sid in 0..N_SLOTS {
+            if slot_in_use[sid] {
+                let oracle = rebuild_oracle(&slot_tokens[sid]);
+                slots[sid].assert_matches_bit_exact(&oracle, seed, 300 + tick)?;
+            }
+        }
+        trace_hash = trace_hash
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((active_now as u64) << 28)
+            ^ ((u64::from(dspark_synced)) << 24)
+            ^ ((dspark.committed_seq_len as u64) << 12)
+            ^ (suffix_sync_state.map_or(0xFFu64, |(s, l)| ((s as u64) << 8) ^ (l as u64)));
+        checks += 1;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        900,
+        cnt_m1_to_multi >= 1
+            && cnt_multi_to_m1_slot0 >= 1
+            && cnt_multi_to_m1_peer >= 1
+            && cnt_finish_spec_invalidated_guard >= 1
+            && cnt_finish_spec_pos0_recover >= 1
+            && cnt_masked_non_slot0 >= 1
+            && cnt_masked_invalidated_slot0 >= 1
+            && cnt_full_resync >= 1
+            && cnt_dspark_fired >= 1
+            && cnt_non_sole_slot0_inv >= 1
+            && cnt_dspark_recovered >= 1,
+        "Wave-6 multi-slot hybrid DST exercised all M=1<->M>1, masking, resync, and finish_spec_verify paths",
+        || {
+            format!(
+                "m1_m={cnt_m1_to_multi} m_s0={cnt_multi_to_m1_slot0} m_p={cnt_multi_to_m1_peer} fsv_inv={cnt_finish_spec_invalidated_guard} fsv_p0={cnt_finish_spec_pos0_recover} m_ns0={cnt_masked_non_slot0} m_is0={cnt_masked_invalidated_slot0} resync={cnt_full_resync} ds_fire={cnt_dspark_fired} non_sole={cnt_non_sole_slot0_inv} rec={cnt_dspark_recovered}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vcache_hash: Option<(u64, u64)> = None;
@@ -6953,6 +7929,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_live_roi_hash: Option<(u64, u64)> = None;
     let mut first_w5_dspark_hash: Option<(u64, u64)> = None;
     let mut first_w5_vcache_hash: Option<(u64, u64)> = None;
+    let mut first_w6_hybrid_ms4_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -7005,6 +7982,12 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         if first_radix_cold_hash.is_none() {
             first_radix_cold_hash = Some((seed, rc_hash));
         }
+        let (w6_checks, w6_hash) =
+            run_dsv41_w6_multislot_hybrid_and_spec_sync_dst(seed, cfg.ticks, idx == 0)?;
+        checks += w6_checks;
+        if first_w6_hybrid_ms4_hash.is_none() {
+            first_w6_hybrid_ms4_hash = Some((seed, w6_hash));
+        }
 
         if is_heavy {
             checks += run_moe_r4_residency_and_async_dst(seed)?;
@@ -7018,7 +8001,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             + cfg.ticks.min(96) * 2
             + cfg.ticks.clamp(48, 96)
             + cfg.ticks.clamp(64, 128) * 2
-            + cfg.ticks.clamp(96, 180);
+            + cfg.ticks.clamp(96, 180)
+            + cfg.ticks.clamp(80, 160);
         report.checks_passed += checks;
     }
 
@@ -7111,6 +8095,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             cfg.ticks.clamp(96, 180),
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave-5 batch-scaled sust->c4 vcache trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_w6_hybrid_ms4_hash {
+        let (_, replay_hash) =
+            run_dsv41_w6_multislot_hybrid_and_spec_sync_dst(seed, cfg.ticks, true)?;
+        check_invariant(
+            SUITE,
+            "w6_multislot_hybrid_spec_sync_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(80, 160),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave-6 unified multi-slot hybrid & spec-sync trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

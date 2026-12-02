@@ -218,7 +218,7 @@ extern "C" __global__ __launch_bounds__(256) void k_hc_pre_mix_norm_f32(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void k_hc_pre_dot_split(
+extern "C" __global__ __launch_bounds__(256, 2) void k_hc_pre_dot_split(
     const float* __restrict__ x,
     const float* __restrict__ fn,
     float* __restrict__ partials,

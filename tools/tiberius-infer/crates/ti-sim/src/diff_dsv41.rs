@@ -5361,6 +5361,671 @@ fn run_dsv41_w5_down_row_plan_and_stage1_order_diff(
     Ok(checks)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dsv41Mt2RowKernel {
+    SplitK,
+    Mt1Row,
+    Mt2Rows,
+    M1Only,
+}
+
+fn oracle_dsv41_target_q5k_dispatch(m: usize, n_out: usize) -> (Dsv41Mt2RowKernel, u32) {
+    if m == 1 {
+        (Dsv41Mt2RowKernel::M1Only, ((n_out + 7) / 8) as u32)
+    } else if n_out <= 2048 {
+        (Dsv41Mt2RowKernel::SplitK, n_out as u32)
+    } else if (2..=5).contains(&m) {
+        (Dsv41Mt2RowKernel::Mt2Rows, ((n_out + 7) / 8) as u32)
+    } else {
+        (Dsv41Mt2RowKernel::Mt1Row, ((n_out + 3) / 4) as u32)
+    }
+}
+
+fn oracle_dsv41_q8_soa_dispatch(m: usize, n_out: usize) -> (Dsv41Mt2RowKernel, u32) {
+    if m == 1 {
+        (Dsv41Mt2RowKernel::M1Only, ((n_out + 7) / 8) as u32)
+    } else if (2..=5).contains(&m) && n_out >= 2048 {
+        (Dsv41Mt2RowKernel::Mt2Rows, ((n_out + 7) / 8) as u32)
+    } else {
+        (Dsv41Mt2RowKernel::Mt1Row, ((n_out + 3) / 4) as u32)
+    }
+}
+
+fn oracle_dsv41_grouped_q5k_dispatch(
+    sub_m: usize,
+    ng: usize,
+    out_g: usize,
+) -> (Dsv41Mt2RowKernel, u32) {
+    let total = ng * out_g;
+    if sub_m == 1 {
+        (
+            Dsv41Mt2RowKernel::M1Only,
+            ((ng * ((out_g + 1) / 2) + 3) / 4) as u32,
+        )
+    } else if (2..=5).contains(&sub_m) && (out_g & 1) == 0 {
+        (Dsv41Mt2RowKernel::Mt2Rows, ((total + 7) / 8) as u32)
+    } else {
+        (Dsv41Mt2RowKernel::Mt1Row, ((total + 3) / 4) as u32)
+    }
+}
+
+fn oracle_dspark_q5k_dispatch(m: usize, n_out: usize) -> (Dsv41Mt2RowKernel, u32) {
+    if (2..=5).contains(&m) && n_out >= 2048 {
+        (Dsv41Mt2RowKernel::Mt2Rows, ((n_out + 7) / 8) as u32)
+    } else {
+        (Dsv41Mt2RowKernel::Mt1Row, ((n_out + 3) / 4) as u32)
+    }
+}
+
+fn parse_const_u64_from_src(src: &str, const_name: &str) -> Option<u64> {
+    let pat = format!("const {const_name}: u64 = ");
+    let pos = src.find(&pat)?;
+    let tail = &src[pos + pat.len()..];
+    let end = tail.find(';')?;
+    let digits: String = tail[..end].chars().filter(|&c| c != '_').collect();
+    digits.trim().parse::<u64>().ok()
+}
+
+fn make_extreme_q8k_block(mode: usize, d: f32) -> BlockQ8K {
+    let mut blk = BlockQ8K::default();
+    blk.d = d;
+    for i in 0..QK_K {
+        let v: i8 = match mode % 4 {
+            0 => 127,
+            1 => -128,
+            2 => if (i & 1) == 0 { 127 } else { -128 },
+            _ => if (i & 3) < 2 { 127 } else { -127 },
+        };
+        blk.qs[i] = v;
+    }
+    for j in 0..(QK_K / 16) {
+        let mut s = 0i16;
+        for l in 0..16 {
+            s += blk.qs[j * 16 + l] as i16;
+        }
+        blk.bsums[j] = s;
+    }
+    blk
+}
+
+fn run_dsv41_w6_dspark_lut4_and_2row_dispatch_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w6_dspark_lut4_direct2bit_m5_and_2row_dispatch_diff";
+    let mut rng = SimRng::new(seed ^ 0xD546_C402);
+    let mut checks = 0u64;
+
+    if exhaustive {
+        let dspark_src = include_str!("../../ti-dsv41/src/dspark.rs");
+        let decode_src = include_str!("../../ti-dsv41/src/runtime/decode.rs");
+        let init_src = include_str!("../../ti-dsv41/src/runtime/init.rs");
+        let mod_src = include_str!("../../ti-dsv41/src/runtime/mod.rs");
+        let cu_src = include_str!("../../ti-dsv41/kernels/dsv41_sm75.cu");
+
+        let parsed_budget = parse_const_u64_from_src(dspark_src, "DSPARK_PRELOAD_SYNC_BUDGET_MS");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            parsed_budget == Some(8_750)
+                && parsed_budget.unwrap_or(u64::MAX) < 9_000,
+            "DSPARK_PRELOAD_SYNC_BUDGET_MS equals exact 8750 ms (< 9000 ms startup gate)",
+            || format!("parsed_budget={parsed_budget:?}"),
+        )?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            dspark_src.contains("static LANE_OFF_LUT4: Align64")
+                && dspark_src.contains("fn eval_q2k_r4_row_mt_m2")
+                && dspark_src.contains("fn eval_q2k_r4_row_mt_lut4")
+                && dspark_src.contains("fn hsum1_ymm_i32")
+                && dspark_src.contains("if M == 5 {")
+                && dspark_src.contains("0x0302_0100u32 as i32")
+                && dspark_src.contains("_mm512_ternarylogic_epi32::<0xEA>")
+                && dspark_src.contains("else if (2..=5).contains(&m) && n >= 2048")
+                && dspark_src.contains("if (2..=5).contains(&m) && n >= 2048")
+                && dspark_src.contains("gemv_q8_0_soa_q8_1_mt_2rows")
+                && dspark_src.contains("gemv_q5_k_q8_1_mt_2rows"),
+            "dspark.rs contains AVX-512 LUT4, direct-2bit M=1/2, fast M==5, and M=2..5 2-row dispatch paths",
+            || "missing Wave-6 dspark.rs kernel or dispatch markers".to_string(),
+        )?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            decode_src.contains("else if (2..=5).contains(&m) {\n                    (&self.kernels.gemv_q5_k_q8_1_mt_2rows, div_ceil(w.n_out, 8))")
+                && decode_src.contains("if (2..=5).contains(&m) && w.n_out >= 2048 {\n                        (&self.kernels.gemv_q8_0_soa_q8_1_mt_2rows, div_ceil(w.n_out, 8))")
+                && decode_src.contains("else if (2..=5).contains(&sub_m) && (out_g & 1) == 0 {\n                    self.kernels.grouped_gemv_q5_k_q8_1_mt_2rows.launch(\n                        (div_ceil(ng * out_g, 8), 1, 1),")
+                && init_src.contains("m.function(\"k_gemv_q5_k_q8_1_mt_2rows\")?")
+                && init_src.contains("m.function(\"k_gemv_q8_0_soa_q8_1_mt_2rows\")?")
+                && init_src.contains("m.function(\"k_grouped_gemv_q5_k_q8_1_mt_2rows\")?")
+                && mod_src.contains("gemv_q5_k_q8_1_mt_2rows: CudaFunction,")
+                && mod_src.contains("gemv_q8_0_soa_q8_1_mt_2rows: CudaFunction,")
+                && mod_src.contains("grouped_gemv_q5_k_q8_1_mt_2rows: CudaFunction,")
+                && cu_src.contains("__global__ void __launch_bounds__(128, 4) k_gemv_q5_k_q8_1_mt_2rows(")
+                && cu_src.contains("__global__ void __launch_bounds__(128, 4) k_gemv_q8_0_soa_q8_1_mt_2rows(")
+                && cu_src.contains("__global__ void __launch_bounds__(128, 4) k_grouped_gemv_q5_k_q8_1_mt_2rows("),
+            "target DSv4.1 runtime and dsv41_sm75.cu pin all 3 M=2..5 2-row kernels with __launch_bounds__(128, 4)",
+            || "missing Wave-6 target 2-row kernel or launch_bounds contract".to_string(),
+        )?;
+        checks += 3;
+    }
+
+    {
+        let mut lut4_algebra_ok = true;
+        for sc in 0u32..16 {
+            let word = sc.wrapping_mul(0x0302_0100u32);
+            let bytes = word.to_le_bytes();
+            for q in 0u32..4 {
+                if bytes[q as usize] as u32 != q * sc {
+                    lut4_algebra_ok = false;
+                }
+            }
+        }
+        let mut ternlog_ok = true;
+        for a in 0u8..2 {
+            for b in 0u8..2 {
+                for c in 0u8..2 {
+                    let bit_idx = (a << 2) | (b << 1) | c;
+                    let got = (0xEAu8 >> bit_idx) & 1;
+                    let exp = (a & b) | c;
+                    if got != exp {
+                        ternlog_ok = false;
+                    }
+                }
+            }
+        }
+        let max_direct2b_dp = 4i32 * 3 * 128;
+        let max_lut4_lane = 4i32 * (3 * 15) * 128;
+        let max_lut4_sum = max_lut4_lane * 4;
+        let non_sat_ok = max_direct2b_dp <= i16::MAX as i32
+            && -max_direct2b_dp >= i16::MIN as i32
+            && max_lut4_sum < i32::MAX / 256;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            lut4_algebra_ok && ternlog_ok && non_sat_ok,
+            "AVX-512 LUT4 byte-mul, vpternlogd 0xEA=(a&b)|c, and direct-2bit i16 non-saturation bounds hold exactly",
+            || format!("lut4={lut4_algebra_ok} ternlog={ternlog_ok} nonsat={non_sat_ok}"),
+        )?;
+        checks += 1;
+    }
+
+    let nb_list: &[usize] = if exhaustive {
+        &[1, 2, 5, 6]
+    } else if is_heavy {
+        &[1, 5]
+    } else {
+        &[2]
+    };
+    let nrows_list: &[usize] = if exhaustive {
+        &[1, 2, 3, 4, 5, 7, 9, 13]
+    } else if is_heavy {
+        &[3, 5, 13]
+    } else {
+        &[5]
+    };
+
+    for &nb in nb_list {
+        let k = nb * QK_K;
+        let mut ys = vec![vec![BlockQ8K::default(); nb]; 8];
+        for t in 0..8 {
+            let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(2.3)).collect();
+            quantize_row_q8_k(&x, &mut ys[t]);
+        }
+
+        for &nrows in nrows_list {
+            let row_bytes = nb * BLOCK_Q2_K_BYTES;
+            let raw = make_random_q2_k_bytes(nrows, nb, &mut rng);
+            let r4 = repack_q2_k_r4_safe(&raw, nrows, nb);
+            let mut f64_ref = vec![0.0f64; 8 * nrows];
+            for r in 0..nrows {
+                let w_f64 =
+                    independent_dequant_q2_k_f64(&raw[r * row_bytes..(r + 1) * row_bytes], nb);
+                for t in 0..8 {
+                    f64_ref[t * nrows + r] = dot_f64_with_q8k(&w_f64, &ys[t]);
+                }
+            }
+
+            let mut out_m1_t4 = vec![0.0f32; nrows];
+            matmul_q2_k_r4_packed_safe(&r4, nb, 0, nrows, &ys[4], 1, &mut out_m1_t4, nrows);
+            let mut out_m5_saved = vec![0.0f32; nrows];
+
+            for m in 1usize..=8 {
+                let mut y_packed = vec![BlockQ8K::default(); nb * m];
+                for i in 0..nb {
+                    for t in 0..m {
+                        y_packed[i * m + t] = ys[t][i];
+                    }
+                }
+                let y_refs: Vec<&[BlockQ8K]> = ys[..m].iter().map(|v| v.as_slice()).collect();
+                let mut out_r4 = vec![0.0f32; m * nrows];
+                let mut out_sc = vec![0.0f32; m * nrows];
+                matmul_q2_k_r4_packed_safe(&r4, nb, 0, nrows, &y_packed, m, &mut out_r4, nrows);
+                matmul_q2_k_r4_scalar_safe(&r4, nb, 0, nrows, &y_packed, m, &mut out_sc, nrows);
+
+                for r in 0..nrows {
+                    let mut raw_sc = [0.0f32; 8];
+                    dot_q2_k_q8_k_mt_scalar(
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        &y_refs,
+                        &mut raw_sc[..m],
+                    );
+                    for t in 0..m {
+                        let idx = t * nrows + r;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((nb << 14) | (nrows << 10) | (m << 6) | idx) as u64,
+                            "Wave-6 Q2_K_R4 AVX-512 (M=1,2 direct2b / M=3..8 LUT4 / M=5 fast) vs R4 scalar",
+                            out_r4[idx] as f64,
+                            out_sc[idx] as f64,
+                            1e-4,
+                            1e-4,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((nb << 14) | (nrows << 10) | (m << 6) | idx) as u64,
+                            "Wave-6 Q2_K_R4 AVX-512 vs raw Q2_K scalar",
+                            out_r4[idx] as f64,
+                            raw_sc[t] as f64,
+                            1e-4,
+                            1e-4,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((nb << 14) | (nrows << 10) | (m << 6) | idx) as u64,
+                            "Wave-6 Q2_K_R4 AVX-512 vs independent f64 oracle",
+                            out_r4[idx] as f64,
+                            f64_ref[idx],
+                            1e-3,
+                            1e-4,
+                        )?;
+                    }
+                }
+
+                if m == 5 {
+                    for r in 0..nrows {
+                        let v5 = out_r4[4 * nrows + r];
+                        out_m5_saved[r] = v5;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            2000 + r as u64,
+                            "fast M==5 hsum1_ymm_i32 token-4 matches direct-2bit M==1 path",
+                            v5 as f64,
+                            out_m1_t4[r] as f64,
+                            1e-4,
+                            1e-5,
+                        )?;
+                    }
+                } else if m == 6 {
+                    for r in 0..nrows {
+                        let v6 = out_r4[4 * nrows + r];
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            2100 + r as u64,
+                            "fast M==5 token-4 matches M==6 SIMD sum_hi token-4",
+                            out_m5_saved[r] as f64,
+                            v6 as f64,
+                            1e-5,
+                            1e-5,
+                        )?;
+                    }
+                }
+
+                if nrows >= 5 {
+                    let r0 = 1usize;
+                    let r1 = nrows - 1;
+                    let sub_len = r1 - r0;
+                    let stride = sub_len + 3;
+                    let sentinel = f32::from_bits(0xDEAD_BEEFu32);
+                    let mut out_sub = vec![sentinel; m * stride];
+                    matmul_q2_k_r4_packed_safe(&r4, nb, r0, r1, &y_packed, m, &mut out_sub, stride);
+                    for t in 0..m {
+                        for lr in 0..sub_len {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                3000 + ((m << 8) | (t << 4) | lr) as u64,
+                                out_sub[t * stride + lr].to_bits()
+                                    == out_r4[t * nrows + (r0 + lr)].to_bits(),
+                                "Q2_K_R4 unaligned [r0..r1) subrange matches full matmul bit-exact across M=1..=8",
+                                || format!("M={m} r0={r0} r1={r1} t={t} lr={lr}"),
+                            )?;
+                        }
+                        for pad in sub_len..stride {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                3500 + ((m << 8) | (t << 4) | pad) as u64,
+                                out_sub[t * stride + pad].to_bits() == sentinel.to_bits(),
+                                "Q2_K_R4 store_group4 preserves out_stride padding sentinels with zero OOB writes",
+                                || format!("M={m} t={t} pad={pad}"),
+                            )?;
+                        }
+                    }
+                }
+            }
+            checks += 2;
+        }
+    }
+
+    {
+        let nb_ext = 2usize;
+        let nrows_ext = 6usize;
+        let row_bytes = nb_ext * BLOCK_Q2_K_BYTES;
+        let mut raw_ext = vec![0u8; nrows_ext * row_bytes];
+        let q_pats: [u8; 4] = [0xFF, 0x00, 0xAA, 0x55];
+        for r in 0..nrows_ext {
+            for b in 0..nb_ext {
+                let blk = &mut raw_ext[r * row_bytes + b * BLOCK_Q2_K_BYTES
+                    ..r * row_bytes + (b + 1) * BLOCK_Q2_K_BYTES];
+                blk[0..16].fill(if (r & 1) == 0 { 0xFF } else { 0xF0 | ((r as u8) & 0x0F) });
+                blk[16..80].fill(q_pats[(r + b) % 4]);
+                blk[80..82].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+                blk[82..84].copy_from_slice(&f32_to_f16(0.03125).to_le_bytes());
+            }
+        }
+        let r4_ext = repack_q2_k_r4_safe(&raw_ext, nrows_ext, nb_ext);
+        let ys_ext: Vec<Vec<BlockQ8K>> = (0..8)
+            .map(|t| {
+                (0..nb_ext)
+                    .map(|b| make_extreme_q8k_block(t + b, if (t & 1) == 0 { 0.04 } else { -0.03 }))
+                    .collect()
+            })
+            .collect();
+        for m in 1usize..=8 {
+            let mut y_packed = vec![BlockQ8K::default(); nb_ext * m];
+            for i in 0..nb_ext {
+                for t in 0..m {
+                    y_packed[i * m + t] = ys_ext[t][i];
+                }
+            }
+            let mut out_r4 = vec![0.0f32; m * nrows_ext];
+            let mut out_sc = vec![0.0f32; m * nrows_ext];
+            matmul_q2_k_r4_packed_safe(&r4_ext, nb_ext, 0, nrows_ext, &y_packed, m, &mut out_r4, nrows_ext);
+            matmul_q2_k_r4_scalar_safe(&r4_ext, nb_ext, 0, nrows_ext, &y_packed, m, &mut out_sc, nrows_ext);
+            for t in 0..m {
+                for r in 0..nrows_ext {
+                    let idx = t * nrows_ext + r;
+                    let w_f64 = independent_dequant_q2_k_f64(
+                        &raw_ext[r * row_bytes..(r + 1) * row_bytes],
+                        nb_ext,
+                    );
+                    let f64_exp = dot_f64_with_q8k(&w_f64, &ys_ext[t]);
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        4000 + ((m << 8) | idx) as u64,
+                        "extreme max-scale/max-q2/+-128 Q8K stress test has zero i16/u8 saturation across M=1..=8",
+                        out_r4[idx] as f64,
+                        out_sc[idx] as f64,
+                        1e-4,
+                        1e-4,
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        4500 + ((m << 8) | idx) as u64,
+                        "extreme Q2_K_R4 stress test matches f64 oracle",
+                        out_r4[idx] as f64,
+                        f64_exp,
+                        1e-3,
+                        1e-4,
+                    )?;
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    if is_heavy {
+        let d = 512usize;
+        let ff = 512usize;
+        let n_exp = 8usize;
+        let nb_d = d / QK_K;
+        let nb_ff = ff / QK_K;
+        let gate_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+        let up_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+        let down_all = make_random_q2_k_bytes(n_exp * d, nb_ff, &mut rng);
+        let pool = Dsv41CpuPool::new(4);
+        let q2k_w = MoeRawWeights {
+            d,
+            ff,
+            gate_ty: GgmlType::Q2_K,
+            gate_all: &gate_all,
+            up_ty: GgmlType::Q2_K,
+            up_all: &up_all,
+            down_ty: GgmlType::Q2_K,
+            down_all: &down_all,
+            clamp: 10.0,
+        };
+
+        let host_cur_b5: Vec<f32> = (0..5 * d).map(|_| rng.signed_f32(1.1)).collect();
+        let host_ids_b5: Vec<u32> = vec![
+            0, 1, 2,
+            0, 1, 3,
+            0, 4, 5,
+            0, 4, 6,
+            0, 7, 1,
+        ];
+        let host_wts_b5: Vec<f32> = vec![
+            0.5, 0.3, 0.2,
+            0.4, 0.4, 0.2,
+            0.6, 0.25, 0.15,
+            0.45, 0.35, 0.2,
+            0.5, 0.3, 0.2,
+        ];
+        let (uniq5, out_raw5, out_r45) = eval_dspark_q2_k_layer_raw_and_r4(
+            d, ff, n_exp, 5, 3, 10.0,
+            &gate_all, &up_all, &down_all,
+            &host_cur_b5, &host_ids_b5, &host_wts_b5,
+            &pool,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5000, "dspark mixed M=1,2,3,5 layer", e))?;
+        let mut jobs5: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        for eid in 0..n_exp {
+            let mut pairs = Vec::new();
+            for t in 0..5usize {
+                for k in 0..3usize {
+                    if host_ids_b5[t * 3 + k] as usize == eid {
+                        pairs.push((t, host_wts_b5[t * 3 + k]));
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                jobs5.push((eid, pairs));
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5000,
+            uniq5 == 8 && out_raw5.len() == 5 * d && out_r45.len() == 5 * d,
+            "mixed DSpark MoE batch covers g.m in {1 (tok 0..4), 2, 3, 5} simultaneously",
+            || format!("uniq5={uniq5}"),
+        )?;
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            5001,
+            "DSpark Q2_K_R4 mixed g.m={1,2,3,5} with M=1 q8_packed_x skip & MaybeUninit acc_u vs raw",
+            &q2k_w,
+            &host_cur_b5,
+            5,
+            &jobs5,
+            &out_r45,
+            &out_raw5,
+            1e-4,
+            1e-4,
+        )?;
+        checks += 2;
+    }
+
+    const M_GRID: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 16];
+    const N_GRID: [usize; 19] = [
+        1, 2, 7, 8, 9, 512, 1024, 1536, 2047, 2048, 2049, 2560, 3072, 4096, 5120, 7168, 16384,
+        32768, 129280,
+    ];
+    for &m in &M_GRID {
+        for &n in &N_GRID {
+            let (tq5_k, tq5_g) = oracle_dsv41_target_q5k_dispatch(m, n);
+            let (q8_k, q8_g) = oracle_dsv41_q8_soa_dispatch(m, n);
+            let (dq5_k, dq5_g) = oracle_dspark_q5k_dispatch(m, n);
+
+            let m1_safe = m != 1
+                || (tq5_k != Dsv41Mt2RowKernel::Mt2Rows
+                    && q8_k != Dsv41Mt2RowKernel::Mt2Rows
+                    && dq5_k != Dsv41Mt2RowKernel::Mt2Rows);
+            let m_gt5_safe = m <= 5
+                || (tq5_k != Dsv41Mt2RowKernel::Mt2Rows
+                    && q8_k != Dsv41Mt2RowKernel::Mt2Rows
+                    && dq5_k != Dsv41Mt2RowKernel::Mt2Rows);
+            let tq5_bound = if m >= 2 {
+                if n <= 2048 {
+                    tq5_k == Dsv41Mt2RowKernel::SplitK && tq5_g == n as u32
+                } else if m <= 5 {
+                    tq5_k == Dsv41Mt2RowKernel::Mt2Rows && tq5_g == ((n + 7) / 8) as u32
+                } else {
+                    tq5_k == Dsv41Mt2RowKernel::Mt1Row && tq5_g == ((n + 3) / 4) as u32
+                }
+            } else {
+                true
+            };
+            let q8_bound = if m >= 2 {
+                if m <= 5 && n >= 2048 {
+                    q8_k == Dsv41Mt2RowKernel::Mt2Rows && q8_g == ((n + 7) / 8) as u32
+                } else {
+                    q8_k == Dsv41Mt2RowKernel::Mt1Row && q8_g == ((n + 3) / 4) as u32
+                }
+            } else {
+                true
+            };
+            let dq5_bound = if (2..=5).contains(&m) && n >= 2048 {
+                dq5_k == Dsv41Mt2RowKernel::Mt2Rows && dq5_g == ((n + 7) / 8) as u32
+            } else {
+                dq5_k == Dsv41Mt2RowKernel::Mt1Row && dq5_g == ((n + 3) / 4) as u32
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                6000 + ((m << 8) ^ (n & 0xFF)) as u64,
+                m1_safe && m_gt5_safe && tq5_bound && q8_bound && dq5_bound,
+                "DSv4.1 target & DSpark M=2..5 2-row GPU GEMV dispatch thresholds exact",
+                || {
+                    format!(
+                        "m={m} n={n} tq5=({tq5_k:?},{tq5_g}) q8=({q8_k:?},{q8_g}) dq5=({dq5_k:?},{dq5_g})"
+                    )
+                },
+            )?;
+        }
+    }
+
+    for &n in &[1usize, 2, 7, 8, 9, 2047, 2048, 2049, 5120] {
+        let grid_x = (n + 7) / 8;
+        let mut seen = vec![0u8; n];
+        for bx in 0..grid_x {
+            for warp in 0..4usize {
+                let n0 = (bx * 4 + warp) * 2;
+                if n0 >= n {
+                    continue;
+                }
+                seen[n0] += 1;
+                if n0 + 1 < n {
+                    seen[n0 + 1] += 1;
+                }
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            6500 + n as u64,
+            seen.iter().all(|&c| c == 1),
+            "k_gemv_*_mt_2rows grid=(div_ceil(N,8)) covers every row 0..N exactly once including odd N",
+            || format!("n={n} grid_x={grid_x}"),
+        )?;
+    }
+
+    for &sub_m in &M_GRID {
+        for &(ng, out_g) in &[(1usize, 1usize), (4, 3), (8, 64), (16, 128), (128, 128), (32, 127), (64, 256)] {
+            let (gk, gg) = oracle_dsv41_grouped_q5k_dispatch(sub_m, ng, out_g);
+            let total = ng * out_g;
+            let odd_blocked = (out_g & 1) == 0 || gk != Dsv41Mt2RowKernel::Mt2Rows;
+            let even_2row_ok = if (2..=5).contains(&sub_m) && (out_g & 1) == 0 {
+                gk == Dsv41Mt2RowKernel::Mt2Rows && gg == ((total + 7) / 8) as u32
+            } else {
+                gk != Dsv41Mt2RowKernel::Mt2Rows
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                7000 + ((sub_m << 8) | out_g) as u64,
+                odd_blocked && even_2row_ok,
+                "grouped_gemv_q5_k_q8_1_mt_2rows requires sub_m in 2..=5 and even out_g",
+                || format!("sub_m={sub_m} ng={ng} out_g={out_g} got=({gk:?},{gg})"),
+            )?;
+            if gk == Dsv41Mt2RowKernel::Mt2Rows && total <= 4096 {
+                let mut seen = vec![0u8; total];
+                let mut same_group_ok = true;
+                for bx in 0..(gg as usize) {
+                    for warp in 0..4usize {
+                        let out0 = (bx * 4 + warp) * 2;
+                        if out0 >= total {
+                            continue;
+                        }
+                        if out0 + 1 >= total || (out0 / out_g) != ((out0 + 1) / out_g) {
+                            same_group_ok = false;
+                        } else {
+                            seen[out0] += 1;
+                            seen[out0 + 1] += 1;
+                        }
+                    }
+                }
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    7500 + ((ng << 8) | out_g) as u64,
+                    same_group_ok && seen.iter().all(|&c| c == 1),
+                    "grouped_gemv_q5_k_q8_1_mt_2rows never straddles group boundary and bijects 0..ng*out_g",
+                    || format!("ng={ng} out_g={out_g} same_group={same_group_ok}"),
+                )?;
+            }
+        }
+    }
+    checks += 3;
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
@@ -5378,13 +6043,14 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_dsv41_w4_compact_sampler_and_live_roi_diff(seed)?;
         checks += run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(seed, exhaustive, is_heavy)?;
         checks += run_dsv41_w5_down_row_plan_and_stage1_order_diff(seed, exhaustive, is_heavy)?;
+        checks += run_dsv41_w6_dspark_lut4_and_2row_dispatch_diff(seed, exhaustive, is_heavy)?;
         if is_heavy {
             checks += run_moe_r4_batch_and_f64_oracle_diff(seed)?;
             checks += run_moe_fused_m1_and_nolut_diff(seed)?;
             checks += run_dsv41_w4_moe_lpt_scatter_diff(seed, exhaustive)?;
         }
         report.seeds_run += 1;
-        report.ticks_total += 48;
+        report.ticks_total += 56;
         report.checks_passed += checks;
     }
 

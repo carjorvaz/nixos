@@ -233,26 +233,69 @@ impl Hy4GpuRuntime {
             }
         } else {
             let use_4w = use_4w_sk_gemv(n, k);
-            let func = if use_4w {
-                match format {
-                    WeightFormat::S3K => &self.kernels.k_s3k_4w,
-                    WeightFormat::S4K => &self.kernels.k_s4k_4w,
-                    WeightFormat::S5K => &self.kernels.k_s5k_4w,
-                    WeightFormat::S6K => &self.kernels.k_s6k_4w,
-                    WeightFormat::S8K => &self.kernels.k_s8k_4w,
-                    other => return Err(format!("unsupported GPU linear format {:?}", other)),
+            let (func, grid_x) = if use_4w {
+                if mc >= 2 && n >= 2048 && (n & 3) == 0 {
+                    let f = match format {
+                        WeightFormat::S3K => &self.kernels.k_s3k_4w_r4,
+                        WeightFormat::S4K => &self.kernels.k_s4k_4w_r4,
+                        WeightFormat::S5K => &self.kernels.k_s5k_4w_r4,
+                        WeightFormat::S6K => &self.kernels.k_s6k_4w_r4,
+                        WeightFormat::S8K => &self.kernels.k_s8k_4w_r4,
+                        other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                    };
+                    (f, (n / 4) as u32)
+                } else if mc >= 2 && n >= 512 && (n & 1) == 0 {
+                    let f = match format {
+                        WeightFormat::S3K => &self.kernels.k_s3k_4w_r2,
+                        WeightFormat::S4K => &self.kernels.k_s4k_4w_r2,
+                        WeightFormat::S5K => &self.kernels.k_s5k_4w_r2,
+                        WeightFormat::S6K => &self.kernels.k_s6k_4w_r2,
+                        WeightFormat::S8K => &self.kernels.k_s8k_4w_r2,
+                        other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                    };
+                    (f, (n / 2) as u32)
+                } else {
+                    let f = match format {
+                        WeightFormat::S3K => &self.kernels.k_s3k_4w,
+                        WeightFormat::S4K => &self.kernels.k_s4k_4w,
+                        WeightFormat::S5K => &self.kernels.k_s5k_4w,
+                        WeightFormat::S6K => &self.kernels.k_s6k_4w,
+                        WeightFormat::S8K => &self.kernels.k_s8k_4w,
+                        other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                    };
+                    (f, n as u32)
                 }
+            } else if mc >= 2 && n >= 8192 && (n & 15) == 0 {
+                let f = match format {
+                    WeightFormat::S3K => &self.kernels.k_s3k_r4,
+                    WeightFormat::S4K => &self.kernels.k_s4k_r4,
+                    WeightFormat::S5K => &self.kernels.k_s5k_r4,
+                    WeightFormat::S6K => &self.kernels.k_s6k_r4,
+                    WeightFormat::S8K => &self.kernels.k_s8k_r4,
+                    other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                };
+                (f, (n / 16) as u32)
+            } else if ((mc >= 2 && n >= 1024) || n >= 65536) && (n & 7) == 0 {
+                let f = match format {
+                    WeightFormat::S3K => &self.kernels.k_s3k_r2,
+                    WeightFormat::S4K => &self.kernels.k_s4k_r2,
+                    WeightFormat::S5K => &self.kernels.k_s5k_r2,
+                    WeightFormat::S6K => &self.kernels.k_s6k_r2,
+                    WeightFormat::S8K => &self.kernels.k_s8k_r2,
+                    other => return Err(format!("unsupported GPU linear format {:?}", other)),
+                };
+                (f, (n / 8) as u32)
             } else {
-                match format {
+                let f = match format {
                     WeightFormat::S3K => &self.kernels.k_s3k,
                     WeightFormat::S4K => &self.kernels.k_s4k,
                     WeightFormat::S5K => &self.kernels.k_s5k,
                     WeightFormat::S6K => &self.kernels.k_s6k,
                     WeightFormat::S8K => &self.kernels.k_s8k,
                     other => return Err(format!("unsupported GPU linear format {:?}", other)),
-                }
+                };
+                (f, ((n + 3) / 4) as u32)
             };
-            let grid_x = if use_4w { n as u32 } else { ((n + 3) / 4) as u32 };
             // SAFETY: weight, packed Q8 scratch, and y_dptr cover mc x n output for S_K GEMV.
             unsafe {
                 let mut gp: [*mut c_void; 8] = [
@@ -385,15 +428,16 @@ impl Hy4GpuRuntime {
 
         if format == WeightFormat::F32 {
             let use_4w = use_4w_f32_gemv(n, k);
-            let f32_fn = if use_4w {
-                &self.kernels.k_f32_row_4w
-            } else {
-                &self.kernels.k_f32_row
-            };
-            let grid_x = if use_4w { n as u32 } else { ((n + 3) / 4) as u32 };
             let mut m0 = 0usize;
             while m0 < m {
                 let mc = (m - m0).min(8);
+                let (f32_fn, grid_x) = if use_4w && mc >= 2 && n >= 256 && (n & 1) == 0 {
+                    (&self.kernels.k_f32_row_4w_r2, (n / 2) as u32)
+                } else if use_4w {
+                    (&self.kernels.k_f32_row_4w, n as u32)
+                } else {
+                    (&self.kernels.k_f32_row, ((n + 3) / 4) as u32)
+                };
                 let xp = x_dptr + (m0 * k * 4) as u64;
                 let yp = y_dptr + (m0 * n * 4) as u64;
                 let (mut pw, mut px, mut py) = (w_dptr, xp, yp);
@@ -980,7 +1024,7 @@ impl Hy4GpuRuntime {
                         &mut cid as *mut _ as *mut c_void,
                     ];
                     self.kernels.k_mla_vup_gate_sk.launch(
-                        (64, l.nh as u32, 1),
+                        (16, l.nh as u32, 1),
                         (128, 1, 1),
                         (sub_m * 512 * 4) as u32,
                         &self.stream,
