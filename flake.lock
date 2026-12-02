@@ -659,11 +659,11 @@
         "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1796205239,
-        "narHash": "sha256-dfKJa18iid4fcAWOi9EBjDLzEo2lQ+99muLRbZl1XEs=",
+        "lastModified": 1796210113,
+        "narHash": "sha256-2QdsiCPbz5AfQdLpoIS20l5Y7R1OcYfXkCX9rUmssfE=",
         "ref": "refs/heads/master",
-        "rev": "6761c5b5ca4f4915a907d2c2e94819dce5caab52",
-        "revCount": 260,
+        "rev": "952b47b2849bb62da3a42cd9ac5c2cc4b3bf093d",
+        "revCount": 262,
         "type": "git",
         "url": "ssh://git@github.com/carjorvaz/ott-rs.git"
       },
