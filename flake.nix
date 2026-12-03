@@ -179,7 +179,6 @@
       # Memoize per-system local-package nixpkgs across checks, devShells, and packages.
       localPkgsBySystem = inputs.nixpkgs.lib.genAttrs [
         "aarch64-darwin"
-        "x86_64-darwin"
         "x86_64-linux"
       ] mkLocalPackagesPkgs;
 
@@ -483,7 +482,6 @@
         in
         inputs.nixpkgs.lib.genAttrs [
           "aarch64-darwin"
-          "x86_64-darwin"
         ] mkRepoHarnessChecks
         // {
           x86_64-linux =
@@ -547,7 +545,6 @@
         inputs.nixpkgs.lib.genAttrs
           [
             "aarch64-darwin"
-            "x86_64-darwin"
             "x86_64-linux"
           ]
           (
@@ -579,8 +576,9 @@
             }
           );
 
-      packages = inputs.nixpkgs.lib.genAttrs inputs.nixpkgs.lib.systems.flakeExposed (
-        system: availableLocalPackages (getLocalPackagesPkgs system)
-      );
+      packages =
+        inputs.nixpkgs.lib.genAttrs
+          (builtins.filter (s: s != "x86_64-darwin") inputs.nixpkgs.lib.systems.flakeExposed)
+          (system: availableLocalPackages (getLocalPackagesPkgs system));
     };
 }
