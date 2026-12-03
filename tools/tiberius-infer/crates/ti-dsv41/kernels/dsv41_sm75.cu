@@ -10322,6 +10322,70 @@ __device__ __forceinline__ void grouped_gemv_q5_k_q8_1_mt_2rows_impl(
     }
 }
 
+template <int MT>
+__device__ __forceinline__ void grouped_gemv_q8_0_soa_q8_1_mt_2rows_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int out0, int total_out, int n_groups, int out_per_group, int in_per_group
+) {
+    const int lane = threadIdx.x & 31;
+    const int g = out0 / out_per_group;
+    const int row0 = out0 - g * out_per_group;
+    const int row1 = row0 + 1;
+    const int nb = in_per_group >> 5;
+    const size_t n_blks_g = (size_t)out_per_group * (size_t)nb;
+    const size_t grp_bytes = n_blks_g * 34;
+    const uint8_t* wg = W + (size_t)g * grp_bytes;
+    const int4* qs_base = reinterpret_cast<const int4*>(wg);
+    const int4* qs_row4_0 = qs_base + (size_t)row0 * (size_t)(nb << 1);
+    const int4* qs_row4_1 = qs_base + (size_t)row1 * (size_t)(nb << 1);
+    const __half* d_base = reinterpret_cast<const __half*>(wg + n_blks_g * 32);
+    const __half* d_row0 = d_base + (size_t)row0 * (size_t)nb;
+    const __half* d_row1 = d_base + (size_t)row1 * (size_t)nb;
+    const block_q8_1_dsv* y_base = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+
+    const int b_off = lane >> 1;
+    const int half_b = lane & 1;
+
+    float acc0[MT];
+    float acc1[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    for (int b = b_off; b < nb; b += 16) {
+        const int4 w0 = __ldg(qs_row4_0 + b * 2 + half_b);
+        const float dw0 = __half2float(__ldg(d_row0 + b));
+        const int4 w1 = __ldg(qs_row4_1 + b * 2 + half_b);
+        const float dw1 = __half2float(__ldg(d_row1 + b));
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const block_q8_1_dsv* yb = y_base + ((size_t)m * n_groups + g) * nb + b;
+            const float dy = __ldg(&yb->ds.x);
+            const int2* y2 = reinterpret_cast<const int2*>(yb->qs) + (half_b << 1);
+            const int2 y_lo = __ldg(y2);
+            const int2 y_hi = __ldg(y2 + 1);
+            const int dp0 = __dp4a(w0.x, y_lo.x, __dp4a(w0.y, y_lo.y, __dp4a(w0.z, y_hi.x, __dp4a(w0.w, y_hi.y, 0))));
+            const int dp1 = __dp4a(w1.x, y_lo.x, __dp4a(w1.y, y_lo.y, __dp4a(w1.z, y_hi.x, __dp4a(w1.w, y_hi.y, 0))));
+            acc0[m] = fmaf(dw0 * dy, (float)dp0, acc0[m]);
+            acc1[m] = fmaf(dw1 * dy, (float)dp1, acc1[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v0 = warp_reduce_sum(acc0[m]);
+        const float v1 = warp_reduce_sum(acc1[m]);
+        if (lane == 0) {
+            Y[(size_t)m * total_out + out0] = v0;
+            Y[(size_t)m * total_out + out0 + 1] = v1;
+        }
+    }
+}
+
 extern "C" {
 
 __global__ void __launch_bounds__(128, 4) k_gemv_q5_k_q8_1_mt_2rows(
@@ -10375,6 +10439,25 @@ __global__ void __launch_bounds__(128, 4) k_grouped_gemv_q5_k_q8_1_mt_2rows(
         case 3: grouped_gemv_q5_k_q8_1_mt_2rows_impl<3>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
         case 4: grouped_gemv_q5_k_q8_1_mt_2rows_impl<4>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
         case 5: grouped_gemv_q5_k_q8_1_mt_2rows_impl<5>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
+        default: break;
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_grouped_gemv_q8_0_soa_q8_1_mt_2rows(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int out0 = (blockIdx.x * 4 + warp) * 2;
+    const int total_out = n_groups * out_per_group;
+    if (out0 >= total_out) return;
+    switch (M) {
+        case 2: grouped_gemv_q8_0_soa_q8_1_mt_2rows_impl<2>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
+        case 3: grouped_gemv_q8_0_soa_q8_1_mt_2rows_impl<3>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
+        case 4: grouped_gemv_q8_0_soa_q8_1_mt_2rows_impl<4>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
+        case 5: grouped_gemv_q8_0_soa_q8_1_mt_2rows_impl<5>(W, X_q8_1, Y, out0, total_out, n_groups, out_per_group, in_per_group); break;
         default: break;
     }
 }

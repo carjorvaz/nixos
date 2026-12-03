@@ -1412,6 +1412,94 @@ impl LiveVerifyCostTracker {
         let idx = m.clamp(1, DSV41_MAX_SPEC_M);
         self.ema_ms[idx].max(1.0)
     }
+
+    pub fn prior_ratios_from_model(model: &VerifyCostModel) -> [f32; DSV41_MAX_SPEC_M + 1] {
+        let t1 = model.cost_ms(1).max(1.0);
+        let mut ratios = [1.0f32; DSV41_MAX_SPEC_M + 1];
+        let mut m = 2usize;
+        while m <= DSV41_MAX_SPEC_M {
+            ratios[m] = (model.cost_ms(m) / t1).max(1.02);
+            m += 1;
+        }
+        ratios
+    }
+
+    pub fn new_with_regime_priors(model: &VerifyCostModel) -> Self {
+        let mut ema_ms = [0.0f32; DSV41_MAX_SPEC_M + 1];
+        let mut m = 1usize;
+        while m <= DSV41_MAX_SPEC_M {
+            ema_ms[m] = model.cost_ms(m).max(1.0);
+            m += 1;
+        }
+        Self {
+            ema_ms,
+            samples: [0; DSV41_MAX_SPEC_M + 1],
+        }
+    }
+
+    pub fn observe_m1_guarded(
+        &mut self,
+        elapsed_ms: f32,
+        prior_ratios: &[f32; DSV41_MAX_SPEC_M + 1],
+    ) {
+        if !elapsed_ms.is_finite() || elapsed_ms <= 0.1 {
+            return;
+        }
+        let n = self.samples[1];
+        let prev_t1 = self.ema_ms[1].max(1.0);
+        if n == 0 {
+            let clamped = elapsed_ms.clamp(5.0, 250.0);
+            self.ema_ms[1] = clamped;
+            let mut k = 2usize;
+            while k <= DSV41_MAX_SPEC_M {
+                if self.samples[k] == 0 {
+                    self.ema_ms[k] = clamped * prior_ratios[k].max(1.02);
+                }
+                k += 1;
+            }
+        } else {
+            let clamped = elapsed_ms.clamp(prev_t1 * 0.50, prev_t1 * 1.80);
+            let alpha = if n < 4 { 0.25 } else { 0.15 };
+            let new_t1 = ((1.0 - alpha) * prev_t1 + alpha * clamped).max(1.0);
+            self.ema_ms[1] = new_t1;
+            let scale = (new_t1 / prev_t1).clamp(0.5, 2.0);
+            let mut k = 2usize;
+            while k <= DSV41_MAX_SPEC_M {
+                if self.samples[k] > 0 {
+                    let scaled = self.ema_ms[k] * scale;
+                    if scaled.is_finite() {
+                        self.ema_ms[k] = scaled.max(new_t1 * 1.02);
+                    }
+                } else {
+                    self.ema_ms[k] = new_t1 * prior_ratios[k].max(1.02);
+                }
+                k += 1;
+            }
+        }
+        self.samples[1] = n.saturating_add(1);
+    }
+
+    pub fn observe_verify_guarded(
+        &mut self,
+        m: usize,
+        elapsed_ms: f32,
+        prior_ratios: &[f32; DSV41_MAX_SPEC_M + 1],
+    ) {
+        if m < 2 || m > DSV41_MAX_SPEC_M || !elapsed_ms.is_finite() || elapsed_ms <= 0.1 {
+            return;
+        }
+        let t1 = self.cost_ms(1);
+        let prior = t1 * prior_ratios[m].max(1.02);
+        let obs = elapsed_ms.clamp(t1 * 1.02, prior * 1.35);
+        let n = self.samples[m];
+        if n == 0 {
+            self.ema_ms[m] = 0.50 * prior + 0.50 * obs;
+        } else {
+            let alpha = if n < 4 { 0.30 } else { 0.15 };
+            self.ema_ms[m] = (1.0 - alpha) * self.ema_ms[m] + alpha * obs;
+        }
+        self.samples[m] = n.saturating_add(1);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1576,6 +1664,13 @@ impl DsparkConfidenceScheduler {
             }
         }
         false
+    }
+
+    pub fn observe_draft_ms(&mut self, draft_elapsed_ms: f32) {
+        if draft_elapsed_ms.is_finite() && draft_elapsed_ms > 0.0 {
+            let clamped = draft_elapsed_ms.clamp(1.5, 25.0);
+            self.draft_ms = (0.85 * self.draft_ms + 0.15 * clamped).clamp(1.5, 25.0);
+        }
     }
 
     pub fn observe_step(
@@ -5478,6 +5573,10 @@ pub struct DsparkProfileAccum {
     pub collapse_us: u64,
     pub head_markov0_us: u64,
     pub markov_rest_us: u64,
+    pub k0_pmin: u64,
+    pub k0_step0_roi: u64,
+    pub k0_post_k: u64,
+    pub k_hist: [u64; 6],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -5513,12 +5612,14 @@ struct DsparkKernels {
     gemv_q5_k_q8_1_mt_2rows: CudaFunction,
     gemv_q5_k_q8_1_m1_2rows_sk4: CudaFunction,
     grouped_gemv_q5_k_q8_1: CudaFunction,
+    grouped_gemv_q5_k_q8_1_mt_2rows: CudaFunction,
     gemv_q8_0_q8_1: CudaFunction,
     gemv_q8_0_q8_1_splitk: CudaFunction,
     dequant_q8_0_soa_f16: CudaFunction,
     gemv_q8_0_soa_q8_1_mt: CudaFunction,
     gemv_q8_0_soa_q8_1_mt_2rows: CudaFunction,
     grouped_gemv_q8_0_soa_q8_1_mt: CudaFunction,
+    grouped_gemv_q8_0_soa_q8_1_mt_2rows: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_sk2: CudaFunction,
     gemv_q8_0_soa_q8_1_m1_2rows: CudaFunction,
     gemv_bf16_f32: CudaFunction,
@@ -5555,12 +5656,14 @@ impl DsparkKernels {
             gemv_q5_k_q8_1_mt_2rows: m.function("k_gemv_q5_k_q8_1_mt_2rows")?,
             gemv_q5_k_q8_1_m1_2rows_sk4: m.function("k_gemv_q5_k_q8_1_m1_2rows_sk4")?,
             grouped_gemv_q5_k_q8_1: m.function("k_grouped_gemv_q5_k_q8_1")?,
+            grouped_gemv_q5_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q5_k_q8_1_mt_2rows")?,
             gemv_q8_0_q8_1: m.function("k_gemv_q8_0_q8_1")?,
             gemv_q8_0_q8_1_splitk: m.function("k_gemv_q8_0_q8_1_splitk")?,
             dequant_q8_0_soa_f16: m.function("k_dequant_q8_0_soa_f16")?,
             gemv_q8_0_soa_q8_1_mt: m.function("k_gemv_q8_0_soa_q8_1_mt")?,
             gemv_q8_0_soa_q8_1_mt_2rows: m.function("k_gemv_q8_0_soa_q8_1_mt_2rows")?,
             grouped_gemv_q8_0_soa_q8_1_mt: m.function("k_grouped_gemv_q8_0_soa_q8_1_mt")?,
+            grouped_gemv_q8_0_soa_q8_1_mt_2rows: m.function("k_grouped_gemv_q8_0_soa_q8_1_mt_2rows")?,
             gemv_q8_0_soa_q8_1_m1_sk2: m.function("k_gemv_q8_0_soa_q8_1_m1_sk2")?,
             gemv_q8_0_soa_q8_1_m1_2rows: m.function("k_gemv_q8_0_soa_q8_1_m1_2rows")?,
             gemv_bf16_f32: m.function("k_gemv_bf16_f32")?,
@@ -5685,7 +5788,7 @@ impl Drop for Dspark1017Runner {
             let n = self.stats.draft_calls as f64;
             let p = &self.profile;
             eprintln!(
-                "[dspark-profile] calls={} avg_total={:.2}ms | emb={:.0}us pre_attn={:.0}us attn={:.0}us post_attn+router={:.0}us shexp_launch={:.0}us cpu_moe={:.0}us h2d+post={:.0}us collapse={:.0}us head+mk0={:.0}us mk_rest={:.0}us | q2k_r4={} q8_soa={} woa_f16={} lazy_th={:.2} graphs={} uniq_exp={:.1} mk_steps={:.2} early_stops={}",
+                "[dspark-profile] calls={} avg_total={:.2}ms | emb={:.0}us pre_attn={:.0}us attn={:.0}us post_attn+router={:.0}us shexp_launch={:.0}us cpu_moe={:.0}us h2d+post={:.0}us collapse={:.0}us head+mk0={:.0}us mk_rest={:.0}us | q2k_r4={} q8_soa={} woa_f16={} lazy_th={:.2} graphs={} uniq_exp={:.1} mk_steps={:.2} early_stops={} | k0=pmin:{}/s0roi:{}/postk:{} k_hist={:?}",
                 self.stats.draft_calls,
                 (self.stats.draft_us as f64) / (1000.0 * n),
                 (p.emb_us as f64) / n,
@@ -5706,6 +5809,10 @@ impl Drop for Dspark1017Runner {
                 (self.stats.draft_unique_experts as f64) / n,
                 (self.stats.draft_markov_steps as f64) / n,
                 self.stats.draft_early_stops,
+                p.k0_pmin,
+                p.k0_step0_roi,
+                p.k0_post_k,
+                p.k_hist,
             );
         }
     }
@@ -7459,36 +7566,28 @@ impl Dspark1017Runner {
                     let mut ng_i = ng as i32;
                     let mut og_i = out_g as i32;
                     let mut ig_i = in_g as i32;
-                    unsafe {
-                        self.kernels.grouped_gemv_q5_k_q8_1.launch(
-                            (div_ceil(ng * out_g, 4), 1, 1),
-                            (128, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut wp as *mut _ as *mut c_void,
-                                &mut xq as *mut _ as *mut c_void,
-                                &mut yp as *mut _ as *mut c_void,
-                                &mut m_i as *mut _ as *mut c_void,
-                                &mut ng_i as *mut _ as *mut c_void,
-                                &mut og_i as *mut _ as *mut c_void,
-                                &mut ig_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    }
-                }
-                GgmlType::Q8_0 => {
-                    if lyr.wo_a.is_q8_0_soa && b <= 8 {
-                        let mut wp = woa_ptr;
-                        let mut xq = self.x_q8_1.as_device_ptr();
-                        let mut yp = self.oa.as_device_ptr();
-                        let mut m_i = b as i32;
-                        let mut ng_i = ng as i32;
-                        let mut og_i = out_g as i32;
-                        let mut ig_i = in_g as i32;
-                        // SAFETY: wo_a is grouped Q8_0 SoA with 16-byte-aligned group stride, x_q8_1 holds b*ng*nb Q8_1 blocks, and oa holds b*ng*out_g f32s.
+                    if (2..=5).contains(&b) && (out_g & 1) == 0 {
+                        // SAFETY: wo_a is grouped Q5_K with even out_g, x_q8_1 holds b*ng*nb32 Q8_1 blocks, and oa holds b*ng*out_g f32s.
                         unsafe {
-                            self.kernels.grouped_gemv_q8_0_soa_q8_1_mt.launch(
+                            self.kernels.grouped_gemv_q5_k_q8_1_mt_2rows.launch(
+                                (div_ceil(ng * out_g, 8), 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xq as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut m_i as *mut _ as *mut c_void,
+                                    &mut ng_i as *mut _ as *mut c_void,
+                                    &mut og_i as *mut _ as *mut c_void,
+                                    &mut ig_i as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
+                    } else {
+                        unsafe {
+                            self.kernels.grouped_gemv_q5_k_q8_1.launch(
                                 (div_ceil(ng * out_g, 4), 1, 1),
                                 (128, 1, 1),
                                 0,
@@ -7503,6 +7602,56 @@ impl Dspark1017Runner {
                                     &mut ig_i as *mut _ as *mut c_void,
                                 ],
                             )?;
+                        }
+                    }
+                }
+                GgmlType::Q8_0 => {
+                    if lyr.wo_a.is_q8_0_soa && b <= 8 {
+                        let mut wp = woa_ptr;
+                        let mut xq = self.x_q8_1.as_device_ptr();
+                        let mut yp = self.oa.as_device_ptr();
+                        let mut m_i = b as i32;
+                        let mut ng_i = ng as i32;
+                        let mut og_i = out_g as i32;
+                        let mut ig_i = in_g as i32;
+                        if (2..=5).contains(&b) && (out_g & 1) == 0 {
+                            // SAFETY: wo_a is grouped Q8_0 SoA with even out_g and 16-byte-aligned group stride, x_q8_1 holds b*ng*nb Q8_1 blocks, and oa holds b*ng*out_g f32s.
+                            unsafe {
+                                self.kernels.grouped_gemv_q8_0_soa_q8_1_mt_2rows.launch(
+                                    (div_ceil(ng * out_g, 8), 1, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut wp as *mut _ as *mut c_void,
+                                        &mut xq as *mut _ as *mut c_void,
+                                        &mut yp as *mut _ as *mut c_void,
+                                        &mut m_i as *mut _ as *mut c_void,
+                                        &mut ng_i as *mut _ as *mut c_void,
+                                        &mut og_i as *mut _ as *mut c_void,
+                                        &mut ig_i as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                            }
+                        } else {
+                            // SAFETY: wo_a is grouped Q8_0 SoA with 16-byte-aligned group stride, x_q8_1 holds b*ng*nb Q8_1 blocks, and oa holds b*ng*out_g f32s.
+                            unsafe {
+                                self.kernels.grouped_gemv_q8_0_soa_q8_1_mt.launch(
+                                    (div_ceil(ng * out_g, 4), 1, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut wp as *mut _ as *mut c_void,
+                                        &mut xq as *mut _ as *mut c_void,
+                                        &mut yp as *mut _ as *mut c_void,
+                                        &mut m_i as *mut _ as *mut c_void,
+                                        &mut ng_i as *mut _ as *mut c_void,
+                                        &mut og_i as *mut _ as *mut c_void,
+                                        &mut ig_i as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                            }
                         }
                     } else {
                         let q8_grp_bytes = (in_g >> 5) * BLOCK_Q8_1_BYTES;
@@ -8730,12 +8879,18 @@ impl Dspark1017Runner {
             raw_confs.push(conf_i);
             if !scheduler.should_continue_markov_step(i, conf_i, surv) {
                 self.stats.draft_early_stops += 1;
+                if prof && i == 0 {
+                    self.profile.k0_pmin += 1;
+                }
                 break;
             }
             if i == 0 {
                 if let Some(lc) = live_costs {
                     if !scheduler.can_reach_live_roi_from_step0(conf_i, b, lc) {
                         self.stats.draft_early_stops += 1;
+                        if prof {
+                            self.profile.k0_step0_roi += 1;
+                        }
                         break;
                     }
                 }
@@ -8991,6 +9146,12 @@ impl Dspark1017Runner {
         } else {
             scheduler.select_post_draft_k(used_confs)
         };
+        if prof {
+            if k_post == 0 && !tokens.is_empty() {
+                self.profile.k0_post_k += 1;
+            }
+            self.profile.k_hist[k_post.min(5)] += 1;
+        }
         tokens.truncate(k_post);
 
         let dt_us = t_all.elapsed().as_micros() as u64;

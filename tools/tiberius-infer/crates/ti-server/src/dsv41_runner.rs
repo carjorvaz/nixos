@@ -2,8 +2,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use ti_dsv41::dspark::{
-    dspark_prune_vocab_from_env, CascadeDecision, Dspark1017Runner, DsparkBlockOutput,
-    DsparkConfidenceScheduler, HybridDraftCascade, LiveVerifyCostTracker, TargetEntropyGate,
+    dspark_profile_enabled, dspark_prune_vocab_from_env, CascadeDecision, Dspark1017Runner,
+    DsparkBlockOutput, DsparkConfidenceScheduler, HybridDraftCascade, LiveVerifyCostTracker,
+    TargetEntropyGate,
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::Dsv41Runtime;
@@ -80,6 +81,15 @@ pub struct Dsv41ModelRunner {
     pending_verify_entropies: Vec<f32>,
     last_verify_elapsed_ms: Option<f32>,
     live_verify_costs: LiveVerifyCostTracker,
+    verify_prior_ratios: [f32; DSV41_MAX_SPEC_M + 1],
+    low_roi_cooldown_rem: usize,
+    low_roi_streak: u32,
+    sharp_entropy_streak: u8,
+    last_target_entropy: f32,
+    prof_low_roi_gated: u64,
+    prof_last_ent_gated: u64,
+    prof_dspark_wins: u64,
+    prof_dspark_zero_acc: u64,
 }
 
 impl Dsv41ModelRunner {
@@ -95,6 +105,8 @@ impl Dsv41ModelRunner {
         } else {
             VerifyCostModel::tiberius_regime_b()
         };
+        let live_verify_costs = LiveVerifyCostTracker::new_with_regime_priors(&cost_model);
+        let verify_prior_ratios = LiveVerifyCostTracker::prior_ratios_from_model(&cost_model);
         let suffix = SuffixDrafter::new(SuffixDraftConfig {
             cost_model,
             ..Default::default()
@@ -102,7 +114,9 @@ impl Dsv41ModelRunner {
         let mut dspark_sched = if use_regime_a {
             DsparkConfidenceScheduler::regime_a()
         } else {
-            DsparkConfidenceScheduler::regime_b()
+            let mut s = DsparkConfidenceScheduler::regime_b();
+            s.draft_ms = 4.5;
+            s
         };
         if let Ok(pm) = std::env::var("TI_DSV41_DSPARK_PMIN") {
             if let Ok(v) = pm.parse::<f32>() {
@@ -152,10 +166,11 @@ impl Dsv41ModelRunner {
             })
             .collect();
         let mut cascade = HybridDraftCascade::new(suffix, dspark_sched, dspark_enabled);
-        cascade.entropy_gate.high_entropy_nats = 2.10;
-        cascade.entropy_gate.wake_entropy_nats = 0.95;
-        cascade.entropy_gate.base_cooldown_steps = 2;
-        cascade.entropy_gate.max_cooldown_steps = 12;
+        cascade.entropy_gate.high_entropy_nats = 0.90;
+        cascade.entropy_gate.wake_entropy_nats = 0.30;
+        cascade.entropy_gate.wake_streak_required = 2;
+        cascade.entropy_gate.base_cooldown_steps = 6;
+        cascade.entropy_gate.max_cooldown_steps = 48;
         Self {
             dspark,
             rt,
@@ -168,7 +183,16 @@ impl Dsv41ModelRunner {
             pending_draft_source: PendingDraftSource::None,
             pending_verify_entropies: Vec::new(),
             last_verify_elapsed_ms: None,
-            live_verify_costs: LiveVerifyCostTracker::new(36.0),
+            live_verify_costs,
+            verify_prior_ratios,
+            low_roi_cooldown_rem: 0,
+            low_roi_streak: 0,
+            sharp_entropy_streak: 0,
+            last_target_entropy: 0.0,
+            prof_low_roi_gated: 0,
+            prof_last_ent_gated: 0,
+            prof_dspark_wins: 0,
+            prof_dspark_zero_acc: 0,
         }
     }
 
@@ -196,9 +220,20 @@ impl Dsv41ModelRunner {
                         .extend_tokens(&self.slots[slot_id].kv_tokens[start..cur_len]);
                 }
                 self.cascade.entropy_gate.reset();
+                self.low_roi_cooldown_rem = 0;
+                self.low_roi_streak = 0;
+                self.sharp_entropy_streak = 0;
+                self.last_target_entropy = 0.0;
             }
         }
         self.suffix_sync_state = Some((slot_id, cur_len));
+    }
+
+    fn trigger_dspark_low_roi_backoff(&mut self) {
+        self.low_roi_streak = self.low_roi_streak.saturating_add(1);
+        let shift = self.low_roi_streak.saturating_sub(1).min(3);
+        self.low_roi_cooldown_rem = (4usize << shift).min(32);
+        self.sharp_entropy_streak = 0;
     }
 
     pub fn suffix_plan_to_candidates(plan: &SuffixDraftPlan) -> Vec<DraftCandidate> {
@@ -425,7 +460,14 @@ impl ModelRunner for Dsv41ModelRunner {
 
         self.sync_single_slot_spec_state(slot_id);
         let deterministic = self.rt.deterministic;
+        if self.low_roi_cooldown_rem > 0 {
+            self.prof_low_roi_gated = self.prof_low_roi_gated.saturating_add(1);
+        } else if self.last_target_entropy > 1.25 {
+            self.prof_last_ent_gated = self.prof_last_ent_gated.saturating_add(1);
+        }
         let dspark_ready_now = slot_id == 0
+            && self.low_roi_cooldown_rem == 0
+            && self.last_target_entropy <= 1.25
             && self.dspark.as_mut().is_some_and(|ds| {
                 ds.model.committed_seq_len == anchor_pos && (deterministic || ds.poll_r4_ready())
             });
@@ -494,9 +536,12 @@ impl ModelRunner for Dsv41ModelRunner {
                     out.tokens.truncate(capped_draft);
                 }
                 if out.low_roi_step {
-                    self.cascade.entropy_gate.trigger_low_roi_cooldown();
+                    self.trigger_dspark_low_roi_backoff();
                 }
                 if out.tokens.is_empty() {
+                    self.cascade
+                        .dspark_sched
+                        .observe_draft_ms(out.draft_elapsed_ms);
                     return Ok(Vec::new());
                 }
                 self.pending_spec_start_pos = Some(anchor_pos);
@@ -538,6 +583,7 @@ impl ModelRunner for Dsv41ModelRunner {
             .get(accepted_row)
             .or_else(|| self.pending_verify_entropies.last())
         {
+            self.last_target_entropy = h;
             self.cascade.entropy_gate.observe_target_entropy(h);
         }
         self.pending_verify_entropies.clear();
@@ -553,6 +599,8 @@ impl ModelRunner for Dsv41ModelRunner {
                         verify_ms,
                     );
                 }
+                self.low_roi_cooldown_rem =
+                    self.low_roi_cooldown_rem.saturating_sub(1 + accepted_row);
             }
             PendingDraftSource::Dspark {
                 draft_elapsed_ms,
@@ -567,9 +615,14 @@ impl ModelRunner for Dsv41ModelRunner {
                     accepted_row,
                 );
                 if accepted_row >= 1 {
+                    self.prof_dspark_wins = self.prof_dspark_wins.saturating_add(1);
+                    self.low_roi_streak = 0;
+                    self.low_roi_cooldown_rem = 0;
+                    self.sharp_entropy_streak = 0;
                     self.cascade.entropy_gate.record_dspark_win();
                 } else if accepted_row == 0 && used_confs.len() >= 2 {
-                    self.cascade.entropy_gate.trigger_low_roi_cooldown();
+                    self.prof_dspark_zero_acc = self.prof_dspark_zero_acc.saturating_add(1);
+                    self.trigger_dspark_low_roi_backoff();
                 }
             }
         }
@@ -693,13 +746,8 @@ impl ModelRunner for Dsv41ModelRunner {
                 if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
                     self.sync_single_slot_spec_state(slot0);
                     if tokens.len() == 1 {
-                        let prev_t1 = self.live_verify_costs.cost_ms(1);
-                        let prev_n1 = self.live_verify_costs.samples[1];
-                        self.live_verify_costs.observe_ms(1, elapsed_ms);
-                        if prev_n1 > 0 {
-                            self.live_verify_costs
-                                .rescale_ratios_after_t1_update(prev_t1);
-                        }
+                        self.live_verify_costs
+                            .observe_m1_guarded(elapsed_ms, &self.verify_prior_ratios);
                     }
                     if tokens.len() <= DSV41_MAX_SPEC_M {
                         self.cascade
@@ -715,12 +763,32 @@ impl ModelRunner for Dsv41ModelRunner {
                     if let Some(ref lg) = lg_opt {
                         if tokens.len() == 1 {
                             let h = TargetEntropyGate::logits_entropy_nats(lg, 1.0);
+                            self.last_target_entropy = h;
                             self.cascade.entropy_gate.observe_target_entropy(h);
+                            if self.low_roi_cooldown_rem > 0 {
+                                if h <= 0.12 && self.cascade.entropy_gate.ema_entropy <= 0.45 {
+                                    self.sharp_entropy_streak =
+                                        self.sharp_entropy_streak.saturating_add(1);
+                                } else {
+                                    self.sharp_entropy_streak = 0;
+                                }
+                                if self.sharp_entropy_streak >= 2 {
+                                    self.low_roi_cooldown_rem = 0;
+                                    self.low_roi_streak = 0;
+                                    self.sharp_entropy_streak = 0;
+                                } else {
+                                    self.low_roi_cooldown_rem -= 1;
+                                }
+                            }
                         }
                     }
                 } else {
                     self.last_verify_elapsed_ms = Some(elapsed_ms);
-                    self.live_verify_costs.observe_ms(tokens.len(), elapsed_ms);
+                    self.live_verify_costs.observe_verify_guarded(
+                        tokens.len(),
+                        elapsed_ms,
+                        &self.verify_prior_ratios,
+                    );
                     if !matches!(self.pending_draft_source, PendingDraftSource::Dspark { .. }) {
                         self.cascade
                             .dspark_sched
@@ -796,5 +864,38 @@ impl PhaseMetricsSnapshot for Dsv41ModelRunner {
 
     fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
         PhaseTelemetryData::from_dsv41(self.rt.phase_telemetry())
+    }
+}
+
+impl Drop for Dsv41ModelRunner {
+    fn drop(&mut self) {
+        if dspark_profile_enabled() && self.spec_mode != Dsv41SpecMode::Off {
+            let t1 = self.live_verify_costs.cost_ms(1);
+            let t2 = self.live_verify_costs.cost_ms(2);
+            let t3 = self.live_verify_costs.cost_ms(3);
+            let t4 = self.live_verify_costs.cost_ms(4);
+            let t5 = self.live_verify_costs.cost_ms(5);
+            let s = &self.live_verify_costs.samples;
+            eprintln!(
+                "[dsv41-spec-profile] ema_ms=[{t1:.1},{t2:.1}({:.2}x),{t3:.1}({:.2}x),{t4:.1}({:.2}x),{t5:.1}({:.2}x)] n=[{},{},{},{},{}] | draft_ms={:.2} conf_calib={:.3} | ent_allow={} ent_off={} low_roi_off={} last_ent_off={} wins={} zero_acc={}",
+                t2 / t1,
+                t3 / t1,
+                t4 / t1,
+                t5 / t1,
+                s[1],
+                s[2],
+                s[3],
+                s[4],
+                s[5],
+                self.cascade.dspark_sched.draft_ms,
+                self.cascade.dspark_sched.conf_calib,
+                self.cascade.entropy_gate.steps_allowed,
+                self.cascade.entropy_gate.steps_gated_off,
+                self.prof_low_roi_gated,
+                self.prof_last_ent_gated,
+                self.prof_dspark_wins,
+                self.prof_dspark_zero_acc,
+            );
+        }
     }
 }

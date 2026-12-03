@@ -1192,10 +1192,12 @@ impl CpuMoeExperts {
                     let m = sb.m;
                     let r0 = blk * QK_K + sub * CHUNK_GU;
                     let r1 = r0 + CHUNK_GU;
-                    let mut g_tmp = [0.0f32; 8 * CHUNK_GU];
-                    let mut u_tmp = [0.0f32; 8 * CHUNK_GU];
+                    let mut g_uninit = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
+                    let mut u_uninit = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
+                    let g_ptr = g_uninit.as_mut_ptr() as *mut f32;
+                    let u_ptr = u_uninit.as_mut_ptr() as *mut f32;
                     let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
-                    // SAFETY: each (sb_idx, blk, sub) owns disjoint gate_buf sub-ranges and atomic counter guards block quantization.
+                    // SAFETY: each (sb_idx, blk, sub) owns disjoint gate_buf sub-ranges, writes all m * CHUNK_GU floats before read, and atomic counter guards block quantization.
                     unsafe {
                         if m == 1 {
                             let tok = c.flat_pairs[sb.toks_off].0;
@@ -1203,18 +1205,20 @@ impl CpuMoeExperts {
                                 (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
                                 c.nb_x,
                             );
+                            let g_sl = core::slice::from_raw_parts_mut(g_ptr, CHUNK_GU);
+                            let u_sl = core::slice::from_raw_parts_mut(u_ptr, CHUNK_GU);
                             if rp.is_valid() {
-                                matmul_r4_m1_slice_ext(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, &mut g_tmp[..CHUNK_GU], c.iq1m_nolut);
-                                matmul_r4_m1_slice_ext(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, &mut u_tmp[..CHUNK_GU], c.iq1m_nolut);
+                                matmul_r4_m1_slice_ext(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, g_sl, c.iq1m_nolut);
+                                matmul_r4_m1_slice_ext(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, u_sl, c.iq1m_nolut);
                             } else {
                                 let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
                                 let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
-                                matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, &mut g_tmp[..CHUNK_GU]);
-                                matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, &mut u_tmp[..CHUNK_GU]);
+                                matmul_rows_m1_slice(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, g_sl);
+                                matmul_rows_m1_slice(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, u_sl);
                             }
-                            swiglu_clamp_inplace(&mut g_tmp[..CHUNK_GU], &u_tmp[..CHUNK_GU], c.clamp);
+                            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
                             let dst = (c.gate_ptr as *mut f32).add(sb.mid_off * c.ff + r0);
-                            core::ptr::copy_nonoverlapping(g_tmp.as_ptr(), dst, CHUNK_GU);
+                            core::ptr::copy_nonoverlapping(g_sl.as_ptr(), dst, CHUNK_GU);
                             if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
                                 let blk_sl = core::slice::from_raw_parts(
                                     (c.gate_ptr as *const f32).add(sb.mid_off * c.ff + blk * QK_K),
@@ -1227,18 +1231,20 @@ impl CpuMoeExperts {
                             let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
                             if rp.is_valid() {
                                 let rg0 = r0 / 4;
-                                matmul_r4_packed_ptr_ext(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk), c.nb_x, 0, CHUNK_GU, packed, m, g_tmp.as_mut_ptr(), CHUNK_GU, c.iq1m_nolut);
-                                matmul_r4_packed_ptr_ext(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk), c.nb_x, 0, CHUNK_GU, packed, m, u_tmp.as_mut_ptr(), CHUNK_GU, c.iq1m_nolut);
+                                matmul_r4_packed_ptr_ext(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk), c.nb_x, 0, CHUNK_GU, packed, m, g_ptr, CHUNK_GU, c.iq1m_nolut);
+                                matmul_r4_packed_ptr_ext(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk), c.nb_x, 0, CHUNK_GU, packed, m, u_ptr, CHUNK_GU, c.iq1m_nolut);
                             } else {
                                 let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
                                 let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
-                                matmul_rows_packed_tile_ptr(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, packed, c.nb_x, m, g_tmp.as_mut_ptr(), CHUNK_GU);
-                                matmul_rows_packed_tile_ptr(c.lr.up_ty, u_mat, c.rb_up, r0, r1, packed, c.nb_x, m, u_tmp.as_mut_ptr(), CHUNK_GU);
+                                matmul_rows_packed_tile_ptr(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, packed, c.nb_x, m, g_ptr, CHUNK_GU);
+                                matmul_rows_packed_tile_ptr(c.lr.up_ty, u_mat, c.rb_up, r0, r1, packed, c.nb_x, m, u_ptr, CHUNK_GU);
                             }
-                            swiglu_clamp_inplace(&mut g_tmp[..m * CHUNK_GU], &u_tmp[..m * CHUNK_GU], c.clamp);
+                            let g_sl = core::slice::from_raw_parts_mut(g_ptr, m * CHUNK_GU);
+                            let u_sl = core::slice::from_raw_parts(u_ptr, m * CHUNK_GU);
+                            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
                             for local_t in 0..m {
                                 let dst = (c.gate_ptr as *mut f32).add((sb.mid_off + local_t) * c.ff + r0);
-                                core::ptr::copy_nonoverlapping(g_tmp.as_ptr().add(local_t * CHUNK_GU), dst, CHUNK_GU);
+                                core::ptr::copy_nonoverlapping(g_sl.as_ptr().add(local_t * CHUNK_GU), dst, CHUNK_GU);
                             }
                             if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
                                 let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
@@ -1554,7 +1560,7 @@ impl CpuMoeExperts {
         }
 
         if use_fused_down_mt {
-            const DN_CHUNK: usize = 32;
+            const DN_CHUNK: usize = 128;
             let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK);
             let r4_down_blk = r4_block_bytes_ext(lr.down_ty, iq1m_nolut).unwrap_or(0);
             struct FusedDownMtCtx<'a> {
@@ -1592,17 +1598,51 @@ impl CpuMoeExperts {
             exec_pool.parallel_for(down_plan.n_chunks, &dctx, |c, ci| {
                 let (r0, r1) = c.down_plan.range(ci);
                 let len = r1 - r0;
-                let mut acc = [[0.0f32; DN_CHUNK]; 8];
-                let mut tmp = [0.0f32; 8 * DN_CHUNK];
-                // SAFETY: each ci owns disjoint [r0..r1) columns across all nt output rows.
+                let mut acc_uninit = core::mem::MaybeUninit::<[[f32; DN_CHUNK]; 8]>::uninit();
+                let mut tmp_uninit = core::mem::MaybeUninit::<[f32; 8 * DN_CHUNK]>::uninit();
+                let acc_base = acc_uninit.as_mut_ptr() as *mut f32;
+                let tmp_ptr = tmp_uninit.as_mut_ptr() as *mut f32;
+                // SAFETY: each ci owns disjoint [r0..r1) columns across all nt output rows, zeros acc[0..nt][0..len], and initializes tmp[0..m][0..len] before read.
                 unsafe {
+                    for t in 0..c.nt {
+                        core::ptr::write_bytes(acc_base.add(t * DN_CHUNK), 0, len);
+                    }
                     for (sb_idx, sb) in c.sub_batches.iter().enumerate() {
+                        #[cfg(target_arch = "x86_64")]
+                        if sb_idx + 1 < c.sub_batches.len() {
+                            let next_sb = &c.sub_batches[sb_idx + 1];
+                            let next_rp = if c.use_r4 {
+                                c.r4_ptrs[sb_idx + 1]
+                            } else {
+                                R4ExpertPtrs::default()
+                            };
+                            if next_rp.is_valid() {
+                                let rg0 = r0 / 4;
+                                let p = next_rp.down_ptr.add(rg0 * c.nb_ff * c.r4_down_blk) as *const i8;
+                                let n_pf = (c.nb_ff * c.r4_down_blk).min(256);
+                                let mut off = 0usize;
+                                while off < n_pf {
+                                    core::arch::x86_64::_mm_prefetch(p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                                    off += 64;
+                                }
+                            } else {
+                                let next_mat = c.lr.down_ptr.add(next_sb.eid * c.lr.down_mat_bytes);
+                                let n_pf = len.min(4);
+                                for dr in 0..n_pf {
+                                    core::arch::x86_64::_mm_prefetch(
+                                        next_mat.add((r0 + dr) * c.rb_down) as *const i8,
+                                        core::arch::x86_64::_MM_HINT_T1,
+                                    );
+                                }
+                            }
+                        }
                         let m = sb.m;
                         let packed = (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
                         let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
                         if rp.is_valid() {
                             if m == 1 {
                                 let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
+                                let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
                                 matmul_r4_m1_slice_ext(
                                     c.lr.down_ty,
                                     rp.down_ptr,
@@ -1610,7 +1650,7 @@ impl CpuMoeExperts {
                                     r0,
                                     r1,
                                     y_mid,
-                                    &mut tmp[..len],
+                                    tmp_sl,
                                     c.iq1m_nolut,
                                 );
                             } else {
@@ -1623,7 +1663,7 @@ impl CpuMoeExperts {
                                     len,
                                     packed,
                                     m,
-                                    tmp.as_mut_ptr(),
+                                    tmp_ptr,
                                     DN_CHUNK,
                                     c.iq1m_nolut,
                                 );
@@ -1635,6 +1675,7 @@ impl CpuMoeExperts {
                             );
                             if m == 1 {
                                 let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
+                                let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
                                 matmul_rows_m1_slice(
                                     c.lr.down_ty,
                                     mat,
@@ -1642,7 +1683,7 @@ impl CpuMoeExperts {
                                     r0,
                                     r1,
                                     y_mid,
-                                    &mut tmp[..len],
+                                    tmp_sl,
                                 );
                             } else {
                                 matmul_rows_packed_tile_ptr(
@@ -1654,7 +1695,7 @@ impl CpuMoeExperts {
                                     packed,
                                     c.nb_ff,
                                     m,
-                                    tmp.as_mut_ptr(),
+                                    tmp_ptr,
                                     DN_CHUNK,
                                 );
                             }
@@ -1662,8 +1703,8 @@ impl CpuMoeExperts {
                         for local_t in 0..m {
                             let (tok, w) = c.flat_pairs[sb.toks_off + local_t];
                             fmadd_scaled_f32(
-                                acc[tok].as_mut_ptr(),
-                                tmp.as_ptr().add(local_t * DN_CHUNK),
+                                acc_base.add(tok * DN_CHUNK),
+                                tmp_ptr.add(local_t * DN_CHUNK),
                                 w,
                                 len,
                             );
@@ -1672,7 +1713,7 @@ impl CpuMoeExperts {
                     let out_p = c.out_ptr as *mut f32;
                     for t in 0..c.nt {
                         core::ptr::copy_nonoverlapping(
-                            acc[t].as_ptr(),
+                            acc_base.add(t * DN_CHUNK),
                             out_p.add(t * c.d + r0),
                             len,
                         );
@@ -2130,12 +2171,17 @@ impl CpuMoeExperts {
             });
         }
 
-        let down_plan = DownRowPlan::new(d, n_workers, 32);
+        const DN_CHUNK_M1: usize = 128;
+        let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK_M1);
+        #[cfg(target_arch = "x86_64")]
+        let r4_down_blk = r4_block_bytes_ext(lr.down_ty, iq1m_nolut).unwrap_or(0);
         struct FusedDownCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
             iq1m_nolut: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
+            #[cfg(target_arch = "x86_64")]
+            r4_down_blk: usize,
             rb_down: usize,
             nb_ff: usize,
             down_plan: DownRowPlan,
@@ -2149,6 +2195,8 @@ impl CpuMoeExperts {
             use_r4: use_r4_layer,
             iq1m_nolut,
             r4_ptrs: &self.r4_ptrs,
+            #[cfg(target_arch = "x86_64")]
+            r4_down_blk,
             rb_down,
             nb_ff,
             down_plan,
@@ -2160,14 +2208,45 @@ impl CpuMoeExperts {
         exec_pool.parallel_for(down_plan.n_chunks, &dctx, |c, ci| unsafe {
             let (r0, r1) = c.down_plan.range(ci);
             let len = r1 - r0;
-            let mut acc = [0.0f32; 32];
-            let mut tmp = [0.0f32; 32];
+            let mut acc_uninit = core::mem::MaybeUninit::<[f32; DN_CHUNK_M1]>::uninit();
+            let mut tmp_uninit = core::mem::MaybeUninit::<[f32; DN_CHUNK_M1]>::uninit();
+            let acc_ptr = acc_uninit.as_mut_ptr() as *mut f32;
+            let tmp_ptr = tmp_uninit.as_mut_ptr() as *mut f32;
             for j in 0..c.n_cpu {
+                #[cfg(target_arch = "x86_64")]
+                if j + 1 < c.n_cpu {
+                    let next_rp = if c.use_r4 {
+                        c.r4_ptrs[j + 1]
+                    } else {
+                        R4ExpertPtrs::default()
+                    };
+                    if next_rp.is_valid() {
+                        let rg0 = r0 / 4;
+                        let p = next_rp.down_ptr.add(rg0 * c.nb_ff * c.r4_down_blk) as *const i8;
+                        let n_pf = (c.nb_ff * c.r4_down_blk).min(256);
+                        let mut off = 0usize;
+                        while off < n_pf {
+                            core::arch::x86_64::_mm_prefetch(p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                            off += 64;
+                        }
+                    } else {
+                        let next_eid = c.exp_list[j + 1].0;
+                        let next_mat = c.lr.down_ptr.add(next_eid * c.lr.down_mat_bytes);
+                        let n_pf = len.min(4);
+                        for dr in 0..n_pf {
+                            core::arch::x86_64::_mm_prefetch(
+                                next_mat.add((r0 + dr) * c.rb_down) as *const i8,
+                                core::arch::x86_64::_MM_HINT_T1,
+                            );
+                        }
+                    }
+                }
                 let (eid, w) = c.exp_list[j];
                 let y_mid = core::slice::from_raw_parts(
                     (c.q8_mid_ptr as *const BlockQ8K).add(j * c.nb_ff),
                     c.nb_ff,
                 );
+                let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
                 let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
                     matmul_r4_m1_slice_ext(
@@ -2177,7 +2256,7 @@ impl CpuMoeExperts {
                         r0,
                         r1,
                         y_mid,
-                        &mut tmp[..len],
+                        tmp_sl,
                         c.iq1m_nolut,
                     );
                 } else {
@@ -2192,17 +2271,17 @@ impl CpuMoeExperts {
                         r0,
                         r1,
                         y_mid,
-                        &mut tmp[..len],
+                        tmp_sl,
                     );
                 }
                 if j == 0 {
-                    scale_copy_f32(acc.as_mut_ptr(), tmp.as_ptr(), w, len);
+                    scale_copy_f32(acc_ptr, tmp_sl.as_ptr(), w, len);
                 } else {
-                    fmadd_scaled_f32(acc.as_mut_ptr(), tmp.as_ptr(), w, len);
+                    fmadd_scaled_f32(acc_ptr, tmp_sl.as_ptr(), w, len);
                 }
             }
             let dst = (c.out_ptr as *mut f32).add(r0);
-            core::ptr::copy_nonoverlapping(acc.as_ptr(), dst, len);
+            core::ptr::copy_nonoverlapping(acc_ptr, dst, len);
         });
 
         self.stage_async_r4_candidates(il, exec_pool);

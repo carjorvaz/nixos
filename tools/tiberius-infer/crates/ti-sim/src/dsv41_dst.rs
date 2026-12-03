@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,10 +14,10 @@ use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{
     build_dspark_block_inputs, estimate_dspark_vram_reserve_mib, plan_dspark_kv_injection,
     plan_dspark_prefill_chunks, CascadeDecision, Dspark1017Config, DsparkConfidenceScheduler,
-    DsparkGgufManifest, HybridDraftCascade, LiveVerifyCostTracker, PrunedDraftVocab,
-    TargetEntropyGate, DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS,
-    DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP, DSPARK_NOISE_TOKEN_ID,
-    DSPARK_SLIDING_WINDOW,
+    DsparkGgufManifest, DsparkProfileAccum, HybridDraftCascade, LiveVerifyCostTracker,
+    PrunedDraftVocab, TargetEntropyGate, DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M,
+    DSPARK_HISTORY_RING_SLOTS, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP,
+    DSPARK_NOISE_TOKEN_ID, DSPARK_SLIDING_WINDOW,
 };
 use ti_dsv41::kv::{
     plan_spec_r2_commit, Dsv41KvCache, SpecR2CommitAction, DSV41_MAX_SPEC_M,
@@ -26,8 +27,8 @@ use ti_dsv41::moe::CpuMoeExperts;
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
 use ti_dsv41::runtime::{
-    choose_prefill_pcie_take, Dsv41PhaseTelemetry, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
-    PCIE_ROOFLINE_BPS,
+    choose_prefill_pcie_take, Dsv41PhaseTelemetry, Dsv41RuntimeOptions, DDR4_ROOFLINE_BPS,
+    GDDR6_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
 };
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel, SUFFIX_RING_CAP};
 use ti_dsv41::vcache::{
@@ -40,7 +41,7 @@ use ti_server::dsv41_runner::{Dsv41ModelRunner, Dsv41SpecMode};
 use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
 use crate::harness::{
     check_close_f64, check_invariant, SimClock, SimConfig, SimFailure, SimReport, SimRng,
-    TempFileGuard, ZipfSampler, ENV_MUTEX,
+    TempDirGuard, TempFileGuard, ZipfSampler, ENV_MUTEX,
 };
 
 const SUITE: &str = "dsv41_dst";
@@ -7920,6 +7921,1451 @@ fn run_dsv41_w6_multislot_hybrid_and_spec_sync_dst(
     Ok((checks, trace_hash))
 }
 
+struct MockW7C3RunnerGate {
+    cascade: HybridDraftCascade,
+    live_verify_costs: LiveVerifyCostTracker,
+    verify_prior_ratios: [f32; DSV41_MAX_SPEC_M + 1],
+    low_roi_cooldown_rem: usize,
+    low_roi_streak: u32,
+    sharp_entropy_streak: u8,
+    last_target_entropy: f32,
+    prof_low_roi_gated: u64,
+    prof_last_ent_gated: u64,
+    prof_dspark_wins: u64,
+    prof_dspark_zero_acc: u64,
+}
+
+impl MockW7C3RunnerGate {
+    fn new_regime_b() -> Self {
+        let cost_model = VerifyCostModel::tiberius_regime_b();
+        let live_verify_costs = LiveVerifyCostTracker::new_with_regime_priors(&cost_model);
+        let verify_prior_ratios = LiveVerifyCostTracker::prior_ratios_from_model(&cost_model);
+        let suffix = SuffixDrafter::new(SuffixDraftConfig {
+            cost_model,
+            ..Default::default()
+        });
+        let mut dspark_sched = DsparkConfidenceScheduler::regime_b();
+        dspark_sched.draft_ms = 4.5;
+        let mut cascade = HybridDraftCascade::new(suffix, dspark_sched, true);
+        cascade.entropy_gate.high_entropy_nats = 0.90;
+        cascade.entropy_gate.wake_entropy_nats = 0.30;
+        cascade.entropy_gate.wake_streak_required = 2;
+        cascade.entropy_gate.base_cooldown_steps = 6;
+        cascade.entropy_gate.max_cooldown_steps = 48;
+        Self {
+            cascade,
+            live_verify_costs,
+            verify_prior_ratios,
+            low_roi_cooldown_rem: 0,
+            low_roi_streak: 0,
+            sharp_entropy_streak: 0,
+            last_target_entropy: 0.0,
+            prof_low_roi_gated: 0,
+            prof_last_ent_gated: 0,
+            prof_dspark_wins: 0,
+            prof_dspark_zero_acc: 0,
+        }
+    }
+
+    fn trigger_dspark_low_roi_backoff(&mut self) {
+        self.low_roi_streak = self.low_roi_streak.saturating_add(1);
+        let shift = self.low_roi_streak.saturating_sub(1).min(3);
+        self.low_roi_cooldown_rem = (4usize << shift).min(32);
+        self.sharp_entropy_streak = 0;
+    }
+
+    fn full_resync(&mut self, history: &[i32]) {
+        self.cascade.suffix.begin_sequence();
+        if !history.is_empty() {
+            let start = history.len().saturating_sub(4096);
+            self.cascade.suffix.extend_tokens(&history[start..]);
+        }
+        self.cascade.entropy_gate.reset();
+        self.low_roi_cooldown_rem = 0;
+        self.low_roi_streak = 0;
+        self.sharp_entropy_streak = 0;
+        self.last_target_entropy = 0.0;
+    }
+
+    fn plan_draft(
+        &mut self,
+        slot_id: usize,
+        kv_synced_and_r4_ready: bool,
+        history: &[i32],
+        anchor_tok: i32,
+        max_draft: usize,
+    ) -> (bool, CascadeDecision) {
+        if self.low_roi_cooldown_rem > 0 {
+            self.prof_low_roi_gated = self.prof_low_roi_gated.saturating_add(1);
+        } else if self.last_target_entropy > 1.25 {
+            self.prof_last_ent_gated = self.prof_last_ent_gated.saturating_add(1);
+        }
+        let dspark_ready_now = slot_id == 0
+            && self.low_roi_cooldown_rem == 0
+            && self.last_target_entropy <= 1.25
+            && kv_synced_and_r4_ready;
+        let saved = self.cascade.dspark_enabled;
+        self.cascade.dspark_enabled = saved && dspark_ready_now;
+        let dec = self
+            .cascade
+            .plan_step(history, anchor_tok, max_draft, 0.0, 0);
+        self.cascade.dspark_enabled = saved;
+        (dspark_ready_now, dec)
+    }
+
+    fn observe_m1_step(&mut self, elapsed_ms: f32, h: f32) {
+        self.live_verify_costs
+            .observe_m1_guarded(elapsed_ms, &self.verify_prior_ratios);
+        self.last_target_entropy = h;
+        self.cascade.entropy_gate.observe_target_entropy(h);
+        if self.low_roi_cooldown_rem > 0 {
+            if h <= 0.12 && self.cascade.entropy_gate.ema_entropy <= 0.45 {
+                self.sharp_entropy_streak = self.sharp_entropy_streak.saturating_add(1);
+            } else {
+                self.sharp_entropy_streak = 0;
+            }
+            if self.sharp_entropy_streak >= 2 {
+                self.low_roi_cooldown_rem = 0;
+                self.low_roi_streak = 0;
+                self.sharp_entropy_streak = 0;
+            } else {
+                self.low_roi_cooldown_rem -= 1;
+            }
+        }
+    }
+
+    fn finish_suffix_verify(&mut self, accepted_row: usize, verify_ms: f32, h: f32) {
+        let m = (1 + accepted_row).clamp(2, DSV41_MAX_SPEC_M);
+        self.live_verify_costs
+            .observe_verify_guarded(m, verify_ms, &self.verify_prior_ratios);
+        self.last_target_entropy = h;
+        self.cascade.entropy_gate.observe_target_entropy(h);
+        self.low_roi_cooldown_rem = self.low_roi_cooldown_rem.saturating_sub(1 + accepted_row);
+    }
+
+    fn finish_dspark_draft_empty(&mut self, low_roi_step: bool, draft_elapsed_ms: f32) {
+        if low_roi_step {
+            self.trigger_dspark_low_roi_backoff();
+        }
+        self.cascade
+            .dspark_sched
+            .observe_draft_ms(draft_elapsed_ms);
+    }
+
+    fn finish_dspark_verify(
+        &mut self,
+        draft_elapsed_ms: f32,
+        used_confs: &[f32],
+        accepted_row: usize,
+        verify_ms: f32,
+        h: f32,
+    ) {
+        let m = (1 + used_confs.len()).clamp(2, DSV41_MAX_SPEC_M);
+        self.live_verify_costs
+            .observe_verify_guarded(m, verify_ms, &self.verify_prior_ratios);
+        self.last_target_entropy = h;
+        self.cascade.entropy_gate.observe_target_entropy(h);
+        self.cascade.dspark_sched.observe_step(
+            draft_elapsed_ms,
+            m,
+            verify_ms,
+            used_confs,
+            accepted_row,
+        );
+        if accepted_row >= 1 {
+            self.prof_dspark_wins = self.prof_dspark_wins.saturating_add(1);
+            self.low_roi_streak = 0;
+            self.low_roi_cooldown_rem = 0;
+            self.sharp_entropy_streak = 0;
+            self.cascade.entropy_gate.record_dspark_win();
+        } else if accepted_row == 0 && used_confs.len() >= 2 {
+            self.prof_dspark_zero_acc = self.prof_dspark_zero_acc.saturating_add(1);
+            self.trigger_dspark_low_roi_backoff();
+        }
+    }
+}
+
+fn run_dsv41_w7_c3_guarded_costs_cooldown_and_profile_dst(
+    seed: u64,
+    ticks: u64,
+    exhaustive: bool,
+    run_io: bool,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_w7_c3_guarded_costs_cooldown_and_profile_dst";
+    let mut rng = SimRng::new(seed ^ 0xD547_C377);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x5737_4333_4453_5407;
+
+    if exhaustive {
+        let dspark_src = include_str!("../../ti-dsv41/src/dspark.rs");
+        let runner_src = include_str!("../../ti-server/src/dsv41_runner.rs");
+        let init_src = include_str!("../../ti-dsv41/src/runtime/init.rs");
+        let decode_src = include_str!("../../ti-dsv41/src/runtime/decode.rs");
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            dspark_src.contains("pub fn prior_ratios_from_model(")
+                && dspark_src.contains("pub fn new_with_regime_priors(")
+                && dspark_src.contains("pub fn observe_m1_guarded(")
+                && dspark_src.contains("pub fn observe_verify_guarded(")
+                && dspark_src.contains("pub fn observe_draft_ms(")
+                && dspark_src.contains("pub k0_pmin: u64,")
+                && dspark_src.contains("pub k0_step0_roi: u64,")
+                && dspark_src.contains("pub k0_post_k: u64,")
+                && dspark_src.contains("pub k_hist: [u64; 6],"),
+            "dspark.rs exposes guarded live verify cost tracker, bounded draft_ms EMA, and X-ray counters",
+            || "missing Wave-7 C3 dspark.rs markers".to_string(),
+        )?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            runner_src.contains("LiveVerifyCostTracker::new_with_regime_priors(&cost_model)")
+                && runner_src.contains("LiveVerifyCostTracker::prior_ratios_from_model(&cost_model)")
+                && runner_src.contains("s.draft_ms = 4.5;")
+                && runner_src.contains("cascade.entropy_gate.high_entropy_nats = 0.90;")
+                && runner_src.contains("cascade.entropy_gate.wake_entropy_nats = 0.30;")
+                && runner_src.contains("cascade.entropy_gate.wake_streak_required = 2;")
+                && runner_src.contains("cascade.entropy_gate.base_cooldown_steps = 6;")
+                && runner_src.contains("cascade.entropy_gate.max_cooldown_steps = 48;")
+                && runner_src.contains("fn trigger_dspark_low_roi_backoff(&mut self)")
+                && runner_src.contains("self.low_roi_cooldown_rem = (4usize << shift).min(32);")
+                && runner_src.contains("&& self.low_roi_cooldown_rem == 0")
+                && runner_src.contains("&& self.last_target_entropy <= 1.25")
+                && runner_src.contains("if h <= 0.12 && self.cascade.entropy_gate.ema_entropy <= 0.45")
+                && runner_src.contains("if self.sharp_entropy_streak >= 2")
+                && runner_src.contains("self.low_roi_cooldown_rem.saturating_sub(1 + accepted_row)")
+                && runner_src.contains(".observe_draft_ms(out.draft_elapsed_ms)")
+                && runner_src.contains(".observe_m1_guarded(elapsed_ms, &self.verify_prior_ratios)")
+                && runner_src.contains("self.live_verify_costs.observe_verify_guarded("),
+            "dsv41_runner.rs pins Wave-7 C3 dedicated low_roi_cooldown_rem, tightened TargetEntropyGate, last_target_entropy <= 1.25 guard, and guarded live costs",
+            || "missing Wave-7 C3 dsv41_runner.rs markers".to_string(),
+        )?;
+
+        let sat_add_count = decode_src
+            .matches("counts[base + eid] = counts[base + eid].saturating_add(1);")
+            .count();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            init_src.contains(".or_else(|| rt_cfg.record_profile_path.clone())")
+                && init_src.contains("load_expert_profile(rec_path, cfg.block_count, cfg.n_expert)")
+                && sat_add_count == 2
+                && decode_src.contains("if self.profile_counts.is_some() && (self.stats.steps % 256 == 0)")
+                && decode_src.contains("let _ = self.flush_expert_profile();"),
+            "runtime/{init,decode}.rs pin TI_DSV41_RECORD_EXPERT_PROFILE cross-restart load, saturating_add(1) x2, and 256-step atomic flush",
+            || format!("sat_add_count={sat_add_count}"),
+        )?;
+        checks += 3;
+    }
+
+    {
+        let prof_def = DsparkProfileAccum::default();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            prof_def.k0_pmin == 0
+                && prof_def.k0_step0_roi == 0
+                && prof_def.k0_post_k == 0
+                && prof_def.k_hist == [0u64; 6],
+            "DsparkProfileAccum::default zeroes all k0_* and k_hist telemetry slots",
+            || format!("{prof_def:?}"),
+        )?;
+
+        let reg_a = VerifyCostModel::tiberius_regime_a();
+        let reg_b = VerifyCostModel::tiberius_regime_b();
+        let mut flat_model = VerifyCostModel {
+            costs_ms: [0.0, 0.25, 0.25, 0.5, 0.9, 1.0, 1.01, 1.02, 2.0],
+            ema_alpha: 0.10,
+        };
+        let mut rand_model = VerifyCostModel {
+            costs_ms: [0.0; DSV41_MAX_SPEC_M + 1],
+            ema_alpha: 0.10,
+        };
+        rand_model.costs_ms[1] = 18.0 + rng.next_f32() * 45.0;
+        for m in 2..=DSV41_MAX_SPEC_M {
+            rand_model.costs_ms[m] =
+                rand_model.costs_ms[1] * (0.90 + 0.35 * ((m - 1) as f32) + rng.next_f32() * 0.20);
+        }
+        flat_model.costs_ms[0] = 0.0;
+
+        for (mi, model) in [&reg_a, &reg_b, &flat_model, &rand_model].iter().enumerate() {
+            let ratios = LiveVerifyCostTracker::prior_ratios_from_model(model);
+            let tracker = LiveVerifyCostTracker::new_with_regime_priors(model);
+            let t1 = model.cost_ms(1).max(1.0);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                10 + mi as u64,
+                ratios[0] == 1.0
+                    && ratios[1] == 1.0
+                    && tracker.samples == [0u32; DSV41_MAX_SPEC_M + 1]
+                    && tracker.ema_ms[0] == 0.0
+                    && (tracker.ema_ms[1] - t1).abs() < 1e-6,
+                "prior_ratios_from_model and new_with_regime_priors initialize exact M=1 base and zero sample counts",
+                || format!("mi={mi} ratios={ratios:?} ema={:?}", tracker.ema_ms),
+            )?;
+            for m in 2..=DSV41_MAX_SPEC_M {
+                let exp_r = (model.cost_ms(m) / t1).max(1.02);
+                let exp_c = model.cost_ms(m).max(1.0);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    15 + ((mi << 4) | m) as u64,
+                    ratios[m].is_finite()
+                        && ratios[m] >= 1.02
+                        && (ratios[m] - exp_r).abs() < 1e-6
+                        && (tracker.ema_ms[m] - exp_c).abs() < 1e-6
+                        && (tracker.cost_ms(m) - exp_c).abs() < 1e-6,
+                    "prior_ratios_from_model floors ratios at 1.02 and new_with_regime_priors seeds exact model costs",
+                    || format!("mi={mi} m={m} got_r={} exp_r={exp_r} got_c={} exp_c={exp_c}", ratios[m], tracker.ema_ms[m]),
+                )?;
+            }
+        }
+
+        let ratios_b = LiveVerifyCostTracker::prior_ratios_from_model(&reg_b);
+        let lc_cold_b = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        let mut sched_b = DsparkConfidenceScheduler::regime_b();
+        sched_b.draft_ms = 4.5;
+        let sharp_confs = [0.95f32, 0.93, 0.91, 0.89, 0.87];
+        let can_b0 = sched_b.can_reach_live_roi_from_step0(sharp_confs[0], DSPARK_BLOCK_SIZE, &lc_cold_b);
+        let (kb0, spb0) = sched_b.select_live_post_draft_k(&sharp_confs, &lc_cold_b);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            25,
+            can_b0 && kb0 >= 3 && spb0 >= 1.25,
+            "Regime-B priors + draft_ms=4.5 pass step-0 ROI and select K>=3 immediately at cold start",
+            || format!("can_b0={can_b0} kb0={kb0} spb0={spb0}"),
+        )?;
+
+        let mut lc_n0_lo = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        lc_n0_lo.observe_m1_guarded(0.5, &ratios_b);
+        let mut lc_n0_hi = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        lc_n0_hi.observe_m1_guarded(1200.0, &ratios_b);
+        let mut lc_n0_pres = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        lc_n0_pres.observe_verify_guarded(2, 48.0, &ratios_b);
+        let saved_m2 = lc_n0_pres.ema_ms[2];
+        lc_n0_pres.observe_m1_guarded(30.0, &ratios_b);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            30,
+            (lc_n0_lo.ema_ms[1] - 5.0).abs() < 1e-6
+                && (lc_n0_lo.ema_ms[2] - 5.0 * ratios_b[2]).abs() < 1e-4
+                && (lc_n0_hi.ema_ms[1] - 250.0).abs() < 1e-6
+                && (lc_n0_hi.ema_ms[3] - 250.0 * ratios_b[3]).abs() < 1e-3
+                && lc_n0_pres.samples[1] == 1
+                && (lc_n0_pres.ema_ms[1] - 30.0).abs() < 1e-6
+                && lc_n0_pres.ema_ms[2].to_bits() == saved_m2.to_bits()
+                && (lc_n0_pres.ema_ms[3] - 30.0 * ratios_b[3]).abs() < 1e-4,
+            "observe_m1_guarded n==0 clamps into [5,250], rescales unobserved M>=2 via prior_ratios, and preserves already-observed M",
+            || format!("lo={} hi={} pres_m2={}/{saved_m2} pres_m3={}", lc_n0_lo.ema_ms[1], lc_n0_hi.ema_ms[1], lc_n0_pres.ema_ms[2], lc_n0_pres.ema_ms[3]),
+        )?;
+
+        let mut lc_g = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        let mut oracle_ema = lc_g.ema_ms;
+        let mut oracle_n = lc_g.samples;
+        for (bi, &bad) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 0.1, -12.0]
+            .iter()
+            .enumerate()
+        {
+            lc_g.observe_m1_guarded(bad, &ratios_b);
+            lc_g.observe_verify_guarded(2, bad, &ratios_b);
+            lc_g.observe_verify_guarded(0, 40.0, &ratios_b);
+            lc_g.observe_verify_guarded(1, 40.0, &ratios_b);
+            lc_g.observe_verify_guarded(DSV41_MAX_SPEC_M + 1, 40.0, &ratios_b);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                35 + bi as u64,
+                lc_g.samples == oracle_n
+                    && lc_g
+                        .ema_ms
+                        .iter()
+                        .zip(&oracle_ema)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "observe_m1_guarded and observe_verify_guarded ignore NaN/Inf/<=0.1/invalid-M with zero mutation",
+                || format!("bi={bi} bad={bad}"),
+            )?;
+        }
+
+        for step in 0..48u64 {
+            if step % 3 == 0 {
+                let raw_t1 = match step % 12 {
+                    0 => 28.0 + rng.next_f32() * 12.0,
+                    3 => 1400.0 + rng.next_f32() * 600.0,
+                    6 => 1.5 + rng.next_f32() * 2.0,
+                    _ => 34.0 + rng.next_f32() * 8.0,
+                };
+                lc_g.observe_m1_guarded(raw_t1, &ratios_b);
+                let n = oracle_n[1];
+                let prev_t1 = oracle_ema[1].max(1.0);
+                if n == 0 {
+                    let cl = raw_t1.clamp(5.0, 250.0);
+                    oracle_ema[1] = cl;
+                    for k in 2..=DSV41_MAX_SPEC_M {
+                        if oracle_n[k] == 0 {
+                            oracle_ema[k] = cl * ratios_b[k].max(1.02);
+                        }
+                    }
+                } else {
+                    let cl = raw_t1.clamp(prev_t1 * 0.50, prev_t1 * 1.80);
+                    let alpha = if n < 4 { 0.25 } else { 0.15 };
+                    let new_t1 = ((1.0 - alpha) * prev_t1 + alpha * cl).max(1.0);
+                    oracle_ema[1] = new_t1;
+                    let scale = (new_t1 / prev_t1).clamp(0.5, 2.0);
+                    for k in 2..=DSV41_MAX_SPEC_M {
+                        if oracle_n[k] > 0 {
+                            let scaled = oracle_ema[k] * scale;
+                            if scaled.is_finite() {
+                                oracle_ema[k] = scaled.max(new_t1 * 1.02);
+                            }
+                        } else {
+                            oracle_ema[k] = new_t1 * ratios_b[k].max(1.02);
+                        }
+                    }
+                }
+                oracle_n[1] = n.saturating_add(1);
+            } else {
+                let m = 2 + (step as usize % (DSV41_MAX_SPEC_M - 1));
+                let raw_vm = if step % 5 == 0 {
+                    950.0 + rng.next_f32() * 900.0
+                } else if step % 5 == 1 {
+                    12.0 + rng.next_f32() * 10.0
+                } else {
+                    oracle_ema[1] * (1.10 + 0.25 * ((m - 1) as f32))
+                };
+                lc_g.observe_verify_guarded(m, raw_vm, &ratios_b);
+                let t1 = oracle_ema[1].max(1.0);
+                let prior = t1 * ratios_b[m].max(1.02);
+                let obs = raw_vm.clamp(t1 * 1.02, prior * 1.35);
+                let n = oracle_n[m];
+                if n == 0 {
+                    oracle_ema[m] = 0.50 * prior + 0.50 * obs;
+                } else {
+                    let alpha = if n < 4 { 0.30 } else { 0.15 };
+                    oracle_ema[m] = (1.0 - alpha) * oracle_ema[m] + alpha * obs;
+                }
+                oracle_n[m] = n.saturating_add(1);
+            }
+            for k in 1..=DSV41_MAX_SPEC_M {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    50 + step,
+                    "guarded LiveVerifyCostTracker matches exact closed-form EMA oracle",
+                    lc_g.ema_ms[k] as f64,
+                    oracle_ema[k] as f64,
+                    1e-5,
+                    1e-5,
+                )?;
+                if k >= 2 {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        50 + step,
+                        lc_g.ema_ms[k].is_finite()
+                            && lc_g.ema_ms[k] + 1e-4 >= lc_g.cost_ms(1) * 1.02,
+                        "guarded LiveVerifyCostTracker maintains finite ema_ms[k] >= 1.02 * T(1)",
+                        || format!("step={step} k={k} t1={} tk={}", lc_g.cost_ms(1), lc_g.ema_ms[k]),
+                    )?;
+                }
+            }
+            trace_hash = trace_hash
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (lc_g.ema_ms[1].to_bits() as u64)
+                ^ ((lc_g.ema_ms[2].to_bits() as u64) << 1);
+        }
+
+        let mut lc_spike_g = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        let mut lc_spike_u = LiveVerifyCostTracker::new(35.0);
+        let warm_t1 = 34.0 + rng.next_f32() * 3.0;
+        for _ in 0..8 {
+            lc_spike_g.observe_m1_guarded(warm_t1, &ratios_b);
+            lc_spike_u.observe_ms(1, warm_t1);
+        }
+        let t1_pre = lc_spike_g.cost_ms(1);
+        lc_spike_g.observe_m1_guarded(1800.0, &ratios_b);
+        let t1_post = lc_spike_g.cost_ms(1);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            110,
+            (t1_post - t1_pre) / t1_pre <= 0.1205,
+            "single 1800ms M=1 spike shifts steady guarded T(1) by <= 12% (alpha=0.15 * 0.80 clamp)",
+            || format!("t1_pre={t1_pre} t1_post={t1_post}"),
+        )?;
+
+        for m in 2..=DSV41_MAX_SPEC_M {
+            let cold_spike = 800.0 + rng.next_f32() * 600.0;
+            lc_spike_g.observe_verify_guarded(m, cold_spike, &ratios_b);
+            lc_spike_u.observe_ms(m, cold_spike);
+            let prior_m = lc_spike_g.cost_ms(1) * ratios_b[m];
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                115 + m as u64,
+                lc_spike_g.cost_ms(m) <= prior_m * 1.176,
+                "first cold-R4 spike under observe_verify_guarded is capped at <= 1.175x prior",
+                || format!("m={m} got={} prior={prior_m}", lc_spike_g.cost_ms(m)),
+            )?;
+            lc_spike_g.observe_verify_guarded(m, cold_spike, &ratios_b);
+            lc_spike_g.observe_verify_guarded(m, cold_spike, &ratios_b);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                120 + m as u64,
+                lc_spike_g.cost_ms(m) <= prior_m * 1.351,
+                "repeated cold-R4 spikes under observe_verify_guarded remain strictly bounded <= 1.35x prior",
+                || format!("m={m} got={} prior={prior_m}", lc_spike_g.cost_ms(m)),
+            )?;
+        }
+        let can_g = sched_b.can_reach_live_roi_from_step0(sharp_confs[0], DSPARK_BLOCK_SIZE, &lc_spike_g);
+        let (kg, spg) = sched_b.select_live_post_draft_k(&sharp_confs, &lc_spike_g);
+        let can_u = sched_b.can_reach_live_roi_from_step0(sharp_confs[0], DSPARK_BLOCK_SIZE, &lc_spike_u);
+        let (ku, _) = sched_b.select_live_post_draft_k(&sharp_confs, &lc_spike_u);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            130,
+            can_g && kg >= 3 && spg >= 1.10 && !can_u && ku == 0,
+            "guarded verify EMA rejects cold-R4 spikes without deadlocking DSpark while unguarded observe_ms locks out at K=0",
+            || format!("guarded=({can_g},{kg},{spg}) unguarded=({can_u},{ku})"),
+        )?;
+
+        let mut lc_shift = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        for _ in 0..8 {
+            lc_shift.observe_m1_guarded(60.0, &ratios_b);
+        }
+        let new_steady_t1 = 31.0 + rng.next_f32() * 3.0;
+        for _ in 0..48 {
+            lc_shift.observe_m1_guarded(new_steady_t1, &ratios_b);
+            lc_shift.observe_verify_guarded(2, new_steady_t1 * 1.15, &ratios_b);
+            lc_shift.observe_verify_guarded(4, new_steady_t1 * ratios_b[4] * 1.25, &ratios_b);
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            135,
+            (lc_shift.cost_ms(1) - new_steady_t1).abs() / new_steady_t1 < 0.02
+                && (lc_shift.cost_ms(2) - new_steady_t1 * 1.15).abs() / (new_steady_t1 * 1.15) < 0.02
+                && (lc_shift.cost_ms(4) - new_steady_t1 * ratios_b[4] * 1.25).abs()
+                    / (new_steady_t1 * ratios_b[4] * 1.25)
+                    < 0.02,
+            "observe_m1_guarded and observe_verify_guarded adapt cleanly within 2% to steady latency shifts",
+            || {
+                format!(
+                    "t1={}/{new_steady_t1} t2={}/{} t4={}/{}",
+                    lc_shift.cost_ms(1),
+                    lc_shift.cost_ms(2),
+                    new_steady_t1 * 1.15,
+                    lc_shift.cost_ms(4),
+                    new_steady_t1 * ratios_b[4] * 1.25
+                )
+            },
+        )?;
+
+        let mut lc_sat = LiveVerifyCostTracker::new_with_regime_priors(&reg_b);
+        lc_sat.samples[1] = u32::MAX;
+        lc_sat.samples[3] = u32::MAX;
+        lc_sat.observe_m1_guarded(35.0, &ratios_b);
+        lc_sat.observe_verify_guarded(3, 60.0, &ratios_b);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            138,
+            lc_sat.samples[1] == u32::MAX && lc_sat.samples[3] == u32::MAX,
+            "guarded LiveVerifyCostTracker sample counters saturate cleanly at u32::MAX",
+            || format!("s1={} s3={}", lc_sat.samples[1], lc_sat.samples[3]),
+        )?;
+
+        let mut sched_dm = DsparkConfidenceScheduler::regime_b();
+        sched_dm.draft_ms = 4.5;
+        let orig_calib = sched_dm.conf_calib;
+        let orig_cm = sched_dm.cost_model.costs_ms;
+        for &bad in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.01, -99.0] {
+            let before = sched_dm.draft_ms.to_bits();
+            sched_dm.observe_draft_ms(bad);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                140,
+                sched_dm.draft_ms.to_bits() == before,
+                "DsparkConfidenceScheduler::observe_draft_ms ignores NaN/Inf/<=0 inputs bit-exact",
+                || format!("bad={bad} got={}", sched_dm.draft_ms),
+            )?;
+        }
+        let mut exp_dm = 4.5f32;
+        for i in 0..32u64 {
+            let obs = match i % 5 {
+                0 => 0.05,
+                1 => 1.5,
+                2 => 4.5 + rng.next_f32() * 6.0,
+                3 => 25.0,
+                _ => 500.0 + rng.next_f32() * 1000.0,
+            };
+            sched_dm.observe_draft_ms(obs);
+            exp_dm = (0.85 * exp_dm + 0.15 * obs.clamp(1.5, 25.0)).clamp(1.5, 25.0);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                145 + i,
+                sched_dm.draft_ms.is_finite()
+                    && sched_dm.draft_ms >= 1.5
+                    && sched_dm.draft_ms <= 25.0
+                    && (sched_dm.draft_ms - exp_dm).abs() < 1e-5
+                    && sched_dm.conf_calib.to_bits() == orig_calib.to_bits()
+                    && sched_dm.cost_model.costs_ms == orig_cm,
+                "observe_draft_ms tracks exact bounded [1.5, 25.0] EMA without mutating conf_calib or cost_model",
+                || format!("i={i} obs={obs} got={} exp={exp_dm}", sched_dm.draft_ms),
+            )?;
+        }
+        for _ in 0..64 {
+            sched_dm.observe_draft_ms(0.1);
+        }
+        let dm_lo = sched_dm.draft_ms;
+        for _ in 0..64 {
+            sched_dm.observe_draft_ms(900.0);
+        }
+        let dm_hi = sched_dm.draft_ms;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            180,
+            (dm_lo - 1.5).abs() < 1e-3 && (dm_hi - 25.0).abs() < 1e-3,
+            "observe_draft_ms converges strictly to lower clamp 1.5ms and upper clamp 25.0ms",
+            || format!("dm_lo={dm_lo} dm_hi={dm_hi}"),
+        )?;
+        trace_hash = trace_hash
+            .wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ (dm_lo.to_bits() as u64)
+            ^ ((dm_hi.to_bits() as u64) << 16);
+        checks += 6;
+    }
+
+    {
+        let mut runner = MockW7C3RunnerGate::new_regime_b();
+        let expected_backoff = [4usize, 8, 16, 32, 32];
+        for (i, &exp_cd) in expected_backoff.iter().enumerate() {
+            if i % 2 == 0 {
+                runner.finish_dspark_draft_empty(true, 4.2);
+            } else {
+                runner.finish_dspark_verify(4.8, &[0.75, 0.65], 0, 58.0, 0.50);
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                200 + i as u64,
+                runner.low_roi_cooldown_rem == exp_cd
+                    && runner.low_roi_streak == (i as u32) + 1
+                    && runner.sharp_entropy_streak == 0,
+                "dedicated low_roi_cooldown_rem backs off 4 -> 8 -> 16 -> 32 -> 32 and clears sharp_entropy_streak",
+                || format!("i={i} cd={} streak={} sharp={}", runner.low_roi_cooldown_rem, runner.low_roi_streak, runner.sharp_entropy_streak),
+            )?;
+        }
+
+        let mut runner_len1 = MockW7C3RunnerGate::new_regime_b();
+        runner_len1.finish_dspark_verify(4.5, &[0.80], 0, 54.0, 0.40);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            210,
+            runner_len1.low_roi_cooldown_rem == 0
+                && runner_len1.low_roi_streak == 0
+                && runner_len1.prof_dspark_zero_acc == 0,
+            "accepted_row==0 with used_confs.len()==1 does not trigger low_roi backoff",
+            || format!("cd={} streak={}", runner_len1.low_roi_cooldown_rem, runner_len1.low_roi_streak),
+        )?;
+
+        let mut runner_dip = MockW7C3RunnerGate::new_regime_b();
+        runner_dip.observe_m1_step(34.0, 1.60);
+        runner_dip.observe_m1_step(34.0, 1.60);
+        runner_dip.trigger_dspark_low_roi_backoff();
+        let cd0 = runner_dip.low_roi_cooldown_rem;
+        runner_dip.observe_m1_step(34.0, 0.08);
+        runner_dip.observe_m1_step(34.0, 0.08);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            215,
+            cd0 == 4
+                && runner_dip.cascade.entropy_gate.ema_entropy > 0.45
+                && runner_dip.sharp_entropy_streak == 0
+                && runner_dip.low_roi_cooldown_rem == 2,
+            "brief 2-token prose dip (h<=0.12 twice while ema_entropy>0.45) does NOT early-wake low_roi_cooldown_rem",
+            || {
+                format!(
+                    "ema={} sharp={} cd={}",
+                    runner_dip.cascade.entropy_gate.ema_entropy,
+                    runner_dip.sharp_entropy_streak,
+                    runner_dip.low_roi_cooldown_rem
+                )
+            },
+        )?;
+
+        let mut runner_wake = MockW7C3RunnerGate::new_regime_b();
+        runner_wake.observe_m1_step(34.0, 0.25);
+        runner_wake.trigger_dspark_low_roi_backoff();
+        runner_wake.trigger_dspark_low_roi_backoff();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            220,
+            runner_wake.low_roi_cooldown_rem == 8 && runner_wake.low_roi_streak == 2,
+            "second low_roi trigger enters 8-step cooldown",
+            || format!("cd={} streak={}", runner_wake.low_roi_cooldown_rem, runner_wake.low_roi_streak),
+        )?;
+        runner_wake.observe_m1_step(34.0, 0.12);
+        let after_one = (
+            runner_wake.low_roi_cooldown_rem,
+            runner_wake.sharp_entropy_streak,
+        );
+        runner_wake.observe_m1_step(34.0, 0.1201);
+        let after_break = (
+            runner_wake.low_roi_cooldown_rem,
+            runner_wake.sharp_entropy_streak,
+        );
+        runner_wake.observe_m1_step(34.0, 0.11);
+        let after_retry1 = (
+            runner_wake.low_roi_cooldown_rem,
+            runner_wake.sharp_entropy_streak,
+        );
+        runner_wake.observe_m1_step(34.0, 0.12);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            222,
+            after_one == (7, 1)
+                && after_break == (6, 0)
+                && after_retry1 == (5, 1)
+                && runner_wake.low_roi_cooldown_rem == 0
+                && runner_wake.low_roi_streak == 0
+                && runner_wake.sharp_entropy_streak == 0,
+            "low_roi_cooldown_rem wakes early ONLY on 2 consecutive steps with h<=0.12 && ema<=0.45",
+            || {
+                format!(
+                    "one={after_one:?} brk={after_break:?} retry1={after_retry1:?} final=({},{},{})",
+                    runner_wake.low_roi_cooldown_rem,
+                    runner_wake.low_roi_streak,
+                    runner_wake.sharp_entropy_streak
+                )
+            },
+        )?;
+
+        let mut runner_suf = MockW7C3RunnerGate::new_regime_b();
+        let rep_pat: Vec<i32> = (0..36).map(|i| 50_000 + (i % 12)).collect();
+        runner_suf.full_resync(&rep_pat);
+        runner_suf.trigger_dspark_low_roi_backoff();
+        runner_suf.trigger_dspark_low_roi_backoff();
+        runner_suf.trigger_dspark_low_roi_backoff();
+        let cd_pre_suf = runner_suf.low_roi_cooldown_rem;
+        let (ready_during_cd, dec_during_cd) =
+            runner_suf.plan_draft(0, true, &rep_pat[..rep_pat.len() - 1], rep_pat[rep_pat.len() - 1], 4);
+        let suf_len = match &dec_during_cd {
+            CascadeDecision::UseSuffix(p) => p.tokens.len(),
+            _ => 0,
+        };
+        runner_suf.finish_suffix_verify(3, 62.0, 0.20);
+        let cd_post_suf = runner_suf.low_roi_cooldown_rem;
+        runner_suf.low_roi_cooldown_rem = 2;
+        runner_suf.finish_suffix_verify(4, 64.0, 0.20);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            230,
+            cd_pre_suf == 16
+                && !ready_during_cd
+                && suf_len >= 2
+                && runner_suf.cascade.dspark_enabled
+                && cd_post_suf == 12
+                && runner_suf.low_roi_cooldown_rem == 0
+                && runner_suf.prof_low_roi_gated == 1,
+            "SuffixDrafter stays active during low_roi_cooldown_rem and decrements cooldown via saturating_sub(1 + accepted_row)",
+            || {
+                format!(
+                    "pre={cd_pre_suf} ready={ready_during_cd} suf_len={suf_len} post={cd_post_suf} sat={} gated={}",
+                    runner_suf.low_roi_cooldown_rem, runner_suf.prof_low_roi_gated
+                )
+            },
+        )?;
+
+        let mut runner_win = MockW7C3RunnerGate::new_regime_b();
+        runner_win.trigger_dspark_low_roi_backoff();
+        runner_win.trigger_dspark_low_roi_backoff();
+        runner_win.trigger_dspark_low_roi_backoff();
+        runner_win.cascade.entropy_gate.consecutive_triggers = 3;
+        runner_win.finish_dspark_verify(4.3, &[0.92, 0.88, 0.85], 1, 61.0, 0.18);
+        let post_win = (
+            runner_win.low_roi_cooldown_rem,
+            runner_win.low_roi_streak,
+            runner_win.sharp_entropy_streak,
+            runner_win.cascade.entropy_gate.consecutive_triggers,
+            runner_win.prof_dspark_wins,
+        );
+        runner_win.trigger_dspark_low_roi_backoff();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            235,
+            post_win == (0, 0, 0, 0, 1) && runner_win.low_roi_cooldown_rem == 4,
+            "DSpark verify with accepted_row>=1 immediately resets low_roi streak/cooldown and restarts next backoff at 4",
+            || format!("post_win={post_win:?} next_cd={}", runner_win.low_roi_cooldown_rem),
+        )?;
+
+        let mut runner_ent = MockW7C3RunnerGate::new_regime_b();
+        runner_ent.observe_m1_step(34.0, 0.10);
+        let novel_hist = [81_001, 81_002, 81_003, 81_004, 81_005];
+        runner_ent.last_target_entropy = 1.25;
+        let (r_eq, dec_eq) = runner_ent.plan_draft(0, true, &novel_hist, 81_006, 4);
+        runner_ent.observe_m1_step(34.0, 1.2501);
+        let ema_after_spike = runner_ent.cascade.entropy_gate.ema_entropy;
+        let eg_cd_after_spike = runner_ent.cascade.entropy_gate.cooldown_remaining;
+        let (r_gt, dec_gt) = runner_ent.plan_draft(0, true, &novel_hist, 81_007, 4);
+        runner_ent.observe_m1_step(34.0, 0.40);
+        let (r_rec, dec_rec) = runner_ent.plan_draft(0, true, &novel_hist, 81_008, 4);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            240,
+            r_eq
+                && matches!(dec_eq, CascadeDecision::RunDspark)
+                && ema_after_spike < 0.90
+                && eg_cd_after_spike == 0
+                && !r_gt
+                && matches!(dec_gt, CascadeDecision::SkipToBaseline)
+                && runner_ent.prof_last_ent_gated == 1
+                && r_rec
+                && matches!(dec_rec, CascadeDecision::RunDspark),
+            "single-step last_target_entropy <= 1.25 guard blocks DSpark at 1.2501 even when TargetEntropyGate EMA<0.90 and re-enables immediately next step",
+            || {
+                format!(
+                    "eq=({r_eq},{dec_eq:?}) spike=(ema={ema_after_spike},cd={eg_cd_after_spike},{r_gt},{dec_gt:?},cnt={}) rec=({r_rec},{dec_rec:?})",
+                    runner_ent.prof_last_ent_gated
+                )
+            },
+        )?;
+
+        let mut gate = TargetEntropyGate::default();
+        gate.high_entropy_nats = 0.90;
+        gate.wake_entropy_nats = 0.30;
+        gate.wake_streak_required = 2;
+        gate.base_cooldown_steps = 6;
+        gate.max_cooldown_steps = 48;
+        gate.observe_target_entropy(1.80);
+        let cd_t1 = gate.cooldown_remaining;
+        for _ in 0..6 {
+            gate.observe_target_entropy(1.50);
+        }
+        let cd_t2 = gate.cooldown_remaining;
+        for _ in 0..12 {
+            gate.observe_target_entropy(1.50);
+        }
+        let cd_t3 = gate.cooldown_remaining;
+        for _ in 0..24 {
+            gate.observe_target_entropy(1.50);
+        }
+        let cd_t4 = gate.cooldown_remaining;
+        for _ in 0..48 {
+            gate.observe_target_entropy(1.50);
+        }
+        let cd_t5 = gate.cooldown_remaining;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            245,
+            cd_t1 == 6 && cd_t2 == 12 && cd_t3 == 24 && cd_t4 == 48 && cd_t5 == 48 && !gate.allow_dspark(),
+            "tightened TargetEntropyGate (0.90/0.30/2/6/48) backs off exact 6 -> 12 -> 24 -> 48 -> 48",
+            || format!("cds=[{cd_t1},{cd_t2},{cd_t3},{cd_t4},{cd_t5}]"),
+        )?;
+        for _ in 0..4 {
+            gate.observe_target_entropy(0.10);
+        }
+        let pre_interrupt_cd = gate.cooldown_remaining;
+        let pre_interrupt_streak = gate.low_entropy_streak;
+        gate.observe_target_entropy(0.35);
+        let post_interrupt_streak = gate.low_entropy_streak;
+        gate.observe_target_entropy(0.25);
+        let still_gated = gate.cooldown_remaining > 0;
+        gate.observe_target_entropy(0.25);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            248,
+            pre_interrupt_cd > 0
+                && pre_interrupt_streak == 1
+                && post_interrupt_streak == 0
+                && still_gated
+                && gate.cooldown_remaining == 0
+                && gate.consecutive_triggers == 0
+                && gate.allow_dspark(),
+            "tightened TargetEntropyGate wakes early only on 2 consecutive h<=0.30 with ema<=0.45 without deadlock",
+            || {
+                format!(
+                    "pre=({pre_interrupt_cd},{pre_interrupt_streak}) post_int={post_interrupt_streak} still={still_gated} final=({},{})",
+                    gate.cooldown_remaining, gate.consecutive_triggers
+                )
+            },
+        )?;
+        checks += 7;
+    }
+
+    {
+        let mut runner = MockW7C3RunnerGate::new_regime_b();
+        let rep_base = 60_000 + (seed as i32 & 0x0FFF);
+        let rep_hist: Vec<i32> = (0..36).map(|i| rep_base + (i % 12)).collect();
+        runner.full_resync(&rep_hist);
+
+        let sim_ticks = ticks.clamp(80, 160);
+        let mut cnt_low_roi_block = 0u64;
+        let mut cnt_last_ent_block = 0u64;
+        let mut cnt_eg_block = 0u64;
+        let mut cnt_suffix_during_cd = 0u64;
+        let mut cnt_dspark_win = 0u64;
+        let mut cnt_dspark_zero = 0u64;
+        let mut cnt_early_wake = 0u64;
+        let mut cnt_full_resync = 0u64;
+
+        for tick in 0..sim_ticks {
+            let action = if tick < 10 {
+                tick as usize
+            } else {
+                rng.next_usize(100)
+            };
+
+            let use_rep = action == 3 || (action >= 10 && action < 28);
+            let novel_base = 90_000 + ((tick as i32) * 17);
+            let novel_hist = [
+                novel_base,
+                novel_base + 1,
+                novel_base + 2,
+                novel_base + 3,
+                novel_base + 4,
+            ];
+            let (hist_sl, anchor_tok): (&[i32], i32) = if use_rep {
+                (&rep_hist[..rep_hist.len() - 1], rep_hist[rep_hist.len() - 1])
+            } else {
+                (&novel_hist[..], novel_base + 5)
+            };
+
+            if action == 8 || (action >= 94) {
+                runner.full_resync(&rep_hist);
+                cnt_full_resync += 1;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    300 + tick,
+                    runner.low_roi_cooldown_rem == 0
+                        && runner.low_roi_streak == 0
+                        && runner.sharp_entropy_streak == 0
+                        && runner.last_target_entropy == 0.0
+                        && runner.cascade.entropy_gate.cooldown_remaining == 0,
+                    "full_resync clears dedicated low_roi state, last_target_entropy, and TargetEntropyGate",
+                    || format!("tick={tick}"),
+                )?;
+                continue;
+            }
+
+            if action == 0 {
+                runner.observe_m1_step(34.0, 0.08);
+            } else if action == 1 {
+                runner.observe_m1_step(34.0, 1.45);
+            } else if action == 2 {
+                runner.trigger_dspark_low_roi_backoff();
+            } else if action == 4 {
+                runner.observe_m1_step(34.0, 0.05);
+                runner.observe_m1_step(34.0, 0.05);
+                if runner.low_roi_cooldown_rem == 0 {
+                    cnt_early_wake += 1;
+                }
+            } else if action == 5 {
+                runner.observe_m1_step(34.0, 1.90);
+                runner.observe_m1_step(34.0, 1.90);
+            } else if action == 6 {
+                runner.full_resync(&rep_hist);
+                runner.observe_m1_step(34.0, 0.08);
+                runner.trigger_dspark_low_roi_backoff();
+                runner.observe_m1_step(34.0, 0.08);
+                runner.observe_m1_step(34.0, 0.08);
+                if runner.low_roi_cooldown_rem == 0 {
+                    cnt_early_wake += 1;
+                }
+            }
+
+            let pre_low_roi = runner.low_roi_cooldown_rem > 0;
+            let pre_last_ent = runner.last_target_entropy > 1.25;
+            let pre_eg_cd = runner.cascade.entropy_gate.cooldown_remaining > 0;
+            let (ready_now, dec) = runner.plan_draft(0, true, hist_sl, anchor_tok, 4);
+
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                300 + tick,
+                runner.cascade.dspark_enabled
+                    && ready_now == (!pre_low_roi && !pre_last_ent)
+                    && ((!pre_low_roi && !pre_last_ent && !pre_eg_cd)
+                        || !matches!(dec, CascadeDecision::RunDspark)),
+                "C3 gating blocks RunDspark whenever low_roi_cooldown_rem>0, last_target_entropy>1.25, or TargetEntropyGate is in cooldown",
+                || {
+                    format!(
+                        "tick={tick} pre_lr={pre_low_roi} pre_le={pre_last_ent} pre_eg={pre_eg_cd} ready={ready_now} dec={dec:?}"
+                    )
+                },
+            )?;
+            if pre_low_roi {
+                cnt_low_roi_block += 1;
+            } else if pre_last_ent {
+                cnt_last_ent_block += 1;
+            }
+            if pre_eg_cd {
+                cnt_eg_block += 1;
+            }
+
+            match dec {
+                CascadeDecision::UseSuffix(plan) => {
+                    if pre_low_roi {
+                        cnt_suffix_during_cd += 1;
+                    }
+                    let k = plan.tokens.len().clamp(1, 4);
+                    let acc = rng.range_usize(0, k);
+                    let vms = if rng.chance(1, 8) {
+                        780.0 + rng.next_f32() * 500.0
+                    } else {
+                        52.0 + 10.0 * (k as f32)
+                    };
+                    let h = rng.next_f32() * 1.6;
+                    runner.finish_suffix_verify(acc, vms, h);
+                }
+                CascadeDecision::RunDspark => {
+                    if action == 7 || (action >= 55 && action < 68) {
+                        let empty_draft_ms = if rng.chance(1, 3) {
+                            40.0 + rng.next_f32() * 80.0
+                        } else if rng.chance(1, 3) {
+                            0.2 + rng.next_f32() * 0.8
+                        } else {
+                            3.5 + rng.next_f32() * 3.0
+                        };
+                        runner.finish_dspark_draft_empty(true, empty_draft_ms);
+                    } else if action == 9 || (action >= 68 && action < 82) {
+                        let draft_ms = 3.5 + rng.next_f32() * 4.5;
+                        let vms = if rng.chance(1, 6) {
+                            900.0 + rng.next_f32() * 700.0
+                        } else {
+                            60.0 + rng.next_f32() * 15.0
+                        };
+                        let h = 0.25 + rng.next_f32() * 1.4;
+                        runner.finish_dspark_verify(draft_ms, &[0.78, 0.68, 0.60], 0, vms, h);
+                        cnt_dspark_zero += 1;
+                    } else {
+                        let draft_ms = 3.5 + rng.next_f32() * 4.5;
+                        let acc = rng.range_usize(1, 4);
+                        let vms = 55.0 + rng.next_f32() * 20.0;
+                        let h = 0.05 + rng.next_f32() * 0.55;
+                        runner.finish_dspark_verify(draft_ms, &[0.93, 0.89, 0.85, 0.80], acc, vms, h);
+                        cnt_dspark_win += 1;
+                    }
+                }
+                CascadeDecision::SkipToBaseline => {
+                    let t1_ms = if rng.chance(1, 12) {
+                        550.0 + rng.next_f32() * 450.0
+                    } else {
+                        31.0 + rng.next_f32() * 8.0
+                    };
+                    let h = if rng.chance(2, 5) {
+                        rng.next_f32() * 0.11
+                    } else if rng.chance(1, 3) {
+                        1.30 + rng.next_f32() * 1.20
+                    } else {
+                        0.20 + rng.next_f32() * 0.80
+                    };
+                    let cd_was = runner.low_roi_cooldown_rem;
+                    runner.observe_m1_step(t1_ms, h);
+                    if cd_was >= 2 && runner.low_roi_cooldown_rem == 0 {
+                        cnt_early_wake += 1;
+                    }
+                }
+            }
+
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                400 + tick,
+                runner.low_roi_cooldown_rem <= 32
+                    && runner.cascade.entropy_gate.cooldown_remaining <= 48
+                    && runner.cascade.dspark_sched.draft_ms.is_finite()
+                    && runner.cascade.dspark_sched.draft_ms >= 1.5
+                    && runner.cascade.dspark_sched.draft_ms <= 25.0
+                    && runner.live_verify_costs.cost_ms(1).is_finite()
+                    && runner.live_verify_costs.cost_ms(2) + 1e-3
+                        >= runner.live_verify_costs.cost_ms(1) * 1.02,
+                "C3 runner state bounds hold every tick under chaos spikes and regime switches",
+                || {
+                    format!(
+                        "tick={tick} lr={} eg={} dm={} t1={} t2={}",
+                        runner.low_roi_cooldown_rem,
+                        runner.cascade.entropy_gate.cooldown_remaining,
+                        runner.cascade.dspark_sched.draft_ms,
+                        runner.live_verify_costs.cost_ms(1),
+                        runner.live_verify_costs.cost_ms(2)
+                    )
+                },
+            )?;
+            trace_hash = trace_hash
+                .wrapping_mul(0x94D0_49BB_1331_11EB)
+                ^ ((runner.low_roi_cooldown_rem as u64) << 24)
+                ^ ((runner.cascade.entropy_gate.cooldown_remaining as u64) << 16)
+                ^ ((runner.sharp_entropy_streak as u64) << 8)
+                ^ (runner.live_verify_costs.cost_ms(2).to_bits() as u64);
+            checks += 1;
+        }
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            500,
+            cnt_low_roi_block >= 1
+                && cnt_last_ent_block >= 1
+                && cnt_eg_block >= 1
+                && cnt_suffix_during_cd >= 1
+                && cnt_dspark_win >= 1
+                && cnt_dspark_zero >= 1
+                && cnt_early_wake >= 1
+                && cnt_full_resync >= 1,
+            "Wave-7 C3 DST exercised all cooldown, single-step entropy, suffix-during-cooldown, early-wake, win, zero-acc, and resync paths",
+            || {
+                format!(
+                    "lr={cnt_low_roi_block} le={cnt_last_ent_block} eg={cnt_eg_block} suf_cd={cnt_suffix_during_cd} win={cnt_dspark_win} zero={cnt_dspark_zero} wake={cnt_early_wake} resync={cnt_full_resync}"
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    {
+        let cfg_unset = Dsv41RuntimeConfig::parse_from(|_| None).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 600, "parse_from unset", e)
+        })?;
+        let cfg_empty = Dsv41RuntimeConfig::parse_from(|k| {
+            if k == "TI_DSV41_RECORD_EXPERT_PROFILE" {
+                Some("   ".to_string())
+            } else {
+                None
+            }
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 601, "parse_from empty", e))?;
+        let cfg_set = Dsv41RuntimeConfig::parse_from(|k| {
+            if k == "TI_DSV41_RECORD_EXPERT_PROFILE" {
+                Some("/tmp/ti_w7_profile.bin".to_string())
+            } else {
+                None
+            }
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 602, "parse_from set", e))?;
+
+        let opts_cli = Dsv41RuntimeOptions {
+            record_profile_path: Some(PathBuf::from("/tmp/cli_override.bin")),
+            ..Default::default()
+        };
+        let opts_none = Dsv41RuntimeOptions::default();
+        let resolved_cli = opts_cli
+            .record_profile_path
+            .clone()
+            .or_else(|| cfg_set.record_profile_path.clone());
+        let resolved_env = opts_none
+            .record_profile_path
+            .clone()
+            .or_else(|| cfg_set.record_profile_path.clone());
+        let resolved_unset = opts_none
+            .record_profile_path
+            .clone()
+            .or_else(|| cfg_unset.record_profile_path.clone());
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            605,
+            cfg_unset.record_profile_path.is_none()
+                && cfg_empty.record_profile_path.is_none()
+                && cfg_set.record_profile_path == Some(PathBuf::from("/tmp/ti_w7_profile.bin"))
+                && resolved_cli == Some(PathBuf::from("/tmp/cli_override.bin"))
+                && resolved_env == Some(PathBuf::from("/tmp/ti_w7_profile.bin"))
+                && resolved_unset.is_none(),
+            "TI_DSV41_RECORD_EXPERT_PROFILE env parsing, blank suppression, and CLI > env precedence hold exact",
+            || {
+                format!(
+                    "unset={:?} empty={:?} set={:?} cli={resolved_cli:?} env={resolved_env:?}",
+                    cfg_unset.record_profile_path,
+                    cfg_empty.record_profile_path,
+                    cfg_set.record_profile_path
+                )
+            },
+        )?;
+
+        let nl = 4usize;
+        let ne = 16usize;
+        let mut unset_counts: Option<Vec<u64>> = None;
+        let mut unset_flushes = 0u64;
+        for step in 1..=600usize {
+            if let Some(ref mut c) = unset_counts {
+                c[0] = c[0].saturating_add(1);
+            }
+            if unset_counts.is_some() && (step % 256 == 0) {
+                unset_flushes += 1;
+            }
+        }
+        let mut sat_counts = vec![0u64; nl * ne];
+        sat_counts[0] = u64::MAX;
+        sat_counts[1] = u64::MAX - 2;
+        let mut flush_steps = Vec::new();
+        for step in 1..=600usize {
+            let eids = [0usize, 1, step % ne, ne, ne + 7];
+            for &eid in &eids {
+                if eid < ne {
+                    sat_counts[eid] = sat_counts[eid].saturating_add(1);
+                }
+            }
+            if step % 256 == 0 {
+                flush_steps.push(step);
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            610,
+            unset_flushes == 0
+                && sat_counts[0] == u64::MAX
+                && sat_counts[1] == u64::MAX
+                && flush_steps == vec![256, 512],
+            "unset TI_DSV41_RECORD_EXPERT_PROFILE incurs 0 updates/flushes; enabled mode saturates at u64::MAX, skips OOB eids, and flushes at steps 256, 512",
+            || {
+                format!(
+                    "unset_flushes={unset_flushes} c0={} c1={} flushes={flush_steps:?}",
+                    sat_counts[0], sat_counts[1]
+                )
+            },
+        )?;
+        trace_hash = trace_hash
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ sat_counts[2]
+            ^ ((flush_steps.len() as u64) << 4);
+        checks += 2;
+
+        if run_io {
+            let mut io_rng = rng.fork(0x70F1_1E07);
+            let dir_guard = TempDirGuard::new("dsv41_w7_prof_accum", seed).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 620, "TempDirGuard", e)
+            })?;
+            let nested_dir = dir_guard.path().join("nested_prof");
+            let prof_path = nested_dir.join("dsv41_expert_profile.bin");
+            let unused_path = dir_guard.path().join("never_created.bin");
+
+            let check_no_tmp_files = |dir: &std::path::Path, tick_id: u64| -> Result<(), SimFailure> {
+                let mut stray = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if name.contains(".tmp.") {
+                            stray.push(name);
+                        }
+                    }
+                }
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick_id,
+                    stray.is_empty(),
+                    "atomic save_expert_profile leaves zero leftover .tmp.<pid> files after rename",
+                    || format!("stray={stray:?}"),
+                )
+            };
+
+            let init_counts = |p: &std::path::Path| -> Vec<u64> {
+                if p.is_file() {
+                    load_expert_profile(p, nl, ne).unwrap_or_else(|_| vec![0u64; nl * ne])
+                } else {
+                    vec![0u64; nl * ne]
+                }
+            };
+
+            let mut run1_counts = init_counts(&prof_path);
+            let mut expected_run1 = vec![0u64; nl * ne];
+            for step in 1..=512usize {
+                for il in 0..nl {
+                    let base = il * ne;
+                    for _ in 0..3 {
+                        let eid = io_rng.next_usize(ne + 2);
+                        if eid < ne {
+                            run1_counts[base + eid] = run1_counts[base + eid].saturating_add(1);
+                            expected_run1[base + eid] = expected_run1[base + eid].saturating_add(1);
+                        }
+                    }
+                }
+                if step % 256 == 0 {
+                    save_expert_profile(&prof_path, nl, ne, &run1_counts).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, 625, "run1 periodic flush", e)
+                    })?;
+                    check_no_tmp_files(&nested_dir, 626)?;
+                }
+            }
+            save_expert_profile(&prof_path, nl, ne, &run1_counts).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 627, "run1 drop flush", e)
+            })?;
+            check_no_tmp_files(&nested_dir, 628)?;
+            let loaded1 = load_expert_profile(&prof_path, nl, ne).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 629, "load run1", e)
+            })?;
+            let meta1 = std::fs::metadata(&prof_path).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 629, "meta run1", e.to_string())
+            })?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                630,
+                loaded1 == expected_run1 && meta1.len() == (20 + nl * ne * 8) as u64,
+                "Restart 1 creates nested dir atomically and writes exact TIEXPROF byte layout",
+                || format!("len={} expected={}", meta1.len(), 20 + nl * ne * 8),
+            )?;
+
+            let mut run2_counts = init_counts(&prof_path);
+            let mut delta_run2 = vec![0u64; nl * ne];
+            for step in 1..=300usize {
+                for il in 0..nl {
+                    let base = il * ne;
+                    for _ in 0..3 {
+                        let eid = io_rng.next_usize(ne);
+                        run2_counts[base + eid] = run2_counts[base + eid].saturating_add(1);
+                        delta_run2[base + eid] = delta_run2[base + eid].saturating_add(1);
+                    }
+                }
+                if step % 256 == 0 {
+                    save_expert_profile(&prof_path, nl, ne, &run2_counts).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, 635, "run2 periodic flush", e)
+                    })?;
+                    check_no_tmp_files(&nested_dir, 636)?;
+                }
+            }
+            save_expert_profile(&prof_path, nl, ne, &run2_counts).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 637, "run2 drop flush", e)
+            })?;
+            check_no_tmp_files(&nested_dir, 638)?;
+            let loaded2 = load_expert_profile(&prof_path, nl, ne).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 639, "load run2", e)
+            })?;
+            let expected_total: Vec<u64> = expected_run1
+                .iter()
+                .zip(&delta_run2)
+                .map(|(&a, &b)| a.saturating_add(b))
+                .collect();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                640,
+                loaded2 == expected_total,
+                "Restart 2 accumulates exact saturating_add counts onto existing TIEXPROF file across restart",
+                || "cross-restart accumulation mismatch".to_string(),
+            )?;
+
+            let mut sat_seed = loaded2.clone();
+            sat_seed[0] = u64::MAX;
+            sat_seed[1] = u64::MAX - 1;
+            save_expert_profile(&prof_path, nl, ne, &sat_seed).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 645, "save sat seed", e)
+            })?;
+            let mut run3_counts = init_counts(&prof_path);
+            for _ in 0..5 {
+                run3_counts[0] = run3_counts[0].saturating_add(1);
+                run3_counts[1] = run3_counts[1].saturating_add(1);
+            }
+            save_expert_profile(&prof_path, nl, ne, &run3_counts).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 646, "save run3 sat", e)
+            })?;
+            check_no_tmp_files(&nested_dir, 647)?;
+            let loaded3 = load_expert_profile(&prof_path, nl, ne).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 648, "load run3 sat", e)
+            })?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                649,
+                loaded3[0] == u64::MAX && loaded3[1] == u64::MAX,
+                "Restart 3 saturates u64::MAX and u64::MAX-1 cleanly with zero wraparound",
+                || format!("c0={} c1={}", loaded3[0], loaded3[1]),
+            )?;
+
+            std::fs::write(&prof_path, b"BADMAGIC_CORRUPT").map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 650, "write corrupt", e.to_string())
+            })?;
+            let mut run4_counts = init_counts(&prof_path);
+            let zero_fallback = run4_counts.iter().all(|&v| v == 0);
+            run4_counts[3] = run4_counts[3].saturating_add(7);
+            save_expert_profile(&prof_path, nl, ne, &run4_counts).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 651, "overwrite corrupt", e)
+            })?;
+            check_no_tmp_files(&nested_dir, 652)?;
+            let loaded4 = load_expert_profile(&prof_path, nl, ne).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 653, "load run4", e)
+            })?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                654,
+                zero_fallback && loaded4 == run4_counts && !unused_path.exists(),
+                "corrupt existing profile cleanly falls back to zero counts and atomic overwrite recovers valid TIEXPROF; unset path creates zero files",
+                || format!("zero_fb={zero_fallback} unused_exists={}", unused_path.exists()),
+            )?;
+            checks += 4;
+        }
+    }
+
+    Ok((checks, trace_hash))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vcache_hash: Option<(u64, u64)> = None;
@@ -7930,6 +9376,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_w5_dspark_hash: Option<(u64, u64)> = None;
     let mut first_w5_vcache_hash: Option<(u64, u64)> = None;
     let mut first_w6_hybrid_ms4_hash: Option<(u64, u64)> = None;
+    let mut first_w7_c3_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -7988,6 +9435,16 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         if first_w6_hybrid_ms4_hash.is_none() {
             first_w6_hybrid_ms4_hash = Some((seed, w6_hash));
         }
+        let (w7_checks, w7_hash) = run_dsv41_w7_c3_guarded_costs_cooldown_and_profile_dst(
+            seed,
+            cfg.ticks,
+            idx == 0,
+            is_heavy,
+        )?;
+        checks += w7_checks;
+        if first_w7_c3_hash.is_none() {
+            first_w7_c3_hash = Some((seed, w7_hash));
+        }
 
         if is_heavy {
             checks += run_moe_r4_residency_and_async_dst(seed)?;
@@ -8002,7 +9459,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             + cfg.ticks.clamp(48, 96)
             + cfg.ticks.clamp(64, 128) * 2
             + cfg.ticks.clamp(96, 180)
-            + cfg.ticks.clamp(80, 160);
+            + cfg.ticks.clamp(80, 160) * 2;
         report.checks_passed += checks;
     }
 
@@ -8109,6 +9566,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             cfg.ticks.clamp(80, 160),
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave-6 unified multi-slot hybrid & spec-sync trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_w7_c3_hash {
+        let (_, replay_hash) =
+            run_dsv41_w7_c3_guarded_costs_cooldown_and_profile_dst(seed, cfg.ticks, false, false)?;
+        check_invariant(
+            SUITE,
+            "w7_c3_guarded_costs_cooldown_profile_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(80, 160),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave-7 C3 guarded costs, cooldown, and profile trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

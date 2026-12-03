@@ -3932,7 +3932,7 @@ impl Dsv41Runtime {
                 let base = il * self.cfg.n_expert;
                 for &eid in &self.access_eids {
                     if eid < self.cfg.n_expert {
-                        counts[base + eid] += 1;
+                        counts[base + eid] = counts[base + eid].saturating_add(1);
                     }
                 }
             }
@@ -3967,6 +3967,9 @@ impl Dsv41Runtime {
         self.kv_slot_mut(kv_slot_idx).seq_len += nt;
         self.stats.tokens += nt;
         self.stats.steps += 1;
+        if self.profile_counts.is_some() && (self.stats.steps % 256 == 0) {
+            let _ = self.flush_expert_profile();
+        }
         self.phase_telemetry.steps = self.phase_telemetry.steps.saturating_add(1);
         if spec_mode || nt == 1 {
             self.phase_telemetry.decode_tokens = self.phase_telemetry.decode_tokens.saturating_add(nt as u64);
@@ -4649,7 +4652,7 @@ impl Dsv41Runtime {
                 let base = il * self.cfg.n_expert;
                 for &eid in &self.access_eids {
                     if eid < self.cfg.n_expert {
-                        counts[base + eid] += 1;
+                        counts[base + eid] = counts[base + eid].saturating_add(1);
                     }
                 }
             }

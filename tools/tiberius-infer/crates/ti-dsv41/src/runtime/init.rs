@@ -649,8 +649,24 @@ impl Dsv41Runtime {
                 }
             }
         }
-        let profile_counts = if opts.record_profile_path.is_some() {
-            Some(vec![0u64; cfg.block_count * cfg.n_expert])
+        let record_profile_path = opts
+            .record_profile_path
+            .or_else(|| rt_cfg.record_profile_path.clone());
+        let profile_counts = if let Some(ref rec_path) = record_profile_path {
+            if rec_path.is_file() {
+                match load_expert_profile(rec_path, cfg.block_count, cfg.n_expert) {
+                    Ok(existing) => {
+                        eprintln!(
+                            "[ti-dsv41] accumulating expert profile onto {}",
+                            rec_path.display()
+                        );
+                        Some(existing)
+                    }
+                    Err(_) => Some(vec![0u64; cfg.block_count * cfg.n_expert]),
+                }
+            } else {
+                Some(vec![0u64; cfg.block_count * cfg.n_expert])
+            }
         } else {
             None
         };
@@ -863,7 +879,7 @@ impl Dsv41Runtime {
             host_engram_ids: vec![0; ATTN_SUBCHUNK * ple_n_heads],
             vcache_soa_repacks,
             profile_counts,
-            record_profile_path: opts.record_profile_path,
+            record_profile_path,
             vocab_size,
             trunk_vram_bytes,
             trunk_non_shexp_vram_bytes,
