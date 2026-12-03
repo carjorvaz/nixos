@@ -179,9 +179,17 @@ let
         needle: cfg: builtins.any (a: !a.assertion && lib.hasInfix needle a.message) cfg.config.assertions;
 
       sq128Cfg = evalInfer { model = "sq128"; };
+      sq128OffCfg = evalInfer {
+        model = "sq128";
+        draftMode = "off";
+      };
       sq96OffCfg = evalInfer {
         model = "sq96";
         draftMode = "off";
+      };
+      sq96Dfly2Cfg = evalInfer {
+        model = "sq96";
+        draftMode = "dfly2";
       };
       dsv41DefaultCfg = evalInfer {
         model = "dsv41";
@@ -190,7 +198,7 @@ let
       dsv41HybridCfg = evalInfer {
         model = "dsv41";
         draftMode = "hybrid";
-        dsparkGgufPath = "/data/models/dsv41-dspark/dspark.gguf";
+        dsparkGgufPath = "/data/models/dsv41-dspark-1017/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf";
       };
       dsv41LeaseCfg = evalInfer {
         model = "dsv41";
@@ -249,7 +257,9 @@ let
       sq128Exec = sq128SvcCfg.ExecStart or "";
       sq128Env = sq128Svc.environment or { };
 
+      sq128OffExec = sq128OffCfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
       sq96OffExec = sq96OffCfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
+      sq96Dfly2Exec = sq96Dfly2Cfg.config.systemd.services.tiberius-infer.serviceConfig.ExecStart or "";
 
       dsv41Svc = dsv41DefaultCfg.config.systemd.services.tiberius-infer;
       dsv41WantsMounts = lib.toList (dsv41Svc.unitConfig.WantsMountsFor or [ ]);
@@ -433,23 +443,67 @@ let
               !(lib.hasInfix "Hy4-Flash-SQ-128.strata" sq128Exec)
               || !(lib.hasInfix "--threads 12" sq128Exec)
               || !(lib.hasInfix "--draft dfly2" sq128Exec)
-              || !(lib.hasInfix "--dfly-max-k 4" sq128Exec)
-              || !(lib.hasInfix "--vram-experts-mib 12800" sq128Exec)
+              || !(lib.hasInfix "--dfly-max-k 3" sq128Exec)
+              || !(lib.hasInfix "--dfly-conf 0.40" sq128Exec)
+              || !(lib.hasInfix "--vram-experts-mib 14336" sq128Exec)
+              || !(lib.hasInfix "--vcache-frac 0.74" sq128Exec)
+              || !(lib.hasInfix "--vcache-decay 0.985" sq128Exec)
+              || !(lib.hasInfix "--vcache-max-swaps 2" sq128Exec)
+              || !(lib.hasInfix "--prefill-cpu-frac 0.75" sq128Exec)
               || !(lib.hasInfix "--host 127.0.0.1" sq128Exec)
             )
-            "sq128 ExecStart must wire Hy4-Flash-SQ-128, threads, dfly2 draft args, VRAM budget, and loopback bind"
+            "sq128 dfly2 ExecStart must wire Wave-5 SQ-128 dfly2 flags (14336 MiB VRAM, vcache 0.74/0.985/2, prefill 0.75, dfly2 k=3 conf=0.40, loopback)"
+        ++ lib.optional (!(allAssertionsPass sq128OffCfg)) "sq128 off preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "Hy4-Flash-SQ-128.strata" sq128OffExec)
+              || !(lib.hasInfix "hy4-expert-profile.bin" sq128OffExec)
+              || !(lib.hasInfix "--prefill-cpu-frac 0.75" sq128OffExec)
+              || !(lib.hasInfix "--vram-experts-mib 14592" sq128OffExec)
+              || !(lib.hasInfix "--vcache-frac 0.74" sq128OffExec)
+              || !(lib.hasInfix "--vcache-decay 0.985" sq128OffExec)
+              || !(lib.hasInfix "--vcache-max-swaps 2" sq128OffExec)
+              || !(lib.hasInfix "--draft off" sq128OffExec)
+              || lib.hasInfix "--dfly-max-k" sq128OffExec
+            )
+            "sq128 off preset must wire Wave-5 SQ-128 off flags (14592 MiB VRAM, vcache 0.74/0.985/2, prefill 0.75, --draft off)"
         ++ lib.optional (
           (sq128Env.TI_CPU_SPIN_US or "") != "2500"
         ) "tiberius-infer.service environment must set TI_CPU_SPIN_US=2500"
         ++ lib.optional (!(allAssertionsPass sq96OffCfg)) "sq96 off preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "Hy4-Flash-SQ-96.strata" sq96OffExec)
+              || !(lib.hasInfix "hy4-sq96-expert-profile.bin" sq96OffExec)
+              || !(lib.hasInfix "--prefill-cpu-frac 0.75" sq96OffExec)
+              || !(lib.hasInfix "--vram-experts-mib 14592" sq96OffExec)
+              || !(lib.hasInfix "--vcache-frac 0.80" sq96OffExec)
+              || !(lib.hasInfix "--vcache-decay 0.985" sq96OffExec)
+              || !(lib.hasInfix "--vcache-max-swaps 2" sq96OffExec)
+              || !(lib.hasInfix "--draft off" sq96OffExec)
+              || lib.hasInfix "--dfly-max-k" sq96OffExec
+            )
+            "sq96 off preset must wire Wave-5 SQ-96 off flags (0.75 prefill, 14592 MiB VRAM, vcache 0.80/0.985/2, --draft off)"
         ++ lib.optional (
-          !(lib.hasInfix "Hy4-Flash-SQ-96.strata" sq96OffExec)
-          || !(lib.hasInfix "hy4-sq96-expert-profile.bin" sq96OffExec)
-          || !(lib.hasInfix "--prefill-cpu-frac 0.65" sq96OffExec)
-          || !(lib.hasInfix "--vram-experts-mib 14336" sq96OffExec)
-          || !(lib.hasInfix "--draft off" sq96OffExec)
-          || lib.hasInfix "--dfly-max-k" sq96OffExec
-        ) "sq96 off preset must wire SQ-96 paths, 0.65 prefill CPU frac, 14336 MiB VRAM, and --draft off"
+          !(allAssertionsPass sq96Dfly2Cfg)
+        ) "sq96 dfly2 preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "Hy4-Flash-SQ-96.strata" sq96Dfly2Exec)
+              || !(lib.hasInfix "hy4-sq96-expert-profile.bin" sq96Dfly2Exec)
+              || !(lib.hasInfix "--prefill-cpu-frac 0.75" sq96Dfly2Exec)
+              || !(lib.hasInfix "--vram-experts-mib 14336" sq96Dfly2Exec)
+              || !(lib.hasInfix "--vcache-frac 0.80" sq96Dfly2Exec)
+              || !(lib.hasInfix "--vcache-decay 0.985" sq96Dfly2Exec)
+              || !(lib.hasInfix "--vcache-max-swaps 2" sq96Dfly2Exec)
+              || !(lib.hasInfix "--draft dfly2" sq96Dfly2Exec)
+              || !(lib.hasInfix "--dfly-max-k 3" sq96Dfly2Exec)
+              || !(lib.hasInfix "--dfly-conf 0.40" sq96Dfly2Exec)
+            )
+            "sq96 dfly2 preset must wire Wave-5 SQ-96 dfly2 flags (0.75 prefill, 14336 MiB VRAM, vcache 0.80/0.985/2, dfly2 k=3 conf=0.40)"
         ++ lib.optional (
           !(allAssertionsPass dsv41DefaultCfg)
         ) "dsv41 default preset must pass all NixOS assertions"
@@ -459,11 +513,16 @@ let
         ++ lib.optional (
           !(builtins.elem "/optane-pool" dsv41WantsMounts) || !(builtins.elem "/data" dsv41WantsMounts)
         ) "dsv41 preset [Unit] WantsMountsFor= must include both /optane-pool and /data"
-        ++ lib.optional (
-          (dsv41Env.TI_DSV41_THREADS or "") != "8"
-          || (dsv41Env.TI_DSV41_CPU_THREADS or "") != "8"
-          || (dsv41Env.TI_DSV41_SPEC_MODE or "") != "off"
-        ) "dsv41 preset must wire TI_DSV41_THREADS, TI_DSV41_CPU_THREADS, and TI_DSV41_SPEC_MODE"
+        ++
+          lib.optional
+            (
+              (dsv41Env.TI_DSV41_THREADS or "") != "8"
+              || (dsv41Env.TI_DSV41_CPU_THREADS or "") != "8"
+              || (dsv41Env.TI_DSV41_SPEC_MODE or "") != "off"
+              || (dsv41Env.TI_DSV41_R4_PREWARM_MIB or "") != "4096"
+              || (dsv41Env.TI_DSV41_R4_PREWARM_MS or "") != "1500"
+            )
+            "dsv41 off preset must wire TI_DSV41_THREADS, TI_DSV41_CPU_THREADS, TI_DSV41_SPEC_MODE=off, and Wave-5 R4 prewarm env (4096 MiB / 1500 ms)"
         ++ lib.optional (
           !(lib.hasInfix "--gguf /data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf" dsv41Exec)
           || !(lib.hasInfix "--model-id deepseek-v4.1-flash" dsv41Exec)
@@ -479,10 +538,14 @@ let
           lib.optional
             (
               (dsv41HybridEnv.TI_DSV41_SPEC_MODE or "") != "hybrid"
-              || (dsv41HybridEnv.TI_DSV41_DSPARK_GGUF or "") != "/data/models/dsv41-dspark/dspark.gguf"
-              || !(lib.hasInfix "/data/models/dsv41-dspark/dspark.gguf" dsv41HybridExecStartPre)
+              ||
+                (dsv41HybridEnv.TI_DSV41_DSPARK_GGUF or "")
+                != "/data/models/dsv41-dspark-1017/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf"
+              || (dsv41HybridEnv ? TI_DSV41_R4_PREWARM_MIB)
+              || (dsv41HybridEnv ? TI_DSV41_R4_PREWARM_MS)
+              || !(lib.hasInfix "/data/models/dsv41-dspark-1017/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf" dsv41HybridExecStartPre)
             )
-            "dsv41 hybrid preset must export TI_DSV41_SPEC_MODE=hybrid, TI_DSV41_DSPARK_GGUF, and check the file in ExecStartPre"
+            "dsv41 hybrid preset must export TI_DSV41_SPEC_MODE=hybrid, TI_DSV41_DSPARK_GGUF, omit off-only R4 prewarm env, and check the file in ExecStartPre"
         ++
           lib.optional (!(hasFailedAssertion "dsv41" badDsv41Dfly2))
             "dsv41 with draftMode = \"dfly2\" must fail NixOS assertions instead of silently ignoring draftMode"

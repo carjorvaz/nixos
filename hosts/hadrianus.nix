@@ -211,6 +211,18 @@ in
     };
   };
 
+  # Pure QEMU/KVM guest without physical PCI/USB devices needing firmware blobs
+  # (fwupd and udisks2 are already disabled).
+  hardware.enableRedistributableFirmware = false;
+
+  # Headless 2 GiB VPS built remotely; keep both nixpkgs source trees out of
+  # the runtime closure.
+  environment.etc."channels/nixpkgs".enable = false;
+  nix = {
+    registry = lib.mkForce { };
+    nixPath = lib.mkForce [ ];
+  };
+
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
 
   system.stateVersion = "22.11";

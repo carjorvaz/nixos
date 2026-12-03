@@ -136,6 +136,7 @@ let
 
   hadrianus = hosts.hadrianus.config;
   pius = hosts.pius.config;
+  bridge = hosts."pius-unlock-bridge".config;
   tiberius = hosts.tiberius.config;
   trajanus = hosts.trajanus.config;
   air = darwinHosts.air.config;
@@ -854,13 +855,38 @@ let
       || (airCmuxSettings.browser.interceptTerminalOpenCommandInCmuxBrowser or true) != false
     ) "air: cmux/settings.json must keep telemetry and link hijacking disabled";
 
+  # 7. Closure Diet & Firmware Isolation Guardrails
+  closureDietFailures =
+    lib.optional (
+      hadrianus.hardware.enableRedistributableFirmware != false
+    ) "hadrianus: hardware.enableRedistributableFirmware must stay false (QEMU guest)"
+    ++
+      lib.optional
+        (
+          (hadrianus.nix.registry or { }) != { }
+          || (hadrianus.nix.nixPath or [ ]) != [ ]
+          || (hadrianus.environment.etc."channels/nixpkgs".enable or true) != false
+        )
+        "hadrianus: nix.registry, nix.nixPath, and /etc/channels/nixpkgs must stay disabled to keep nixpkgs sources out of closure"
+    ++
+      lib.optional
+        (
+          bridge.hardware.enableRedistributableFirmware != false
+          || bridge.hardware.wirelessRegulatoryDatabase != true
+        )
+        "pius-unlock-bridge: must disable redistributable firmware bundle while keeping wirelessRegulatoryDatabase enabled"
+    ++
+      lib.optional ((bridge.nix.registry or { }) != { } || (bridge.nix.nixPath or [ ]) != [ ])
+        "pius-unlock-bridge: nix.registry and nix.nixPath must stay empty to keep nixpkgs source out of closure";
+
   failures =
     securityAuthFailures
     ++ vhostLoopbackFailures
     ++ crossHostFailures
     ++ secretHygieneFailures
     ++ gpuLaneFailures
-    ++ impermanenceOomDarwinFailures;
+    ++ impermanenceOomDarwinFailures
+    ++ closureDietFailures;
 in
 {
   fleet-invariants-eval =

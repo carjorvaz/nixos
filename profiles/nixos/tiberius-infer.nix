@@ -29,25 +29,26 @@ let
       strataPath = "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata";
       profilePath = "/optane-pool/hy4-expert-profile.bin";
       prefillCpuFrac = "0.75";
+      vcacheDecay = "0.985";
       draftPresets = {
         off = {
-          vramExpertsMib = "13312";
-          vcacheFrac = "0.40";
-          vcacheMaxSwaps = "1";
+          vramExpertsMib = "14592";
+          vcacheFrac = "0.74";
+          vcacheMaxSwaps = "2";
           extraDraftArgs = [
             "--draft"
             "off"
           ];
         };
         dfly2 = {
-          vramExpertsMib = "12800";
-          vcacheFrac = "0.45";
-          vcacheMaxSwaps = "1";
+          vramExpertsMib = "14336";
+          vcacheFrac = "0.74";
+          vcacheMaxSwaps = "2";
           extraDraftArgs = [
             "--draft"
             "dfly2"
             "--dfly-max-k"
-            "4"
+            "3"
             "--dfly-conf"
             "0.40"
           ];
@@ -57,11 +58,12 @@ let
     sq96 = {
       strataPath = "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-96.strata";
       profilePath = "/optane-pool/hy4-sq96-expert-profile.bin";
-      prefillCpuFrac = "0.65";
+      prefillCpuFrac = "0.75";
+      vcacheDecay = "0.985";
       draftPresets = {
         off = {
-          vramExpertsMib = "14336";
-          vcacheFrac = "0.45";
+          vramExpertsMib = "14592";
+          vcacheFrac = "0.80";
           vcacheMaxSwaps = "2";
           extraDraftArgs = [
             "--draft"
@@ -70,15 +72,15 @@ let
         };
         dfly2 = {
           vramExpertsMib = "14336";
-          vcacheFrac = "0.45";
+          vcacheFrac = "0.80";
           vcacheMaxSwaps = "2";
           extraDraftArgs = [
             "--draft"
             "dfly2"
             "--dfly-max-k"
-            "2"
+            "3"
             "--dfly-conf"
-            "0.30"
+            "0.40"
           ];
         };
       };
@@ -89,6 +91,10 @@ let
     ggufPath = "/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf";
     profilePath = "/optane-pool/dsv41-expert-profile.bin";
     prefillPcieFrac = "0.40";
+    offEnv = {
+      TI_DSV41_R4_PREWARM_MIB = "4096";
+      TI_DSV41_R4_PREWARM_MS = "1500";
+    };
   };
 
   leaseProxy = ../../pkgs/strata-lease-proxy.py;
@@ -287,6 +293,7 @@ in
             TI_DSV41_SPEC_MODE = cfg.draftMode;
             TI_DSV41_SPEC_REGIME = cfg.specRegime;
           }
+          // lib.optionalAttrs (cfg.draftMode == "off") dsv41Spec.offEnv
           // lib.optionalAttrs (usesDspark && cfg.dsparkGgufPath != null) {
             TI_DSV41_DSPARK_GGUF = cfg.dsparkGgufPath;
           }
@@ -357,6 +364,8 @@ in
                   selectedDraft.vramExpertsMib
                   "--vcache-frac"
                   selectedDraft.vcacheFrac
+                  "--vcache-decay"
+                  selectedModel.vcacheDecay
                   "--vcache-max-swaps"
                   selectedDraft.vcacheMaxSwaps
                   "--moe-act"

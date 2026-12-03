@@ -7,6 +7,34 @@
   ...
 }:
 
+let
+  # Extract only the USB Wi-Fi firmware blobs needed by mt7601u and rtl8192cu
+  # so this RPi 1 image avoids the ~838 MiB redistributable firmware bundle.
+  usbWifiFirmware = pkgs.runCommand "pius-unlock-bridge-wifi-firmware" { } ''
+    shopt -s nullglob
+    mkdir -p "$out/lib/firmware/mediatek" "$out/lib/firmware/rtlwifi"
+
+    mt_blobs=(${pkgs.linux-firmware}/lib/firmware/mediatek/mt7601u.bin*)
+    rtl_blobs=(${pkgs.linux-firmware}/lib/firmware/rtlwifi/rtl8192cufw*)
+
+    if [ "''${#mt_blobs[@]}" -eq 0 ] || [ "''${#rtl_blobs[@]}" -eq 0 ]; then
+      echo "missing mt7601u or rtl8192cu firmware blobs in linux-firmware" >&2
+      exit 1
+    fi
+
+    for src in "''${mt_blobs[@]}"; do
+      [ -s "$src" ] || { echo "empty firmware blob: $src" >&2; exit 1; }
+      base="$(basename "$src")"
+      cp -L "$src" "$out/lib/firmware/mediatek/$base"
+      ln -s "mediatek/$base" "$out/lib/firmware/$base"
+    done
+
+    for src in "''${rtl_blobs[@]}"; do
+      [ -s "$src" ] || { echo "empty firmware blob: $src" >&2; exit 1; }
+      cp -L "$src" "$out/lib/firmware/rtlwifi/"
+    done
+  '';
+in
 {
   imports = [
     (modulesPath + "/installer/sd-card/sd-image-raspberrypi.nix")
@@ -18,7 +46,11 @@
   image.baseName = "nixos-pius-unlock-bridge-rpi1";
   sdImage.compressImage = true;
 
-  hardware.enableRedistributableFirmware = true;
+  hardware = {
+    enableRedistributableFirmware = lib.mkForce false;
+    wirelessRegulatoryDatabase = true;
+    firmware = [ usbWifiFirmware ];
+  };
 
   boot = {
     # The nixpkgs Raspberry Pi SD-image module still defaults to
@@ -249,7 +281,9 @@
   };
 
   nix = {
-    channel.enable = false;
+    channel.enable = lib.mkForce false;
+    registry = lib.mkForce { };
+    nixPath = lib.mkForce [ ];
     gc = {
       automatic = true;
       dates = "weekly";
