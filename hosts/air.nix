@@ -306,6 +306,7 @@ in
       llm-agents.claude-code
       llm-agents.codex
       pi-coding-agent
+      wrangler
 
       # HM's mpv module doesn't support package = null, so reference its
       # finalPackage to land mpv.app in /Applications/Nix Apps without
