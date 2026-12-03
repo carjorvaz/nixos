@@ -58,6 +58,7 @@ stdenv.mkDerivation {
     fileset = lib.fileset.unions [
       ../../tools/tiberius-infer/Cargo.toml
       ../../tools/tiberius-infer/Cargo.lock
+      ../../tools/tiberius-infer/configs
       ../../tools/tiberius-infer/crates
     ];
   };
