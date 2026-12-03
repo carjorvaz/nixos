@@ -225,6 +225,15 @@ in
     # initializes once the driver binds, so load it from the initrd: the card
     # is ready early and the initrd has the driver for WiFi remote unlock.
     kernelModules = [ "mt7921e" ];
+
+    # Prevent ARP flux across wired enp103s0f4u1 and wlan0 on the same /24
+    # (keeps Valetudo MQTT on enp103s0f4u1). Do not set arp_filter=1: when
+    # enp103s0f4u1 holds the winning subnet route, it drops ARP replies for
+    # wlan0's own DHCP address.
+    kernel.sysctl = {
+      "net.ipv4.conf.all.arp_ignore" = 1;
+      "net.ipv4.conf.all.arp_announce" = 2;
+    };
     initrd = {
       availableKernelModules = [
         "xhci_pci"
@@ -341,15 +350,42 @@ in
         networkConfig = {
           Address = "${remoteUnlockAddress}/${toString remoteUnlockPrefixLength}";
           DHCP = "no";
-          Gateway = remoteUnlockGateway;
-          LinkLocalAddressing = "no";
+          IPv6AcceptRA = true;
+          LinkLocalAddressing = "ipv6";
+        };
+        # Explicit metric keeps wired 10GbE preferred over wlan0 (2048) for
+        # both IPv4 and SLAAC IPv6, while disabling RA/DHCPv6 DNS keeps Blocky
+        # DoQ sole DNS even when the router RA sets the O (OtherConfig) flag.
+        routes = [
+          {
+            Gateway = remoteUnlockGateway;
+            Metric = 100;
+          }
+        ];
+        dhcpV6Config.UseDNS = false;
+        ipv6AcceptRAConfig = {
+          DHCPv6Client = false;
+          RouteMetric = 100;
+          UseDNS = false;
         };
       };
       networks."40-wifi" = {
         # Match by MAC: udev/iwd name the interface wlan0 or wlp3s0 depending
         # on probe order, so a name match is fragile.
         matchConfig.PermanentMACAddress = "60:ff:9e:40:77:0a";
-        networkConfig.DHCP = "yes";
+        networkConfig = {
+          DHCP = "yes";
+          IPv6AcceptRA = true;
+        };
+        dhcpV4Config = {
+          RouteMetric = 2048;
+          UseDNS = false;
+        };
+        dhcpV6Config.UseDNS = false;
+        ipv6AcceptRAConfig = {
+          RouteMetric = 2048;
+          UseDNS = false;
+        };
         # Required: with wait-online.anyInterface below, boot waits for the
         # wired NIC OR wifi, whichever comes online first. Without this the
         # wifi link is ignored and a boot without the USB NIC stalls 120 s.
@@ -479,7 +515,7 @@ in
       CPU_BOOST_ON_AC = lib.mkForce 1;
       PCIE_ASPM_ON_AC = lib.mkForce "powersupersave";
       RUNTIME_PM_ON_AC = lib.mkForce "on";
-      WIFI_PWR_ON_AC = lib.mkForce "on";
+      WIFI_PWR_ON_AC = lib.mkForce "off";
       SOUND_POWER_SAVE_ON_AC = lib.mkForce 1;
       # Autosuspend everything except the RTL8159 USB NIC (primary link,
       # initrd remote-unlock) and the BT radio (Home Assistant BLE).
