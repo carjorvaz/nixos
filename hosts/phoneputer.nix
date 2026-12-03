@@ -105,7 +105,7 @@ in
 
   age.secrets = {
     phoneputerIwdMacSeed = {
-      file = "${self}/secrets/phoneputerIwdMacSeed.age";
+      file = ../secrets/phoneputerIwdMacSeed.age;
       path = "/run/agenix/phoneputer-iwd-mac-seed";
       owner = "root";
       group = "root";
@@ -113,7 +113,7 @@ in
       symlink = false;
     };
     phoneputerWirelessPrimary = {
-      file = "${self}/secrets/phoneputerWirelessPrimary.age";
+      file = ../secrets/phoneputerWirelessPrimary.age;
       path = "/run/NetworkManager/system-connections/phoneputer-primary.nmconnection";
       owner = "root";
       group = "root";
@@ -121,7 +121,7 @@ in
       symlink = false;
     };
     phoneputerWirelessSecondary = {
-      file = "${self}/secrets/phoneputerWirelessSecondary.age";
+      file = ../secrets/phoneputerWirelessSecondary.age;
       path = "/run/NetworkManager/system-connections/phoneputer-secondary.nmconnection";
       owner = "root";
       group = "root";

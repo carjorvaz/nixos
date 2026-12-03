@@ -1,5 +1,4 @@
 {
-  self,
   config,
   inputs,
   pkgs,
@@ -60,14 +59,14 @@ in
 
   age.secrets = {
     piusTelegramEnv = {
-      file = "${self}/secrets/piusTelegramEnv.age";
+      file = ../../secrets/piusTelegramEnv.age;
       owner = "root";
       group = telegramSecretGroup;
       mode = "0440";
     };
 
     ottTvClientApiToken = {
-      file = "${self}/secrets/ottTvClientApiToken.age";
+      file = ../../secrets/ottTvClientApiToken.age;
       owner = "ott-rs";
       group = "ott-rs";
       mode = "0400";

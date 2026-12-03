@@ -148,14 +148,14 @@ in
   age.secrets = {
     # https://nixos.wiki/wiki/Agenix#Using_secrets_in_initrd
     hadrianusInitrdHostKey = {
-      file = "${self}/secrets/hadrianusInitrdHostKey.age";
+      file = ../secrets/hadrianusInitrdHostKey.age;
       path = "/etc/initrd-hostkey";
       symlink = false;
     };
 
     # ZFS backup source configuration
     syncoidSshKey = {
-      file = "${self}/secrets/syncoidHadrianusKey.age";
+      file = ../secrets/syncoidHadrianusKey.age;
       owner = "syncoid";
       group = "syncoid";
       mode = "0400";
@@ -225,5 +225,9 @@ in
 
   nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
 
-  system.stateVersion = "22.11";
+  system = {
+    # Deployed remotely; drop nixos-install / nixos-generate-config / nixos-enter.
+    disableInstallerTools = true;
+    stateVersion = "22.11";
+  };
 }

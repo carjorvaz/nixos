@@ -1,5 +1,4 @@
 {
-  self,
   config,
   lib,
   pkgs,
@@ -17,11 +16,11 @@ let
 in
 {
   age.secrets.radarrApiKey = {
-    file = "${self}/secrets/radarrApiKey.age";
+    file = ../../secrets/radarrApiKey.age;
     owner = "recyclarr";
   };
   age.secrets.sonarrApiKey = {
-    file = "${self}/secrets/sonarrApiKey.age";
+    file = ../../secrets/sonarrApiKey.age;
     owner = "recyclarr";
   };
 

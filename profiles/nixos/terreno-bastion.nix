@@ -3,7 +3,6 @@
 # tailnet (same pattern as cloud.vaz.one -> piusTailscaleIPv4).
 {
   config,
-  self,
   ...
 }:
 
@@ -14,7 +13,7 @@ in
 {
   age.secrets = {
     terrenoHtpasswd = {
-      file = "${self}/secrets/terrenoHtpasswd.age";
+      file = ../../secrets/terrenoHtpasswd.age;
       owner = "root";
       group = "nginx";
       mode = "0440";

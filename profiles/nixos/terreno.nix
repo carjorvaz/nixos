@@ -3,7 +3,6 @@
 # tailnet. The app's own STAFF_TOKEN guard still protects /orders + /stl.
 {
   config,
-  self,
   inputs,
   pkgs,
   ...
@@ -17,7 +16,7 @@ in
   age.secrets = {
     # STAFF_TOKEN=<shared site password> (+ SMTP_* later).
     terrenoEnv = {
-      file = "${self}/secrets/terrenoEnv.age";
+      file = ../../secrets/terrenoEnv.age;
       owner = "terreno";
       group = "terreno";
       mode = "0400";

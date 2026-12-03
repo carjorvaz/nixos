@@ -549,21 +549,21 @@ in
 
   age.secrets = {
     trajanusInitrdHostKey = {
-      file = "${self}/secrets/trajanusInitrdHostKey.age";
+      file = ../secrets/trajanusInitrdHostKey.age;
       path = "/etc/initrd-hostkey";
       symlink = false;
     };
 
     # ZFS backup source configuration
     syncoidSshKey = {
-      file = "${self}/secrets/syncoidTrajanusKey.age";
+      file = ../secrets/syncoidTrajanusKey.age;
       owner = "syncoid";
       group = "syncoid";
       mode = "0400";
     };
 
     rustabWebExtCredentials = {
-      file = "${self}/secrets/rustabWebExtCredentials.age";
+      file = ../secrets/rustabWebExtCredentials.age;
       owner = "cjv";
       group = "users";
       mode = "0400";

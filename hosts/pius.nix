@@ -378,12 +378,12 @@ in
   };
 
   age.secrets.mailPiusPassword = {
-    file = "${self}/secrets/mailPiusPassword.age";
+    file = ../secrets/mailPiusPassword.age;
     mode = "400";
   };
 
   age.secrets.piusInitrdHostKey = {
-    file = "${self}/secrets/piusInitrdHostKey.age";
+    file = ../secrets/piusInitrdHostKey.age;
     path = "/etc/initrd-hostkey";
     symlink = false;
   };

@@ -1,5 +1,4 @@
 {
-  self,
   config,
   lib,
   pkgs,
@@ -256,14 +255,14 @@ in
 {
   age.secrets = {
     lispCorpusShareHtpasswd = {
-      file = "${self}/secrets/lispCorpusShareHtpasswd.age";
+      file = ../../secrets/lispCorpusShareHtpasswd.age;
       owner = "root";
       group = "nginx";
       mode = "0440";
     };
 
     lispCorpusSharePassword = {
-      file = "${self}/secrets/lispCorpusSharePassword.age";
+      file = ../../secrets/lispCorpusSharePassword.age;
       owner = "root";
       group = "root";
       mode = "0400";

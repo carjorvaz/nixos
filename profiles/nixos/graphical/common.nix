@@ -311,6 +311,17 @@
     };
 
     systemPackages = with pkgs; [
+      # Spell-checking (moved off headless servers)
+      aspell
+      (aspellWithDicts (
+        ds: with ds; [
+          en
+          en-computers
+          pt_PT
+        ]
+      ))
+      hunspell
+
       # Helix dependencies
       helix
       basedpyright

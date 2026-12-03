@@ -1,9 +1,9 @@
-{ self, config, ... }:
+{ config, ... }:
 
 {
   imports = [ ./common.nix ];
 
-  age.secrets.ovh.file = "${self}/secrets/ovh.age";
+  age.secrets.ovh.file = ../../../secrets/ovh.age;
 
   # Use services.nginx.virtualHosts."example.vaz.ovh".useACMEHost = "vaz.ovh";
   # to use the wildcard certificate on private tailnet subdomains. The nested

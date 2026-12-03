@@ -1,5 +1,4 @@
 {
-  self,
   config,
   inputs,
   lib,
@@ -132,9 +131,9 @@ let
 in
 {
   age.secrets = {
-    mailCarlosHashedPassword.file = "${self}/secrets/mailCarlosHashedPassword.age";
-    mailMafaldaHashedPassword.file = "${self}/secrets/mailMafaldaHashedPassword.age";
-    mailPiusHashedPassword.file = "${self}/secrets/mailPiusHashedPassword.age";
+    mailCarlosHashedPassword.file = ../../secrets/mailCarlosHashedPassword.age;
+    mailMafaldaHashedPassword.file = ../../secrets/mailMafaldaHashedPassword.age;
+    mailPiusHashedPassword.file = ../../secrets/mailPiusHashedPassword.age;
   };
 
   imports = [

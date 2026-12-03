@@ -1,7 +1,7 @@
-{ self, config, ... }:
+{ config, ... }:
 
 {
-  age.secrets.olx-scraper-config.file = "${self}/secrets/olx-scraper-config.age";
+  age.secrets.olx-scraper-config.file = ../../secrets/olx-scraper-config.age;
 
   services.olx-scraper = {
     enable = true;

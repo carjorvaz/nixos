@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+_:
 
 {
   time.timeZone = "Europe/Lisbon";
@@ -23,16 +23,4 @@
       "pt_PT.UTF-8/UTF-8"
     ];
   };
-
-  environment.systemPackages = with pkgs; [
-    aspell
-    (aspellWithDicts (
-      ds: with ds; [
-        en
-        en-computers
-        pt_PT
-      ]
-    ))
-    hunspell
-  ];
 }

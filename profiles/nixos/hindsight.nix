@@ -29,7 +29,7 @@ in
   ];
   age.secrets = {
     hindsightApiToken = {
-      file = "${self}/secrets/hindsightApiToken.age";
+      file = ../../secrets/hindsightApiToken.age;
       mode = "0400";
     };
   };

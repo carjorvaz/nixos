@@ -65,7 +65,7 @@
 
   age.secrets = {
     braveSearchApiKey = {
-      file = "${self}/secrets/brave-search-api-key.age";
+      file = ../../secrets/brave-search-api-key.age;
       owner = "cjv";
       mode = "0400";
     };

@@ -292,7 +292,7 @@ in
     ];
   };
 
-  age.secrets.cjvHashedPassword.file = "${self}/secrets/cjvHashedPassword.age";
+  age.secrets.cjvHashedPassword.file = ../../secrets/cjvHashedPassword.age;
 
   security.sudo = {
     execWheelOnly = true;

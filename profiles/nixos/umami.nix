@@ -1,11 +1,11 @@
-{ self, config, ... }:
+{ config, ... }:
 
 let
   domain = "umami.carjorvaz.com";
   upstream = "http://127.0.0.1:${toString config.services.umami.settings.PORT}";
 in
 {
-  age.secrets.umamiAppSecret.file = "${self}/secrets/umamiAppSecret.age";
+  age.secrets.umamiAppSecret.file = ../../secrets/umamiAppSecret.age;
 
   services = {
     nginx.appendHttpConfig = ''
