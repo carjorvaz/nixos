@@ -17,9 +17,8 @@ in
     (
       let
         # Use stock nixpkgs Emacs (NS/Cocoa port) to stay on the binary cache;
-        # auto-dark works via built-in ns-do-applescript without local builds.
+        # Doom's auto-dark tracks macOS appearance asynchronously via defaults.
         myEmacs = (emacsPackagesFor emacs).emacsWithPackages (epkgs: [
-          epkgs.vterm
           epkgs.pdf-tools
           epkgs.org-roam
           epkgs.treesit-grammars.with-all-grammars

@@ -28,7 +28,6 @@ in
       enable = true;
       install = true;
       package = emacsPkg.emacsWithPackages (epkgs: [
-        epkgs.vterm
         epkgs.pdf-tools
         epkgs.org-roam
         epkgs.treesit-grammars.with-all-grammars
@@ -44,8 +43,6 @@ in
     nixfmt
     (ripgrep.override { withPCRE2 = true; })
     sqlite # org-roam
-    cmake # vterm
-    gnumake # vterm
     libxml2 # xmllint for :lang data
     zstd
 
