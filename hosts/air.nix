@@ -264,7 +264,6 @@ in
       htop
       freerdp
       nixos-rebuild
-      signal-desktop
       tailscaleMacAppCli
       vesktop-discord
 
@@ -380,6 +379,7 @@ in
       "keepingyouawake"
       "microsoft-teams"
       "orion"
+      "signal"
       "stremio"
       "stillcolor"
       "syncthing-app"
@@ -437,10 +437,11 @@ in
     keyboard.enableKeyMapping = true;
     keyboard.remapCapsLockToControl = true;
 
-    # Firefox and Ghostty moved from Nix Apps to Homebrew casks. Remove only
-    # old managed symlinks before `brew bundle` so casks can claim app paths.
+    # Firefox, Ghostty, and Signal moved from Nix Apps to Homebrew casks.
+    # Remove only old managed symlinks before `brew bundle` so casks can claim
+    # app paths.
     activationScripts.homebrew.text = lib.mkBefore ''
-      for app in Firefox Ghostty; do
+      for app in Firefox Ghostty Signal; do
         app_path="/Applications/$app.app"
         nix_app_path="/Applications/Nix Apps/$app.app"
         if [ -L "$app_path" ] && [ "$(readlink "$app_path")" = "$nix_app_path" ]; then
