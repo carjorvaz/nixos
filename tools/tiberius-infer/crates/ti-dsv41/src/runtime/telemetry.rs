@@ -6,8 +6,8 @@ use ti_format::gguf::GgmlType;
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
 use crate::profile::save_expert_profile;
 use crate::quants::{
-    dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, quantize_row_q8_k,
-    BlockQ8K, QK_K,
+    dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
+    dot_iq3_xxs_q8_k_scalar, quantize_row_q8_k, BlockQ8K, QK_K,
 };
 
 use super::{align256, div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer};
@@ -15,6 +15,7 @@ use super::{align256, div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLaye
 pub const GDDR6_ROOFLINE_BPS: f64 = 706.9e9;
 pub const DDR4_ROOFLINE_BPS: f64 = 70.7e9;
 pub const PCIE_ROOFLINE_BPS: f64 = 12.26e9;
+pub const OPTANE_DAX_ROOFLINE_BPS: f64 = 17.53e9;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dsv41PhaseTelemetry {
@@ -34,6 +35,11 @@ pub struct Dsv41PhaseTelemetry {
     pub vram_bytes_moved: u64,
     pub ddr4_bytes_moved: u64,
     pub pcie_bytes_moved: u64,
+    pub optane_dax_bytes_moved: u64,
+    pub r4_hits: u64,
+    pub r4_misses: u64,
+    pub r4_cold_bypasses: u64,
+    pub r4_evictions: u64,
 }
 
 impl Dsv41PhaseTelemetry {
@@ -65,6 +71,15 @@ impl Dsv41PhaseTelemetry {
         self.vram_bytes_moved = self.vram_bytes_moved.saturating_add(other.vram_bytes_moved);
         self.ddr4_bytes_moved = self.ddr4_bytes_moved.saturating_add(other.ddr4_bytes_moved);
         self.pcie_bytes_moved = self.pcie_bytes_moved.saturating_add(other.pcie_bytes_moved);
+        self.optane_dax_bytes_moved = self
+            .optane_dax_bytes_moved
+            .saturating_add(other.optane_dax_bytes_moved);
+        self.r4_hits = self.r4_hits.saturating_add(other.r4_hits);
+        self.r4_misses = self.r4_misses.saturating_add(other.r4_misses);
+        self.r4_cold_bypasses = self
+            .r4_cold_bypasses
+            .saturating_add(other.r4_cold_bypasses);
+        self.r4_evictions = self.r4_evictions.saturating_add(other.r4_evictions);
     }
 
     pub fn vcache_hit_ratio(&self) -> f64 {
@@ -73,6 +88,15 @@ impl Dsv41PhaseTelemetry {
             0.0
         } else {
             (self.vcache_hits as f64) / (total as f64)
+        }
+    }
+
+    pub fn r4_hit_ratio(&self) -> f64 {
+        let total = self.r4_hits.saturating_add(self.r4_misses);
+        if total == 0 {
+            0.0
+        } else {
+            (self.r4_hits as f64) / (total as f64)
         }
     }
 
@@ -101,6 +125,16 @@ impl Dsv41PhaseTelemetry {
         } else {
             let bps = (self.pcie_bytes_moved as f64) / ((self.pcie_dma_us as f64) * 1e-6);
             bps / PCIE_ROOFLINE_BPS
+        }
+    }
+
+    pub fn optane_dax_roofline_util(&self) -> f64 {
+        let dax_us = self.cpu_moe_us.saturating_add(self.engram_us);
+        if dax_us == 0 || self.optane_dax_bytes_moved == 0 {
+            0.0
+        } else {
+            let bps = (self.optane_dax_bytes_moved as f64) / ((dax_us as f64) * 1e-6);
+            bps / OPTANE_DAX_ROOFLINE_BPS
         }
     }
 }
@@ -286,6 +320,69 @@ impl Dsv41Runtime {
             .phase_telemetry
             .spec_draft_us
             .saturating_add(elapsed_us);
+    }
+
+    pub(super) fn record_cpu_moe_tier_telemetry(
+        &mut self,
+        il: usize,
+        n_cpu_exec: usize,
+        before: crate::cpu_iq::repack_r4::R4CacheSnapshot,
+    ) {
+        let after = self.moe.r4_stats_snapshot();
+        let raw_exp_bytes = (self.moe.layers[il].gate_mat_bytes
+            + self.moe.layers[il].up_mat_bytes
+            + self.moe.layers[il].down_mat_bytes) as u64;
+        let r4_exp_bytes = self
+            .moe
+            .r4_expert_bytes(il)
+            .map(|b| b as u64)
+            .unwrap_or(raw_exp_bytes);
+        let (r4_h, r4_m, r4_cb, r4_ev, raw_repack) =
+            if self.moe.use_r4() && self.moe.layers[il].supports_r4() {
+                let h = after.hits.saturating_sub(before.hits) as u64;
+                let raw_after = after.cold_raw.saturating_add(after.budget_raw);
+                let raw_before = before.cold_raw.saturating_add(before.budget_raw);
+                let m = raw_after.saturating_sub(raw_before) as u64;
+                let cb = after.cold_bypasses.saturating_sub(before.cold_bypasses) as u64;
+                let ev = after.evictions.saturating_sub(before.evictions) as u64;
+                let rp = after.raw_repack_reads.saturating_sub(before.raw_repack_reads) as u64;
+                (h, m, cb, ev, rp)
+            } else {
+                (0u64, n_cpu_exec as u64, 0u64, 0u64, 0u64)
+            };
+        self.phase_telemetry.r4_hits = self.phase_telemetry.r4_hits.saturating_add(r4_h);
+        self.phase_telemetry.r4_misses = self.phase_telemetry.r4_misses.saturating_add(r4_m);
+        self.phase_telemetry.r4_cold_bypasses = self
+            .phase_telemetry
+            .r4_cold_bypasses
+            .saturating_add(r4_cb);
+        self.phase_telemetry.r4_evictions =
+            self.phase_telemetry.r4_evictions.saturating_add(r4_ev);
+        if self.moe.backing_is_dax() {
+            self.phase_telemetry.ddr4_bytes_moved = self
+                .phase_telemetry
+                .ddr4_bytes_moved
+                .saturating_add(r4_h.saturating_mul(r4_exp_bytes));
+            self.phase_telemetry.optane_dax_bytes_moved = self
+                .phase_telemetry
+                .optane_dax_bytes_moved
+                .saturating_add(r4_m.saturating_add(raw_repack).saturating_mul(raw_exp_bytes));
+        } else {
+            self.phase_telemetry.ddr4_bytes_moved = self
+                .phase_telemetry
+                .ddr4_bytes_moved
+                .saturating_add((n_cpu_exec as u64).saturating_mul(raw_exp_bytes));
+        }
+    }
+
+    pub(super) fn record_engram_dax_bytes(&mut self, n_rows: usize, head_dim: usize) {
+        if self.model.tensor_is_dax("per_layer_token_embd.weight") {
+            let row_bytes = (head_dim / 32) * 18;
+            self.phase_telemetry.optane_dax_bytes_moved = self
+                .phase_telemetry
+                .optane_dax_bytes_moved
+                .saturating_add((n_rows.saturating_mul(row_bytes)) as u64);
+        }
     }
 
     pub(super) fn record_step_other_us(&mut self, prev: &Dsv41PhaseTelemetry, step_total_us: u64) {
@@ -704,7 +801,26 @@ impl Dsv41Runtime {
 
         let dev_iq_out = self.ctx.alloc_bytes(ff_exp * 4)?;
         let dev_iq_f16_out = self.ctx.alloc_bytes(ff_exp * 4)?;
-        for (il, expected_ty) in [(0usize, GgmlType::IQ1_M), (10, GgmlType::IQ2_XXS), (17, GgmlType::IQ2_XS)] {
+        let mut iq_probe_layers: Vec<(usize, GgmlType)> = Vec::new();
+        let mut seen_gate: Vec<GgmlType> = Vec::new();
+        let mut seen_down: Vec<GgmlType> = Vec::new();
+        for (il, lr) in self.moe.layers.iter().enumerate() {
+            if lr.gate_ty != lr.up_ty {
+                continue;
+            }
+            let new_gate = !seen_gate.contains(&lr.gate_ty);
+            let new_down = !seen_down.contains(&lr.down_ty);
+            if new_gate || new_down {
+                if new_gate {
+                    seen_gate.push(lr.gate_ty);
+                }
+                if new_down {
+                    seen_down.push(lr.down_ty);
+                }
+                iq_probe_layers.push((il, lr.gate_ty));
+            }
+        }
+        for (il, expected_ty) in iq_probe_layers {
             let lr = &self.moe.layers[il];
             assert_eq!(lr.gate_ty, expected_ty);
             let mat_g = unsafe { core::slice::from_raw_parts(lr.gate_ptr, lr.gate_mat_bytes) };
@@ -730,6 +846,8 @@ impl Dsv41Runtime {
                     GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &x_q8k),
                     GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &x_q8k),
                     GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &x_q8k),
+                    GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &x_q8k),
+                    GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &x_q8k),
                     _ => unreachable!(),
                 };
             }
@@ -793,6 +911,39 @@ impl Dsv41Runtime {
             let rel_fused = Self::rel_diff(&ref_h, &fu_h);
             eprintln!("[moe6-check] {expected_ty:?} fused(h=1) vs single rel_l2={rel_fused:.6}");
             assert!(rel_fused < 1e-4, "{expected_ty:?} moe6(h=1) mismatch rel_l2={rel_fused}");
+
+            let mut down_f16_h = Vec::new();
+            if lr.down_ty != lr.gate_ty {
+                let mut mid_cpu = vec![0.0f32; ff_exp];
+                dev_iq_out.download_at_async(0, &mut mid_cpu, &self.stream)?;
+                self.stream.synchronize()?;
+                let mut mid_q8k = vec![BlockQ8K::default(); ff_exp / QK_K];
+                quantize_row_q8_k(&mid_cpu, &mut mid_q8k);
+                let rb_d = lr.down_ty.nbytes(ff_exp).unwrap();
+                let mut cpu_d = vec![0.0f32; d];
+                for r in 0..d {
+                    let row = &mat_d[r * rb_d..(r + 1) * rb_d];
+                    cpu_d[r] = match lr.down_ty {
+                        GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &mid_q8k),
+                        GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &mid_q8k),
+                        GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &mid_q8k),
+                        GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &mid_q8k),
+                        GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &mid_q8k),
+                        _ => unreachable!(),
+                    };
+                }
+                let rel_d = Self::rel_diff(&cpu_d, &ref_h);
+                eprintln!("[dp4a-check] down {:?} vs Q8_K rel_l2={rel_d:.5}", lr.down_ty);
+                assert!(rel_d < 0.015, "down {:?} dp4a rel_l2={rel_d}", lr.down_ty);
+
+                self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), dev_iq_out.as_device_ptr(), false, false, f_down.as_device_ptr(), 1, d, ff_exp, false)?;
+                down_f16_h.resize(d, 0.0f32);
+                f_down.download_at_async(0, &mut down_f16_h, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_df16 = Self::rel_diff(&cpu_d, &down_f16_h);
+                eprintln!("[dp4a-check] down {:?} dequant_f16+cublas vs Q8_K rel_l2={rel_df16:.5}", lr.down_ty);
+                assert!(rel_df16 < 0.015, "down {:?} dequant_f16 rel_l2={rel_df16}", lr.down_ty);
+            }
 
             f_down.memset_zero_async(0, d * 4, &self.stream)?;
             let wts6 = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
@@ -932,6 +1083,24 @@ impl Dsv41Runtime {
                 let rel_soa_h6 = Self::rel_diff(&ref6_h, &soa_m6);
                 eprintln!("[soa16-check] {expected_ty:?} moe6(h=6) vs raw rel_l2={rel_soa_h6:.7}");
                 assert!(rel_soa_h6 < 1e-4, "{expected_ty:?} SoA16 moe6(h=6) mismatch rel_l2={rel_soa_h6}");
+
+                if lr.down_ty != lr.gate_ty {
+                    self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), self.x_q8_1.as_device_ptr(), true, false, f_down.as_device_ptr(), 1, d, ff_exp, true)?;
+                    let mut soa_dg = vec![0.0f32; d];
+                    f_down.download_at_async(0, &mut soa_dg, &self.stream)?;
+                    self.stream.synchronize()?;
+                    let rel_soa_dg = Self::rel_diff(&ref_h, &soa_dg);
+                    eprintln!("[soa16-check] down {:?} gemv_q8_1 vs raw rel_l2={rel_soa_dg:.7}", lr.down_ty);
+                    assert!(rel_soa_dg < 1e-5, "down {:?} SoA16 gemv mismatch rel_l2={rel_soa_dg}", lr.down_ty);
+
+                    self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), self.gpu_moe_gate.as_device_ptr(), false, false, f_down.as_device_ptr(), 1, d, ff_exp, true)?;
+                    let mut soa_df16 = vec![0.0f32; d];
+                    f_down.download_at_async(0, &mut soa_df16, &self.stream)?;
+                    self.stream.synchronize()?;
+                    let rel_soa_df16 = Self::rel_diff(&down_f16_h, &soa_df16);
+                    eprintln!("[soa16-check] down {:?} dequant_f16+cublas vs raw rel_l2={rel_soa_df16:.7}", lr.down_ty);
+                    assert!(rel_soa_df16 < 1e-5, "down {:?} SoA16 dequant_f16 mismatch rel_l2={rel_soa_df16}", lr.down_ty);
+                }
             }
         }
 
@@ -2440,7 +2609,13 @@ impl Dsv41Runtime {
                 self.launch_moe6_down_add_opt(self.moe.layers[il].down_ty, &d_all[il], &wts, 6, d, ff_exp, self.dev_moe_out.as_device_ptr(), self.opt_gpu_soa)
             })?;
 
-            for (tag, ty) in [("IQ1_M", GgmlType::IQ1_M), ("IQ2_XXS", GgmlType::IQ2_XXS), ("IQ2_XS", GgmlType::IQ2_XS)] {
+            for (tag, ty) in [
+                ("IQ1_M", GgmlType::IQ1_M),
+                ("IQ2_XXS", GgmlType::IQ2_XXS),
+                ("IQ2_XS", GgmlType::IQ2_XS),
+                ("IQ2_S", GgmlType::IQ2_S),
+                ("IQ3_XXS", GgmlType::IQ3_XXS),
+            ] {
                 let gu_layers: Vec<usize> = (0..nl).filter(|&il| self.moe.layers[il].gate_ty == ty).collect();
                 if !gu_layers.is_empty() {
                     let b_tot: usize = gu_layers.iter().map(|&il| 6 * (self.moe.layers[il].gate_mat_bytes + self.moe.layers[il].up_mat_bytes)).sum();

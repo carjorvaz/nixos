@@ -8,13 +8,16 @@ use std::thread::{self, JoinHandle};
 use ti_format::gguf::GgmlType;
 
 use crate::quants::{
-    dot_iq1_m_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, BlockQ8K, QK_K,
+    dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
+    dot_iq3_xxs_q8_k_scalar, BlockQ8K, QK_K,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::quants::IQ1M_DELTA;
 #[cfg(target_arch = "x86_64")]
-use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
-use repack_r4::{BlockIq1MR4, BlockIq1MR4Nolut, BlockIq2XsR4, BlockIq2XxsR4};
+use crate::tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
+use repack_r4::{
+    BlockIq1MR4, BlockIq1MR4Nolut, BlockIq2SR4, BlockIq2XsR4, BlockIq2XxsR4, BlockIq3XxsR4,
+};
 
 pub const MAX_PACKED_M: usize = 32;
 
@@ -210,6 +213,22 @@ pub fn dot_row_mt(
                     avx512::dot_iq2_xs_mt(raw_row, y_rows, out);
                     return;
                 }
+                (GgmlType::IQ2_S, 1) => {
+                    out[0] = avx512::dot_iq2_s_m1(raw_row, y_rows[0]);
+                    return;
+                }
+                (GgmlType::IQ2_S, _) => {
+                    avx512::dot_iq2_s_mt(raw_row, y_rows, out);
+                    return;
+                }
+                (GgmlType::IQ3_XXS, 1) => {
+                    out[0] = avx512::dot_iq3_xxs_m1(raw_row, y_rows[0]);
+                    return;
+                }
+                (GgmlType::IQ3_XXS, _) => {
+                    avx512::dot_iq3_xxs_mt(raw_row, y_rows, out);
+                    return;
+                }
                 (GgmlType::IQ1_M, 1) => {
                     out[0] = avx512::dot_iq1_m_m1(raw_row, y_rows[0]);
                     return;
@@ -227,6 +246,8 @@ pub fn dot_row_mt(
         out[m] = match ty {
             GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(raw_row, y),
             GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(raw_row, y),
+            GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(raw_row, y),
+            GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(raw_row, y),
             GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(raw_row, y),
             _ => panic!("unsupported routed expert quant type {ty:?}"),
         };
@@ -283,6 +304,30 @@ pub unsafe fn matmul_rows_mt_ptr(
             }
             (GgmlType::IQ2_XS, _) => {
                 avx512::matmul_iq2_xs_mt(mat_bytes, row_bytes, row_start, row_end, y_rows, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ2_S, true) if m == 1 => {
+                avx512::matmul_iq2_s_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
+                return;
+            }
+            (GgmlType::IQ2_S, false) if m == 1 => {
+                avx512::matmul_iq2_s_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
+                return;
+            }
+            (GgmlType::IQ2_S, _) => {
+                avx512::matmul_iq2_s_mt(mat_bytes, row_bytes, row_start, row_end, y_rows, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ3_XXS, true) if m == 1 => {
+                avx512::matmul_iq3_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
+                return;
+            }
+            (GgmlType::IQ3_XXS, false) if m == 1 => {
+                avx512::matmul_iq3_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
+                return;
+            }
+            (GgmlType::IQ3_XXS, _) => {
+                avx512::matmul_iq3_xxs_mt(mat_bytes, row_bytes, row_start, row_end, y_rows, out_ptr, out_stride);
                 return;
             }
             _ => {}
@@ -473,6 +518,70 @@ unsafe fn matmul_rows_packed_core(
                 }
                 return;
             }
+            (GgmlType::IQ2_S, true) if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq2_s_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start - out_row_base));
+                return;
+            }
+            (GgmlType::IQ2_S, false) if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq2_s_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start - out_row_base));
+                return;
+            }
+            (GgmlType::IQ2_S, true) => {
+                match m {
+                    2 => avx512::matmul_iq2_s_raw_mt::<2, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    3 => avx512::matmul_iq2_s_raw_mt::<3, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    4 => avx512::matmul_iq2_s_raw_mt::<4, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    5 => avx512::matmul_iq2_s_raw_mt::<5, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    6 => avx512::matmul_iq2_s_raw_mt::<6, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    _ => avx512::matmul_iq2_s_packed_impl::<true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride, out_row_base),
+                }
+                return;
+            }
+            (GgmlType::IQ2_S, false) => {
+                match m {
+                    2 => avx512::matmul_iq2_s_raw_mt::<2, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    3 => avx512::matmul_iq2_s_raw_mt::<3, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    4 => avx512::matmul_iq2_s_raw_mt::<4, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    5 => avx512::matmul_iq2_s_raw_mt::<5, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    6 => avx512::matmul_iq2_s_raw_mt::<6, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    _ => avx512::matmul_iq2_s_packed_impl::<false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride, out_row_base),
+                }
+                return;
+            }
+            (GgmlType::IQ3_XXS, true) if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq3_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start - out_row_base));
+                return;
+            }
+            (GgmlType::IQ3_XXS, false) if m == 1 => {
+                let y0 = core::slice::from_raw_parts(packed, nb);
+                avx512::matmul_iq3_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start - out_row_base));
+                return;
+            }
+            (GgmlType::IQ3_XXS, true) => {
+                match m {
+                    2 => avx512::matmul_iq3_xxs_raw_mt::<2, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    3 => avx512::matmul_iq3_xxs_raw_mt::<3, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    4 => avx512::matmul_iq3_xxs_raw_mt::<4, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    5 => avx512::matmul_iq3_xxs_raw_mt::<5, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    6 => avx512::matmul_iq3_xxs_raw_mt::<6, true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    _ => avx512::matmul_iq3_xxs_packed_impl::<true>(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride, out_row_base),
+                }
+                return;
+            }
+            (GgmlType::IQ3_XXS, false) => {
+                match m {
+                    2 => avx512::matmul_iq3_xxs_raw_mt::<2, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    3 => avx512::matmul_iq3_xxs_raw_mt::<3, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    4 => avx512::matmul_iq3_xxs_raw_mt::<4, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    5 => avx512::matmul_iq3_xxs_raw_mt::<5, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    6 => avx512::matmul_iq3_xxs_raw_mt::<6, false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, out_ptr, out_stride, out_row_base),
+                    _ => avx512::matmul_iq3_xxs_packed_impl::<false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride, out_row_base),
+                }
+                return;
+            }
             _ => {}
         }
     }
@@ -576,6 +685,22 @@ pub fn matmul_rows_m1_slice(
                 }
                 (GgmlType::IQ2_XS, false) => {
                     avx512::matmul_iq2_xs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ2_S, true) => {
+                    avx512::matmul_iq2_s_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ2_S, false) => {
+                    avx512::matmul_iq2_s_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ3_XXS, true) => {
+                    avx512::matmul_iq3_xxs_m1_2rows::<true>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
+                (GgmlType::IQ3_XXS, false) => {
+                    avx512::matmul_iq3_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
                     return;
                 }
                 _ => {}
@@ -723,6 +848,22 @@ pub unsafe fn matmul_r4_m1_slice_ext(
                 avx512::matmul_iq2_xs_r4_m1::<false>(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
                 return;
             }
+            (GgmlType::IQ2_S, true) => {
+                avx512::matmul_iq2_s_r4_m1::<true>(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ2_S, false) => {
+                avx512::matmul_iq2_s_r4_m1::<false>(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ3_XXS, true) => {
+                avx512::matmul_iq3_xxs_r4_m1::<true>(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
+            (GgmlType::IQ3_XXS, false) => {
+                avx512::matmul_iq3_xxs_r4_m1::<false>(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                return;
+            }
             _ => panic!("matmul_r4_m1_slice_ext: unsupported type {ty:?}"),
         }
     }
@@ -742,6 +883,8 @@ pub unsafe fn matmul_r4_m1_slice_ext(
         GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
         GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
         GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
+        GgmlType::IQ2_S => repack_r4::matmul_iq2_s_r4_scalar(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
+        GgmlType::IQ3_XXS => repack_r4::matmul_iq3_xxs_r4_scalar(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
         _ => panic!("matmul_r4_m1_slice_ext: unsupported type {ty:?}"),
     }
     out.copy_from_slice(&tmp[row_start..row_end]);
@@ -818,6 +961,22 @@ pub unsafe fn matmul_r4_packed_ptr_ext(
                 avx512::dispatch_iq2_xs_r4::<false>(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
                 return;
             }
+            (GgmlType::IQ2_S, true) => {
+                avx512::dispatch_iq2_s_r4::<true>(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ2_S, false) => {
+                avx512::dispatch_iq2_s_r4::<false>(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ3_XXS, true) => {
+                avx512::dispatch_iq3_xxs_r4::<true>(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
+            (GgmlType::IQ3_XXS, false) => {
+                avx512::dispatch_iq3_xxs_r4::<false>(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                return;
+            }
             _ => panic!("matmul_r4_packed_ptr_ext: unsupported type {ty:?}"),
         }
     }
@@ -836,6 +995,8 @@ pub unsafe fn matmul_r4_packed_ptr_ext(
         GgmlType::IQ1_M => repack_r4::matmul_iq1_m_r4_scalar(r4_ptr as *const BlockIq1MR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
         GgmlType::IQ2_XXS => repack_r4::matmul_iq2_xxs_r4_scalar(r4_ptr as *const BlockIq2XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
         GgmlType::IQ2_XS => repack_r4::matmul_iq2_xs_r4_scalar(r4_ptr as *const BlockIq2XsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        GgmlType::IQ2_S => repack_r4::matmul_iq2_s_r4_scalar(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        GgmlType::IQ3_XXS => repack_r4::matmul_iq3_xxs_r4_scalar(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
         _ => panic!("matmul_r4_packed_ptr_ext: unsupported type {ty:?}"),
     }
 }
@@ -1014,6 +1175,26 @@ pub fn matmul_r4_scalar_ext(
                 out.as_mut_ptr(),
                 out_stride,
             ),
+            GgmlType::IQ2_S => repack_r4::matmul_iq2_s_r4_scalar(
+                r4.as_ptr() as *const BlockIq2SR4,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
+            GgmlType::IQ3_XXS => repack_r4::matmul_iq3_xxs_r4_scalar(
+                r4.as_ptr() as *const BlockIq3XxsR4,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
             _ => panic!("matmul_r4_scalar_ext: unsupported type {ty:?}"),
         }
     }
@@ -1083,6 +1264,16 @@ pub fn avx512_raw_gather_vs_scalar(
                     avx512::matmul_iq2_xs_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
                     avx512::matmul_iq2_xs_packed_impl::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows, 0);
                 }
+                GgmlType::IQ2_S => {
+                    avx512::matmul_iq2_s_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
+                    avx512::matmul_iq2_s_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
+                    avx512::matmul_iq2_s_packed_impl::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows, 0);
+                }
+                GgmlType::IQ3_XXS => {
+                    avx512::matmul_iq3_xxs_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
+                    avx512::matmul_iq3_xxs_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
+                    avx512::matmul_iq3_xxs_packed_impl::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows, 0);
+                }
                 GgmlType::IQ1_M => {
                     avx512::matmul_iq1_m_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
                     avx512::matmul_iq1_m_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
@@ -1133,6 +1324,14 @@ pub fn avx512_r4_gather_vs_scalar(
                 GgmlType::IQ2_XS => {
                     avx512::dispatch_iq2_xs_r4::<true>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
                     avx512::dispatch_iq2_xs_r4::<false>(r4.as_ptr() as *const BlockIq2XsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                }
+                GgmlType::IQ2_S => {
+                    avx512::dispatch_iq2_s_r4::<true>(r4.as_ptr() as *const BlockIq2SR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                    avx512::dispatch_iq2_s_r4::<false>(r4.as_ptr() as *const BlockIq2SR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                }
+                GgmlType::IQ3_XXS => {
+                    avx512::dispatch_iq3_xxs_r4::<true>(r4.as_ptr() as *const BlockIq3XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                    avx512::dispatch_iq3_xxs_r4::<false>(r4.as_ptr() as *const BlockIq3XxsR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
                 }
                 _ => return None,
             }
@@ -1198,6 +1397,54 @@ mod avx512 {
         let dt_scalar = t1.elapsed().as_nanos();
 
         dt_gather <= dt_scalar
+    }
+
+    #[inline(always)]
+    unsafe fn dpwssd_epi32(acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
+        _mm512_dpwssd_epi32(acc, p16, sc16)
+    }
+
+    #[inline(always)]
+    unsafe fn hsum_ps_256(v: __m256) -> f32 {
+        let s128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+        let s32 = _mm_add_ss(s64, _mm_shuffle_ps::<1>(s64, s64));
+        _mm_cvtss_f32(s32)
+    }
+
+    #[inline(always)]
+    unsafe fn hsum_4x_epi32_256_to_m128(
+        a0: __m256i,
+        a1: __m256i,
+        a2: __m256i,
+        a3: __m256i,
+    ) -> __m128i {
+        let h01 = _mm256_hadd_epi32(a0, a1);
+        let h23 = _mm256_hadd_epi32(a2, a3);
+        let h = _mm256_hadd_epi32(h01, h23);
+        _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h))
+    }
+
+    #[inline(always)]
+    unsafe fn sc4_perm_idx() -> __m512i {
+        _mm512_set_epi16(
+            3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
+        _mm512_mask_set1_epi16(_mm512_set1_epi16(s0), 0xffff_0000, s1)
+    }
+
+    #[inline(always)]
+    unsafe fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> __m512i {
+        let packed = (s0 as u16 as u64)
+            | ((s1 as u16 as u64) << 16)
+            | ((s2 as u16 as u64) << 32)
+            | ((s3 as u16 as u64) << 48);
+        _mm512_permutexvar_epi16(sc_idx, _mm512_set1_epi64(packed as i64))
     }
 
     #[inline(always)]
@@ -1281,33 +1528,40 @@ mod avx512 {
         (g, mask64, sc)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn dot_iq2_xxs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 66);
         let zero = _mm512_setzero_si512();
-        let mut sumf = 0.0f32;
+        let mut accumf = _mm256_setzero_ps();
         let w_ptr = raw_w.as_ptr();
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 66);
             if i + 6 < nb {
-                _mm_prefetch(w_ptr.add((i + 6) * 66) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(w_ptr.add((i + 6) * 66) as *const i8, _MM_HINT_T1);
             }
             let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * (y.get_unchecked(i).d * 0.125f32);
             let q8_ptr = y.get_unchecked(i).qs.as_ptr();
-            let mut acc_i32 = zero;
+            let mut sumi0 = zero;
+            let mut sumi1 = zero;
 
-            for p in 0..4 {
-                let (w, s_mask, sc) = decode_iq2_xxs_pair::<false>(blk.add(2 + p * 16));
-                let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
-                let q8s = _mm512_mask_sub_epi8(q8, s_mask, zero, q8);
-                let dp = _mm512_dpbusd_epi32(zero, w, q8s);
-                acc_i32 = _mm512_add_epi32(acc_i32, _mm512_mullo_epi32(dp, sc));
+            macro_rules! step_p {
+                ($p:expr, $sum:ident) => {
+                    let (w, s_mask, la, lb) = decode_iq2_xxs_pair_raw::<false>(blk.add(2 + $p * 16));
+                    let q8 = _mm512_loadu_si512(q8_ptr.add($p * 64) as *const __m512i);
+                    let p16 = _mm512_maddubs_epi16(w, _mm512_mask_sub_epi8(q8, s_mask, zero, q8));
+                    $sum = dpwssd_epi32($sum, p16, pack_sc2_i16(la as i16, lb as i16));
+                };
             }
-            sumf = d.mul_add(hsum_epi32(acc_i32) as f32, sumf);
+            step_p!(0, sumi0);
+            step_p!(1, sumi1);
+            step_p!(2, sumi0);
+            step_p!(3, sumi1);
+            let s256 = fold512_to_256(_mm512_add_epi32(sumi0, sumi1));
+            accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s256), accumf);
         }
-        sumf
+        hsum_ps_256(accumf)
     }
 
     #[inline(always)]
@@ -1428,19 +1682,19 @@ mod avx512 {
                 let b3 = r3.add(i * 66);
                 if i + 4 < nb {
                     let off = (i + 4) * 66;
-                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
                 } else if r + 7 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         let off = ni * 66;
                         let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
-                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T1);
                     }
                 }
                 let yb = y.get_unchecked(i);
@@ -1512,15 +1766,15 @@ mod avx512 {
                     let blk1 = w1_ptr.add(i * 66);
                     if i + 4 < nb {
                         let off = (i + 4) * 66;
-                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T1);
                     } else if r + 3 < row_end {
                         let ni = i + 4 - nb;
                         if ni < nb {
                             let off = ni * 66;
                             let nw0 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
-                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T1);
+                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
                         }
                     }
                     let y_blk = packed.add(i * 2);
@@ -1606,13 +1860,13 @@ mod avx512 {
             for i in 0..nb {
                 let blk = w_ptr.add(i * 66);
                 if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T1);
                 } else if r + 1 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         _mm_prefetch(
                             mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * 66) as *const i8,
-                            _MM_HINT_T0,
+                            _MM_HINT_T1,
                         );
                     }
                 }
@@ -1770,34 +2024,49 @@ mod avx512 {
         (g, mask64, sc)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn dot_iq2_xs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 74);
         let zero = _mm512_setzero_si512();
+        let sc_idx = sc4_perm_idx();
         let w_ptr = raw_w.as_ptr();
-        let mut sumf = 0.0f32;
+        let mut accumf = _mm256_setzero_ps();
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 74);
             if i + 6 < nb {
-                _mm_prefetch(w_ptr.add((i + 6) * 74) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(w_ptr.add((i + 6) * 74) as *const i8, _MM_HINT_T1);
             }
             let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * (y.get_unchecked(i).d * 0.125f32);
             let q8_ptr = y.get_unchecked(i).qs.as_ptr();
-            let mut acc_i32 = zero;
+            let mut sumi0 = zero;
+            let mut sumi1 = zero;
 
-            for p in 0..4 {
-                let sc_pair = (blk.add(66 + p * 2) as *const u16).read_unaligned();
-                let (w, s_mask, sc) = decode_iq2_xs_pair::<false>(blk.add(2 + p * 16) as *const u16, sc_pair);
-                let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
-                let q8s = _mm512_mask_sub_epi8(q8, s_mask, zero, q8);
-                let dp = _mm512_dpbusd_epi32(zero, w, q8s);
-                acc_i32 = _mm512_add_epi32(acc_i32, _mm512_mullo_epi32(dp, sc));
+            macro_rules! step_p {
+                ($p:expr, $sum:ident) => {
+                    let sc_pair = (blk.add(66 + $p * 2) as *const u16).read_unaligned();
+                    let (w, s_mask) = decode_iq2_xs_pair_nosc::<false>(blk.add(2 + $p * 16) as *const u16);
+                    let q8 = _mm512_loadu_si512(q8_ptr.add($p * 64) as *const __m512i);
+                    let p16 = _mm512_maddubs_epi16(w, _mm512_mask_sub_epi8(q8, s_mask, zero, q8));
+                    let sc16 = pack_sc4_i16(
+                        (2 * (sc_pair & 15) + 1) as i16,
+                        (2 * ((sc_pair >> 4) & 15) + 1) as i16,
+                        (2 * ((sc_pair >> 8) & 15) + 1) as i16,
+                        (2 * ((sc_pair >> 12) & 15) + 1) as i16,
+                        sc_idx,
+                    );
+                    $sum = dpwssd_epi32($sum, p16, sc16);
+                };
             }
-            sumf = d.mul_add(hsum_epi32(acc_i32) as f32, sumf);
+            step_p!(0, sumi0);
+            step_p!(1, sumi1);
+            step_p!(2, sumi0);
+            step_p!(3, sumi1);
+            let s256 = fold512_to_256(_mm512_add_epi32(sumi0, sumi1));
+            accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s256), accumf);
         }
-        sumf
+        hsum_ps_256(accumf)
     }
 
     #[inline(always)]
@@ -1898,19 +2167,19 @@ mod avx512 {
                 let b3 = r3.add(i * 74);
                 if i + 4 < nb {
                     let off = (i + 4) * 74;
-                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
                 } else if r + 7 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         let off = ni * 74;
                         let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
-                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T1);
                     }
                 }
                 let yb = y.get_unchecked(i);
@@ -1983,15 +2252,15 @@ mod avx512 {
                     let blk1 = w1_ptr.add(i * 74);
                     if i + 4 < nb {
                         let off = (i + 4) * 74;
-                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T1);
                     } else if r + 3 < row_end {
                         let ni = i + 4 - nb;
                         if ni < nb {
                             let off = ni * 74;
                             let nw0 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
-                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T1);
+                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
                         }
                     }
                     let sc_raw0 = _mm_loadl_epi64(blk0.add(66) as *const __m128i);
@@ -2103,13 +2372,13 @@ mod avx512 {
             for i in 0..nb {
                 let blk = w_ptr.add(i * 74);
                 if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T1);
                 } else if r + 1 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         _mm_prefetch(
                             mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * 74) as *const i8,
-                            _MM_HINT_T0,
+                            _MM_HINT_T1,
                         );
                     }
                 }
@@ -2499,18 +2768,19 @@ mod avx512 {
         hsum256_epi32(iq1m_bias_prod9_256(iq1m_bias_sc_vec(sc0, sc1, sc2, sc3), bsums))
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     pub unsafe fn dot_iq1_m_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 56);
         let zero = _mm512_setzero_si512();
+        let sc_idx = sc4_perm_idx();
         let w_ptr = raw_w.as_ptr();
-        let mut sumf = 0.0f32;
+        let mut accumf = _mm256_setzero_ps();
 
         for i in 0..nb {
             let blk = w_ptr.add(i * 56);
             if i + 6 < nb {
-                _mm_prefetch(w_ptr.add((i + 6) * 56) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(w_ptr.add((i + 6) * 56) as *const i8, _MM_HINT_T1);
             }
             let sc_ptr = blk.add(48) as *const u16;
             let sc0 = sc_ptr.read_unaligned();
@@ -2524,26 +2794,33 @@ mod avx512 {
             let qh = blk.add(32);
             let q8_ptr = yb.qs.as_ptr();
 
-            let (w0, sv0) = iq1m_decode_pair::<false>(qs, qh, sc0, 0);
-            let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(q8_ptr as *const __m512i));
-            let acc0 = _mm512_mullo_epi32(dp0, sv0);
-
-            let (w1, sv1) = iq1m_decode_pair::<false>(qs, qh, sc1, 1);
-            let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i));
-            let acc1 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(dp1, sv1));
-
-            let (w2, sv2) = iq1m_decode_pair::<false>(qs, qh, sc2, 2);
-            let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i));
-            let acc2 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(dp2, sv2));
-
-            let (w3, sv3) = iq1m_decode_pair::<false>(qs, qh, sc3, 3);
-            let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i));
-            let acc3 = _mm512_add_epi32(acc2, _mm512_mullo_epi32(dp3, sv3));
-
-            let total = hsum_epi32(acc3) - iq1m_bias_sum(sc0, sc1, sc2, sc3, &yb.bsums);
-            sumf = d.mul_add(total as f32, sumf);
+            macro_rules! step_p {
+                ($sc:expr, $p:expr, $sum:ident) => {
+                    let (w, _) = iq1m_decode_pair::<false>(qs, qh, $sc, $p);
+                    let q8 = _mm512_loadu_si512(q8_ptr.add($p * 64) as *const __m512i);
+                    let sc16 = pack_sc4_i16(
+                        (2 * ($sc & 7) + 1) as i16,
+                        (2 * (($sc >> 3) & 7) + 1) as i16,
+                        (2 * (($sc >> 6) & 7) + 1) as i16,
+                        (2 * (($sc >> 9) & 7) + 1) as i16,
+                        sc_idx,
+                    );
+                    $sum = dpwssd_epi32($sum, _mm512_maddubs_epi16(w, q8), sc16);
+                };
+            }
+            let mut sumi0 = zero;
+            let mut sumi1 = zero;
+            step_p!(sc0, 0, sumi0);
+            step_p!(sc1, 1, sumi1);
+            step_p!(sc2, 2, sumi0);
+            step_p!(sc3, 3, sumi1);
+            let s256 = _mm256_sub_epi32(
+                fold512_to_256(_mm512_add_epi32(sumi0, sumi1)),
+                iq1m_bias_prod9_256(iq1m_bias_sc_vec(sc0, sc1, sc2, sc3), &yb.bsums),
+            );
+            accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s256), accumf);
         }
-        sumf
+        hsum_ps_256(accumf)
     }
 
     #[inline(always)]
@@ -2657,19 +2934,19 @@ mod avx512 {
                 let b3 = r3.add(i * 56);
                 if i + 4 < nb {
                     let off = (i + 4) * 56;
-                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
                 } else if r + 7 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         let off = ni * 56;
                         let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
-                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T1);
                     }
                 }
                 let yb = y.get_unchecked(i);
@@ -2745,15 +3022,15 @@ mod avx512 {
                     let blk1 = w1_ptr.add(i * 56);
                     if i + 4 < nb {
                         let off = (i + 4) * 56;
-                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T1);
                     } else if r + 3 < row_end {
                         let ni = i + 4 - nb;
                         if ni < nb {
                             let off = ni * 56;
                             let nw0 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
-                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T0);
-                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T1);
+                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
                         }
                     }
                     let sc64_0 = (blk0.add(48) as *const u64).read_unaligned();
@@ -2879,13 +3156,13 @@ mod avx512 {
             for i in 0..nb {
                 let blk = w_ptr.add(i * 56);
                 if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T1);
                 } else if r + 1 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         _mm_prefetch(
                             mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * 56) as *const i8,
-                            _MM_HINT_T0,
+                            _MM_HINT_T1,
                         );
                     }
                 }
@@ -2997,7 +3274,7 @@ mod avx512 {
         for i in 0..nb {
             let blk = w_ptr.add(i * 56);
             if i + 2 < nb {
-                _mm_prefetch(w_ptr.add((i + 2) * 56) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(w_ptr.add((i + 2) * 56) as *const i8, _MM_HINT_T1);
             }
             let sc_ptr = blk.add(48) as *const u16;
             let (sc0, sc1, sc2, sc3) = (sc_ptr.read_unaligned(), sc_ptr.add(1).read_unaligned(), sc_ptr.add(2).read_unaligned(), sc_ptr.add(3).read_unaligned());
@@ -3141,15 +3418,15 @@ mod avx512 {
                 let blka = wa_ptr.add(i * 66);
                 let blkb = wb_ptr.add(i * 66);
                 if i + 4 < nb {
-                    _mm_prefetch(wa_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(wb_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(wa_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T1);
                 } else if r + 3 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         let off = ni * 66;
                         let nwa = mat_bytes.as_ptr().add((r + 2) * row_bytes);
-                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T1);
                     }
                 }
                 let wd_a = f16_to_f32_hw((blka as *const u16).read_unaligned()) * 0.125f32;
@@ -3260,7 +3537,7 @@ mod avx512 {
             for i in 0..nb {
                 let blk = w_ptr.add(i * 66);
                 if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.add((i + 4) * 66) as *const i8, _MM_HINT_T1);
                 }
                 let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
                 let (w0, m0, s0) = decode_iq2_xxs_pair::<GATHER>(blk.add(2));
@@ -3352,15 +3629,15 @@ mod avx512 {
                 let blka = wa_ptr.add(i * 74);
                 let blkb = wb_ptr.add(i * 74);
                 if i + 4 < nb {
-                    _mm_prefetch(wa_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(wb_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(wa_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T1);
                 } else if r + 3 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         let off = ni * 74;
                         let nwa = mat_bytes.as_ptr().add((r + 2) * row_bytes);
-                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T1);
                     }
                 }
                 let wd_a = f16_to_f32_hw((blka as *const u16).read_unaligned()) * 0.125f32;
@@ -3471,7 +3748,7 @@ mod avx512 {
             for i in 0..nb {
                 let blk = w_ptr.add(i * 74);
                 if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.add((i + 4) * 74) as *const i8, _MM_HINT_T1);
                 }
                 let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
                 let (w0, m0, s0) = decode_iq2_xs_pair::<GATHER>(blk.add(2) as *const u16, (blk.add(66) as *const u16).read_unaligned());
@@ -3563,15 +3840,15 @@ mod avx512 {
                 let blka = wa_ptr.add(i * 56);
                 let blkb = wb_ptr.add(i * 56);
                 if i + 4 < nb {
-                    _mm_prefetch(wa_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(wb_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(wa_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T1);
                 } else if r + 3 < row_end {
                     let ni = i + 4 - nb;
                     if ni < nb {
                         let off = ni * 56;
                         let nwa = mat_bytes.as_ptr().add((r + 2) * row_bytes);
-                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T0);
-                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T1);
                     }
                 }
                 let sca_ptr = blka.add(48) as *const u16;
@@ -3758,7 +4035,7 @@ mod avx512 {
             for i in 0..nb {
                 let blk = w_ptr.add(i * 56);
                 if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.add((i + 4) * 56) as *const i8, _MM_HINT_T1);
                 }
                 let sc_ptr = blk.add(48) as *const u16;
                 let sc0 = sc_ptr.read_unaligned();
@@ -4006,15 +4283,12 @@ mod avx512 {
     unsafe fn eval_iq1m_r4_m1_row<const GATHER: bool>(
         b: &BlockIq1MR4,
         k: usize,
-        q0: __m512i,
-        q1: __m512i,
-        q2: __m512i,
-        q3: __m512i,
+        qp: *const i8,
         bs: __m256i,
         zero: __m512i,
         add2: __m512i,
         m_lo4: __m128i,
-        shuf_sc: __m256i,
+        sc_idx: __m512i,
         qh_shuf: __m256i,
         sh_v: __m256i,
         m700: __m256i,
@@ -4024,43 +4298,73 @@ mod avx512 {
             _mm_and_si128(sc_raw, m_lo4),
             _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
         );
-
+        let sc_bytes = &b.sc4[k];
         let qs_p = b.qs[k].as_ptr();
         let qh_p = b.qh[k].as_ptr();
+
         let w0 = iq1m_r4_gather_pair::<GATHER>(qs_p, (qh_p as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, q0);
+        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+        let sc0 = pack_sc4_i16(
+            (sc_bytes[0] & 15) as i16,
+            (sc_bytes[0] >> 4) as i16,
+            (sc_bytes[1] & 15) as i16,
+            (sc_bytes[1] >> 4) as i16,
+            sc_idx,
+        );
+        let mut sumi0 = dpwssd_epi32(zero, _mm512_maddubs_epi16(w0, q0), sc0);
+
         let mut qs1 = qs_p;
         let mut qh1 = qh_p;
+        let mut qp1 = qp;
         if !GATHER {
-            core::arch::asm!("/* {0} {1} */", inout(reg) qs1, inout(reg) qh1, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("/* {0} {1} {2} */", inout(reg) qs1, inout(reg) qh1, inout(reg) qp1, options(nomem, nostack, preserves_flags));
         }
         let w1 = iq1m_r4_gather_pair::<GATHER>(qs1.add(8), (qh1.add(4) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, q1);
-        let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
-            _mm256_broadcastsi128_si256(sc16_b),
-            shuf_sc,
-        ));
-        let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01);
+        let q1 = _mm512_loadu_si512(qp1.add(64) as *const __m512i);
+        let sc1 = pack_sc4_i16(
+            (sc_bytes[2] & 15) as i16,
+            (sc_bytes[2] >> 4) as i16,
+            (sc_bytes[3] & 15) as i16,
+            (sc_bytes[3] >> 4) as i16,
+            sc_idx,
+        );
+        let mut sumi1 = dpwssd_epi32(zero, _mm512_maddubs_epi16(w1, q1), sc1);
 
         let mut qs2 = qs1;
         let mut qh2 = qh1;
+        let mut qp2 = qp1;
         if !GATHER {
-            core::arch::asm!("/* {0} {1} */", inout(reg) qs2, inout(reg) qh2, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("/* {0} {1} {2} */", inout(reg) qs2, inout(reg) qh2, inout(reg) qp2, options(nomem, nostack, preserves_flags));
         }
         let w2 = iq1m_r4_gather_pair::<GATHER>(qs2.add(16), (qh2.add(8) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, q2);
+        let q2 = _mm512_loadu_si512(qp2.add(128) as *const __m512i);
+        let sc2 = pack_sc4_i16(
+            (sc_bytes[4] & 15) as i16,
+            (sc_bytes[4] >> 4) as i16,
+            (sc_bytes[5] & 15) as i16,
+            (sc_bytes[5] >> 4) as i16,
+            sc_idx,
+        );
+        sumi0 = dpwssd_epi32(sumi0, _mm512_maddubs_epi16(w2, q2), sc2);
+
         let mut qs3 = qs2;
         let mut qh3 = qh2;
+        let mut qp3 = qp2;
         if !GATHER {
-            core::arch::asm!("/* {0} {1} */", inout(reg) qs3, inout(reg) qh3, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("/* {0} {1} {2} */", inout(reg) qs3, inout(reg) qh3, inout(reg) qp3, options(nomem, nostack, preserves_flags));
         }
         let w3 = iq1m_r4_gather_pair::<GATHER>(qs3.add(24), (qh3.add(12) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, q3);
-        let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
-            _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
-            shuf_sc,
-        ));
-        let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
+        let q3 = _mm512_loadu_si512(qp3.add(192) as *const __m512i);
+        let sc3 = pack_sc4_i16(
+            (sc_bytes[6] & 15) as i16,
+            (sc_bytes[6] >> 4) as i16,
+            (sc_bytes[7] & 15) as i16,
+            (sc_bytes[7] >> 4) as i16,
+            sc_idx,
+        );
+        sumi1 = dpwssd_epi32(sumi1, _mm512_maddubs_epi16(w3, q3), sc3);
+
+        let az = _mm512_add_epi32(sumi0, sumi1);
         let pr = _mm256_madd_epi16(_mm256_cvtepu8_epi16(sc16_b), bs);
         let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
         _mm256_sub_epi32(fold512_to_256(az), bias)
@@ -4079,10 +4383,7 @@ mod avx512 {
         let zero = _mm512_setzero_si512();
         let add2 = _mm512_set1_epi64(0x0202_0202_0202_0202_i64);
         let m_lo4 = _mm_set1_epi8(0x0f);
-        let shuf_sc = _mm256_setr_epi8(
-            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
-            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
-        );
+        let sc_idx = sc4_perm_idx();
         let qh_shuf = _mm256_setr_epi8(
             0, -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1,
             2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1,
@@ -4090,6 +4391,7 @@ mod avx512 {
         let sh_v = _mm256_setr_epi32(8, 4, 8, 4, 8, 4, 8, 4);
         let m700 = _mm256_set1_epi32(0x700);
 
+        let v_delta = _mm_set1_ps(IQ1M_DELTA);
         let rg_start = row_start / 4;
         let rg_end = (row_end + 3) / 4;
         let total_blks = rg_end * nb;
@@ -4100,34 +4402,35 @@ mod avx512 {
             for i in 0..nb {
                 let b = &*g.add(i);
                 let blk_idx = rg * nb + i;
-                if blk_idx + 3 < total_blks {
-                    let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                if blk_idx + 6 < total_blks {
+                    let pf = mat.add(blk_idx + 6) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
                 }
                 let yb = &*y.add(i);
                 let qp = yb.qs.as_ptr();
-                let q0 = _mm512_loadu_si512(qp as *const __m512i);
-                let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
-                let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
-                let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
                 let bs = _mm256_loadu_si256(yb.bsums.as_ptr() as *const __m256i);
 
-                let a0 = eval_iq1m_r4_m1_row::<GATHER>(b, 0, q0, q1, q2, q3, bs, zero, add2, m_lo4, shuf_sc, qh_shuf, sh_v, m700);
-                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq1MR4);
-                let a1 = eval_iq1m_r4_m1_row::<GATHER>(b1, 1, q0, q1, q2, q3, bs, zero, add2, m_lo4, shuf_sc, qh_shuf, sh_v, m700);
-                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq1MR4);
-                let a2 = eval_iq1m_r4_m1_row::<GATHER>(b2, 2, q0, q1, q2, q3, bs, zero, add2, m_lo4, shuf_sc, qh_shuf, sh_v, m700);
-                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq1MR4);
-                let a3 = eval_iq1m_r4_m1_row::<GATHER>(b3, 3, q0, q1, q2, q3, bs, zero, add2, m_lo4, shuf_sc, qh_shuf, sh_v, m700);
-                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
-                let d4 = _mm_mul_ps(
+                let wd4 = _mm_mul_ps(
                     _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
-                    _mm_set1_ps(yb.d * IQ1M_DELTA),
+                    v_delta,
                 );
-                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+                let d4 = _mm_mul_ps(wd4, _mm_set1_ps(yb.d));
+
+                let a0 = eval_iq1m_r4_m1_row::<GATHER>(b, 0, qp, bs, zero, add2, m_lo4, sc_idx, qh_shuf, sh_v, m700);
+                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq1MR4);
+                let qp1 = fence_row_ptr!(a0, qp);
+                let a1 = eval_iq1m_r4_m1_row::<GATHER>(b1, 1, qp1, bs, zero, add2, m_lo4, sc_idx, qh_shuf, sh_v, m700);
+                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq1MR4);
+                let qp2 = fence_row_ptr!(a1, qp);
+                let a2 = eval_iq1m_r4_m1_row::<GATHER>(b2, 2, qp2, bs, zero, add2, m_lo4, sc_idx, qh_shuf, sh_v, m700);
+                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq1MR4);
+                let qp3 = fence_row_ptr!(a2, qp);
+                let a3 = eval_iq1m_r4_m1_row::<GATHER>(b3, 3, qp3, bs, zero, add2, m_lo4, sc_idx, qh_shuf, sh_v, m700);
+                let i4 = hsum_4x_epi32_256_to_m128(a0, a1, a2, a3);
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(i4), sum4);
             }
             store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
         }
@@ -4173,10 +4476,10 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * M);
                 let d_lo = _mm_set_ps(
@@ -4336,10 +4639,10 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * m_tok);
                 for k in k0..k1 {
@@ -4470,11 +4773,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = &*y.add(i);
                 let qp = yb.qs.as_ptr();
@@ -4576,11 +4879,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * M);
                 let d_lo = _mm_set_ps(
@@ -4740,11 +5043,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * m_tok);
                 for k in k0..k1 {
@@ -4860,17 +5163,7 @@ mod avx512 {
         out_at_r0: *mut f32,
     ) {
         let zero = _mm512_setzero_si512();
-        let m_lo4 = _mm_set1_epi8(0x0f);
-        let one8 = _mm_set1_epi8(1);
-        let shuf_s01 = _mm256_setr_epi8(
-            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
-            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
-        );
-        let shuf_s23 = _mm256_setr_epi8(
-            4, 4, 4, 4, 6, 6, 6, 6, 4, 4, 4, 4, 6, 6, 6, 6,
-            5, 5, 5, 5, 7, 7, 7, 7, 5, 5, 5, 5, 7, 7, 7, 7,
-        );
-
+        let v_eighth = _mm_set1_ps(0.125f32);
         let rg_start = row_start / 4;
         let rg_end = (row_end + 3) / 4;
         let total_blks = rg_end * nb;
@@ -4881,13 +5174,13 @@ mod avx512 {
             for i in 0..nb {
                 let b = &*g.add(i);
                 let blk_idx = rg * nb + i;
-                if blk_idx + 3 < total_blks {
-                    let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                if blk_idx + 6 < total_blks {
+                    let pf = mat.add(blk_idx + 6) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = &*y.add(i);
                 let qp = yb.qs.as_ptr();
@@ -4895,49 +5188,57 @@ mod avx512 {
                 let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                 let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                 let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-
-                let eval_k = |k: usize| -> __m256i {
-                    let sc32 = (b.sc4[k].as_ptr() as *const u32).read_unaligned();
-                    let sr = _mm_cvtsi32_si128(sc32 as i32);
-                    let s8 = _mm_unpacklo_epi8(
-                        _mm_and_si128(sr, m_lo4),
-                        _mm_and_si128(_mm_srli_epi16(sr, 4), m_lo4),
-                    );
-                    let scb = _mm256_broadcastsi128_si256(_mm_or_si128(_mm_add_epi8(s8, s8), one8));
-                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s01));
-                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s23));
-
-                    let gp = b.gidx[k].as_ptr();
-                    let sp = b.signs[k].as_ptr();
-                    let w0 = iq2xxs_r4_gather8::<GATHER>(gp);
-                    let w1 = iq2xxs_r4_gather8::<GATHER>(gp.add(8));
-                    let w2 = iq2xxs_r4_gather8::<GATHER>(gp.add(16));
-                    let w3 = iq2xxs_r4_gather8::<GATHER>(gp.add(24));
-                    let m0 = (sp as *const u64).read_unaligned();
-                    let m1 = (sp.add(8) as *const u64).read_unaligned();
-                    let m2 = (sp.add(16) as *const u64).read_unaligned();
-                    let m3 = (sp.add(24) as *const u64).read_unaligned();
-
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
-                    let az = _mm512_add_epi32(
-                        _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
-                        _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
-                    );
-                    fold512_to_256(az)
-                };
-                let a0 = eval_k(0);
-                let a1 = eval_k(1);
-                let a2 = eval_k(2);
-                let a3 = eval_k(3);
-                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
-                let d4 = _mm_mul_ps(
+                let wd4 = _mm_mul_ps(
                     _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
-                    _mm_set1_ps(yb.d * 0.125f32),
+                    v_eighth,
                 );
-                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+                let d4 = _mm_mul_ps(wd4, _mm_set1_ps(yb.d));
+
+                macro_rules! eval_row {
+                    ($blk:expr, $k:expr) => {{
+                        let sc = &$blk.sc4[$k];
+                        let gp = $blk.gidx[$k].as_ptr();
+                        let sp = $blk.signs[$k].as_ptr();
+                        let w0 = iq2xxs_r4_gather8::<GATHER>(gp);
+                        let m0 = (sp as *const u64).read_unaligned();
+                        let mut sumi0 = dpwssd_epi32(
+                            zero,
+                            _mm512_maddubs_epi16(w0, _mm512_mask_sub_epi8(q0, m0, zero, q0)),
+                            pack_sc2_i16((2 * (sc[0] & 15) + 1) as i16, (2 * (sc[0] >> 4) + 1) as i16),
+                        );
+                        let w1 = iq2xxs_r4_gather8::<GATHER>(gp.add(8));
+                        let m1 = (sp.add(8) as *const u64).read_unaligned();
+                        let mut sumi1 = dpwssd_epi32(
+                            zero,
+                            _mm512_maddubs_epi16(w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)),
+                            pack_sc2_i16((2 * (sc[1] & 15) + 1) as i16, (2 * (sc[1] >> 4) + 1) as i16),
+                        );
+                        let w2 = iq2xxs_r4_gather8::<GATHER>(gp.add(16));
+                        let m2 = (sp.add(16) as *const u64).read_unaligned();
+                        sumi0 = dpwssd_epi32(
+                            sumi0,
+                            _mm512_maddubs_epi16(w2, _mm512_mask_sub_epi8(q2, m2, zero, q2)),
+                            pack_sc2_i16((2 * (sc[2] & 15) + 1) as i16, (2 * (sc[2] >> 4) + 1) as i16),
+                        );
+                        let w3 = iq2xxs_r4_gather8::<GATHER>(gp.add(24));
+                        let m3 = (sp.add(24) as *const u64).read_unaligned();
+                        sumi1 = dpwssd_epi32(
+                            sumi1,
+                            _mm512_maddubs_epi16(w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)),
+                            pack_sc2_i16((2 * (sc[3] & 15) + 1) as i16, (2 * (sc[3] >> 4) + 1) as i16),
+                        );
+                        fold512_to_256(_mm512_add_epi32(sumi0, sumi1))
+                    }};
+                }
+                let a0 = eval_row!(b, 0);
+                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq2XxsR4);
+                let a1 = eval_row!(b1, 1);
+                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq2XxsR4);
+                let a2 = eval_row!(b2, 2);
+                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq2XxsR4);
+                let a3 = eval_row!(b3, 3);
+                let i4 = hsum_4x_epi32_256_to_m128(a0, a1, a2, a3);
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(i4), sum4);
             }
             store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
         }
@@ -4981,11 +5282,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * M);
                 let d_lo = _mm_set_ps(
@@ -5144,11 +5445,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * m_tok);
                 for k in k0..k1 {
@@ -5260,24 +5561,25 @@ mod avx512 {
         q2: __m512i,
         q3: __m512i,
         zero: __m512i,
-        m_lo4: __m128i,
-        one8: __m128i,
-        shuf_sc: __m256i,
+        sc_idx: __m512i,
         b256: __m256i,
     ) -> __m256i {
-        let sc_raw = _mm_loadl_epi64(b.sc[k].as_ptr() as *const __m128i);
-        let s16 = _mm_unpacklo_epi8(
-            _mm_and_si128(sc_raw, m_lo4),
-            _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
-        );
-        let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
-
+        let sc = &b.sc[k];
         let lp = b.idx_lo[k].as_ptr();
         let hi = b.idx_hi[k];
         let sp = b.signs[k].as_ptr();
+
         let w0 = iq2xs_r4_gather8::<GATHER>(lp, hi as u8, b256);
         let m0 = (sp as *const u64).read_unaligned();
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let sc0 = pack_sc4_i16(
+            (2 * (sc[0] & 15) + 1) as i16,
+            (2 * (sc[0] >> 4) + 1) as i16,
+            (2 * (sc[1] & 15) + 1) as i16,
+            (2 * (sc[1] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        let mut sumi0 = dpwssd_epi32(zero, _mm512_maddubs_epi16(w0, _mm512_mask_sub_epi8(q0, m0, zero, q0)), sc0);
+
         let mut lp1 = lp;
         let mut sp1 = sp;
         if !GATHER {
@@ -5285,12 +5587,14 @@ mod avx512 {
         }
         let w1 = iq2xs_r4_gather8::<GATHER>(lp1.add(8), (hi >> 8) as u8, b256);
         let m1 = (sp1.add(8) as *const u64).read_unaligned();
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-        let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
-            _mm256_broadcastsi128_si256(sc16_b),
-            shuf_sc,
-        ));
-        let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01);
+        let sc1 = pack_sc4_i16(
+            (2 * (sc[2] & 15) + 1) as i16,
+            (2 * (sc[2] >> 4) + 1) as i16,
+            (2 * (sc[3] & 15) + 1) as i16,
+            (2 * (sc[3] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        let mut sumi1 = dpwssd_epi32(zero, _mm512_maddubs_epi16(w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)), sc1);
 
         let mut lp2 = lp1;
         let mut sp2 = sp1;
@@ -5299,7 +5603,15 @@ mod avx512 {
         }
         let w2 = iq2xs_r4_gather8::<GATHER>(lp2.add(16), (hi >> 16) as u8, b256);
         let m2 = (sp2.add(16) as *const u64).read_unaligned();
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let sc2 = pack_sc4_i16(
+            (2 * (sc[4] & 15) + 1) as i16,
+            (2 * (sc[4] >> 4) + 1) as i16,
+            (2 * (sc[5] & 15) + 1) as i16,
+            (2 * (sc[5] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        sumi0 = dpwssd_epi32(sumi0, _mm512_maddubs_epi16(w2, _mm512_mask_sub_epi8(q2, m2, zero, q2)), sc2);
+
         let mut lp3 = lp2;
         let mut sp3 = sp2;
         if !GATHER {
@@ -5307,13 +5619,15 @@ mod avx512 {
         }
         let w3 = iq2xs_r4_gather8::<GATHER>(lp3.add(24), (hi >> 24) as u8, b256);
         let m3 = (sp3.add(24) as *const u64).read_unaligned();
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
-        let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
-            _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
-            shuf_sc,
-        ));
-        let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
-        fold512_to_256(az)
+        let sc3 = pack_sc4_i16(
+            (2 * (sc[6] & 15) + 1) as i16,
+            (2 * (sc[6] >> 4) + 1) as i16,
+            (2 * (sc[7] & 15) + 1) as i16,
+            (2 * (sc[7] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        sumi1 = dpwssd_epi32(sumi1, _mm512_maddubs_epi16(w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)), sc3);
+        fold512_to_256(_mm512_add_epi32(sumi0, sumi1))
     }
 
     #[inline(never)]
@@ -5327,13 +5641,9 @@ mod avx512 {
         out_at_r0: *mut f32,
     ) {
         let zero = _mm512_setzero_si512();
-        let m_lo4 = _mm_set1_epi8(0x0f);
-        let one8 = _mm_set1_epi8(1);
-        let shuf_sc = _mm256_setr_epi8(
-            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
-            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
-        );
+        let sc_idx = sc4_perm_idx();
         let b256 = _mm256_set1_epi32(256);
+        let v_eighth = _mm_set1_ps(0.125f32);
 
         let rg_start = row_start / 4;
         let rg_end = (row_end + 3) / 4;
@@ -5345,13 +5655,13 @@ mod avx512 {
             for i in 0..nb {
                 let b = &*g.add(i);
                 let blk_idx = rg * nb + i;
-                if blk_idx + 3 < total_blks {
-                    let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                if blk_idx + 6 < total_blks {
+                    let pf = mat.add(blk_idx + 6) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = &*y.add(i);
                 let qp = yb.qs.as_ptr();
@@ -5359,20 +5669,21 @@ mod avx512 {
                 let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                 let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                 let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-
-                let a0 = eval_iq2xs_r4_m1_row::<GATHER>(b, 0, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc, b256);
-                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq2XsR4);
-                let a1 = eval_iq2xs_r4_m1_row::<GATHER>(b1, 1, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc, b256);
-                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq2XsR4);
-                let a2 = eval_iq2xs_r4_m1_row::<GATHER>(b2, 2, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc, b256);
-                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq2XsR4);
-                let a3 = eval_iq2xs_r4_m1_row::<GATHER>(b3, 3, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc, b256);
-                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
-                let d4 = _mm_mul_ps(
+                let wd4 = _mm_mul_ps(
                     _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
-                    _mm_set1_ps(yb.d * 0.125f32),
+                    v_eighth,
                 );
-                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+                let d4 = _mm_mul_ps(wd4, _mm_set1_ps(yb.d));
+
+                let a0 = eval_iq2xs_r4_m1_row::<GATHER>(b, 0, q0, q1, q2, q3, zero, sc_idx, b256);
+                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq2XsR4);
+                let a1 = eval_iq2xs_r4_m1_row::<GATHER>(b1, 1, q0, q1, q2, q3, zero, sc_idx, b256);
+                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq2XsR4);
+                let a2 = eval_iq2xs_r4_m1_row::<GATHER>(b2, 2, q0, q1, q2, q3, zero, sc_idx, b256);
+                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq2XsR4);
+                let a3 = eval_iq2xs_r4_m1_row::<GATHER>(b3, 3, q0, q1, q2, q3, zero, sc_idx, b256);
+                let i4 = hsum_4x_epi32_256_to_m128(a0, a1, a2, a3);
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(i4), sum4);
             }
             store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
         }
@@ -5413,11 +5724,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * M);
                 let d_lo = _mm_set_ps(
@@ -5579,11 +5890,11 @@ mod avx512 {
                 let blk_idx = rg * nb + i;
                 if blk_idx + 3 < total_blks {
                     let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T0);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
                 }
                 let yb = yp.add(i * m_tok);
                 for k in k0..k1 {
@@ -5690,6 +6001,2356 @@ mod avx512 {
             _ => matmul_iq2_xs_r4_general::<GATHER>(mat, nb, row_start, row_end, packed, m, out_ptr, out_stride),
         }
     }
+
+    #[inline(always)]
+    unsafe fn iq2s_gather8<const GATHER: bool>(idx_lo_p: *const u8, qh16: u16) -> __m512i {
+        if GATHER {
+            let hi8 = _pdep_u64(qh16 as u64, 0x0303_0303_0303_0303_u64);
+            let idx16 = _mm_unpacklo_epi8(
+                _mm_loadl_epi64(idx_lo_p as *const __m128i),
+                _mm_cvtsi64_si128(hi8 as i64),
+            );
+            let idx8 = _mm256_cvtepu16_epi32(idx16);
+            _mm512_i32gather_epi64::<8>(idx8, IQ2S_GRID.as_ptr() as *const i64)
+        } else {
+            let g = (idx_lo_p as *const [u8; 8]).read_unaligned();
+            let h = qh16 as usize;
+            _mm512_set_epi64(
+                *IQ2S_GRID.get_unchecked((g[7] as usize) | (((h >> 14) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[6] as usize) | (((h >> 12) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[5] as usize) | (((h >> 10) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[4] as usize) | (((h >> 8) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[3] as usize) | (((h >> 6) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[2] as usize) | (((h >> 4) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[1] as usize) | (((h >> 2) & 3) << 8)) as i64,
+                *IQ2S_GRID.get_unchecked((g[0] as usize) | ((h & 3) << 8)) as i64,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_iq2_s_pair<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, __m512i) {
+        let qh16 = (blk.add(66 + p * 2) as *const u16).read_unaligned();
+        let g = iq2s_gather8::<GATHER>(blk.add(2 + p * 8), qh16);
+        let mask64 = (blk.add(34 + p * 8) as *const u64).read_unaligned();
+        let sc_pair = (blk.add(74 + p * 2) as *const u16).read_unaligned();
+        let sc_lo = _mm256_load_si256(
+            IQ2XS_SC8_LUT.get_unchecked((sc_pair & 0xff) as usize).0.as_ptr() as *const __m256i,
+        );
+        let sc_hi = _mm256_load_si256(
+            IQ2XS_SC8_LUT.get_unchecked((sc_pair >> 8) as usize).0.as_ptr() as *const __m256i,
+        );
+        let sc = _mm512_inserti64x4(_mm512_castsi256_si512(sc_lo), sc_hi, 1);
+        (g, mask64, sc)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn dot_iq2_s_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
+        let nb = y.len();
+        debug_assert_eq!(raw_w.len(), nb * 82);
+        let zero = _mm512_setzero_si512();
+        let sc_idx = sc4_perm_idx();
+        let w_ptr = raw_w.as_ptr();
+        let mut accumf = _mm256_setzero_ps();
+
+        for i in 0..nb {
+            let blk = w_ptr.add(i * 82);
+            if i + 6 < nb {
+                _mm_prefetch(w_ptr.add((i + 6) * 82) as *const i8, _MM_HINT_T1);
+            }
+            let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * (y.get_unchecked(i).d * 0.125f32);
+            let q8_ptr = y.get_unchecked(i).qs.as_ptr();
+            let qh_all = (blk.add(66) as *const u64).read_unaligned();
+            let mut sumi0 = zero;
+            let mut sumi1 = zero;
+
+            macro_rules! step_p {
+                ($p:expr, $sum:ident) => {
+                    let w = iq2s_gather8::<false>(blk.add(2 + $p * 8), (qh_all >> ($p * 16)) as u16);
+                    let m = (blk.add(34 + $p * 8) as *const u64).read_unaligned();
+                    let q8 = _mm512_loadu_si512(q8_ptr.add($p * 64) as *const __m512i);
+                    let p16 = _mm512_maddubs_epi16(w, _mm512_mask_sub_epi8(q8, m, zero, q8));
+                    let s0 = *blk.add(74 + $p * 2);
+                    let s1 = *blk.add(74 + $p * 2 + 1);
+                    let sc16 = pack_sc4_i16(
+                        (2 * (s0 & 15) + 1) as i16,
+                        (2 * (s0 >> 4) + 1) as i16,
+                        (2 * (s1 & 15) + 1) as i16,
+                        (2 * (s1 >> 4) + 1) as i16,
+                        sc_idx,
+                    );
+                    $sum = dpwssd_epi32($sum, p16, sc16);
+                };
+            }
+            step_p!(0, sumi0);
+            step_p!(1, sumi1);
+            step_p!(2, sumi0);
+            step_p!(3, sumi1);
+            let s256 = fold512_to_256(_mm512_add_epi32(sumi0, sumi1));
+            accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s256), accumf);
+        }
+        hsum_ps_256(accumf)
+    }
+
+    #[inline(always)]
+    unsafe fn eval_iq2_s_blk_m1<const GATHER: bool>(
+        blk: *const u8,
+        q0: __m512i,
+        q1: __m512i,
+        q2: __m512i,
+        q3: __m512i,
+        zero: __m512i,
+        m_lo4: __m128i,
+        one8: __m128i,
+        shuf_sc: __m256i,
+    ) -> __m256i {
+        let sc_raw = _mm_loadl_epi64(blk.add(74) as *const __m128i);
+        let s16 = _mm_unpacklo_epi8(
+            _mm_and_si128(sc_raw, m_lo4),
+            _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+        );
+        let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+        let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(sc16_b),
+            shuf_sc,
+        ));
+        let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+            shuf_sc,
+        ));
+        let qh_all = (blk.add(66) as *const u64).read_unaligned();
+
+        let w0 = iq2s_gather8::<GATHER>(blk.add(2), qh_all as u16);
+        let m0 = (blk.add(34) as *const u64).read_unaligned();
+        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let w1 = iq2s_gather8::<GATHER>(blk.add(10), (qh_all >> 16) as u16);
+        let m1 = (blk.add(42) as *const u64).read_unaligned();
+        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+        let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01);
+
+        let w2 = iq2s_gather8::<GATHER>(blk.add(18), (qh_all >> 32) as u16);
+        let m2 = (blk.add(50) as *const u64).read_unaligned();
+        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let w3 = iq2s_gather8::<GATHER>(blk.add(26), (qh_all >> 48) as u16);
+        let m3 = (blk.add(58) as *const u64).read_unaligned();
+        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+        let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
+        fold512_to_256(az)
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_m1_2rows<const GATHER: bool>(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        y: &[BlockQ8K],
+        out: *mut f32,
+    ) {
+        let nb = y.len();
+        let zero = _mm512_setzero_si512();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let mut r = row_start;
+        while r + 3 < row_end {
+            let r0 = mat_bytes.as_ptr().add(r * row_bytes);
+            let r1 = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+            let r2 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
+            let r3 = mat_bytes.as_ptr().add((r + 3) * row_bytes);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b0 = r0.add(i * 82);
+                let b1 = r1.add(i * 82);
+                let b2 = r2.add(i * 82);
+                let b3 = r3.add(i * 82);
+                if i + 4 < nb {
+                    let off = (i + 4) * 82;
+                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
+                } else if r + 7 < row_end {
+                    let ni = i + 4 - nb;
+                    if ni < nb {
+                        let off = ni * 82;
+                        let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
+                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                    }
+                }
+                let yb = y.get_unchecked(i);
+                let q8_ptr = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(q8_ptr as *const __m512i);
+                let q1 = _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i);
+
+                let a0 = eval_iq2_s_blk_m1::<GATHER>(b0, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc);
+                let b1f = fence_row_ptr!(a0, b1);
+                let a1 = eval_iq2_s_blk_m1::<GATHER>(b1f, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc);
+                let b2f = fence_row_ptr!(a1, b2);
+                let a2 = eval_iq2_s_blk_m1::<GATHER>(b2f, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc);
+                let b3f = fence_row_ptr!(a2, b3);
+                let a3 = eval_iq2_s_blk_m1::<GATHER>(b3f, q0, q1, q2, q3, zero, m_lo4, one8, shuf_sc);
+                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                let dh = [
+                    (b0 as *const u16).read_unaligned(),
+                    (b1 as *const u16).read_unaligned(),
+                    (b2 as *const u16).read_unaligned(),
+                    (b3 as *const u16).read_unaligned(),
+                ];
+                let d4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(dh.as_ptr() as *const __m128i)),
+                    _mm_set1_ps(yb.d * 0.125f32),
+                );
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+            }
+            _mm_storeu_ps(out.add(r - row_start), sum4);
+            r += 4;
+        }
+        while r < row_end {
+            let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
+            *out.add(r - row_start) = dot_iq2_s_m1(row, y);
+            r += 1;
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_raw_mt<const M: usize, const GATHER: bool>(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+        out_row_base: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let mut r = row_start;
+        if M == 2 {
+            while r + 1 < row_end {
+                let w0_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+                let w1_ptr = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+                let mut sum4 = _mm_setzero_ps();
+                for i in 0..nb {
+                    let blk0 = w0_ptr.add(i * 82);
+                    let blk1 = w1_ptr.add(i * 82);
+                    if i + 4 < nb {
+                        let off = (i + 4) * 82;
+                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T1);
+                    } else if r + 3 < row_end {
+                        let ni = i + 4 - nb;
+                        if ni < nb {
+                            let off = ni * 82;
+                            let nw0 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
+                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T1);
+                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        }
+                    }
+                    let sc_raw0 = _mm_loadl_epi64(blk0.add(74) as *const __m128i);
+                    let s16_0 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw0, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw0, 4), m_lo4),
+                    );
+                    let sc16_b0 = _mm_or_si128(_mm_add_epi8(s16_0, s16_0), one8);
+
+                    let sc_raw1 = _mm_loadl_epi64(blk1.add(74) as *const __m128i);
+                    let s16_1 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw1, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw1, 4), m_lo4),
+                    );
+                    let sc16_b1 = _mm_or_si128(_mm_add_epi8(s16_1, s16_1), one8);
+
+                    let y_blk = packed.add(i * 2);
+                    let p0 = (*y_blk).qs.as_ptr();
+                    let p1 = (*y_blk.add(1)).qs.as_ptr();
+
+                    let q0_0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1_0 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q0_1 = _mm512_loadu_si512(p1 as *const __m512i);
+                    let q1_1 = _mm512_loadu_si512(p1.add(64) as *const __m512i);
+
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b0),
+                        shuf_sc,
+                    ));
+                    let qh0_lo = (blk0.add(66) as *const u32).read_unaligned();
+                    let w0 = iq2s_gather8::<GATHER>(blk0.add(2), qh0_lo as u16);
+                    let m0 = (blk0.add(34) as *const u64).read_unaligned();
+                    let w1 = iq2s_gather8::<GATHER>(blk0.add(10), (qh0_lo >> 16) as u16);
+                    let m1 = (blk0.add(42) as *const u64).read_unaligned();
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
+
+                    let blk1_a = fence_row_ptr!(a0_1, blk1);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b1),
+                        shuf_sc,
+                    ));
+                    let qh1_lo = (blk1_a.add(66) as *const u32).read_unaligned();
+                    let w0 = iq2s_gather8::<GATHER>(blk1_a.add(2), qh1_lo as u16);
+                    let m0 = (blk1_a.add(34) as *const u64).read_unaligned();
+                    let w1 = iq2s_gather8::<GATHER>(blk1_a.add(10), (qh1_lo >> 16) as u16);
+                    let m1 = (blk1_a.add(42) as *const u64).read_unaligned();
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
+
+                    let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3_0 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let q2_1 = _mm512_loadu_si512(p1.add(128) as *const __m512i);
+                    let q3_1 = _mm512_loadu_si512(p1.add(192) as *const __m512i);
+
+                    let blk0_b = fence_row_ptr!(a1_1, blk0);
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b0, 8)),
+                        shuf_sc,
+                    ));
+                    let qh0_hi = (blk0_b.add(70) as *const u32).read_unaligned();
+                    let w2 = iq2s_gather8::<GATHER>(blk0_b.add(18), qh0_hi as u16);
+                    let m2 = (blk0_b.add(50) as *const u64).read_unaligned();
+                    let w3 = iq2s_gather8::<GATHER>(blk0_b.add(26), (qh0_hi >> 16) as u16);
+                    let m3 = (blk0_b.add(58) as *const u64).read_unaligned();
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    a0_0 = _mm256_add_epi32(a0_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    a0_1 = _mm256_add_epi32(a0_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
+
+                    let blk1_b = fence_row_ptr!(a0_1, blk1);
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b1, 8)),
+                        shuf_sc,
+                    ));
+                    let qh1_hi = (blk1_b.add(70) as *const u32).read_unaligned();
+                    let w2 = iq2s_gather8::<GATHER>(blk1_b.add(18), qh1_hi as u16);
+                    let m2 = (blk1_b.add(50) as *const u64).read_unaligned();
+                    let w3 = iq2s_gather8::<GATHER>(blk1_b.add(26), (qh1_hi >> 16) as u16);
+                    let m3 = (blk1_b.add(58) as *const u64).read_unaligned();
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    a1_0 = _mm256_add_epi32(a1_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    a1_1 = _mm256_add_epi32(a1_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
+
+                    let tot4 = hsum256_4x_epi32(a0_0, a0_1, a1_0, a1_1);
+                    let wd0 = f16_to_f32_hw((blk0 as *const u16).read_unaligned()) * 0.125f32;
+                    let wd1 = f16_to_f32_hw((blk1 as *const u16).read_unaligned()) * 0.125f32;
+                    let d0 = (*y_blk).d;
+                    let d1 = (*y_blk.add(1)).d;
+                    let wd4 = _mm_set_ps(wd1, wd1, wd0, wd0);
+                    let d4 = _mm_set_ps(d1, d0, d1, d0);
+                    sum4 = _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), sum4);
+                }
+                let ro = r - out_row_base;
+                let mut s = [0.0f32; 4];
+                _mm_storeu_ps(s.as_mut_ptr(), sum4);
+                *out_ptr.add(ro) = s[0];
+                *out_ptr.add(out_stride + ro) = s[1];
+                *out_ptr.add(ro + 1) = s[2];
+                *out_ptr.add(out_stride + ro + 1) = s[3];
+                r += 2;
+            }
+        }
+        for r in r..row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let mut sum_lo = _mm_setzero_ps();
+            let mut sum_hi = _mm_setzero_ps();
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 82);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 82) as *const i8, _MM_HINT_T1);
+                } else if r + 1 < row_end {
+                    let ni = i + 4 - nb;
+                    if ni < nb {
+                        _mm_prefetch(
+                            mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * 82) as *const i8,
+                            _MM_HINT_T1,
+                        );
+                    }
+                }
+                let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
+                let sc_raw = _mm_loadl_epi64(blk.add(74) as *const __m128i);
+                let s16 = _mm_unpacklo_epi8(
+                    _mm_and_si128(sc_raw, m_lo4),
+                    _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                );
+                let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+                let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(sc16_b),
+                    shuf_sc,
+                ));
+                let qh_all = (blk.add(66) as *const u64).read_unaligned();
+                let y_blk = packed.add(i * M);
+
+                let w0 = iq2s_gather8::<GATHER>(blk.add(2), qh_all as u16);
+                let m0 = (blk.add(34) as *const u64).read_unaligned();
+                let w1 = iq2s_gather8::<GATHER>(blk.add(10), (qh_all >> 16) as u16);
+                let m1 = (blk.add(42) as *const u64).read_unaligned();
+                let mut acc = [zero256; M];
+                for t in 0..M {
+                    let p0 = (*y_blk.add(t)).qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
+                }
+
+                let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                    _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                    shuf_sc,
+                ));
+                let w2 = iq2s_gather8::<GATHER>(blk.add(18), (qh_all >> 32) as u16);
+                let m2 = (blk.add(50) as *const u64).read_unaligned();
+                let w3 = iq2s_gather8::<GATHER>(blk.add(26), (qh_all >> 48) as u16);
+                let m3 = (blk.add(58) as *const u64).read_unaligned();
+                for t in 0..M {
+                    let p0 = (*y_blk.add(t)).qs.as_ptr();
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
+                    acc[t] = _mm256_add_epi32(acc[t], a23);
+                }
+
+                let wd4 = _mm_set1_ps(wd);
+                let tot_lo = hsum256_4x_epi32(
+                    acc[0],
+                    acc[1],
+                    if M > 2 { acc[2] } else { zero256 },
+                    if M > 3 { acc[3] } else { zero256 },
+                );
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*y_blk.add(3)).d } else { 0.0 },
+                    if M > 2 { (*y_blk.add(2)).d } else { 0.0 },
+                    (*y_blk.add(1)).d,
+                    (*y_blk).d,
+                );
+                sum_lo = _mm_fmadd_ps(_mm_mul_ps(wd4, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo);
+                if M > 4 {
+                    let tot_hi = hsum256_4x_epi32(
+                        acc[4],
+                        if M > 5 { acc[5] } else { zero256 },
+                        if M > 6 { acc[6] } else { zero256 },
+                        if M > 7 { acc[7] } else { zero256 },
+                    );
+                    let d_hi = _mm_set_ps(
+                        if M > 7 { (*y_blk.add(7)).d } else { 0.0 },
+                        if M > 6 { (*y_blk.add(6)).d } else { 0.0 },
+                        if M > 5 { (*y_blk.add(5)).d } else { 0.0 },
+                        (*y_blk.add(4)).d,
+                    );
+                    sum_hi = _mm_fmadd_ps(_mm_mul_ps(wd4, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi);
+                }
+            }
+            let ro = r - out_row_base;
+            let mut lo = [0.0f32; 4];
+            _mm_storeu_ps(lo.as_mut_ptr(), sum_lo);
+            *out_ptr.add(ro) = lo[0];
+            *out_ptr.add(out_stride + ro) = lo[1];
+            if M > 2 {
+                *out_ptr.add(2 * out_stride + ro) = lo[2];
+            }
+            if M > 3 {
+                *out_ptr.add(3 * out_stride + ro) = lo[3];
+            }
+            if M > 4 {
+                let mut hi = [0.0f32; 4];
+                _mm_storeu_ps(hi.as_mut_ptr(), sum_hi);
+                *out_ptr.add(4 * out_stride + ro) = hi[0];
+                if M > 5 {
+                    *out_ptr.add(5 * out_stride + ro) = hi[1];
+                }
+                if M > 6 {
+                    *out_ptr.add(6 * out_stride + ro) = hi[2];
+                }
+                if M > 7 {
+                    *out_ptr.add(7 * out_stride + ro) = hi[3];
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn dot_iq2_s_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
+        let m_tok = y_rows.len();
+        let nb = y_rows[0].len();
+        let zero = _mm512_setzero_si512();
+        let w_ptr = raw_w.as_ptr();
+        let mut sumf = [0.0f32; 32];
+
+        for i in 0..nb {
+            let blk = w_ptr.add(i * 82);
+            let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
+            let mut w_arr = [zero; 4];
+            let mut m_arr = [0u64; 4];
+            let mut s_arr = [zero; 4];
+            for p in 0..4 {
+                let (w, m, s) = decode_iq2_s_pair::<false>(blk, p);
+                w_arr[p] = w;
+                m_arr[p] = m;
+                s_arr[p] = s;
+            }
+            for t in 0..m_tok {
+                let yb = y_rows.get_unchecked(t).get_unchecked(i);
+                let q8_ptr = yb.qs.as_ptr();
+                let mut acc = zero;
+                for p in 0..4 {
+                    let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
+                    let q8s = _mm512_mask_sub_epi8(q8, m_arr[p], zero, q8);
+                    let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
+                    acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
+                }
+                sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
+            }
+        }
+        for t in 0..m_tok {
+            *out.get_unchecked_mut(t) = sumf[t];
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_mt(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: &[&[BlockQ8K]],
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let m = y_rows.len();
+        if m == 1 {
+            matmul_iq2_s_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr.add(row_start));
+            return;
+        }
+        let mut tmp = [0.0f32; 32];
+        for r in row_start..row_end {
+            let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
+            dot_iq2_s_mt(row, y_rows, &mut tmp[..m]);
+            for t in 0..m {
+                *out_ptr.add(t * out_stride + r) = tmp[t];
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_packed_impl<const GATHER: bool>(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+        out_row_base: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let mut sum0 = [0.0f32; MAX_PACKED_M];
+        let mut sum1 = [0.0f32; MAX_PACKED_M];
+        let zero_end = (m_tok + 7) & !7;
+        let mut r = row_start;
+        while r + 1 < row_end {
+            let wa_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let wb_ptr = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+            let mut z = 0usize;
+            while z < zero_end {
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
+                _mm256_storeu_ps(sum1.as_mut_ptr().add(z), zero_ps);
+                z += 8;
+            }
+            for i in 0..nb {
+                let blka = wa_ptr.add(i * 82);
+                let blkb = wb_ptr.add(i * 82);
+                if i + 4 < nb {
+                    _mm_prefetch(wa_ptr.add((i + 4) * 82) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 82) as *const i8, _MM_HINT_T1);
+                } else if r + 3 < row_end {
+                    let ni = i + 4 - nb;
+                    if ni < nb {
+                        let off = ni * 82;
+                        let nwa = mat_bytes.as_ptr().add((r + 2) * row_bytes);
+                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                    }
+                }
+                let wd_a = f16_to_f32_hw((blka as *const u16).read_unaligned()) * 0.125f32;
+                let (wa0, ma0, sa0) = decode_iq2_s_pair::<GATHER>(blka, 0);
+                let (wa1, ma1, sa1) = decode_iq2_s_pair::<GATHER>(blka, 1);
+                let (wa2, ma2, sa2) = decode_iq2_s_pair::<GATHER>(blka, 2);
+                let (wa3, ma3, sa3) = decode_iq2_s_pair::<GATHER>(blka, 3);
+                let sca_z01 = _mm512_packs_epi32(sa0, sa1);
+                let sca_z23 = _mm512_packs_epi32(sa2, sa3);
+
+                let wd_b = f16_to_f32_hw((blkb as *const u16).read_unaligned()) * 0.125f32;
+                let (wb0, mb0, sb0) = decode_iq2_s_pair::<GATHER>(blkb, 0);
+                let (wb1, mb1, sb1) = decode_iq2_s_pair::<GATHER>(blkb, 1);
+                let (wb2, mb2, sb2) = decode_iq2_s_pair::<GATHER>(blkb, 2);
+                let (wb3, mb3, sb3) = decode_iq2_s_pair::<GATHER>(blkb, 3);
+                let scb_z01 = _mm512_packs_epi32(sb0, sb1);
+                let scb_z23 = _mm512_packs_epi32(sb2, sb3);
+
+                let y_blk = packed.add(i * m_tok);
+                let wda4 = _mm_set1_ps(wd_a);
+                let wdb4 = _mm_set1_ps(wd_b);
+                let eval_pair = |yb: &BlockQ8K| -> (__m256i, __m256i) {
+                    let p0 = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let acc_a = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
+                    );
+                    let acc_b = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb0, dpb1), scb_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb2, dpb3), scb_z23),
+                    );
+                    (fold512_to_256(acc_a), fold512_to_256(acc_b))
+                };
+                let mut t = 0usize;
+                while t + 4 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let (a2, b2) = eval_pair(y2);
+                    let (a3, b3) = eval_pair(y3);
+                    let sa4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                    let sb4 = hsum256_4x_epi32(b0, b1, b2, b3);
+                    let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                    let cura = _mm_loadu_ps(sum0.as_ptr().add(t));
+                    let curb = _mm_loadu_ps(sum1.as_ptr().add(t));
+                    _mm_storeu_ps(
+                        sum0.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wda4, d4), _mm_cvtepi32_ps(sa4), cura),
+                    );
+                    _mm_storeu_ps(
+                        sum1.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wdb4, d4), _mm_cvtepi32_ps(sb4), curb),
+                    );
+                    t += 4;
+                }
+                while t + 2 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let s4 = _mm_cvtepi32_ps(hsum256_4x_epi32(a0, a1, b0, b1));
+                    let mut sv = [0.0f32; 4];
+                    _mm_storeu_ps(sv.as_mut_ptr(), s4);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(sv[0], *sum0.get_unchecked(t));
+                    *sum0.get_unchecked_mut(t + 1) = (wd_a * y1.d).mul_add(sv[1], *sum0.get_unchecked(t + 1));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(sv[2], *sum1.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t + 1) = (wd_b * y1.d).mul_add(sv[3], *sum1.get_unchecked(t + 1));
+                    t += 2;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let (a0, b0) = eval_pair(y0);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(hsum256_epi32(a0) as f32, *sum0.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(hsum256_epi32(b0) as f32, *sum1.get_unchecked(t));
+                    t += 1;
+                }
+            }
+            let ro = r - out_row_base;
+            for t in 0..m_tok {
+                let dst = out_ptr.add(t * out_stride + ro);
+                *dst = *sum0.get_unchecked(t);
+                *dst.add(1) = *sum1.get_unchecked(t);
+            }
+            r += 2;
+        }
+        while r < row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let mut z = 0usize;
+            while z < zero_end {
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
+                z += 8;
+            }
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 82);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 82) as *const i8, _MM_HINT_T1);
+                }
+                let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.125f32;
+                let (w0, m0, s0) = decode_iq2_s_pair::<GATHER>(blk, 0);
+                let (w1, m1, s1) = decode_iq2_s_pair::<GATHER>(blk, 1);
+                let (w2, m2, s2) = decode_iq2_s_pair::<GATHER>(blk, 2);
+                let (w3, m3, s3) = decode_iq2_s_pair::<GATHER>(blk, 3);
+                let sc_z01 = _mm512_packs_epi32(s0, s1);
+                let sc_z23 = _mm512_packs_epi32(s2, s3);
+
+                let y_blk = packed.add(i * m_tok);
+                let wd4 = _mm_set1_ps(wd);
+                let eval1 = |yb: &BlockQ8K| -> __m256i {
+                    let p0 = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let acc = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                    );
+                    fold512_to_256(acc)
+                };
+                let mut t = 0usize;
+                while t + 4 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let s4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                    let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                    let cur = _mm_loadu_ps(sum0.as_ptr().add(t));
+                    _mm_storeu_ps(
+                        sum0.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
+                    );
+                    t += 4;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let cur = *sum0.get_unchecked(t);
+                    *sum0.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum256_epi32(eval1(y0)) as f32, cur);
+                    t += 1;
+                }
+            }
+            let ro = r - out_row_base;
+            for t in 0..m_tok {
+                *out_ptr.add(t * out_stride + ro) = *sum0.get_unchecked(t);
+            }
+            r += 1;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn eval_iq2s_r4_m1_row<const GATHER: bool>(
+        b: &BlockIq2SR4,
+        k: usize,
+        q0: __m512i,
+        q1: __m512i,
+        q2: __m512i,
+        q3: __m512i,
+        zero: __m512i,
+        sc_idx: __m512i,
+    ) -> __m256i {
+        let sc = &b.sc[k];
+        let lp = b.idx_lo[k].as_ptr();
+        let sp = b.signs[k].as_ptr();
+        let qh_all = (b.qh[k].as_ptr() as *const u64).read_unaligned();
+
+        let w0 = iq2s_gather8::<GATHER>(lp, qh_all as u16);
+        let m0 = (sp as *const u64).read_unaligned();
+        let sc0 = pack_sc4_i16(
+            (2 * (sc[0] & 15) + 1) as i16,
+            (2 * (sc[0] >> 4) + 1) as i16,
+            (2 * (sc[1] & 15) + 1) as i16,
+            (2 * (sc[1] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        let mut sumi0 = dpwssd_epi32(zero, _mm512_maddubs_epi16(w0, _mm512_mask_sub_epi8(q0, m0, zero, q0)), sc0);
+
+        let mut lp1 = lp;
+        let mut sp1 = sp;
+        if !GATHER {
+            core::arch::asm!("/* {0} {1} */", inout(reg) lp1, inout(reg) sp1, options(nomem, nostack, preserves_flags));
+        }
+        let w1 = iq2s_gather8::<GATHER>(lp1.add(8), (qh_all >> 16) as u16);
+        let m1 = (sp1.add(8) as *const u64).read_unaligned();
+        let sc1 = pack_sc4_i16(
+            (2 * (sc[2] & 15) + 1) as i16,
+            (2 * (sc[2] >> 4) + 1) as i16,
+            (2 * (sc[3] & 15) + 1) as i16,
+            (2 * (sc[3] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        let mut sumi1 = dpwssd_epi32(zero, _mm512_maddubs_epi16(w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)), sc1);
+
+        let mut lp2 = lp1;
+        let mut sp2 = sp1;
+        if !GATHER {
+            core::arch::asm!("/* {0} {1} */", inout(reg) lp2, inout(reg) sp2, options(nomem, nostack, preserves_flags));
+        }
+        let w2 = iq2s_gather8::<GATHER>(lp2.add(16), (qh_all >> 32) as u16);
+        let m2 = (sp2.add(16) as *const u64).read_unaligned();
+        let sc2 = pack_sc4_i16(
+            (2 * (sc[4] & 15) + 1) as i16,
+            (2 * (sc[4] >> 4) + 1) as i16,
+            (2 * (sc[5] & 15) + 1) as i16,
+            (2 * (sc[5] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        sumi0 = dpwssd_epi32(sumi0, _mm512_maddubs_epi16(w2, _mm512_mask_sub_epi8(q2, m2, zero, q2)), sc2);
+
+        let mut lp3 = lp2;
+        let mut sp3 = sp2;
+        if !GATHER {
+            core::arch::asm!("/* {0} {1} */", inout(reg) lp3, inout(reg) sp3, options(nomem, nostack, preserves_flags));
+        }
+        let w3 = iq2s_gather8::<GATHER>(lp3.add(24), (qh_all >> 48) as u16);
+        let m3 = (sp3.add(24) as *const u64).read_unaligned();
+        let sc3 = pack_sc4_i16(
+            (2 * (sc[6] & 15) + 1) as i16,
+            (2 * (sc[6] >> 4) + 1) as i16,
+            (2 * (sc[7] & 15) + 1) as i16,
+            (2 * (sc[7] >> 4) + 1) as i16,
+            sc_idx,
+        );
+        sumi1 = dpwssd_epi32(sumi1, _mm512_maddubs_epi16(w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)), sc3);
+        fold512_to_256(_mm512_add_epi32(sumi0, sumi1))
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_r4_m1<const GATHER: bool>(
+        mat: *const BlockIq2SR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y: *const BlockQ8K,
+        out_at_r0: *mut f32,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let sc_idx = sc4_perm_idx();
+        let v_eighth = _mm_set1_ps(0.125f32);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 6 < total_blks {
+                    let pf = mat.add(blk_idx + 6) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
+                }
+                let yb = &*y.add(i);
+                let qp = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                let wd4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
+                    v_eighth,
+                );
+                let d4 = _mm_mul_ps(wd4, _mm_set1_ps(yb.d));
+
+                let a0 = eval_iq2s_r4_m1_row::<GATHER>(b, 0, q0, q1, q2, q3, zero, sc_idx);
+                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq2SR4);
+                let a1 = eval_iq2s_r4_m1_row::<GATHER>(b1, 1, q0, q1, q2, q3, zero, sc_idx);
+                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq2SR4);
+                let a2 = eval_iq2s_r4_m1_row::<GATHER>(b2, 2, q0, q1, q2, q3, zero, sc_idx);
+                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq2SR4);
+                let a3 = eval_iq2s_r4_m1_row::<GATHER>(b3, 3, q0, q1, q2, q3, zero, sc_idx);
+                let i4 = hsum_4x_epi32_256_to_m128(a0, a1, a2, a3);
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(i4), sum4);
+            }
+            store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_r4_mt<const M: usize, const GATHER: bool>(
+        mat: *const BlockIq2SR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+        let v_eighth = _mm_set1_ps(0.125f32);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum_lo = [_mm_setzero_ps(); 4];
+            let mut sum_hi = [_mm_setzero_ps(); 4];
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 3 < total_blks {
+                    let pf = mat.add(blk_idx + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
+                }
+                let yb = yp.add(i * M);
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*yb.add(3)).d } else { 0.0 },
+                    if M > 2 { (*yb.add(2)).d } else { 0.0 },
+                    (*yb.add(1)).d,
+                    (*yb).d,
+                );
+                let d_hi = if M > 4 {
+                    _mm_set_ps(
+                        if M > 7 { (*yb.add(7)).d } else { 0.0 },
+                        if M > 6 { (*yb.add(6)).d } else { 0.0 },
+                        if M > 5 { (*yb.add(5)).d } else { 0.0 },
+                        (*yb.add(4)).d,
+                    )
+                } else {
+                    _mm_setzero_ps()
+                };
+                let wd4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)), v_eighth);
+                let wd_k_arr = [
+                    _mm_shuffle_ps(wd4, wd4, 0x00),
+                    _mm_shuffle_ps(wd4, wd4, 0x55),
+                    _mm_shuffle_ps(wd4, wd4, 0xaa),
+                    _mm_shuffle_ps(wd4, wd4, 0xff),
+                ];
+
+                for k in 0..4 {
+                    let mut yb_k = yb;
+                    if M >= 3 {
+                        core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    }
+                    let sc_raw = _mm_loadl_epi64(b.sc[k].as_ptr() as *const __m128i);
+                    let s16 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+
+                    let lp = b.idx_lo[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let qh_all = (b.qh[k].as_ptr() as *const u64).read_unaligned();
+                    let w0 = iq2s_gather8::<GATHER>(lp, qh_all as u16);
+                    let w1 = iq2s_gather8::<GATHER>(lp.add(8), (qh_all >> 16) as u16);
+                    let w2 = iq2s_gather8::<GATHER>(lp.add(16), (qh_all >> 32) as u16);
+                    let w3 = iq2s_gather8::<GATHER>(lp.add(24), (qh_all >> 48) as u16);
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval_t = |t: usize| -> __m256i {
+                        let qp = (*yb_k.add(t)).qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let wd_k = wd_k_arr[k];
+                    let t0 = eval_t(0);
+                    let t1 = eval_t(1);
+                    let t2 = if M > 2 { eval_t(2) } else { zero256 };
+                    let t3 = if M > 3 { eval_t(3) } else { zero256 };
+                    let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
+                    sum_lo[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo[k]);
+
+                    if M > 4 {
+                        let t4 = eval_t(4);
+                        let t5 = if M > 5 { eval_t(5) } else { zero256 };
+                        let t6 = if M > 6 { eval_t(6) } else { zero256 };
+                        let t7 = if M > 7 { eval_t(7) } else { zero256 };
+                        let tot_hi = hsum256_4x_epi32(t4, t5, t6, t7);
+                        sum_hi[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi[k]);
+                    }
+                }
+            }
+            let (c0, c1, c2, c3) = transpose4_ps(sum_lo[0], sum_lo[1], sum_lo[2], sum_lo[3]);
+            store_r4_row_group(out_ptr, out_stride, 0, r_base, row_start, row_end, c0);
+            store_r4_row_group(out_ptr, out_stride, 1, r_base, row_start, row_end, c1);
+            if M > 2 {
+                store_r4_row_group(out_ptr, out_stride, 2, r_base, row_start, row_end, c2);
+            }
+            if M > 3 {
+                store_r4_row_group(out_ptr, out_stride, 3, r_base, row_start, row_end, c3);
+            }
+            if M > 4 {
+                let (c4, c5, c6, c7) = transpose4_ps(sum_hi[0], sum_hi[1], sum_hi[2], sum_hi[3]);
+                store_r4_row_group(out_ptr, out_stride, 4, r_base, row_start, row_end, c4);
+                if M > 5 {
+                    store_r4_row_group(out_ptr, out_stride, 5, r_base, row_start, row_end, c5);
+                }
+                if M > 6 {
+                    store_r4_row_group(out_ptr, out_stride, 6, r_base, row_start, row_end, c6);
+                }
+                if M > 7 {
+                    store_r4_row_group(out_ptr, out_stride, 7, r_base, row_start, row_end, c7);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq2_s_r4_general<const GATHER: bool>(
+        mat: *const BlockIq2SR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_sc = _mm256_setr_epi8(
+            0, 0, 0, 0, 4, 4, 4, 4, 1, 1, 1, 1, 5, 5, 5, 5,
+            2, 2, 2, 2, 6, 6, 6, 6, 3, 3, 3, 3, 7, 7, 7, 7,
+        );
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
+        let mut sum = [[0.0f32; 32]; 4];
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let k0 = row_start.saturating_sub(r_base);
+            let k1 = (row_end - r_base).min(4);
+            let g = mat.add(rg * nb);
+            for k in 0..4 {
+                let p = sum[k].as_mut_ptr();
+                _mm256_storeu_ps(p, zero_ps);
+                _mm256_storeu_ps(p.add(8), zero_ps);
+                _mm256_storeu_ps(p.add(16), zero_ps);
+                _mm256_storeu_ps(p.add(24), zero_ps);
+            }
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 3 < total_blks {
+                    let pf = mat.add(blk_idx + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
+                }
+                let yb = yp.add(i * m_tok);
+                for k in k0..k1 {
+                    let mut yb_k = yb;
+                    core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    let wd = f16_to_f32_hw(b.d[k]) * 0.125f32;
+                    let wd4 = _mm_set1_ps(wd);
+                    let sc_raw = _mm_loadl_epi64(b.sc[k].as_ptr() as *const __m128i);
+                    let s16 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sc_raw, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sc_raw, 4), m_lo4),
+                    );
+                    let sc16_b = _mm_or_si128(_mm_add_epi8(s16, s16), one8);
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(sc16_b),
+                        shuf_sc,
+                    ));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                        _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
+                        shuf_sc,
+                    ));
+
+                    let lp = b.idx_lo[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let qh_all = (b.qh[k].as_ptr() as *const u64).read_unaligned();
+                    let w0 = iq2s_gather8::<GATHER>(lp, qh_all as u16);
+                    let w1 = iq2s_gather8::<GATHER>(lp.add(8), (qh_all >> 16) as u16);
+                    let w2 = iq2s_gather8::<GATHER>(lp.add(16), (qh_all >> 32) as u16);
+                    let w3 = iq2s_gather8::<GATHER>(lp.add(24), (qh_all >> 48) as u16);
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval1 = |yt: &BlockQ8K| -> __m256i {
+                        let qp = yt.qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let mut t = 0usize;
+                    while t + 4 <= m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let y1 = &*yb_k.add(t + 1);
+                        let y2 = &*yb_k.add(t + 2);
+                        let y3 = &*yb_k.add(t + 3);
+                        let tot4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                        let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                        let cur = _mm_loadu_ps(sum[k].as_ptr().add(t));
+                        _mm_storeu_ps(
+                            sum[k].as_mut_ptr().add(t),
+                            _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), cur),
+                        );
+                        t += 4;
+                    }
+                    while t < m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let tot = hsum256_epi32(eval1(y0));
+                        let cur = *sum[k].get_unchecked(t);
+                        *sum[k].get_unchecked_mut(t) = (wd * y0.d).mul_add(tot as f32, cur);
+                        t += 1;
+                    }
+                }
+            }
+            for t in 0..m_tok {
+                for k in k0..k1 {
+                    *out_ptr.add(t * out_stride + r_base + k) = *sum[k].get_unchecked(t);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn dispatch_iq2_s_r4<const GATHER: bool>(
+        mat: *const BlockIq2SR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        m: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        match m {
+            1 => matmul_iq2_s_r4_m1::<GATHER>(mat, nb, row_start, row_end, packed, out_ptr.add(row_start)),
+            2 => matmul_iq2_s_r4_mt::<2, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            3 => matmul_iq2_s_r4_mt::<3, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            4 => matmul_iq2_s_r4_mt::<4, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            5 => matmul_iq2_s_r4_mt::<5, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            6 => matmul_iq2_s_r4_mt::<6, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            7 => matmul_iq2_s_r4_mt::<7, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            8 => matmul_iq2_s_r4_mt::<8, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            _ => matmul_iq2_s_r4_general::<GATHER>(mat, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn iq3xxs_gather16<const GATHER: bool>(gidx_p: *const u8) -> __m512i {
+        if GATHER {
+            let idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(gidx_p as *const __m128i));
+            _mm512_i32gather_epi32::<4>(idx, IQ3XXS_GRID.as_ptr() as *const i32)
+        } else {
+            let g = (gidx_p as *const [u8; 16]).read_unaligned();
+            _mm512_set_epi32(
+                *IQ3XXS_GRID.get_unchecked(g[15] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[14] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[13] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[12] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[11] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[10] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[9] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[8] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[7] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[6] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[5] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[4] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[3] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[2] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[1] as usize) as i32,
+                *IQ3XXS_GRID.get_unchecked(g[0] as usize) as i32,
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_iq3_xxs_pair_nosc<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, u32, u32) {
+        let g = iq3xxs_gather16::<GATHER>(blk.add(2 + p * 16));
+        let aux_a = (blk.add(66 + p * 8) as *const u32).read_unaligned();
+        let aux_b = (blk.add(70 + p * 8) as *const u32).read_unaligned();
+        let packed56 = ((aux_a & 0x0fff_ffff) as u64) | (((aux_b & 0x0fff_ffff) as u64) << 28);
+        let mask64 = parity_signs_u64(_pdep_u64(packed56, 0x7f7f_7f7f_7f7f_7f7f_u64));
+        (g, mask64, aux_a >> 28, aux_b >> 28)
+    }
+
+    #[inline(always)]
+    unsafe fn decode_iq3_xxs_pair_raw<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, u16, u16) {
+        let (g, mask64, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, p);
+        (g, mask64, (2 * s0 + 1) as u16, (2 * s1 + 1) as u16)
+    }
+
+    #[inline(always)]
+    unsafe fn decode_iq3_xxs_pair<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, __m512i) {
+        let (g, mask64, ls_a, ls_b) = decode_iq3_xxs_pair_raw::<GATHER>(blk, p);
+        let sc = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls_a as i32), 0xff00, ls_b as i32);
+        (g, mask64, sc)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn dot_iq3_xxs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
+        let nb = y.len();
+        debug_assert_eq!(raw_w.len(), nb * 98);
+        let zero = _mm512_setzero_si512();
+        let mut accumf = _mm256_setzero_ps();
+        let w_ptr = raw_w.as_ptr();
+
+        for i in 0..nb {
+            let blk = w_ptr.add(i * 98);
+            if i + 6 < nb {
+                _mm_prefetch(w_ptr.add((i + 6) * 98) as *const i8, _MM_HINT_T1);
+            }
+            let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * (y.get_unchecked(i).d * 0.25f32);
+            let q8_ptr = y.get_unchecked(i).qs.as_ptr();
+            let mut sumi0 = zero;
+            let mut sumi1 = zero;
+
+            macro_rules! step_p {
+                ($p:expr, $sum:ident) => {
+                    let (w, s_mask, la, lb) = decode_iq3_xxs_pair_raw::<false>(blk, $p);
+                    let q8 = _mm512_loadu_si512(q8_ptr.add($p * 64) as *const __m512i);
+                    let p16 = _mm512_maddubs_epi16(w, _mm512_mask_sub_epi8(q8, s_mask, zero, q8));
+                    $sum = dpwssd_epi32($sum, p16, pack_sc2_i16(la as i16, lb as i16));
+                };
+            }
+            step_p!(0, sumi0);
+            step_p!(1, sumi1);
+            step_p!(2, sumi0);
+            step_p!(3, sumi1);
+            let s256 = fold512_to_256(_mm512_add_epi32(sumi0, sumi1));
+            accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s256), accumf);
+        }
+        hsum_ps_256(accumf)
+    }
+
+    #[inline(always)]
+    unsafe fn eval_iq3_xxs_blk_m1<const GATHER: bool>(
+        blk: *const u8,
+        q0: __m512i,
+        q1: __m512i,
+        q2: __m512i,
+        q3: __m512i,
+        zero: __m512i,
+        one8: __m128i,
+        shuf_s01: __m256i,
+    ) -> __m256i {
+        let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 0);
+        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 1);
+        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+        let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
+        let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01);
+
+        let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 2);
+        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 3);
+        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+        let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
+        let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23));
+        fold512_to_256(az)
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_m1_2rows<const GATHER: bool>(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        y: &[BlockQ8K],
+        out: *mut f32,
+    ) {
+        let nb = y.len();
+        let zero = _mm512_setzero_si512();
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let mut r = row_start;
+        while r + 3 < row_end {
+            let r0 = mat_bytes.as_ptr().add(r * row_bytes);
+            let r1 = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+            let r2 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
+            let r3 = mat_bytes.as_ptr().add((r + 3) * row_bytes);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b0 = r0.add(i * 98);
+                let b1 = r1.add(i * 98);
+                let b2 = r2.add(i * 98);
+                let b3 = r3.add(i * 98);
+                if i + 4 < nb {
+                    let off = (i + 4) * 98;
+                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
+                } else if r + 7 < row_end {
+                    let ni = i + 4 - nb;
+                    if ni < nb {
+                        let off = ni * 98;
+                        let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
+                        _mm_prefetch(nr0.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(2 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nr0.add(3 * row_bytes + off) as *const i8, _MM_HINT_T1);
+                    }
+                }
+                let yb = y.get_unchecked(i);
+                let q8_ptr = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(q8_ptr as *const __m512i);
+                let q1 = _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i);
+
+                let a0 = eval_iq3_xxs_blk_m1::<GATHER>(b0, q0, q1, q2, q3, zero, one8, shuf_s01);
+                let b1f = fence_row_ptr!(a0, b1);
+                let a1 = eval_iq3_xxs_blk_m1::<GATHER>(b1f, q0, q1, q2, q3, zero, one8, shuf_s01);
+                let b2f = fence_row_ptr!(a1, b2);
+                let a2 = eval_iq3_xxs_blk_m1::<GATHER>(b2f, q0, q1, q2, q3, zero, one8, shuf_s01);
+                let b3f = fence_row_ptr!(a2, b3);
+                let a3 = eval_iq3_xxs_blk_m1::<GATHER>(b3f, q0, q1, q2, q3, zero, one8, shuf_s01);
+                let tot4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                let dh = [
+                    (b0 as *const u16).read_unaligned(),
+                    (b1 as *const u16).read_unaligned(),
+                    (b2 as *const u16).read_unaligned(),
+                    (b3 as *const u16).read_unaligned(),
+                ];
+                let d4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(dh.as_ptr() as *const __m128i)),
+                    _mm_set1_ps(yb.d * 0.25f32),
+                );
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(tot4), sum4);
+            }
+            _mm_storeu_ps(out.add(r - row_start), sum4);
+            r += 4;
+        }
+        while r < row_end {
+            let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
+            *out.add(r - row_start) = dot_iq3_xxs_m1(row, y);
+            r += 1;
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_raw_mt<const M: usize, const GATHER: bool>(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+        out_row_base: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let mut r = row_start;
+        if M == 2 {
+            while r + 1 < row_end {
+                let w0_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+                let w1_ptr = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+                let mut sum4 = _mm_setzero_ps();
+                for i in 0..nb {
+                    let blk0 = w0_ptr.add(i * 98);
+                    let blk1 = w1_ptr.add(i * 98);
+                    if i + 4 < nb {
+                        let off = (i + 4) * 98;
+                        _mm_prefetch(w0_ptr.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(w1_ptr.add(off) as *const i8, _MM_HINT_T1);
+                    } else if r + 3 < row_end {
+                        let ni = i + 4 - nb;
+                        if ni < nb {
+                            let off = ni * 98;
+                            let nw0 = mat_bytes.as_ptr().add((r + 2) * row_bytes);
+                            _mm_prefetch(nw0.add(off) as *const i8, _MM_HINT_T1);
+                            _mm_prefetch(nw0.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                        }
+                    }
+                    let y_blk = packed.add(i * 2);
+                    let p0 = (*y_blk).qs.as_ptr();
+                    let p1 = (*y_blk.add(1)).qs.as_ptr();
+
+                    let q0_0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1_0 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q0_1 = _mm512_loadu_si512(p1 as *const __m512i);
+                    let q1_1 = _mm512_loadu_si512(p1.add(64) as *const __m512i);
+
+                    let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0, 0);
+                    let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0, 1);
+                    let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
+
+                    let blk1_a = fence_row_ptr!(a0_1, blk1);
+                    let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_a, 0);
+                    let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_a, 1);
+                    let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
+
+                    let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3_0 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let q2_1 = _mm512_loadu_si512(p1.add(128) as *const __m512i);
+                    let q3_1 = _mm512_loadu_si512(p1.add(192) as *const __m512i);
+
+                    let blk0_b = fence_row_ptr!(a1_1, blk0);
+                    let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0_b, 2);
+                    let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0_b, 3);
+                    let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    a0_0 = _mm256_add_epi32(a0_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    a0_1 = _mm256_add_epi32(a0_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
+
+                    let blk1_b = fence_row_ptr!(a0_1, blk1);
+                    let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_b, 2);
+                    let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_b, 3);
+                    let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    a1_0 = _mm256_add_epi32(a1_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    a1_1 = _mm256_add_epi32(a1_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
+
+                    let tot4 = hsum256_4x_epi32(a0_0, a0_1, a1_0, a1_1);
+                    let wd0 = f16_to_f32_hw((blk0 as *const u16).read_unaligned()) * 0.25f32;
+                    let wd1 = f16_to_f32_hw((blk1 as *const u16).read_unaligned()) * 0.25f32;
+                    let d0 = (*y_blk).d;
+                    let d1 = (*y_blk.add(1)).d;
+                    let wd4 = _mm_set_ps(wd1, wd1, wd0, wd0);
+                    let d4 = _mm_set_ps(d1, d0, d1, d0);
+                    sum4 = _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), sum4);
+                }
+                let ro = r - out_row_base;
+                let mut s = [0.0f32; 4];
+                _mm_storeu_ps(s.as_mut_ptr(), sum4);
+                *out_ptr.add(ro) = s[0];
+                *out_ptr.add(out_stride + ro) = s[1];
+                *out_ptr.add(ro + 1) = s[2];
+                *out_ptr.add(out_stride + ro + 1) = s[3];
+                r += 2;
+            }
+        }
+        for r in r..row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let mut sum_lo = _mm_setzero_ps();
+            let mut sum_hi = _mm_setzero_ps();
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 98);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 98) as *const i8, _MM_HINT_T1);
+                } else if r + 1 < row_end {
+                    let ni = i + 4 - nb;
+                    if ni < nb {
+                        _mm_prefetch(
+                            mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * 98) as *const i8,
+                            _MM_HINT_T1,
+                        );
+                    }
+                }
+                let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.25f32;
+                let y_blk = packed.add(i * M);
+
+                let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 0);
+                let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 1);
+                let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
+                let mut acc = [zero256; M];
+                for t in 0..M {
+                    let p0 = (*y_blk.add(t)).qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
+                }
+
+                let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 2);
+                let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 3);
+                let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
+                for t in 0..M {
+                    let p0 = (*y_blk.add(t)).qs.as_ptr();
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23));
+                    acc[t] = _mm256_add_epi32(acc[t], a23);
+                }
+
+                let wd4 = _mm_set1_ps(wd);
+                let tot_lo = hsum256_4x_epi32(
+                    acc[0],
+                    acc[1],
+                    if M > 2 { acc[2] } else { zero256 },
+                    if M > 3 { acc[3] } else { zero256 },
+                );
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*y_blk.add(3)).d } else { 0.0 },
+                    if M > 2 { (*y_blk.add(2)).d } else { 0.0 },
+                    (*y_blk.add(1)).d,
+                    (*y_blk).d,
+                );
+                sum_lo = _mm_fmadd_ps(_mm_mul_ps(wd4, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo);
+                if M > 4 {
+                    let tot_hi = hsum256_4x_epi32(
+                        acc[4],
+                        if M > 5 { acc[5] } else { zero256 },
+                        if M > 6 { acc[6] } else { zero256 },
+                        if M > 7 { acc[7] } else { zero256 },
+                    );
+                    let d_hi = _mm_set_ps(
+                        if M > 7 { (*y_blk.add(7)).d } else { 0.0 },
+                        if M > 6 { (*y_blk.add(6)).d } else { 0.0 },
+                        if M > 5 { (*y_blk.add(5)).d } else { 0.0 },
+                        (*y_blk.add(4)).d,
+                    );
+                    sum_hi = _mm_fmadd_ps(_mm_mul_ps(wd4, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi);
+                }
+            }
+            let ro = r - out_row_base;
+            let mut lo = [0.0f32; 4];
+            _mm_storeu_ps(lo.as_mut_ptr(), sum_lo);
+            *out_ptr.add(ro) = lo[0];
+            *out_ptr.add(out_stride + ro) = lo[1];
+            if M > 2 {
+                *out_ptr.add(2 * out_stride + ro) = lo[2];
+            }
+            if M > 3 {
+                *out_ptr.add(3 * out_stride + ro) = lo[3];
+            }
+            if M > 4 {
+                let mut hi = [0.0f32; 4];
+                _mm_storeu_ps(hi.as_mut_ptr(), sum_hi);
+                *out_ptr.add(4 * out_stride + ro) = hi[0];
+                if M > 5 {
+                    *out_ptr.add(5 * out_stride + ro) = hi[1];
+                }
+                if M > 6 {
+                    *out_ptr.add(6 * out_stride + ro) = hi[2];
+                }
+                if M > 7 {
+                    *out_ptr.add(7 * out_stride + ro) = hi[3];
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn dot_iq3_xxs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
+        let m_tok = y_rows.len();
+        let nb = y_rows[0].len();
+        let zero = _mm512_setzero_si512();
+        let w_ptr = raw_w.as_ptr();
+        let mut sumf = [0.0f32; 32];
+
+        for i in 0..nb {
+            let blk = w_ptr.add(i * 98);
+            let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.25f32;
+            let mut w_arr = [zero; 4];
+            let mut m_arr = [0u64; 4];
+            let mut s_arr = [zero; 4];
+            for p in 0..4 {
+                let (w, m, s) = decode_iq3_xxs_pair::<false>(blk, p);
+                w_arr[p] = w;
+                m_arr[p] = m;
+                s_arr[p] = s;
+            }
+            for t in 0..m_tok {
+                let yb = y_rows.get_unchecked(t).get_unchecked(i);
+                let q8_ptr = yb.qs.as_ptr();
+                let mut acc = zero;
+                for p in 0..4 {
+                    let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
+                    let q8s = _mm512_mask_sub_epi8(q8, m_arr[p], zero, q8);
+                    let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
+                    acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
+                }
+                sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
+            }
+        }
+        for t in 0..m_tok {
+            *out.get_unchecked_mut(t) = sumf[t];
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_mt(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: &[&[BlockQ8K]],
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let m = y_rows.len();
+        if m == 1 {
+            matmul_iq3_xxs_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, *y_rows.get_unchecked(0), out_ptr.add(row_start));
+            return;
+        }
+        let mut tmp = [0.0f32; 32];
+        for r in row_start..row_end {
+            let row = &mat_bytes[r * row_bytes..(r + 1) * row_bytes];
+            dot_iq3_xxs_mt(row, y_rows, &mut tmp[..m]);
+            for t in 0..m {
+                *out_ptr.add(t * out_stride + r) = tmp[t];
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_packed_impl<const GATHER: bool>(
+        mat_bytes: &[u8],
+        row_bytes: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        nb: usize,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+        out_row_base: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let mut sum0 = [0.0f32; MAX_PACKED_M];
+        let mut sum1 = [0.0f32; MAX_PACKED_M];
+        let zero_end = (m_tok + 7) & !7;
+        let mut r = row_start;
+        while r + 1 < row_end {
+            let wa_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let wb_ptr = mat_bytes.as_ptr().add((r + 1) * row_bytes);
+            let mut z = 0usize;
+            while z < zero_end {
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
+                _mm256_storeu_ps(sum1.as_mut_ptr().add(z), zero_ps);
+                z += 8;
+            }
+            for i in 0..nb {
+                let blka = wa_ptr.add(i * 98);
+                let blkb = wb_ptr.add(i * 98);
+                if i + 4 < nb {
+                    _mm_prefetch(wa_ptr.add((i + 4) * 98) as *const i8, _MM_HINT_T1);
+                    _mm_prefetch(wb_ptr.add((i + 4) * 98) as *const i8, _MM_HINT_T1);
+                } else if r + 3 < row_end {
+                    let ni = i + 4 - nb;
+                    if ni < nb {
+                        let off = ni * 98;
+                        let nwa = mat_bytes.as_ptr().add((r + 2) * row_bytes);
+                        _mm_prefetch(nwa.add(off) as *const i8, _MM_HINT_T1);
+                        _mm_prefetch(nwa.add(row_bytes + off) as *const i8, _MM_HINT_T1);
+                    }
+                }
+                let wd_a = f16_to_f32_hw((blka as *const u16).read_unaligned()) * 0.25f32;
+                let (wa0, ma0, laa0, lba0) = decode_iq3_xxs_pair_raw::<GATHER>(blka, 0);
+                let (wa1, ma1, laa1, lba1) = decode_iq3_xxs_pair_raw::<GATHER>(blka, 1);
+                let (wa2, ma2, laa2, lba2) = decode_iq3_xxs_pair_raw::<GATHER>(blka, 2);
+                let (wa3, ma3, laa3, lba3) = decode_iq3_xxs_pair_raw::<GATHER>(blka, 3);
+                let sca_z01 = pack_sc_iq2xxs_zmm(laa0, lba0, laa1, lba1);
+                let sca_z23 = pack_sc_iq2xxs_zmm(laa2, lba2, laa3, lba3);
+
+                let wd_b = f16_to_f32_hw((blkb as *const u16).read_unaligned()) * 0.25f32;
+                let (wb0, mb0, lab0, lbb0) = decode_iq3_xxs_pair_raw::<GATHER>(blkb, 0);
+                let (wb1, mb1, lab1, lbb1) = decode_iq3_xxs_pair_raw::<GATHER>(blkb, 1);
+                let (wb2, mb2, lab2, lbb2) = decode_iq3_xxs_pair_raw::<GATHER>(blkb, 2);
+                let (wb3, mb3, lab3, lbb3) = decode_iq3_xxs_pair_raw::<GATHER>(blkb, 3);
+                let scb_z01 = pack_sc_iq2xxs_zmm(lab0, lbb0, lab1, lbb1);
+                let scb_z23 = pack_sc_iq2xxs_zmm(lab2, lbb2, lab3, lbb3);
+
+                let y_blk = packed.add(i * m_tok);
+                let wda4 = _mm_set1_ps(wd_a);
+                let wdb4 = _mm_set1_ps(wd_b);
+                let eval_pair = |yb: &BlockQ8K| -> (__m256i, __m256i) {
+                    let p0 = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let acc_a = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
+                    );
+                    let acc_b = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb0, dpb1), scb_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dpb2, dpb3), scb_z23),
+                    );
+                    (fold512_to_256(acc_a), fold512_to_256(acc_b))
+                };
+                let mut t = 0usize;
+                while t + 4 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let (a2, b2) = eval_pair(y2);
+                    let (a3, b3) = eval_pair(y3);
+                    let sa4 = hsum256_4x_epi32(a0, a1, a2, a3);
+                    let sb4 = hsum256_4x_epi32(b0, b1, b2, b3);
+                    let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                    let cura = _mm_loadu_ps(sum0.as_ptr().add(t));
+                    let curb = _mm_loadu_ps(sum1.as_ptr().add(t));
+                    _mm_storeu_ps(
+                        sum0.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wda4, d4), _mm_cvtepi32_ps(sa4), cura),
+                    );
+                    _mm_storeu_ps(
+                        sum1.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wdb4, d4), _mm_cvtepi32_ps(sb4), curb),
+                    );
+                    t += 4;
+                }
+                while t + 2 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let (a0, b0) = eval_pair(y0);
+                    let (a1, b1) = eval_pair(y1);
+                    let s4 = _mm_cvtepi32_ps(hsum256_4x_epi32(a0, a1, b0, b1));
+                    let mut sv = [0.0f32; 4];
+                    _mm_storeu_ps(sv.as_mut_ptr(), s4);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(sv[0], *sum0.get_unchecked(t));
+                    *sum0.get_unchecked_mut(t + 1) = (wd_a * y1.d).mul_add(sv[1], *sum0.get_unchecked(t + 1));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(sv[2], *sum1.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t + 1) = (wd_b * y1.d).mul_add(sv[3], *sum1.get_unchecked(t + 1));
+                    t += 2;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let (a0, b0) = eval_pair(y0);
+                    *sum0.get_unchecked_mut(t) = (wd_a * y0.d).mul_add(hsum256_epi32(a0) as f32, *sum0.get_unchecked(t));
+                    *sum1.get_unchecked_mut(t) = (wd_b * y0.d).mul_add(hsum256_epi32(b0) as f32, *sum1.get_unchecked(t));
+                    t += 1;
+                }
+            }
+            let ro = r - out_row_base;
+            for t in 0..m_tok {
+                let dst = out_ptr.add(t * out_stride + ro);
+                *dst = *sum0.get_unchecked(t);
+                *dst.add(1) = *sum1.get_unchecked(t);
+            }
+            r += 2;
+        }
+        while r < row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let mut z = 0usize;
+            while z < zero_end {
+                _mm256_storeu_ps(sum0.as_mut_ptr().add(z), zero_ps);
+                z += 8;
+            }
+            for i in 0..nb {
+                let blk = w_ptr.add(i * 98);
+                if i + 4 < nb {
+                    _mm_prefetch(w_ptr.add((i + 4) * 98) as *const i8, _MM_HINT_T1);
+                }
+                let wd = f16_to_f32_hw((blk as *const u16).read_unaligned()) * 0.25f32;
+                let (w0, m0, s0) = decode_iq3_xxs_pair::<GATHER>(blk, 0);
+                let (w1, m1, s1) = decode_iq3_xxs_pair::<GATHER>(blk, 1);
+                let (w2, m2, s2) = decode_iq3_xxs_pair::<GATHER>(blk, 2);
+                let (w3, m3, s3) = decode_iq3_xxs_pair::<GATHER>(blk, 3);
+                let sc_z01 = _mm512_packs_epi32(s0, s1);
+                let sc_z23 = _mm512_packs_epi32(s2, s3);
+
+                let y_blk = packed.add(i * m_tok);
+                let wd4 = _mm_set1_ps(wd);
+                let eval1 = |yb: &BlockQ8K| -> __m256i {
+                    let p0 = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(p0 as *const __m512i);
+                    let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
+                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let acc = _mm512_add_epi32(
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                        _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                    );
+                    fold512_to_256(acc)
+                };
+                let mut t = 0usize;
+                while t + 4 <= m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let y1 = &*y_blk.add(t + 1);
+                    let y2 = &*y_blk.add(t + 2);
+                    let y3 = &*y_blk.add(t + 3);
+                    let s4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                    let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                    let cur = _mm_loadu_ps(sum0.as_ptr().add(t));
+                    _mm_storeu_ps(
+                        sum0.as_mut_ptr().add(t),
+                        _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(s4), cur),
+                    );
+                    t += 4;
+                }
+                while t < m_tok {
+                    let y0 = &*y_blk.add(t);
+                    let cur = *sum0.get_unchecked(t);
+                    *sum0.get_unchecked_mut(t) = (wd * y0.d).mul_add(hsum256_epi32(eval1(y0)) as f32, cur);
+                    t += 1;
+                }
+            }
+            let ro = r - out_row_base;
+            for t in 0..m_tok {
+                *out_ptr.add(t * out_stride + ro) = *sum0.get_unchecked(t);
+            }
+            r += 1;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn eval_iq3xxs_r4_m1_row<const GATHER: bool>(
+        b: &BlockIq3XxsR4,
+        k: usize,
+        q0: __m512i,
+        q1: __m512i,
+        q2: __m512i,
+        q3: __m512i,
+        zero: __m512i,
+    ) -> __m256i {
+        let sc = &b.sc4[k];
+        let gp = b.gidx[k].as_ptr();
+        let sp = b.signs[k].as_ptr();
+
+        let w0 = iq3xxs_gather16::<GATHER>(gp);
+        let m0 = (sp as *const u64).read_unaligned();
+        let mut sumi0 = dpwssd_epi32(
+            zero,
+            _mm512_maddubs_epi16(w0, _mm512_mask_sub_epi8(q0, m0, zero, q0)),
+            pack_sc2_i16((2 * (sc[0] & 15) + 1) as i16, (2 * (sc[0] >> 4) + 1) as i16),
+        );
+
+        let mut gp1 = gp;
+        let mut sp1 = sp;
+        if !GATHER {
+            core::arch::asm!("/* {0} {1} */", inout(reg) gp1, inout(reg) sp1, options(nomem, nostack, preserves_flags));
+        }
+        let w1 = iq3xxs_gather16::<GATHER>(gp1.add(16));
+        let m1 = (sp1.add(8) as *const u64).read_unaligned();
+        let mut sumi1 = dpwssd_epi32(
+            zero,
+            _mm512_maddubs_epi16(w1, _mm512_mask_sub_epi8(q1, m1, zero, q1)),
+            pack_sc2_i16((2 * (sc[1] & 15) + 1) as i16, (2 * (sc[1] >> 4) + 1) as i16),
+        );
+
+        let mut gp2 = gp1;
+        let mut sp2 = sp1;
+        if !GATHER {
+            core::arch::asm!("/* {0} {1} */", inout(reg) gp2, inout(reg) sp2, options(nomem, nostack, preserves_flags));
+        }
+        let w2 = iq3xxs_gather16::<GATHER>(gp2.add(32));
+        let m2 = (sp2.add(16) as *const u64).read_unaligned();
+        sumi0 = dpwssd_epi32(
+            sumi0,
+            _mm512_maddubs_epi16(w2, _mm512_mask_sub_epi8(q2, m2, zero, q2)),
+            pack_sc2_i16((2 * (sc[2] & 15) + 1) as i16, (2 * (sc[2] >> 4) + 1) as i16),
+        );
+
+        let mut gp3 = gp2;
+        let mut sp3 = sp2;
+        if !GATHER {
+            core::arch::asm!("/* {0} {1} */", inout(reg) gp3, inout(reg) sp3, options(nomem, nostack, preserves_flags));
+        }
+        let w3 = iq3xxs_gather16::<GATHER>(gp3.add(48));
+        let m3 = (sp3.add(24) as *const u64).read_unaligned();
+        sumi1 = dpwssd_epi32(
+            sumi1,
+            _mm512_maddubs_epi16(w3, _mm512_mask_sub_epi8(q3, m3, zero, q3)),
+            pack_sc2_i16((2 * (sc[3] & 15) + 1) as i16, (2 * (sc[3] >> 4) + 1) as i16),
+        );
+        fold512_to_256(_mm512_add_epi32(sumi0, sumi1))
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_r4_m1<const GATHER: bool>(
+        mat: *const BlockIq3XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y: *const BlockQ8K,
+        out_at_r0: *mut f32,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let v_quarter = _mm_set1_ps(0.25f32);
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum4 = _mm_setzero_ps();
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 5 < total_blks {
+                    let pf = mat.add(blk_idx + 5) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(384), _MM_HINT_T1);
+                }
+                let yb = &*y.add(i);
+                let qp = yb.qs.as_ptr();
+                let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                let wd4 = _mm_mul_ps(
+                    _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
+                    v_quarter,
+                );
+                let d4 = _mm_mul_ps(wd4, _mm_set1_ps(yb.d));
+
+                let a0 = eval_iq3xxs_r4_m1_row::<GATHER>(b, 0, q0, q1, q2, q3, zero);
+                let b1 = &*fence_row_ptr!(a0, b as *const BlockIq3XxsR4);
+                let a1 = eval_iq3xxs_r4_m1_row::<GATHER>(b1, 1, q0, q1, q2, q3, zero);
+                let b2 = &*fence_row_ptr!(a1, b as *const BlockIq3XxsR4);
+                let a2 = eval_iq3xxs_r4_m1_row::<GATHER>(b2, 2, q0, q1, q2, q3, zero);
+                let b3 = &*fence_row_ptr!(a2, b as *const BlockIq3XxsR4);
+                let a3 = eval_iq3xxs_r4_m1_row::<GATHER>(b3, 3, q0, q1, q2, q3, zero);
+                let i4 = hsum_4x_epi32_256_to_m128(a0, a1, a2, a3);
+                sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(i4), sum4);
+            }
+            store_r4_m1_slice(out_at_r0, r_base, row_start, row_end, sum4);
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_r4_mt<const M: usize, const GATHER: bool>(
+        mat: *const BlockIq3XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let shuf_s23 = _mm256_setr_epi8(
+            4, 4, 4, 4, 6, 6, 6, 6, 4, 4, 4, 4, 6, 6, 6, 6,
+            5, 5, 5, 5, 7, 7, 7, 7, 5, 5, 5, 5, 7, 7, 7, 7,
+        );
+        let v_quarter = _mm_set1_ps(0.25f32);
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let g = mat.add(rg * nb);
+            let mut sum_lo = [_mm_setzero_ps(); 4];
+            let mut sum_hi = [_mm_setzero_ps(); 4];
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 3 < total_blks {
+                    let pf = mat.add(blk_idx + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(384), _MM_HINT_T1);
+                }
+                let yb = yp.add(i * M);
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*yb.add(3)).d } else { 0.0 },
+                    if M > 2 { (*yb.add(2)).d } else { 0.0 },
+                    (*yb.add(1)).d,
+                    (*yb).d,
+                );
+                let d_hi = if M > 4 {
+                    _mm_set_ps(
+                        if M > 7 { (*yb.add(7)).d } else { 0.0 },
+                        if M > 6 { (*yb.add(6)).d } else { 0.0 },
+                        if M > 5 { (*yb.add(5)).d } else { 0.0 },
+                        (*yb.add(4)).d,
+                    )
+                } else {
+                    _mm_setzero_ps()
+                };
+                let wd4 = _mm_mul_ps(_mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)), v_quarter);
+                let wd_k_arr = [
+                    _mm_shuffle_ps(wd4, wd4, 0x00),
+                    _mm_shuffle_ps(wd4, wd4, 0x55),
+                    _mm_shuffle_ps(wd4, wd4, 0xaa),
+                    _mm_shuffle_ps(wd4, wd4, 0xff),
+                ];
+
+                for k in 0..4 {
+                    let mut yb_k = yb;
+                    if M >= 3 {
+                        core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    }
+                    let sc32 = (b.sc4[k].as_ptr() as *const u32).read_unaligned();
+                    let sr = _mm_cvtsi32_si128(sc32 as i32);
+                    let s8 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sr, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sr, 4), m_lo4),
+                    );
+                    let scb = _mm256_broadcastsi128_si256(_mm_or_si128(_mm_add_epi8(s8, s8), one8));
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s01));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s23));
+
+                    let gp = b.gidx[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq3xxs_gather16::<GATHER>(gp);
+                    let w1 = iq3xxs_gather16::<GATHER>(gp.add(16));
+                    let w2 = iq3xxs_gather16::<GATHER>(gp.add(32));
+                    let w3 = iq3xxs_gather16::<GATHER>(gp.add(48));
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval_t = |t: usize| -> __m256i {
+                        let qp = (*yb_k.add(t)).qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let wd_k = wd_k_arr[k];
+                    let t0 = eval_t(0);
+                    let t1 = eval_t(1);
+                    let t2 = if M > 2 { eval_t(2) } else { zero256 };
+                    let t3 = if M > 3 { eval_t(3) } else { zero256 };
+                    let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
+                    sum_lo[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo[k]);
+
+                    if M > 4 {
+                        let t4 = eval_t(4);
+                        let t5 = if M > 5 { eval_t(5) } else { zero256 };
+                        let t6 = if M > 6 { eval_t(6) } else { zero256 };
+                        let t7 = if M > 7 { eval_t(7) } else { zero256 };
+                        let tot_hi = hsum256_4x_epi32(t4, t5, t6, t7);
+                        sum_hi[k] = _mm_fmadd_ps(_mm_mul_ps(wd_k, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi[k]);
+                    }
+                }
+            }
+            let (c0, c1, c2, c3) = transpose4_ps(sum_lo[0], sum_lo[1], sum_lo[2], sum_lo[3]);
+            store_r4_row_group(out_ptr, out_stride, 0, r_base, row_start, row_end, c0);
+            store_r4_row_group(out_ptr, out_stride, 1, r_base, row_start, row_end, c1);
+            if M > 2 {
+                store_r4_row_group(out_ptr, out_stride, 2, r_base, row_start, row_end, c2);
+            }
+            if M > 3 {
+                store_r4_row_group(out_ptr, out_stride, 3, r_base, row_start, row_end, c3);
+            }
+            if M > 4 {
+                let (c4, c5, c6, c7) = transpose4_ps(sum_hi[0], sum_hi[1], sum_hi[2], sum_hi[3]);
+                store_r4_row_group(out_ptr, out_stride, 4, r_base, row_start, row_end, c4);
+                if M > 5 {
+                    store_r4_row_group(out_ptr, out_stride, 5, r_base, row_start, row_end, c5);
+                }
+                if M > 6 {
+                    store_r4_row_group(out_ptr, out_stride, 6, r_base, row_start, row_end, c6);
+                }
+                if M > 7 {
+                    store_r4_row_group(out_ptr, out_stride, 7, r_base, row_start, row_end, c7);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    pub unsafe fn matmul_iq3_xxs_r4_general<const GATHER: bool>(
+        mat: *const BlockIq3XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        yp: *const BlockQ8K,
+        m_tok: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        let zero = _mm512_setzero_si512();
+        let zero_ps = _mm256_setzero_ps();
+        let m_lo4 = _mm_set1_epi8(0x0f);
+        let one8 = _mm_set1_epi8(1);
+        let shuf_s01 = _mm256_setr_epi8(
+            0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0, 2, 2, 2, 2,
+            1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3, 3, 3, 3,
+        );
+        let shuf_s23 = _mm256_setr_epi8(
+            4, 4, 4, 4, 6, 6, 6, 6, 4, 4, 4, 4, 6, 6, 6, 6,
+            5, 5, 5, 5, 7, 7, 7, 7, 5, 5, 5, 5, 7, 7, 7, 7,
+        );
+
+        let rg_start = row_start / 4;
+        let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
+        let mut sum = [[0.0f32; 32]; 4];
+        for rg in rg_start..rg_end {
+            let r_base = rg * 4;
+            let k0 = row_start.saturating_sub(r_base);
+            let k1 = (row_end - r_base).min(4);
+            let g = mat.add(rg * nb);
+            for k in 0..4 {
+                let p = sum[k].as_mut_ptr();
+                _mm256_storeu_ps(p, zero_ps);
+                _mm256_storeu_ps(p.add(8), zero_ps);
+                _mm256_storeu_ps(p.add(16), zero_ps);
+                _mm256_storeu_ps(p.add(24), zero_ps);
+            }
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 3 < total_blks {
+                    let pf = mat.add(blk_idx + 3) as *const i8;
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
+                    _mm_prefetch(pf.add(384), _MM_HINT_T1);
+                }
+                let yb = yp.add(i * m_tok);
+                for k in k0..k1 {
+                    let mut yb_k = yb;
+                    core::arch::asm!("/* {0} */", inout(reg) yb_k, options(nomem, nostack, preserves_flags));
+                    let wd = f16_to_f32_hw(b.d[k]) * 0.25f32;
+                    let wd4 = _mm_set1_ps(wd);
+                    let sc32 = (b.sc4[k].as_ptr() as *const u32).read_unaligned();
+                    let sr = _mm_cvtsi32_si128(sc32 as i32);
+                    let s8 = _mm_unpacklo_epi8(
+                        _mm_and_si128(sr, m_lo4),
+                        _mm_and_si128(_mm_srli_epi16(sr, 4), m_lo4),
+                    );
+                    let scb = _mm256_broadcastsi128_si256(_mm_or_si128(_mm_add_epi8(s8, s8), one8));
+                    let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s01));
+                    let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(scb, shuf_s23));
+
+                    let gp = b.gidx[k].as_ptr();
+                    let sp = b.signs[k].as_ptr();
+                    let w0 = iq3xxs_gather16::<GATHER>(gp);
+                    let w1 = iq3xxs_gather16::<GATHER>(gp.add(16));
+                    let w2 = iq3xxs_gather16::<GATHER>(gp.add(32));
+                    let w3 = iq3xxs_gather16::<GATHER>(gp.add(48));
+                    let m0 = (sp as *const u64).read_unaligned();
+                    let m1 = (sp.add(8) as *const u64).read_unaligned();
+                    let m2 = (sp.add(16) as *const u64).read_unaligned();
+                    let m3 = (sp.add(24) as *const u64).read_unaligned();
+
+                    let eval1 = |yt: &BlockQ8K| -> __m256i {
+                        let qp = yt.qs.as_ptr();
+                        let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                        let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                        let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                        let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let az = _mm512_add_epi32(
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
+                            _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
+                        );
+                        fold512_to_256(az)
+                    };
+
+                    let mut t = 0usize;
+                    while t + 4 <= m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let y1 = &*yb_k.add(t + 1);
+                        let y2 = &*yb_k.add(t + 2);
+                        let y3 = &*yb_k.add(t + 3);
+                        let tot4 = hsum256_4x_epi32(eval1(y0), eval1(y1), eval1(y2), eval1(y3));
+                        let d4 = _mm_set_ps(y3.d, y2.d, y1.d, y0.d);
+                        let cur = _mm_loadu_ps(sum[k].as_ptr().add(t));
+                        _mm_storeu_ps(
+                            sum[k].as_mut_ptr().add(t),
+                            _mm_fmadd_ps(_mm_mul_ps(wd4, d4), _mm_cvtepi32_ps(tot4), cur),
+                        );
+                        t += 4;
+                    }
+                    while t < m_tok {
+                        let y0 = &*yb_k.add(t);
+                        let tot = hsum256_epi32(eval1(y0));
+                        let cur = *sum[k].get_unchecked(t);
+                        *sum[k].get_unchecked_mut(t) = (wd * y0.d).mul_add(tot as f32, cur);
+                        t += 1;
+                    }
+                }
+            }
+            for t in 0..m_tok {
+                for k in k0..k1 {
+                    *out_ptr.add(t * out_stride + r_base + k) = *sum[k].get_unchecked(t);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn dispatch_iq3_xxs_r4<const GATHER: bool>(
+        mat: *const BlockIq3XxsR4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        packed: *const BlockQ8K,
+        m: usize,
+        out_ptr: *mut f32,
+        out_stride: usize,
+    ) {
+        match m {
+            1 => matmul_iq3_xxs_r4_m1::<GATHER>(mat, nb, row_start, row_end, packed, out_ptr.add(row_start)),
+            2 => matmul_iq3_xxs_r4_mt::<2, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            3 => matmul_iq3_xxs_r4_mt::<3, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            4 => matmul_iq3_xxs_r4_mt::<4, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            5 => matmul_iq3_xxs_r4_mt::<5, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            6 => matmul_iq3_xxs_r4_mt::<6, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            7 => matmul_iq3_xxs_r4_mt::<7, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            8 => matmul_iq3_xxs_r4_mt::<8, GATHER>(mat, nb, row_start, row_end, packed, out_ptr, out_stride),
+            _ => matmul_iq3_xxs_r4_general::<GATHER>(mat, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5723,6 +8384,7 @@ struct PoolShared {
     parked_workers: AtomicUsize,
     next_item: CachePadded<AtomicUsize>,
     done: CachePadded<AtomicUsize>,
+    help_state: CachePadded<AtomicUsize>,
     mu: Mutex<()>,
     cv_work: Condvar,
 
@@ -5759,6 +8421,9 @@ impl PoolShared {
             self.gen.fetch_add(1, Ordering::SeqCst);
             self.wake_workers_if_parked();
         }
+        if workers_only {
+            self.help_state.0.store(1, Ordering::Release);
+        }
 
         let exec: fn(usize, usize) = unsafe { core::mem::transmute(invoke_addr) };
         loop {
@@ -5770,6 +8435,17 @@ impl PoolShared {
         }
         while self.done.0.load(Ordering::Acquire) < expected_done {
             core::hint::spin_loop();
+        }
+        if workers_only
+            && self
+                .help_state
+                .0
+                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            while self.help_state.0.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
         }
     }
 }
@@ -5798,6 +8474,7 @@ impl Dsv41CpuPool {
             parked_workers: AtomicUsize::new(0),
             next_item: CachePadded(AtomicUsize::new(0)),
             done: CachePadded(AtomicUsize::new(0)),
+            help_state: CachePadded(AtomicUsize::new(0)),
             mu: Mutex::new(()),
             cv_work: Condvar::new(),
             bg_gen: AtomicU64::new(0),
@@ -5944,6 +8621,30 @@ impl Dsv41CpuPool {
     pub fn wait_bg(&self) {
         let mut spins = 0u32;
         while !self.sh.bg_done.load(Ordering::Acquire) {
+            if self.sh.help_state.0.load(Ordering::Relaxed) == 1
+                && self
+                    .sh
+                    .help_state
+                    .0
+                    .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let f_addr = self.sh.task_fn.load(Ordering::Relaxed);
+                let c_addr = self.sh.task_ctx.load(Ordering::Relaxed);
+                let tot = self.sh.total_items.load(Ordering::Relaxed);
+                // SAFETY: help_state == 2 holds an exclusive lease pinning dispatch_range's stack ctx until we store 0.
+                let exec: fn(usize, usize) = unsafe { core::mem::transmute(f_addr) };
+                loop {
+                    let idx = self.sh.next_item.0.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tot {
+                        break;
+                    }
+                    exec(c_addr, idx);
+                }
+                self.sh.help_state.0.store(0, Ordering::Release);
+                spins = 0;
+                continue;
+            }
             if spins < 131_072 {
                 spins += 1;
                 core::hint::spin_loop();

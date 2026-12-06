@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 
 use crate::cpu_iq::repack_r4::{
-    DEFAULT_R4_MAX_MIB, DEFAULT_R4_MAX_REPACK_NT, DEFAULT_R4_MIN_HITS,
+    DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_MAX_MIB, DEFAULT_R4_MAX_REPACK_NT, DEFAULT_R4_MIN_HITS,
+    DEFAULT_R4_ZONE_A_RESERVE_MIB,
 };
 use crate::vcache::{VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER};
 
@@ -352,6 +353,32 @@ impl NumaNode0Policy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingStoragePolicy {
+    Auto,
+    Dax,
+    PageCache,
+}
+
+impl BackingStoragePolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "dax" | "fsdax" | "optane" => Some(Self::Dax),
+            "page_cache" | "pagecache" | "zfs" | "data" => Some(Self::PageCache),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dax => "dax",
+            Self::PageCache => "page_cache",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dsv41RuntimeConfig {
     pub deterministic: bool,
@@ -383,9 +410,13 @@ pub struct Dsv41RuntimeConfig {
     pub opt_gpu_soa: bool,
     pub fused_cpu_m1: bool,
     pub cpu_gather: Option<bool>,
+    pub backing_storage: BackingStoragePolicy,
     pub cpu_r4: bool,
     pub r4_eager: bool,
     pub r4_max_mib: usize,
+    pub r4_max_mib_explicit: bool,
+    pub r4_dax_cap_mib: usize,
+    pub r4_zone_a_reserve_mib: usize,
     pub r4_min_hits: u32,
     pub r4_max_repack_nt: usize,
     pub r4_stats: bool,
@@ -396,6 +427,8 @@ pub struct Dsv41RuntimeConfig {
     pub r4_bg_prewarm_mib: usize,
     pub r4_evict_min_age_epochs: u64,
     pub r4_evict_cooldown_epochs: u64,
+    pub r4_cold_window_epochs: Option<u64>,
+    pub r4_cold_step_cap: Option<u32>,
     pub numa_node0: NumaNode0Policy,
     pub vcache_mode: VcacheMode,
     pub vcache_floor: usize,
@@ -447,9 +480,13 @@ impl Default for Dsv41RuntimeConfig {
             opt_gpu_soa: true,
             fused_cpu_m1: true,
             cpu_gather: None,
+            backing_storage: BackingStoragePolicy::Auto,
             cpu_r4: true,
             r4_eager: false,
             r4_max_mib: DEFAULT_R4_MAX_MIB,
+            r4_max_mib_explicit: false,
+            r4_dax_cap_mib: DEFAULT_R4_DAX_CAP_MIB,
+            r4_zone_a_reserve_mib: DEFAULT_R4_ZONE_A_RESERVE_MIB,
             r4_min_hits: DEFAULT_R4_MIN_HITS,
             r4_max_repack_nt: DEFAULT_R4_MAX_REPACK_NT,
             r4_stats: false,
@@ -460,6 +497,8 @@ impl Default for Dsv41RuntimeConfig {
             r4_bg_prewarm_mib: 0,
             r4_evict_min_age_epochs: 16_000,
             r4_evict_cooldown_epochs: 200,
+            r4_cold_window_epochs: None,
+            r4_cold_step_cap: None,
             numa_node0: NumaNode0Policy::Bind,
             vcache_mode: VcacheMode::Global,
             vcache_floor: DEFAULT_MIN_SLOTS_PER_LAYER,
@@ -637,6 +676,10 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_CPU_GATHER") {
             cfg.cpu_gather = Some(parse_env_bool("TI_DSV41_CPU_GATHER", &v)?);
         }
+        if let Some(v) = get_ne("TI_DSV41_BACKING_STORAGE") {
+            cfg.backing_storage = BackingStoragePolicy::parse(&v)
+                .ok_or_else(|| format!("invalid TI_DSV41_BACKING_STORAGE: {v:?}"))?;
+        }
         if let Some(v) = get_ne("TI_DSV41_CPU_R4") {
             cfg.cpu_r4 = parse_env_bool("TI_DSV41_CPU_R4", &v)?;
         }
@@ -644,7 +687,19 @@ impl Dsv41RuntimeConfig {
             cfg.r4_eager = parse_env_bool("TI_DSV41_R4_EAGER", &v)?;
         }
         if let Some(v) = get_ne("TI_DSV41_R4_MAX_MIB") {
-            cfg.r4_max_mib = parse_env_usize("TI_DSV41_R4_MAX_MIB", &v)?;
+            if v.eq_ignore_ascii_case("auto") {
+                cfg.r4_max_mib = DEFAULT_R4_MAX_MIB;
+                cfg.r4_max_mib_explicit = false;
+            } else {
+                cfg.r4_max_mib = parse_env_usize("TI_DSV41_R4_MAX_MIB", &v)?;
+                cfg.r4_max_mib_explicit = true;
+            }
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_DAX_CAP_MIB") {
+            cfg.r4_dax_cap_mib = parse_env_usize("TI_DSV41_R4_DAX_CAP_MIB", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_ZONE_A_RESERVE_MIB") {
+            cfg.r4_zone_a_reserve_mib = parse_env_usize("TI_DSV41_R4_ZONE_A_RESERVE_MIB", &v)?;
         }
         if let Some(v) = get_ne("TI_DSV41_R4_MIN_HITS") {
             cfg.r4_min_hits = parse_env_u32("TI_DSV41_R4_MIN_HITS", &v)?;
@@ -681,6 +736,20 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_R4_EVICT_COOLDOWN") {
             cfg.r4_evict_cooldown_epochs = parse_env_u64("TI_DSV41_R4_EVICT_COOLDOWN", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_COLD_WINDOW") {
+            if v.eq_ignore_ascii_case("auto") {
+                cfg.r4_cold_window_epochs = None;
+            } else {
+                cfg.r4_cold_window_epochs = Some(parse_env_u64("TI_DSV41_R4_COLD_WINDOW", &v)?);
+            }
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_COLD_STEP_CAP") {
+            if v.eq_ignore_ascii_case("auto") {
+                cfg.r4_cold_step_cap = None;
+            } else {
+                cfg.r4_cold_step_cap = Some(parse_env_u32("TI_DSV41_R4_COLD_STEP_CAP", &v)?);
+            }
         }
         if let Some(v) = get_ne("TI_DSV41_NUMA_NODE0") {
             cfg.numa_node0 = NumaNode0Policy::parse(&v)
@@ -773,11 +842,30 @@ impl Dsv41RuntimeConfig {
                 self.decode_mt_pcie_frac
             ));
         }
+        if self.r4_dax_cap_mib > 256 * 1024 {
+            return Err(format!(
+                "TI_DSV41_R4_DAX_CAP_MIB ({}) must be <= 262144",
+                self.r4_dax_cap_mib
+            ));
+        }
+        if self.r4_zone_a_reserve_mib < 1024 || self.r4_zone_a_reserve_mib > 128 * 1024 {
+            return Err(format!(
+                "TI_DSV41_R4_ZONE_A_RESERVE_MIB ({}) must be in 1024..=131072",
+                self.r4_zone_a_reserve_mib
+            ));
+        }
         if self.r4_min_hits == 0 {
             return Err("TI_DSV41_R4_MIN_HITS must be >= 1".to_string());
         }
         if self.r4_evict_min_age_epochs == 0 {
             return Err("TI_DSV41_R4_EVICT_AGE must be >= 1".to_string());
+        }
+        if let Some(cap) = self.r4_cold_step_cap {
+            if cap > 64 {
+                return Err(format!(
+                    "TI_DSV41_R4_COLD_STEP_CAP ({cap}) must be <= 64"
+                ));
+            }
         }
         if self.vcache_max_swaps == 0 || self.vcache_max_swaps > 6 {
             return Err(format!(

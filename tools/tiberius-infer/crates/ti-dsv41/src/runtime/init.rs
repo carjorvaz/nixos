@@ -5,13 +5,16 @@ use std::time::Instant;
 use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaModule, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
 
-use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
+use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
+use crate::cpu_iq::repack_r4::{
+    compute_r4_budget_plan, linux_zone_a_mem_bytes, R4BudgetInput, DEFAULT_R4_MAX_MIB,
+};
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::kv::{Dsv41KvCache, DSV41_HEAD_DIM, DSV41_IDX_DIM, DSV41_MAX_SPEC_M};
 use crate::moe::CpuMoeExperts;
 use crate::profile::load_expert_profile;
 use crate::ptx::load_or_compile_dsv41_ptx;
-use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use crate::tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
 use crate::vcache::{madvise_dontneed, Dsv41Vcache, VramExpertLoc};
 
 use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
@@ -61,11 +64,17 @@ impl Kernels {
             gemv_q8_0_q8_1_m1_splitk: m.function("k_gemv_q8_0_q8_1_m1_splitk")?,
             gemv_iq2_xxs_q8_1: m.function("k_gemv_iq2_xxs_q8_1")?,
             gemv_iq2_xs_q8_1: m.function("k_gemv_iq2_xs_q8_1")?,
+            gemv_iq2_s_q8_1: m.function("k_gemv_iq2_s_q8_1")?,
+            gemv_iq3_xxs_q8_1: m.function("k_gemv_iq3_xxs_q8_1")?,
             gemv_iq1_m_q8_1: m.function("k_gemv_iq1_m_q8_1")?,
             moe6_iq2_xxs_gate_up_swiglu: m.function("k_moe6_iq2_xxs_gate_up_swiglu")?,
             moe6_iq2_xxs_down_add: m.function("k_moe6_iq2_xxs_down_add")?,
             moe6_iq2_xs_gate_up_swiglu: m.function("k_moe6_iq2_xs_gate_up_swiglu")?,
             moe6_iq2_xs_down_add: m.function("k_moe6_iq2_xs_down_add")?,
+            moe6_iq2_s_gate_up_swiglu: m.function("k_moe6_iq2_s_gate_up_swiglu")?,
+            moe6_iq2_s_down_add: m.function("k_moe6_iq2_s_down_add")?,
+            moe6_iq3_xxs_gate_up_swiglu: m.function("k_moe6_iq3_xxs_gate_up_swiglu")?,
+            moe6_iq3_xxs_down_add: m.function("k_moe6_iq3_xxs_down_add")?,
             moe6_iq1_m_gate_up_swiglu: m.function("k_moe6_iq1_m_gate_up_swiglu")?,
             moe6_iq1_m_down_add: m.function("k_moe6_iq1_m_down_add")?,
             moe6_iq1_m_gate_up_swiglu_q8: m.function("k_moe6_iq1_m_gate_up_swiglu_q8")?,
@@ -77,8 +86,14 @@ impl Kernels {
             moe_grouped_iq2_xxs_down_scatter_add: m.function("k_moe_grouped_iq2_xxs_down_scatter_add")?,
             moe_grouped_iq2_xs_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_xs_gate_up_swiglu_q8")?,
             moe_grouped_iq2_xs_down_scatter_add: m.function("k_moe_grouped_iq2_xs_down_scatter_add")?,
+            moe_grouped_iq2_s_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_s_gate_up_swiglu_q8")?,
+            moe_grouped_iq2_s_down_scatter_add: m.function("k_moe_grouped_iq2_s_down_scatter_add")?,
+            moe_grouped_iq3_xxs_gate_up_swiglu_q8: m.function("k_moe_grouped_iq3_xxs_gate_up_swiglu_q8")?,
+            moe_grouped_iq3_xxs_down_scatter_add: m.function("k_moe_grouped_iq3_xxs_down_scatter_add")?,
             dequant_iq2_xxs_f16: m.function("k_dequant_iq2_xxs_f16")?,
             dequant_iq2_xs_f16: m.function("k_dequant_iq2_xs_f16")?,
+            dequant_iq2_s_f16: m.function("k_dequant_iq2_s_f16")?,
+            dequant_iq3_xxs_f16: m.function("k_dequant_iq3_xxs_f16")?,
             dequant_iq1_m_f16: m.function("k_dequant_iq1_m_f16")?,
             gather_rows_f32: m.function("k_gather_rows_f32")?,
             gather_rows_f16: m.function("k_gather_rows_f16")?,
@@ -159,24 +174,38 @@ impl Kernels {
             repack_iq1_m_soa16: m.function("k_repack_iq1_m_soa16")?,
             repack_iq2_xxs_soa16: m.function("k_repack_iq2_xxs_soa16")?,
             repack_iq2_xs_soa16: m.function("k_repack_iq2_xs_soa16")?,
+            repack_iq2_s_soa16: m.function("k_repack_iq2_s_soa16")?,
+            repack_iq3_xxs_soa16: m.function("k_repack_iq3_xxs_soa16")?,
             moe6_iq1_m_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq1_m_soa16_gate_up_swiglu_q8")?,
             moe6_iq1_m_soa16_down_p4: m.function("k_moe6_iq1_m_soa16_down_p4")?,
             moe6_iq2_xxs_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq2_xxs_soa16_gate_up_swiglu_q8")?,
             moe6_iq2_xxs_soa16_down_p4: m.function("k_moe6_iq2_xxs_soa16_down_p4")?,
             moe6_iq2_xs_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq2_xs_soa16_gate_up_swiglu_q8")?,
             moe6_iq2_xs_soa16_down_p4: m.function("k_moe6_iq2_xs_soa16_down_p4")?,
+            moe6_iq2_s_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq2_s_soa16_gate_up_swiglu_q8")?,
+            moe6_iq2_s_soa16_down_p4: m.function("k_moe6_iq2_s_soa16_down_p4")?,
+            moe6_iq3_xxs_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq3_xxs_soa16_gate_up_swiglu_q8")?,
+            moe6_iq3_xxs_soa16_down_p4: m.function("k_moe6_iq3_xxs_soa16_down_p4")?,
             moe_grouped_iq1_m_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq1_m_soa16_gate_up_swiglu_q8")?,
             moe_grouped_iq1_m_soa16_down_scatter_add: m.function("k_moe_grouped_iq1_m_soa16_down_scatter_add")?,
             moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_xxs_soa16_gate_up_swiglu_q8")?,
             moe_grouped_iq2_xxs_soa16_down_scatter_add: m.function("k_moe_grouped_iq2_xxs_soa16_down_scatter_add")?,
             moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_xs_soa16_gate_up_swiglu_q8")?,
             moe_grouped_iq2_xs_soa16_down_scatter_add: m.function("k_moe_grouped_iq2_xs_soa16_down_scatter_add")?,
+            moe_grouped_iq2_s_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq2_s_soa16_gate_up_swiglu_q8")?,
+            moe_grouped_iq2_s_soa16_down_scatter_add: m.function("k_moe_grouped_iq2_s_soa16_down_scatter_add")?,
+            moe_grouped_iq3_xxs_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq3_xxs_soa16_gate_up_swiglu_q8")?,
+            moe_grouped_iq3_xxs_soa16_down_scatter_add: m.function("k_moe_grouped_iq3_xxs_soa16_down_scatter_add")?,
             gemv_iq1_m_soa16_q8_1: m.function("k_gemv_iq1_m_soa16_q8_1")?,
             gemv_iq2_xxs_soa16_q8_1: m.function("k_gemv_iq2_xxs_soa16_q8_1")?,
             gemv_iq2_xs_soa16_q8_1: m.function("k_gemv_iq2_xs_soa16_q8_1")?,
+            gemv_iq2_s_soa16_q8_1: m.function("k_gemv_iq2_s_soa16_q8_1")?,
+            gemv_iq3_xxs_soa16_q8_1: m.function("k_gemv_iq3_xxs_soa16_q8_1")?,
             dequant_iq1_m_soa16_f16: m.function("k_dequant_iq1_m_soa16_f16")?,
             dequant_iq2_xxs_soa16_f16: m.function("k_dequant_iq2_xxs_soa16_f16")?,
             dequant_iq2_xs_soa16_f16: m.function("k_dequant_iq2_xs_soa16_f16")?,
+            dequant_iq2_s_soa16_f16: m.function("k_dequant_iq2_s_soa16_f16")?,
+            dequant_iq3_xxs_soa16_f16: m.function("k_dequant_iq3_xxs_soa16_f16")?,
         })
     }
 }
@@ -271,6 +300,13 @@ impl Dsv41Runtime {
         let max_chunk = DEFAULT_MAX_CHUNK;
         let mut moe = CpuMoeExperts::from_gguf(&model, &cfg, max_chunk)
             .map_err(|e| format!("failed initializing CpuMoeExperts: {e}"))?;
+        let detected_dax = moe.backing_is_dax();
+        let resolved_dax = match rt_cfg.backing_storage {
+            BackingStoragePolicy::Auto => detected_dax,
+            BackingStoragePolicy::Dax => true,
+            BackingStoragePolicy::PageCache => false,
+        };
+        moe.set_backing_is_dax(resolved_dax);
         let cpu_threads = rt_cfg.cpu_threads;
         let pool = Dsv41CpuPool::global(cpu_threads);
 
@@ -280,6 +316,10 @@ impl Dsv41Runtime {
         d_iq2xxs_grid.upload_async(&IQ2XXS_GRID, &stream)?;
         let d_iq2xs_grid = ctx.alloc_bytes(IQ2XS_GRID.len() * 8)?;
         d_iq2xs_grid.upload_async(&IQ2XS_GRID, &stream)?;
+        let d_iq2s_grid = ctx.alloc_bytes(IQ2S_GRID.len() * 8)?;
+        d_iq2s_grid.upload_async(&IQ2S_GRID, &stream)?;
+        let d_iq3xxs_grid = ctx.alloc_bytes(IQ3XXS_GRID.len() * 4)?;
+        d_iq3xxs_grid.upload_async(&IQ3XXS_GRID, &stream)?;
         let d_ksigns_iq2xs = ctx.alloc_bytes(KSIGNS_IQ2XS.len())?;
         d_ksigns_iq2xs.upload_async(&KSIGNS_IQ2XS, &stream)?;
 
@@ -289,17 +329,56 @@ impl Dsv41Runtime {
         let opt_r2_attn = rt_cfg.opt_r2_attn;
         let opt_r2_q80 = rt_cfg.opt_r2_q80;
         let opt_gpu_soa_req = rt_cfg.opt_gpu_soa;
+        let max_moe_blk_bytes = moe
+            .layers
+            .iter()
+            .flat_map(|l| [l.gate_ty, l.up_ty, l.down_ty])
+            .map(|ty| match ty {
+                GgmlType::IQ1_M => 56usize,
+                GgmlType::IQ2_XXS => 66usize,
+                GgmlType::IQ2_XS => 74usize,
+                GgmlType::IQ2_S => 82usize,
+                GgmlType::IQ3_XXS => 98usize,
+                _ => usize::MAX / 32,
+            })
+            .max()
+            .unwrap_or(74);
         let opt_gpu_soa = opt_gpu_soa_req
             && (cfg.n_ff_exp & 63) == 0
             && (cfg.n_embd & 63) == 0
             && (cfg.n_embd & 255) == 0
             && (cfg.n_ff_exp & 255) == 0
-            && 16 * (cfg.n_embd >> 8) * 74 <= 49152
-            && 16 * (cfg.n_ff_exp >> 8) * 74 <= 49152
+            && 16usize
+                .saturating_mul(cfg.n_embd >> 8)
+                .saturating_mul(max_moe_blk_bytes)
+                <= 49152
+            && 16usize
+                .saturating_mul(cfg.n_ff_exp >> 8)
+                .saturating_mul(max_moe_blk_bytes)
+                <= 49152
             && moe.layers.iter().all(|l| {
-                matches!(l.gate_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
-                    && matches!(l.up_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
-                    && matches!(l.down_ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+                matches!(
+                    l.gate_ty,
+                    GgmlType::IQ1_M
+                        | GgmlType::IQ2_XXS
+                        | GgmlType::IQ2_XS
+                        | GgmlType::IQ2_S
+                        | GgmlType::IQ3_XXS
+                ) && matches!(
+                    l.up_ty,
+                    GgmlType::IQ1_M
+                        | GgmlType::IQ2_XXS
+                        | GgmlType::IQ2_XS
+                        | GgmlType::IQ2_S
+                        | GgmlType::IQ3_XXS
+                ) && matches!(
+                    l.down_ty,
+                    GgmlType::IQ1_M
+                        | GgmlType::IQ2_XXS
+                        | GgmlType::IQ2_XS
+                        | GgmlType::IQ2_S
+                        | GgmlType::IQ3_XXS
+                )
             });
 
         let mut weight_bufs = Vec::new();
@@ -333,7 +412,9 @@ impl Dsv41Runtime {
                 buf.upload_async(raw, &stream)?;
             }
             *vram_sum += buf.bytes();
-            host_ranges.push((raw.as_ptr() as usize, raw.len()));
+            if !model.tensor_is_dax(name) {
+                host_ranges.push((raw.as_ptr() as usize, raw.len()));
+            }
             let buf_idx = bufs.len();
             bufs.push(buf);
             Ok(DevWeight {
@@ -592,27 +673,64 @@ impl Dsv41Runtime {
                 t_soa.elapsed().as_secs_f64() * 1000.0
             );
         }
-        if dspark_gguf_present
-            && rt_cfg.cpu_r4
-            && !rt_cfg.r4_eager
-            && rt_cfg.r4_max_mib == crate::cpu_iq::repack_r4::DEFAULT_R4_MAX_MIB
-        {
-            moe.set_r4_limits_mode_ext(
-                crate::dspark::DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024,
-                rt_cfg.r4_min_hits.max(1),
-                rt_cfg.r4_max_repack_nt,
-                rt_cfg.r4_async,
-                rt_cfg.r4_iq1m_nolut,
-            );
-            eprintln!(
-                "[ti-dsv41] pre-capped target CPU R4 arena to {} MiB for hybrid host-RAM headroom",
-                crate::dspark::DSPARK_HYBRID_TARGET_R4_MAX_MIB
-            );
+        let per_layer_vram = if vcache.enabled {
+            vcache.per_layer_resident_counts()
+        } else {
+            Vec::new()
+        };
+        let non_vram_r4_bytes = moe.non_vram_r4_footprint_bytes(&per_layer_vram);
+        let model_non_vram_r4_mib = if non_vram_r4_bytes > 0 {
+            Some((non_vram_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
+        } else {
+            None
+        };
+        let zone_a_avail_mib = linux_zone_a_mem_bytes().map(|(_, avail)| avail / (1024 * 1024));
+        let r4_plan = compute_r4_budget_plan(
+            &rt_cfg,
+            R4BudgetInput {
+                detected_dax,
+                dspark_active: dspark_gguf_present,
+                zone_a_avail_mib,
+                model_non_vram_r4_mib,
+            },
+        );
+        moe.set_backing_is_dax(r4_plan.effective_dax);
+        if rt_cfg.cpu_r4 && !rt_cfg.r4_eager {
+            let target_bytes = r4_plan.budget_mib.saturating_mul(1024 * 1024);
+            if target_bytes != moe.r4_budget_bytes() {
+                moe.set_r4_limits_mode_ext(
+                    target_bytes,
+                    rt_cfg.r4_min_hits.max(1),
+                    rt_cfg.r4_max_repack_nt,
+                    rt_cfg.r4_async,
+                    rt_cfg.r4_iq1m_nolut,
+                );
+            }
+            if r4_plan.effective_dax {
+                eprintln!(
+                    "[ti-dsv41] backing=fsdax R4 Zone-A budget={} MiB (node0_avail={:?} MiB, reserve={} MiB, dspark_res={} MiB, cold_win={} ep, step_cap={})",
+                    r4_plan.budget_mib,
+                    zone_a_avail_mib,
+                    rt_cfg.r4_zone_a_reserve_mib,
+                    r4_plan.dspark_reserved_mib,
+                    r4_plan.cold_window_epochs,
+                    r4_plan.cold_step_cap,
+                );
+            } else if dspark_gguf_present
+                && !rt_cfg.r4_max_mib_explicit
+                && rt_cfg.r4_max_mib == DEFAULT_R4_MAX_MIB
+            {
+                eprintln!(
+                    "[ti-dsv41] pre-capped target CPU R4 arena to {} MiB for hybrid host-RAM headroom",
+                    r4_plan.budget_mib
+                );
+            }
         }
         moe.set_r4_evict_policy(
             rt_cfg.r4_evict_min_age_epochs,
             rt_cfg.r4_evict_cooldown_epochs,
         );
+        moe.set_r4_cold_tail_policy(r4_plan.cold_window_epochs, r4_plan.cold_step_cap);
         if !rt_cfg.deterministic
             && rt_cfg.cpu_r4
             && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0)
@@ -799,6 +917,8 @@ impl Dsv41Runtime {
             d_iq1s_grid,
             d_iq2xxs_grid,
             d_iq2xs_grid,
+            d_iq2s_grid,
+            d_iq3xxs_grid,
             d_ksigns_iq2xs,
             layers,
             output_norm,
@@ -917,6 +1037,8 @@ impl Dsv41Runtime {
             GgmlType::IQ1_M => (&kernels.repack_iq1_m_soa16, 56usize),
             GgmlType::IQ2_XXS => (&kernels.repack_iq2_xxs_soa16, 66usize),
             GgmlType::IQ2_XS => (&kernels.repack_iq2_xs_soa16, 74usize),
+            GgmlType::IQ2_S => (&kernels.repack_iq2_s_soa16, 82usize),
+            GgmlType::IQ3_XXS => (&kernels.repack_iq3_xxs_soa16, 98usize),
             other => return Err(format!("unsupported SoA16 repack type {other:?}")),
         };
         let smem_bytes = (16 * nb * blk_bytes) as u32;
@@ -1004,6 +1126,7 @@ impl Dsv41Runtime {
         hysteresis: f32,
     ) -> Result<(), String> {
         let eff_promote = allow_promote && !self.deterministic;
+        let swaps_before = self.vcache.swaps;
         if !self.opt_gpu_soa || !self.vcache.enabled {
             self.vcache.record_and_maybe_promote(
                 il,
@@ -1015,6 +1138,16 @@ impl Dsv41Runtime {
                 decay,
                 hysteresis,
             )?;
+            let swaps_delta = self.vcache.swaps.saturating_sub(swaps_before);
+            if swaps_delta > 0 && self.moe.backing_is_dax() {
+                let expert_bytes = (self.moe.layers[il].gate_mat_bytes
+                    + self.moe.layers[il].up_mat_bytes
+                    + self.moe.layers[il].down_mat_bytes) as u64;
+                self.phase_telemetry.optane_dax_bytes_moved = self
+                    .phase_telemetry
+                    .optane_dax_bytes_moved
+                    .saturating_add(swaps_delta.saturating_mul(expert_bytes));
+            }
             return self.repack_pending_vcache_slots();
         }
         self.vcache.poll_completions(&self.moe)?;
@@ -1030,6 +1163,16 @@ impl Dsv41Runtime {
             decay,
             hysteresis,
         )?;
+        let swaps_delta = self.vcache.swaps.saturating_sub(swaps_before);
+        if swaps_delta > 0 && self.moe.backing_is_dax() {
+            let expert_bytes = (self.moe.layers[il].gate_mat_bytes
+                + self.moe.layers[il].up_mat_bytes
+                + self.moe.layers[il].down_mat_bytes) as u64;
+            self.phase_telemetry.optane_dax_bytes_moved = self
+                .phase_telemetry
+                .optane_dax_bytes_moved
+                .saturating_add(swaps_delta.saturating_mul(expert_bytes));
+        }
         self.repack_pending_vcache_slots()
     }
 

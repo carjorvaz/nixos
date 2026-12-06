@@ -7,6 +7,17 @@ pub const ENGRAM_ROW_DIM: usize = 96;
 pub const ENGRAM_ROW_BYTES: usize = 100;
 pub const ENGRAM_ROWS_PER_PAGE: u64 = 40;
 pub const ENGRAM_PAGE: u64 = 4096;
+pub const ENGRAM_PARALLEL_MIN_ROWS: usize = 4096;
+pub const ENGRAM_MAX_WORKERS: usize = 8;
+
+#[inline]
+pub fn engram_partition_range(n_rows: usize, tid: usize, n_workers: usize) -> (usize, usize) {
+    assert!(n_workers > 0);
+    assert!(tid < n_workers);
+    let start = (n_rows * tid) / n_workers;
+    let end = (n_rows * (tid + 1)) / n_workers;
+    (start, end)
+}
 
 const EMPTY64: u64 = u64::MAX;
 const PREFETCH_DIST: usize = 8;
@@ -90,6 +101,74 @@ pub fn engram_hash(
         let r2 = r1 ^ u2.wrapping_mul(mu[2]);
 
         let base = (i - t0) * cfg.n_cols;
+        let o = &mut row_ids[base..base + cfg.n_cols];
+        let v = &mut valid[base..base + cfg.n_cols];
+        for h in 0..cfg.n_head {
+            o[h] = ((r1 % primes[h]) as i64 + offs[h]) as u64;
+            o[cfg.n_head + h] =
+                ((r2 % primes[cfg.n_head + h]) as i64 + offs[cfg.n_head + h]) as u64;
+        }
+        v.fill(if dead { 0 } else { 1 });
+    }
+}
+
+pub fn engram_hash_batch(
+    cfg: &EngramCfg,
+    module: usize,
+    tok_histories: &[&[i32]],
+    positions: &[u32],
+    row_ids: &mut [u64],
+    valid: &mut [u8],
+) {
+    assert!(module < cfg.n_mod);
+    assert!(cfg.n_cols >= 2 * cfg.n_head);
+    assert!(cfg.mult.len() >= (module + 1) * 3);
+    assert!(cfg.primes.len() >= (module + 1) * cfg.n_cols);
+    assert!(cfg.offs.len() >= (module + 1) * cfg.n_cols);
+    let m = tok_histories.len();
+    assert_eq!(positions.len(), m);
+    assert_eq!(row_ids.len(), m * cfg.n_cols);
+    assert_eq!(valid.len(), m * cfg.n_cols);
+
+    let mu = &cfg.mult[module * 3..module * 3 + 3];
+    let primes = &cfg.primes[module * cfg.n_cols..(module + 1) * cfg.n_cols];
+    let offs = &cfg.offs[module * cfg.n_cols..(module + 1) * cfg.n_cols];
+    for h in 0..cfg.n_head {
+        assert!(primes[h] > 0 && primes[cfg.n_head + h] > 0);
+    }
+    let tm_len = cfg.token_map.len();
+    let pad = (cfg.pad_cid as i64) as u64;
+
+    let cid = |tok: &[i32], j: isize| -> i64 {
+        if j < 0 {
+            return -1;
+        }
+        let t = tok[j as usize];
+        if t >= 0 && (t as usize) < tm_len {
+            cfg.token_map[t as usize] as i64
+        } else {
+            -1
+        }
+    };
+
+    for i in 0..m {
+        let tok = tok_histories[i];
+        let pos = positions[i] as usize;
+        assert!(pos < tok.len());
+        let ii = pos as isize;
+        let c0 = cid(tok, ii);
+        let dead = c0 < 0;
+        let c1 = cid(tok, ii - 1);
+        let c2 = cid(tok, ii - 2);
+
+        let u0 = if dead { pad } else { c0 as u64 };
+        let u1 = if c1 < 0 { pad } else { c1 as u64 };
+        let u2 = if c2 < 0 { pad } else { c2 as u64 };
+
+        let r1 = u0.wrapping_mul(mu[0]) ^ u1.wrapping_mul(mu[1]);
+        let r2 = r1 ^ u2.wrapping_mul(mu[2]);
+
+        let base = i * cfg.n_cols;
         let o = &mut row_ids[base..base + cfg.n_cols];
         let v = &mut valid[base..base + cfg.n_cols];
         for h in 0..cfg.n_head {
@@ -461,6 +540,12 @@ impl EngramReader {
             fsdax_misses: 0,
         };
         let n = row_ids.len();
+        let cold = PREFETCH_DIST.min(n);
+        for &pf_id in &row_ids[..cold] {
+            if pf_id < self.max_row {
+                prefetch_row_100(self.row_ptr_unchecked(pf_id));
+            }
+        }
         for i in 0..n {
             if i + PREFETCH_DIST < n {
                 let pf_id = row_ids[i + PREFETCH_DIST];
@@ -490,6 +575,21 @@ impl EngramReader {
         Ok(stats)
     }
 
+    pub fn fetch_raw_range(
+        &self,
+        row_ids: &[u64],
+        out: &mut [u8],
+        start: usize,
+        end: usize,
+    ) -> Result<FetchStats, String> {
+        assert!(start <= end && end <= row_ids.len());
+        assert_eq!(out.len(), row_ids.len() * ENGRAM_ROW_BYTES);
+        self.fetch_raw(
+            &row_ids[start..end],
+            &mut out[start * ENGRAM_ROW_BYTES..end * ENGRAM_ROW_BYTES],
+        )
+    }
+
     pub fn fetch_and_dequant_f32(
         &self,
         row_ids: &[u64],
@@ -505,6 +605,15 @@ impl EngramReader {
             fsdax_misses: 0,
         };
         let n = row_ids.len();
+        let cold = PREFETCH_DIST.min(n);
+        for k in 0..cold {
+            if valid[k] != 0 {
+                let pf_id = row_ids[k];
+                if pf_id < self.max_row {
+                    prefetch_row_100(self.row_ptr_unchecked(pf_id));
+                }
+            }
+        }
         for i in 0..n {
             if i + PREFETCH_DIST < n && valid[i + PREFETCH_DIST] != 0 {
                 let pf_id = row_ids[i + PREFETCH_DIST];

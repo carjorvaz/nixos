@@ -227,6 +227,7 @@ impl Dsv41Runtime {
             .map_err(|e| format!("engram pread failed: {e}"))?;
         }
         self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream_pcie)?;
+        self.record_engram_dax_bytes(nt * n_cols, h_dim);
         self.phase_telemetry.pcie_bytes_moved = self
             .phase_telemetry
             .pcie_bytes_moved
@@ -574,6 +575,12 @@ impl Dsv41Runtime {
             .phase_telemetry
             .vram_bytes_moved
             .saturating_add(expert_bytes);
+        if self.moe.backing_is_dax() {
+            self.phase_telemetry.optane_dax_bytes_moved = self
+                .phase_telemetry
+                .optane_dax_bytes_moved
+                .saturating_add(expert_bytes);
+        }
         Ok(loc)
     }
 
@@ -1521,6 +1528,7 @@ impl Dsv41Runtime {
             + self.moe.layers[il].up_mat_bytes
             + self.moe.layers[il].down_mat_bytes) as u64;
         let run_cpu_bg = n_cpu > 0 && !self.pcie_misses.is_empty();
+        let r4_before = self.moe.r4_stats_snapshot();
         let t_cpu = Instant::now();
         if run_cpu_bg {
             let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
@@ -1679,10 +1687,7 @@ impl Dsv41Runtime {
                 .phase_telemetry
                 .cpu_moe_us
                 .saturating_add(cpu_us);
-            self.phase_telemetry.ddr4_bytes_moved = self
-                .phase_telemetry
-                .ddr4_bytes_moved
-                .saturating_add((n_cpu as u64).saturating_mul(expert_bytes));
+            self.record_cpu_moe_tier_telemetry(il, n_cpu, r4_before);
             let t_h2d = Instant::now();
             let moe_out_sl = unsafe { pin_slice::<f32>(&self.pin_moe_out, cur_len) };
             self.cur_f32.upload_at_async(0, moe_out_sl, &self.stream)?;
@@ -1960,6 +1965,7 @@ impl Dsv41Runtime {
                         .map_err(|e| format!("engram pread failed: {e}"))?;
                     }
                     self.engram_rows_dev[ei].upload_at_async(0, eng_out, &self.stream)?;
+                    self.record_engram_dax_bytes(sub_m * n_cols, h_dim);
                     self.phase_telemetry.pcie_bytes_moved = self
                         .phase_telemetry
                         .pcie_bytes_moved

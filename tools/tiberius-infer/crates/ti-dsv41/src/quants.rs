@@ -1,5 +1,6 @@
 use crate::tables::{
-    IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
+    KVALUES_IQ4NL,
 };
 
 pub const QK_K: usize = 256;
@@ -385,6 +386,72 @@ pub fn dequantize_row_iq1_m(raw: &[u8], out: &mut [f32]) {
     }
 }
 
+pub fn dequantize_row_iq2_s(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(out.len() % QK_K, 0);
+    let nb = out.len() / QK_K;
+    assert_eq!(raw.len(), nb * 82);
+
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * 82..(i + 1) * 82];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..34];
+        let signs = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let db = [
+                d * (0.5f32 + ((scales[ib32] & 0x0f) as f32)) * 0.25f32,
+                d * (0.5f32 + ((scales[ib32] >> 4) as f32)) * 0.25f32,
+            ];
+            let qh_b = qh[ib32] as usize;
+            for l in 0..4 {
+                let idx = (qs[4 * ib32 + l] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                let dl = db[l / 2];
+                for j in 0..8 {
+                    let s = if (sbyte & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = dl * (grid[j] as f32) * s;
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
+pub fn dequantize_row_iq3_xxs(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(out.len() % QK_K, 0);
+    let nb = out.len() / QK_K;
+    assert_eq!(raw.len(), nb * 98);
+
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * 98..(i + 1) * 98];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let scales_and_signs = &blk[66..98];
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let aux32 = u32::from_le_bytes(
+                scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
+            );
+            let db = d * (0.5f32 + ((aux32 >> 28) as f32)) * 0.5f32;
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                for j in 0..4 {
+                    let s1 = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    let s2 = if (signs & KMASK_IQ2XS[j + 4]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = db * (grid1[j] as f32) * s1;
+                    dst[y + j + 4] = db * (grid2[j] as f32) * s2;
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
 pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let nb = y.len();
     assert_eq!(raw_w.len(), nb * 66);
@@ -514,6 +581,92 @@ pub fn dot_iq1_m_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
         }
         sumf += d * yb.d * ((sumi1 as f32) + IQ1M_DELTA * (sumi2 as f32));
+    }
+    sumf
+}
+
+pub fn dot_iq2_s_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
+    let nb = y.len();
+    assert_eq!(raw_w.len(), nb * 82);
+    let mut sumf = 0.0f32;
+    for (i, yb) in y.iter().enumerate() {
+        let blk = &raw_w[i * 82..(i + 1) * 82];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d * 0.125f32;
+        let qs = &blk[2..34];
+        let signs = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let mut q8_off = 0usize;
+        let mut bsum = 0i32;
+        for ib32 in 0..(QK_K / 32) {
+            let ls1 = (2 * (scales[ib32] & 0x0f) + 1) as i32;
+            let ls2 = (2 * (scales[ib32] >> 4) + 1) as i32;
+            let qh_b = qh[ib32] as usize;
+            let mut sumi1 = 0i32;
+            for l in 0..2 {
+                let idx = (qs[4 * ib32 + l] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                for j in 0..8 {
+                    let g = grid[j] as i32;
+                    let v = yb.qs[q8_off + j] as i32;
+                    sumi1 += if (sbyte & KMASK_IQ2XS[j]) != 0 { -g * v } else { g * v };
+                }
+                q8_off += 8;
+            }
+            let mut sumi2 = 0i32;
+            for l in 2..4 {
+                let idx = (qs[4 * ib32 + l] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                for j in 0..8 {
+                    let g = grid[j] as i32;
+                    let v = yb.qs[q8_off + j] as i32;
+                    sumi2 += if (sbyte & KMASK_IQ2XS[j]) != 0 { -g * v } else { g * v };
+                }
+                q8_off += 8;
+            }
+            bsum += sumi1 * ls1 + sumi2 * ls2;
+        }
+        sumf += d * (bsum as f32);
+    }
+    sumf
+}
+
+pub fn dot_iq3_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
+    let nb = y.len();
+    assert_eq!(raw_w.len(), nb * 98);
+    let mut sumf = 0.0f32;
+    for (i, yb) in y.iter().enumerate() {
+        let blk = &raw_w[i * 98..(i + 1) * 98];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d * 0.25f32;
+        let qs = &blk[2..66];
+        let scales_and_signs = &blk[66..98];
+        let mut q8_off = 0usize;
+        let mut bsum = 0i32;
+        for ib32 in 0..(QK_K / 32) {
+            let aux32 = u32::from_le_bytes(
+                scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
+            );
+            let ls = (2 * (aux32 >> 28) + 1) as i32;
+            let mut sumi = 0i32;
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                for j in 0..4 {
+                    let g1 = grid1[j] as i32;
+                    let q1 = yb.qs[q8_off + j] as i32;
+                    sumi += if (signs & KMASK_IQ2XS[j]) != 0 { -g1 * q1 } else { g1 * q1 };
+                    let g2 = grid2[j] as i32;
+                    let q2 = yb.qs[q8_off + j + 4] as i32;
+                    sumi += if (signs & KMASK_IQ2XS[j + 4]) != 0 { -g2 * q2 } else { g2 * q2 };
+                }
+                q8_off += 8;
+            }
+            bsum += sumi * ls;
+        }
+        sumf += d * (bsum as f32);
     }
     sumf
 }

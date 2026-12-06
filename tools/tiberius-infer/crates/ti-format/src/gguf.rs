@@ -43,6 +43,7 @@ pub enum GgmlType {
     TQ1_0 = 34,
     TQ2_0 = 35,
     MXFP4 = 39,
+    Q2_0 = 42,
 }
 
 impl GgmlType {
@@ -75,6 +76,7 @@ impl GgmlType {
             34 => Ok(Self::TQ1_0),
             35 => Ok(Self::TQ2_0),
             39 => Ok(Self::MXFP4),
+            42 => Ok(Self::Q2_0),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported ggml_type id {v}"),
@@ -111,6 +113,7 @@ impl GgmlType {
             Self::TQ1_0 => (256, 54),
             Self::TQ2_0 => (256, 66),
             Self::MXFP4 => (32, 17),
+            Self::Q2_0 => (64, 18),
         }
     }
 
@@ -277,6 +280,7 @@ pub struct GgufShard {
     pub file: File,
     pub file_len: usize,
     pub mmap: Option<MmapFile>,
+    pub is_dax: bool,
     pub alignment: usize,
     pub data_start: usize,
     pub kv_count: u64,
@@ -617,13 +621,132 @@ fn align_up(pos: usize, align: usize) -> io::Result<usize> {
     }
 }
 
-fn default_no_mmap_limit_bytes() -> usize {
-    const DEFAULT_LIMIT: usize = 64usize << 30;
+const DEFAULT_NO_MMAP_LIMIT_BYTES: usize = 64usize << 30;
+
+fn env_no_mmap_limit_bytes() -> Option<usize> {
     std::env::var("TI_GGUF_NO_MMAP_GIB")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .map(|gib| gib.saturating_mul(1usize << 30))
-        .unwrap_or(DEFAULT_LIMIT)
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') * 64) + ((d1 - b'0') * 8) + (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mount_opts_is_dax(mount_opts: &str, super_opts: &str) -> bool {
+    let mut has_always = false;
+    for opt in mount_opts.split(',').chain(super_opts.split(',')) {
+        match opt {
+            "dax=never" | "dax=inode" => return false,
+            "dax" | "dax=always" => has_always = true,
+            _ => {}
+        }
+    }
+    has_always
+}
+
+pub fn parse_mountinfo_is_dax(mountinfo: &str, path: &Path) -> bool {
+    let Some(raw_target) = path.to_str() else {
+        return false;
+    };
+    if !raw_target.starts_with('/') {
+        return false;
+    }
+    let trimmed = raw_target.trim_end_matches('/');
+    let target = if trimmed.is_empty() { "/" } else { trimmed };
+
+    let mut best_len = 0usize;
+    let mut best_is_dax = false;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut lfields = left.split_ascii_whitespace();
+        let _mount_id = lfields.next();
+        let _parent_id = lfields.next();
+        let _dev = lfields.next();
+        let _root = lfields.next();
+        let Some(mp_raw) = lfields.next() else {
+            continue;
+        };
+        let Some(mount_opts) = lfields.next() else {
+            continue;
+        };
+        let mut rfields = right.split_ascii_whitespace();
+        let _fs_type = rfields.next();
+        let _source = rfields.next();
+        let super_opts = rfields.next().unwrap_or("");
+
+        let mp_unescaped = unescape_mountinfo_field(mp_raw);
+        let mp_trimmed = mp_unescaped.trim_end_matches('/');
+        let mp = if mp_trimmed.is_empty() {
+            "/"
+        } else {
+            mp_trimmed
+        };
+        let matched_len = if mp == "/" {
+            1usize
+        } else if target == mp {
+            mp.len()
+        } else if target.len() > mp.len()
+            && target.starts_with(mp)
+            && target.as_bytes()[mp.len()] == b'/'
+        {
+            mp.len()
+        } else {
+            continue;
+        };
+        if matched_len >= best_len {
+            best_len = matched_len;
+            best_is_dax = mount_opts_is_dax(mount_opts, super_opts);
+        }
+    }
+    best_is_dax
+}
+
+pub fn path_is_fsdax(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    return canon_parent.join(name);
+                }
+            }
+            path.to_path_buf()
+        });
+        match std::fs::read_to_string("/proc/self/mountinfo") {
+            Ok(text) => parse_mountinfo_is_dax(&text, &resolved),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -741,10 +864,21 @@ fn parse_shard_header(
 
 impl GgufModel {
     pub fn open(first_shard_path: &Path) -> io::Result<Self> {
-        Self::open_with_mmap_limit(first_shard_path, default_no_mmap_limit_bytes())
+        match env_no_mmap_limit_bytes() {
+            Some(limit) => Self::open_impl(first_shard_path, limit, false),
+            None => Self::open_impl(first_shard_path, DEFAULT_NO_MMAP_LIMIT_BYTES, true),
+        }
     }
 
     pub fn open_with_mmap_limit(first_shard_path: &Path, max_mmap_bytes: usize) -> io::Result<Self> {
+        Self::open_impl(first_shard_path, max_mmap_bytes, false)
+    }
+
+    fn open_impl(
+        first_shard_path: &Path,
+        max_mmap_bytes: usize,
+        allow_dax_bypass: bool,
+    ) -> io::Result<Self> {
         let shard_paths = resolve_split_shards(first_shard_path)?;
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut metadata = BTreeMap::new();
@@ -767,7 +901,9 @@ impl GgufModel {
                 ));
             }
 
-            let (mmap, parsed) = if file_len <= max_mmap_bytes {
+            let is_dax = path_is_fsdax(&spath);
+            let should_mmap = file_len <= max_mmap_bytes || (allow_dax_bypass && is_dax);
+            let (mmap, parsed) = if should_mmap {
                 let mmap = MmapFile::open(&spath)?;
                 let parsed = parse_shard_header(mmap.as_bytes(), &spath, shard_idx, file_len)?;
                 (Some(mmap), parsed)
@@ -839,6 +975,7 @@ impl GgufModel {
                 file,
                 file_len,
                 mmap,
+                is_dax,
                 alignment,
                 data_start,
                 kv_count,
@@ -897,5 +1034,27 @@ impl GgufModel {
         let info = self.tensors.get(name)?;
         let shard = &self.shards[info.shard_idx];
         Some((&shard.file, info.file_offset as u64, info.nbytes))
+    }
+
+    #[inline]
+    pub fn shard_is_dax(&self, shard_idx: usize) -> bool {
+        self.shards.get(shard_idx).is_some_and(|s| s.is_dax)
+    }
+
+    #[inline]
+    pub fn all_shards_dax(&self) -> bool {
+        !self.shards.is_empty() && self.shards.iter().all(|s| s.is_dax)
+    }
+
+    #[inline]
+    pub fn any_shard_dax(&self) -> bool {
+        self.shards.iter().any(|s| s.is_dax)
+    }
+
+    #[inline]
+    pub fn tensor_is_dax(&self, name: &str) -> bool {
+        self.tensors
+            .get(name)
+            .is_some_and(|info| self.shard_is_dax(info.shard_idx))
     }
 }

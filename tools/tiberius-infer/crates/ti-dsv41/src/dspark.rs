@@ -6434,24 +6434,59 @@ impl Dspark1017Runner {
 
         if rt.runtime_cfg.cpu_r4
             && !rt.runtime_cfg.r4_eager
-            && rt.runtime_cfg.r4_max_mib == DEFAULT_R4_MAX_MIB
-            && rt.moe.r4_budget_bytes() > DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024
+            && !rt.runtime_cfg.r4_max_mib_explicit
         {
-            rt.moe.set_r4_limits_mode_ext(
-                DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024,
-                rt.runtime_cfg.r4_min_hits.max(1),
-                rt.runtime_cfg.r4_max_repack_nt,
-                rt.runtime_cfg.r4_async,
-                rt.runtime_cfg.r4_iq1m_nolut,
-            );
-            rt.moe.set_r4_evict_policy(
-                rt.runtime_cfg.r4_evict_min_age_epochs,
-                rt.runtime_cfg.r4_evict_cooldown_epochs,
-            );
-            eprintln!(
-                "[dspark] capped target CPU R4 arena to {} MiB for hybrid host-RAM headroom",
-                DSPARK_HYBRID_TARGET_R4_MAX_MIB
-            );
+            if rt.moe.backing_is_dax() {
+                let per_layer_vram = if rt.vcache.enabled {
+                    rt.vcache.per_layer_resident_counts()
+                } else {
+                    Vec::new()
+                };
+                let non_vram_r4_bytes = rt.moe.non_vram_r4_footprint_bytes(&per_layer_vram);
+                let model_non_vram_r4_mib = if non_vram_r4_bytes > 0 {
+                    Some((non_vram_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
+                } else {
+                    None
+                };
+                let zone_a_avail_mib =
+                    crate::cpu_iq::repack_r4::linux_zone_a_mem_bytes()
+                        .map(|(_, avail)| avail / (1024 * 1024));
+                let current_r4_arena_mib = rt.moe.r4_arena_bytes() / (1024 * 1024);
+                let plan = crate::cpu_iq::repack_r4::compute_post_dspark_r4_budget_plan(
+                    &rt.runtime_cfg,
+                    current_r4_arena_mib,
+                    q2k_r4_cache.is_some(),
+                    zone_a_avail_mib,
+                    model_non_vram_r4_mib,
+                );
+                let target_bytes = plan.budget_mib.saturating_mul(1024 * 1024);
+                if rt.moe.r4_budget_bytes() > target_bytes {
+                    rt.moe.shrink_r4_budget_bytes(target_bytes);
+                    eprintln!(
+                        "[dspark] clamped FSDAX target CPU R4 arena in-place to {} MiB (preserving {} repacked experts)",
+                        plan.budget_mib,
+                        rt.moe.r4_repacked_experts(),
+                    );
+                }
+            } else if rt.runtime_cfg.r4_max_mib == DEFAULT_R4_MAX_MIB
+                && rt.moe.r4_budget_bytes() > DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024
+            {
+                rt.moe.set_r4_limits_mode_ext(
+                    DSPARK_HYBRID_TARGET_R4_MAX_MIB * 1024 * 1024,
+                    rt.runtime_cfg.r4_min_hits.max(1),
+                    rt.runtime_cfg.r4_max_repack_nt,
+                    rt.runtime_cfg.r4_async,
+                    rt.runtime_cfg.r4_iq1m_nolut,
+                );
+                rt.moe.set_r4_evict_policy(
+                    rt.runtime_cfg.r4_evict_min_age_epochs,
+                    rt.runtime_cfg.r4_evict_cooldown_epochs,
+                );
+                eprintln!(
+                    "[dspark] capped target CPU R4 arena to {} MiB for hybrid host-RAM headroom",
+                    DSPARK_HYBRID_TARGET_R4_MAX_MIB
+                );
+            }
         }
 
         let mut runner = Self {

@@ -671,22 +671,28 @@ impl Dsv41Vcache {
         let mut pinned_dma = PinnedHostDmaRegistry::new();
         let pin_mib = rt_cfg.effective_vcache_pin_mib();
         if let Some(mib) = pin_mib {
-            let n_reg = pinned_dma.try_register_moe_layers(
-                ctx,
-                moe,
-                n_expert,
-                mib.saturating_mul(1024 * 1024),
-            );
-            if n_reg == 0 && pinned_dma.failed_attempts > 0 {
+            if moe.backing_is_dax() {
                 eprintln!(
-                    "[ti-dsv41] vcache pinned zero-copy DMA unavailable (RLIMIT_MEMLOCK/driver); using pinned staging fallback"
+                    "[ti-dsv41] skipping vcache pinned zero-copy DMA registration on FSDAX backing"
                 );
-            } else if n_reg > 0 {
-                eprintln!(
-                    "[ti-dsv41] vcache pinned zero-copy DMA registered {} tensors ({:.2} GiB)",
-                    n_reg,
-                    pinned_dma.registered_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            } else {
+                let n_reg = pinned_dma.try_register_moe_layers(
+                    ctx,
+                    moe,
+                    n_expert,
+                    mib.saturating_mul(1024 * 1024),
                 );
+                if n_reg == 0 && pinned_dma.failed_attempts > 0 {
+                    eprintln!(
+                        "[ti-dsv41] vcache pinned zero-copy DMA unavailable (RLIMIT_MEMLOCK/driver); using pinned staging fallback"
+                    );
+                } else if n_reg > 0 {
+                    eprintln!(
+                        "[ti-dsv41] vcache pinned zero-copy DMA registered {} tensors ({:.2} GiB)",
+                        n_reg,
+                        pinned_dma.registered_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                }
             }
         }
 
@@ -818,20 +824,23 @@ impl Dsv41Vcache {
                 )?;
                 evs[bi].record(&self.copy_stream)?;
 
-                unsafe {
-                    for local in 0..count {
-                        let (il_u16, eid_u16) = p.slot_owner[s0 + local];
-                        let lr = &moe.layers[il_u16 as usize];
-                        let eid = eid_u16 as usize;
-                        madvise_dontneed(
-                            lr.gate_ptr.add(eid * lr.gate_mat_bytes),
-                            lr.gate_mat_bytes,
-                        );
-                        madvise_dontneed(lr.up_ptr.add(eid * lr.up_mat_bytes), lr.up_mat_bytes);
-                        madvise_dontneed(
-                            lr.down_ptr.add(eid * lr.down_mat_bytes),
-                            lr.down_mat_bytes,
-                        );
+                if !moe.backing_is_dax() {
+                    // SAFETY: slot_owner indices are valid (il, eid) pairs within moe backing mmaps.
+                    unsafe {
+                        for local in 0..count {
+                            let (il_u16, eid_u16) = p.slot_owner[s0 + local];
+                            let lr = &moe.layers[il_u16 as usize];
+                            let eid = eid_u16 as usize;
+                            madvise_dontneed(
+                                lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+                                lr.gate_mat_bytes,
+                            );
+                            madvise_dontneed(lr.up_ptr.add(eid * lr.up_mat_bytes), lr.up_mat_bytes);
+                            madvise_dontneed(
+                                lr.down_ptr.add(eid * lr.down_mat_bytes),
+                                lr.down_mat_bytes,
+                            );
+                        }
                     }
                 }
 

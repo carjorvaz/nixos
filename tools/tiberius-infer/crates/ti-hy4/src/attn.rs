@@ -166,6 +166,11 @@ pub fn attention_layer(
     )?;
     let kv_a_ln = weights.read_f32_vec(&format!("{pa}.kv_a_layernorm.weight"))?;
     let mut kv_normed = vec![0.0f32; MLA_KV_LORA];
+    let mut swa_kv_stage = if is_swa {
+        vec![0.0f32; t * MLA_ROW]
+    } else {
+        Vec::new()
+    };
     for tok in 0..t {
         let row = &kv_a[tok * MLA_ROW..(tok + 1) * MLA_ROW];
         rmsnorm_rows(&row[..MLA_KV_LORA], Some(&kv_a_ln), &mut kv_normed, MLA_KV_LORA, cfg.rms_eps);
@@ -179,7 +184,13 @@ pub fn attention_layer(
             round_slice_f16(&mut kv_normed);
             round_slice_f16(&mut k_pe);
         }
-        cache.write_kv_slot(p0 + tok, &kv_normed, &k_pe);
+        if is_swa {
+            let dst = &mut swa_kv_stage[tok * MLA_ROW..(tok + 1) * MLA_ROW];
+            dst[..MLA_KV_LORA].copy_from_slice(&kv_normed);
+            dst[MLA_KV_LORA..MLA_ROW].copy_from_slice(&k_pe);
+        } else {
+            cache.write_kv_slot(p0 + tok, &kv_normed, &k_pe);
+        }
     }
 
     let (kvb_rows, kvb_cols, kvb) = weights.dequant_matrix_f32(&format!("{pa}.kv_b_proj.weight"))?;
@@ -333,6 +344,10 @@ pub fn attention_layer(
 
     for tok in 0..t {
         let pos = p0 + tok;
+        if is_swa {
+            let staged = &swa_kv_stage[tok * MLA_ROW..(tok + 1) * MLA_ROW];
+            cache.write_kv_slot(pos, &staged[..MLA_KV_LORA], &staged[MLA_KV_LORA..MLA_ROW]);
+        }
         let (lo, hi_inc) = if is_swa {
             ((pos + 1).saturating_sub(cfg.window), pos)
         } else {

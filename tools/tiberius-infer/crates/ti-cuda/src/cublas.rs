@@ -112,11 +112,12 @@ impl LibCublas {
         }
         candidates.extend([
             "libcublas.so.12".to_string(),
+            "libcublas.so.13".to_string(),
             "libcublas.so".to_string(),
         ]);
         if let Ok(ldp) = std::env::var("LD_LIBRARY_PATH") {
             for dir in ldp.split(':').filter(|d| !d.is_empty()) {
-                for soname in ["libcublas.so.12", "libcublas.so"] {
+                for soname in ["libcublas.so.12", "libcublas.so.13", "libcublas.so"] {
                     let p = Path::new(dir).join(soname);
                     if p.exists() {
                         candidates.push(p.to_string_lossy().into_owned());
@@ -125,6 +126,7 @@ impl LibCublas {
             }
         }
         candidates.push("/run/opengl-driver/lib/libcublas.so.12".to_string());
+        candidates.push("/run/opengl-driver/lib/libcublas.so.13".to_string());
         for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
             if let Ok(home) = std::env::var(var) {
                 if home.is_empty() {
@@ -133,6 +135,8 @@ impl LibCublas {
                 for sub in [
                     "lib64/libcublas.so.12",
                     "lib/libcublas.so.12",
+                    "lib64/libcublas.so.13",
+                    "lib/libcublas.so.13",
                     "lib64/libcublas.so",
                     "lib/libcublas.so",
                 ] {
@@ -156,8 +160,10 @@ impl LibCublas {
             }
         }
         if handle.is_null() {
-            return Err("could not dlopen libcublas.so.12 (set CUBLAS_LIB or LD_LIBRARY_PATH)"
-                .to_string());
+            return Err(
+                "could not dlopen libcublas.so.12/.13 (set CUBLAS_LIB or LD_LIBRARY_PATH)"
+                    .to_string(),
+            );
         }
 
         unsafe {

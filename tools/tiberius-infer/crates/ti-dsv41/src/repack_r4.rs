@@ -5,17 +5,29 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ti_format::gguf::GgmlType;
 
-use crate::config::Dsv41RuntimeConfig;
+use crate::config::{BackingStoragePolicy, Dsv41RuntimeConfig};
 #[cfg(target_os = "linux")]
 use crate::config::NumaNode0Policy;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
-use crate::tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use crate::tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
 
 pub const DEFAULT_R4_MAX_MIB: usize = 12_288;
 
 pub const DEFAULT_R4_MIN_HITS: u32 = 2;
 
 pub const DEFAULT_R4_MAX_REPACK_NT: usize = 8;
+
+pub const DEFAULT_R4_DAX_CAP_MIB: usize = 112_640;
+
+pub const DEFAULT_R4_ZONE_A_RESERVE_MIB: usize = 14_336;
+
+pub const DEFAULT_R4_DSPARK_RESERVE_MIB: usize = 4_096;
+
+pub const DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS: u64 = 8_000;
+
+pub const DEFAULT_DAX_R4_COLD_STEP_CAP: u32 = 1;
+
+pub const LARGE_ARENA_SLAB_THRESHOLD: usize = 32usize << 30;
 
 #[inline]
 pub fn use_cpu_r4() -> bool {
@@ -87,12 +99,19 @@ pub fn numa_zone_a_available() -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumaBindOutcome {
+    Unbound,
+    BindOk,
+    PreferredFallback,
+}
+
 #[inline]
-pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
+pub fn mbind_prefer_node0_outcome(ptr: *mut u8, len: usize) -> NumaBindOutcome {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         if !numa_zone_a_available() || ptr.is_null() || len == 0 {
-            return false;
+            return NumaBindOutcome::Unbound;
         }
         #[cfg(target_arch = "x86_64")]
         const SYS_MBIND: isize = 237;
@@ -116,15 +135,16 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
 
         let start = (ptr as usize) & !(PAGE_SIZE - 1);
         let Some(raw_end) = (ptr as usize).checked_add(len) else {
-            return false;
+            return NumaBindOutcome::Unbound;
         };
         let end = align_up(raw_end, PAGE_SIZE);
         if end <= start {
-            return false;
+            return NumaBindOutcome::Unbound;
         }
         let nodemask: usize = 1usize;
         let maxnode: usize = 64;
         let flags: u32 = 0;
+        // SAFETY: start..end is a page-aligned valid anonymous mapping and nodemask points to a valid usize bitmask.
         let rc = unsafe {
             syscall(
                 SYS_MBIND,
@@ -137,8 +157,13 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
             )
         };
         if rc == 0 {
-            true
+            if mode == MPOL_BIND {
+                NumaBindOutcome::BindOk
+            } else {
+                NumaBindOutcome::PreferredFallback
+            }
         } else if mode == MPOL_BIND {
+            // SAFETY: start..end is a page-aligned valid anonymous mapping and nodemask points to a valid usize bitmask.
             let rc2 = unsafe {
                 syscall(
                     SYS_MBIND,
@@ -150,16 +175,259 @@ pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
                     flags,
                 )
             };
-            rc2 == 0
+            if rc2 == 0 {
+                NumaBindOutcome::PreferredFallback
+            } else {
+                NumaBindOutcome::Unbound
+            }
         } else {
-            false
+            NumaBindOutcome::Unbound
         }
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (ptr, len);
-        false
+        NumaBindOutcome::Unbound
     }
+}
+
+#[inline]
+pub fn mbind_prefer_node0(ptr: *mut u8, len: usize) -> bool {
+    mbind_prefer_node0_outcome(ptr, len) != NumaBindOutcome::Unbound
+}
+
+pub fn parse_node0_meminfo_bytes(text: &str) -> Option<(usize, usize)> {
+    let mut mem_total = 0usize;
+    let mut mem_free = 0usize;
+    let mut active_file = 0usize;
+    let mut inactive_file = 0usize;
+    let mut file_pages = 0usize;
+    let mut sreclaim = 0usize;
+    let mut has_split_file = false;
+    for line in text.lines() {
+        let parse_kb = |rest: &str| -> Option<usize> {
+            rest.split_whitespace()
+                .next()?
+                .parse::<usize>()
+                .ok()
+                .map(|v| v.saturating_mul(1024))
+        };
+        if let Some((_, rest)) = line.split_once("MemTotal:") {
+            mem_total = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("MemFree:") {
+            mem_free = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("Active(file):") {
+            active_file = parse_kb(rest).unwrap_or(0);
+            has_split_file = true;
+        } else if let Some((_, rest)) = line.split_once("Inactive(file):") {
+            inactive_file = parse_kb(rest).unwrap_or(0);
+            has_split_file = true;
+        } else if let Some((_, rest)) = line.split_once("FilePages:") {
+            file_pages = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("SReclaimable:") {
+            sreclaim = parse_kb(rest).unwrap_or(0);
+        }
+    }
+    if mem_total == 0 {
+        return None;
+    }
+    let reclaim_file = if has_split_file {
+        active_file.saturating_add(inactive_file)
+    } else {
+        file_pages
+    };
+    let avail = mem_free
+        .saturating_add(reclaim_file)
+        .saturating_add(sreclaim)
+        .min(mem_total);
+    Some((mem_total, avail))
+}
+
+pub fn parse_proc_meminfo_avail_bytes(text: &str) -> Option<(usize, usize)> {
+    let mut mem_total = 0usize;
+    let mut mem_avail = None;
+    let mut mem_free = 0usize;
+    let mut buffers = 0usize;
+    let mut cached = 0usize;
+    let mut sreclaim = 0usize;
+    for line in text.lines() {
+        let parse_kb = |rest: &str| -> Option<usize> {
+            rest.split_whitespace()
+                .next()?
+                .parse::<usize>()
+                .ok()
+                .map(|v| v.saturating_mul(1024))
+        };
+        if let Some((_, rest)) = line.split_once("MemTotal:") {
+            mem_total = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("MemAvailable:") {
+            mem_avail = parse_kb(rest);
+        } else if let Some((_, rest)) = line.split_once("MemFree:") {
+            mem_free = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("Buffers:") {
+            buffers = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("Cached:") {
+            cached = parse_kb(rest).unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("SReclaimable:") {
+            sreclaim = parse_kb(rest).unwrap_or(0);
+        }
+    }
+    if mem_total == 0 {
+        return None;
+    }
+    let avail = mem_avail
+        .unwrap_or_else(|| {
+            mem_free
+                .saturating_add(buffers)
+                .saturating_add(cached)
+                .saturating_add(sreclaim)
+        })
+        .min(mem_total);
+    Some((mem_total, avail))
+}
+
+pub fn linux_zone_a_mem_bytes() -> Option<(usize, usize)> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/sys/devices/system/node/node0/meminfo") {
+            if let Some(res) = parse_node0_meminfo_bytes(&s) {
+                return Some(res);
+            }
+        }
+        if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+            return parse_proc_meminfo_avail_bytes(&s);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R4BudgetInput {
+    pub detected_dax: bool,
+    pub dspark_active: bool,
+    pub zone_a_avail_mib: Option<usize>,
+    pub model_non_vram_r4_mib: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R4BudgetPlan {
+    pub effective_dax: bool,
+    pub budget_mib: usize,
+    pub cold_window_epochs: u64,
+    pub cold_step_cap: u32,
+    pub zone_a_capped: bool,
+    pub dspark_reserved_mib: usize,
+}
+
+pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) -> R4BudgetPlan {
+    let effective_dax = match cfg.backing_storage {
+        BackingStoragePolicy::Auto => input.detected_dax,
+        BackingStoragePolicy::Dax => true,
+        BackingStoragePolicy::PageCache => false,
+    };
+    let cold_window_epochs = cfg.r4_cold_window_epochs.unwrap_or(if effective_dax {
+        DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS
+    } else {
+        0
+    });
+    let cold_step_cap = cfg.r4_cold_step_cap.unwrap_or(if effective_dax {
+        DEFAULT_DAX_R4_COLD_STEP_CAP
+    } else {
+        0
+    });
+
+    if !cfg.cpu_r4 {
+        return R4BudgetPlan {
+            effective_dax,
+            budget_mib: 0,
+            cold_window_epochs,
+            cold_step_cap,
+            zone_a_capped: false,
+            dspark_reserved_mib: 0,
+        };
+    }
+
+    if cfg.r4_eager || cfg.r4_max_mib_explicit {
+        return R4BudgetPlan {
+            effective_dax,
+            budget_mib: cfg.r4_max_mib,
+            cold_window_epochs,
+            cold_step_cap,
+            zone_a_capped: false,
+            dspark_reserved_mib: 0,
+        };
+    }
+
+    if !effective_dax {
+        let budget_mib = if input.dspark_active && cfg.r4_max_mib == DEFAULT_R4_MAX_MIB {
+            crate::dspark::DSPARK_HYBRID_TARGET_R4_MAX_MIB
+        } else {
+            cfg.r4_max_mib
+        };
+        return R4BudgetPlan {
+            effective_dax: false,
+            budget_mib,
+            cold_window_epochs,
+            cold_step_cap,
+            zone_a_capped: false,
+            dspark_reserved_mib: 0,
+        };
+    }
+
+    let dspark_reserved_mib = if input.dspark_active {
+        DEFAULT_R4_DSPARK_RESERVE_MIB
+    } else {
+        0
+    };
+    let total_reserve_mib = cfg
+        .r4_zone_a_reserve_mib
+        .saturating_add(dspark_reserved_mib);
+    let (mut budget_mib, zone_a_capped) = match input.zone_a_avail_mib {
+        Some(avail_mib) => {
+            let headroom = avail_mib.saturating_sub(total_reserve_mib);
+            (
+                headroom.min(cfg.r4_dax_cap_mib),
+                headroom <= cfg.r4_dax_cap_mib,
+            )
+        }
+        None => (cfg.r4_max_mib.min(cfg.r4_dax_cap_mib), false),
+    };
+    if let Some(model_mib) = input.model_non_vram_r4_mib {
+        if model_mib > 0 {
+            budget_mib = budget_mib.min(model_mib);
+        }
+    }
+    R4BudgetPlan {
+        effective_dax: true,
+        budget_mib,
+        cold_window_epochs,
+        cold_step_cap,
+        zone_a_capped,
+        dspark_reserved_mib,
+    }
+}
+
+pub fn compute_post_dspark_r4_budget_plan(
+    cfg: &Dsv41RuntimeConfig,
+    current_r4_arena_mib: usize,
+    dspark_already_allocated: bool,
+    zone_a_avail_mib: Option<usize>,
+    model_non_vram_r4_mib: Option<usize>,
+) -> R4BudgetPlan {
+    let adjusted_avail = zone_a_avail_mib.map(|avail| avail.saturating_add(current_r4_arena_mib));
+    compute_r4_budget_plan(
+        cfg,
+        R4BudgetInput {
+            detected_dax: true,
+            dspark_active: !dspark_already_allocated,
+            zone_a_avail_mib: adjusted_avail,
+            model_non_vram_r4_mib,
+        },
+    )
 }
 
 #[inline]
@@ -189,7 +457,14 @@ pub fn madvise_willneed(ptr: *const u8, len: usize) {
 
 #[inline]
 pub const fn r4_supported(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::IQ1_M | GgmlType::IQ2_XXS | GgmlType::IQ2_XS)
+    matches!(
+        ty,
+        GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+    )
 }
 
 #[repr(C)]
@@ -229,10 +504,31 @@ pub struct BlockIq2XsR4 {
     pub d: [u16; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockIq2SR4 {
+    pub idx_lo: [[u8; 32]; 4],
+    pub signs: [[u8; 32]; 4],
+    pub qh: [[u8; 8]; 4],
+    pub sc: [[u8; 8]; 4],
+    pub d: [u16; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockIq3XxsR4 {
+    pub gidx: [[u8; 64]; 4],
+    pub signs: [[u8; 32]; 4],
+    pub sc4: [[u8; 4]; 4],
+    pub d: [u16; 4],
+}
+
 const _: () = assert!(core::mem::size_of::<BlockIq1MR4>() == 232);
 const _: () = assert!(core::mem::size_of::<BlockIq1MR4Nolut>() == 312);
 const _: () = assert!(core::mem::size_of::<BlockIq2XxsR4>() == 280);
 const _: () = assert!(core::mem::size_of::<BlockIq2XsR4>() == 312);
+const _: () = assert!(core::mem::size_of::<BlockIq2SR4>() == 328);
+const _: () = assert!(core::mem::size_of::<BlockIq3XxsR4>() == 408);
 
 impl Default for BlockIq1MR4 {
     fn default() -> Self {
@@ -279,6 +575,29 @@ impl Default for BlockIq2XsR4 {
     }
 }
 
+impl Default for BlockIq2SR4 {
+    fn default() -> Self {
+        Self {
+            idx_lo: [[0; 32]; 4],
+            signs: [[0; 32]; 4],
+            qh: [[0; 8]; 4],
+            sc: [[0; 8]; 4],
+            d: [0; 4],
+        }
+    }
+}
+
+impl Default for BlockIq3XxsR4 {
+    fn default() -> Self {
+        Self {
+            gidx: [[0; 64]; 4],
+            signs: [[0; 32]; 4],
+            sc4: [[0; 4]; 4],
+            d: [0; 4],
+        }
+    }
+}
+
 #[inline]
 pub const fn r4_block_bytes_ext(ty: GgmlType, iq1m_nolut: bool) -> Option<usize> {
     match ty {
@@ -291,6 +610,8 @@ pub const fn r4_block_bytes_ext(ty: GgmlType, iq1m_nolut: bool) -> Option<usize>
         }
         GgmlType::IQ2_XXS => Some(core::mem::size_of::<BlockIq2XxsR4>()),
         GgmlType::IQ2_XS => Some(core::mem::size_of::<BlockIq2XsR4>()),
+        GgmlType::IQ2_S => Some(core::mem::size_of::<BlockIq2SR4>()),
+        GgmlType::IQ3_XXS => Some(core::mem::size_of::<BlockIq3XxsR4>()),
         _ => None,
     }
 }
@@ -514,6 +835,77 @@ pub unsafe fn repack_iq2_xs_r4_range(
     }
 }
 
+pub unsafe fn repack_iq2_s_r4_range(
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockIq2SR4,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    let row_bytes = nb * 82;
+    debug_assert!(raw.len() >= nrows * row_bytes);
+    let raw_ptr = raw.as_ptr();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        let group_dst = dst.add(rg * nb);
+        for i in 0..nb {
+            let mut b = BlockIq2SR4::default();
+            for k in 0..valid_k {
+                let p = raw_ptr.add((r_base + k) * row_bytes + i * 82);
+                b.d[k] = (p as *const u16).read_unaligned();
+                core::ptr::copy_nonoverlapping(p.add(2), b.idx_lo[k].as_mut_ptr(), 32);
+                core::ptr::copy_nonoverlapping(p.add(34), b.signs[k].as_mut_ptr(), 32);
+                core::ptr::copy_nonoverlapping(p.add(66), b.qh[k].as_mut_ptr(), 8);
+                core::ptr::copy_nonoverlapping(p.add(74), b.sc[k].as_mut_ptr(), 8);
+            }
+            group_dst.add(i).write(b);
+        }
+    }
+}
+
+pub unsafe fn repack_iq3_xxs_r4_range(
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockIq3XxsR4,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    let row_bytes = nb * 98;
+    debug_assert!(raw.len() >= nrows * row_bytes);
+    let raw_ptr = raw.as_ptr();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        let group_dst = dst.add(rg * nb);
+        for i in 0..nb {
+            let mut b = BlockIq3XxsR4::default();
+            for k in 0..valid_k {
+                let p = raw_ptr.add((r_base + k) * row_bytes + i * 98);
+                b.d[k] = (p as *const u16).read_unaligned();
+                core::ptr::copy_nonoverlapping(p.add(2), b.gidx[k].as_mut_ptr(), 64);
+                let mut s8 = [0u8; 8];
+                for ib in 0..8 {
+                    let aux = (p.add(66 + ib * 4) as *const u32).read_unaligned();
+                    s8[ib] = (aux >> 28) as u8;
+                    for l in 0..4 {
+                        let s7 = ((aux >> (l * 7)) & 0x7f) as usize;
+                        b.signs[k][ib * 4 + l] = *KSIGNS_IQ2XS.get_unchecked(s7);
+                    }
+                }
+                for j in 0..4 {
+                    b.sc4[k][j] = (s8[2 * j] & 0x0f) | ((s8[2 * j + 1] & 0x0f) << 4);
+                }
+            }
+            group_dst.add(i).write(b);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn repack_matrix_r4_range_ext(
     ty: GgmlType,
@@ -563,6 +955,26 @@ pub unsafe fn repack_matrix_r4_range_ext(
                 nrows,
                 nb,
                 dst_bytes as *mut BlockIq2XsR4,
+                rg_start,
+                rg_end,
+            );
+        }
+        GgmlType::IQ2_S => {
+            repack_iq2_s_r4_range(
+                raw,
+                nrows,
+                nb,
+                dst_bytes as *mut BlockIq2SR4,
+                rg_start,
+                rg_end,
+            );
+        }
+        GgmlType::IQ3_XXS => {
+            repack_iq3_xxs_r4_range(
+                raw,
+                nrows,
+                nb,
+                dst_bytes as *mut BlockIq3XxsR4,
                 rg_start,
                 rg_end,
             );
@@ -656,6 +1068,7 @@ mod os_slab {
     const MADV_HUGEPAGE: i32 = 14;
     pub const THP_SIZE: usize = 2 * 1024 * 1024;
     pub const MAX_SLAB_BYTES: usize = 64 * 1024 * 1024;
+    pub const MAX_SLAB_BYTES_LARGE: usize = 256 * 1024 * 1024;
 
     extern "C" {
         fn mmap(
@@ -676,19 +1089,30 @@ mod os_slab {
         pub base: *mut u8,
         pub cap: usize,
         pub used: usize,
+        pub numa_outcome: super::NumaBindOutcome,
     }
 
     unsafe impl Send for Slab {}
 
     impl Slab {
-        pub fn new_bounded(min_bytes: usize, max_slab_budget: usize) -> Self {
-            let max_cap = align_up(max_slab_budget.min(MAX_SLAB_BYTES).max(min_bytes), THP_SIZE);
+        pub fn new_bounded(
+            min_bytes: usize,
+            max_slab_budget: usize,
+            arena_max_bytes: usize,
+        ) -> Self {
+            let max_slab = if arena_max_bytes >= super::LARGE_ARENA_SLAB_THRESHOLD {
+                MAX_SLAB_BYTES_LARGE
+            } else {
+                MAX_SLAB_BYTES
+            };
+            let max_cap = align_up(max_slab_budget.min(max_slab).max(min_bytes), THP_SIZE);
             let target = (min_bytes.saturating_mul(8))
-                .clamp(THP_SIZE, MAX_SLAB_BYTES)
+                .clamp(THP_SIZE, max_slab)
                 .min(max_cap)
                 .max(min_bytes);
             let cap = align_up(target, THP_SIZE);
             let raw_len = cap + THP_SIZE;
+            // SAFETY: anonymous private mmap with kernel-chosen address and non-zero length.
             let raw_ptr = unsafe {
                 mmap(
                     core::ptr::null_mut(),
@@ -705,13 +1129,14 @@ mod os_slab {
                 "ThpArena mmap failed for {raw_len} bytes"
             );
             let base = align_up(raw_ptr as usize, THP_SIZE) as *mut u8;
-            let _ = super::mbind_prefer_node0(base, cap);
+            let numa_outcome = super::mbind_prefer_node0_outcome(base, cap);
             Self {
                 raw_ptr,
                 raw_len,
                 base,
                 cap,
                 used: 0,
+                numa_outcome,
             }
         }
 
@@ -743,12 +1168,17 @@ mod os_slab {
         pub base: *mut u8,
         pub cap: usize,
         pub used: usize,
+        pub numa_outcome: super::NumaBindOutcome,
     }
 
     unsafe impl Send for Slab {}
 
     impl Slab {
-        pub fn new_bounded(min_bytes: usize, max_slab_budget: usize) -> Self {
+        pub fn new_bounded(
+            min_bytes: usize,
+            max_slab_budget: usize,
+            _arena_max_bytes: usize,
+        ) -> Self {
             let max_cap = align_up(max_slab_budget.min(MAX_SLAB_BYTES).max(min_bytes), 64);
             let target = (min_bytes.saturating_mul(4))
                 .clamp(MIN_SLAB_BYTES, MAX_SLAB_BYTES)
@@ -756,6 +1186,7 @@ mod os_slab {
                 .max(min_bytes);
             let cap = align_up(target, 64);
             let layout = std::alloc::Layout::from_size_align(cap, 64).unwrap();
+            // SAFETY: layout has non-zero cap aligned to 64 bytes.
             let base = unsafe { std::alloc::alloc(layout) };
             assert!(!base.is_null(), "ThpArena alloc failed for {cap} bytes");
             Self {
@@ -763,6 +1194,7 @@ mod os_slab {
                 base,
                 cap,
                 used: 0,
+                numa_outcome: super::NumaBindOutcome::Unbound,
             }
         }
 
@@ -781,7 +1213,9 @@ mod os_slab {
 pub struct ThpArena {
     slabs: Mutex<Vec<os_slab::Slab>>,
     allocated_bytes: AtomicUsize,
-    max_bytes: usize,
+    max_bytes: AtomicUsize,
+    numa_bind_ok_slabs: AtomicUsize,
+    numa_fallback_slabs: AtomicUsize,
 }
 
 unsafe impl Send for ThpArena {}
@@ -796,18 +1230,22 @@ impl ThpArena {
         Self {
             slabs: Mutex::new(Vec::new()),
             allocated_bytes: AtomicUsize::new(0),
-            max_bytes,
+            max_bytes: AtomicUsize::new(max_bytes),
+            numa_bind_ok_slabs: AtomicUsize::new(0),
+            numa_fallback_slabs: AtomicUsize::new(0),
         }
     }
 
     pub fn try_alloc_aligned64(&self, bytes: usize) -> Option<*mut u8> {
         let req = align_up(bytes.max(64), 64);
-        if self.allocated_bytes.load(Ordering::Relaxed).saturating_add(req) > self.max_bytes {
+        let max_b = self.max_bytes.load(Ordering::Relaxed);
+        if self.allocated_bytes.load(Ordering::Relaxed).saturating_add(req) > max_b {
             return None;
         }
         let mut slabs = self.slabs.lock().unwrap();
+        let max_b = self.max_bytes.load(Ordering::Acquire);
         let used_total = self.allocated_bytes.load(Ordering::Relaxed);
-        if used_total.saturating_add(req) > self.max_bytes {
+        if used_total.saturating_add(req) > max_b {
             return None;
         }
         if let Some(last) = slabs.last_mut() {
@@ -819,13 +1257,30 @@ impl ThpArena {
             }
             last.advise_hugepage();
         }
-        let remaining = self.max_bytes - used_total;
-        let mut slab = os_slab::Slab::new_bounded(req, remaining);
+        let remaining = max_b - used_total;
+        let mut slab = os_slab::Slab::new_bounded(req, remaining, max_b);
+        match slab.numa_outcome {
+            NumaBindOutcome::BindOk => {
+                self.numa_bind_ok_slabs.fetch_add(1, Ordering::Relaxed);
+            }
+            NumaBindOutcome::PreferredFallback => {
+                self.numa_fallback_slabs.fetch_add(1, Ordering::Relaxed);
+            }
+            NumaBindOutcome::Unbound => {}
+        }
         let ptr = slab.base;
         slab.used = req;
         slabs.push(slab);
         self.allocated_bytes.store(used_total + req, Ordering::Relaxed);
         Some(ptr)
+    }
+
+    #[inline]
+    pub fn numa_bind_stats(&self) -> (usize, usize) {
+        (
+            self.numa_bind_ok_slabs.load(Ordering::Relaxed),
+            self.numa_fallback_slabs.load(Ordering::Relaxed),
+        )
     }
 
     pub fn alloc_aligned64(&self, bytes: usize) -> *mut u8 {
@@ -840,7 +1295,12 @@ impl ThpArena {
 
     #[inline]
     pub fn max_bytes(&self) -> usize {
-        self.max_bytes
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn shrink_max_bytes(&self, new_max: usize) -> usize {
+        self.max_bytes.fetch_min(new_max, Ordering::AcqRel)
     }
 
     pub fn slab_count(&self) -> usize {
@@ -933,6 +1393,7 @@ struct R4ExpertSlot {
     state: AtomicU8,
     hits: AtomicU32,
     last_use: AtomicU64,
+    last_miss_epoch: AtomicU64,
     ptrs: UnsafeCell<R4ExpertPtrs>,
 }
 
@@ -945,6 +1406,7 @@ impl R4ExpertSlot {
             state: AtomicU8::new(SLOT_EMPTY),
             hits: AtomicU32::new(0),
             last_use: AtomicU64::new(0),
+            last_miss_epoch: AtomicU64::new(0),
             ptrs: UnsafeCell::new(R4ExpertPtrs::default()),
         }
     }
@@ -1378,6 +1840,7 @@ struct ProfilePrewarmState {
     n_embd: usize,
     n_ff_exp: usize,
     iq1m_nolut: bool,
+    backing_is_dax: bool,
     table: Arc<R4SlotTable>,
     arena: Arc<ThpArena>,
     cancel: AtomicBool,
@@ -1496,6 +1959,9 @@ impl ProfilePrewarmState {
     }
 
     fn prefetch_pair(&self, p_idx: usize) {
+        if self.backing_is_dax {
+            return;
+        }
         if let Some(&(il, eid)) = self.pairs.get(p_idx) {
             if let Some(lr) = self.layers.get(il) {
                 // SAFETY: eid < n_expert and layer pointers span n_expert * mat_bytes in backing mmap.
@@ -1750,6 +2216,24 @@ impl AsyncStagePlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct R4CacheSnapshot {
+    pub hits: usize,
+    pub cold_raw: usize,
+    pub budget_raw: usize,
+    pub cold_bypasses: usize,
+    pub raw_repack_reads: usize,
+    pub evictions: usize,
+    pub repacked_experts: usize,
+    pub arena_bytes: usize,
+    pub budget_bytes: usize,
+    pub numa_bind_ok_slabs: usize,
+    pub numa_fallback_slabs: usize,
+    pub backing_is_dax: bool,
+    pub cold_window_epochs: u64,
+    pub cold_step_cap: u32,
+}
+
 pub struct R4ExpertCache {
     n_embd: usize,
     n_ff_exp: usize,
@@ -1759,6 +2243,9 @@ pub struct R4ExpertCache {
     iq1m_nolut: bool,
     evict_min_age_epochs: u64,
     evict_cooldown_epochs: u64,
+    cold_hit_window_epochs: u64,
+    cold_step_hit_cap: u32,
+    backing_is_dax: bool,
     table: Arc<R4SlotTable>,
     arena: Arc<ThpArena>,
     staging_pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -1766,6 +2253,8 @@ pub struct R4ExpertCache {
     r4_hits: AtomicUsize,
     raw_fallbacks_cold: AtomicUsize,
     raw_fallbacks_budget: AtomicUsize,
+    raw_fallbacks_cold_bypass: AtomicUsize,
+    raw_repack_reads: AtomicUsize,
 }
 
 unsafe impl Send for R4ExpertCache {}
@@ -1777,18 +2266,23 @@ impl Drop for R4ExpertCache {
             let hits = self.r4_hits.load(Ordering::Relaxed);
             let cold = self.raw_fallbacks_cold.load(Ordering::Relaxed);
             let bud = self.raw_fallbacks_budget.load(Ordering::Relaxed);
+            let bypass = self.raw_fallbacks_cold_bypass.load(Ordering::Relaxed);
             let tot = hits + cold + bud;
             let pct = if tot > 0 { (hits as f64) * 100.0 / (tot as f64) } else { 0.0 };
             let used_mib = (self.arena.allocated_bytes() as f64) / (1024.0 * 1024.0);
             let cap_mib = (self.arena.max_bytes() as f64) / (1024.0 * 1024.0);
             let evicts = self.table.evictions.load(Ordering::Relaxed);
+            let (numa_ok, numa_fb) = self.arena.numa_bind_stats();
             eprintln!(
-                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (min_hits={} max_nt={} async={} iq1m_nolut={} numa0={}) | hits={hits} ({pct:.1}%) cold_raw={cold} budget_raw={bud} evicts={evicts}",
+                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (dax={} min_hits={} max_nt={} async={} iq1m_nolut={} cold_win={} step_cap={} numa0={} bind_ok={numa_ok} bind_fb={numa_fb}) | hits={hits} ({pct:.1}%) cold_raw={cold} cold_bypass={bypass} budget_raw={bud} evicts={evicts}",
                 self.repacked_experts(),
+                self.backing_is_dax as u8,
                 self.min_hits,
                 self.max_repack_nt,
                 self.async_repack as u8,
                 self.iq1m_nolut as u8,
+                self.cold_hit_window_epochs,
+                self.cold_step_hit_cap,
                 numa_zone_a_available() as u8,
             );
         }
@@ -1877,6 +2371,9 @@ impl R4ExpertCache {
             iq1m_nolut,
             evict_min_age_epochs: DEFAULT_R4_EVICT_MIN_AGE_EPOCHS,
             evict_cooldown_epochs: DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
+            cold_hit_window_epochs: 0,
+            cold_step_hit_cap: 0,
+            backing_is_dax: false,
             table: Arc::new(R4SlotTable::new(n_layers, n_expert)),
             arena: Arc::new(ThpArena::with_max_bytes(max_bytes)),
             staging_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_ASYNC_IN_FLIGHT))),
@@ -1884,6 +2381,8 @@ impl R4ExpertCache {
             r4_hits: AtomicUsize::new(0),
             raw_fallbacks_cold: AtomicUsize::new(0),
             raw_fallbacks_budget: AtomicUsize::new(0),
+            raw_fallbacks_cold_bypass: AtomicUsize::new(0),
+            raw_repack_reads: AtomicUsize::new(0),
         }
     }
 
@@ -1896,6 +2395,43 @@ impl R4ExpertCache {
     pub fn set_evict_policy(&mut self, min_age_epochs: u64, cooldown_epochs: u64) {
         self.evict_min_age_epochs = min_age_epochs.max(1);
         self.evict_cooldown_epochs = cooldown_epochs;
+    }
+
+    pub fn with_cold_tail_policy(mut self, window_epochs: u64, step_hit_cap: u32) -> Self {
+        self.cold_hit_window_epochs = window_epochs;
+        self.cold_step_hit_cap = step_hit_cap;
+        self
+    }
+
+    pub fn set_cold_tail_policy(&mut self, window_epochs: u64, step_hit_cap: u32) {
+        self.cold_hit_window_epochs = window_epochs;
+        self.cold_step_hit_cap = step_hit_cap;
+    }
+
+    #[inline]
+    pub fn cold_hit_window_epochs(&self) -> u64 {
+        self.cold_hit_window_epochs
+    }
+
+    #[inline]
+    pub fn cold_step_hit_cap(&self) -> u32 {
+        self.cold_step_hit_cap
+    }
+
+    #[inline]
+    pub fn backing_is_dax(&self) -> bool {
+        self.backing_is_dax
+    }
+
+    #[inline]
+    pub fn set_backing_is_dax(&mut self, is_dax: bool) {
+        self.backing_is_dax = is_dax;
+    }
+
+    #[inline]
+    pub fn shrink_budget_bytes(&self, new_max_bytes: usize) -> bool {
+        let prev = self.arena.shrink_max_bytes(new_max_bytes);
+        new_max_bytes < prev
     }
 
     #[inline]
@@ -1933,6 +2469,7 @@ impl R4ExpertCache {
         }
         let entry = ev.resident.swap_remove(idx);
         slot.hits.store(0, Ordering::Relaxed);
+        slot.last_miss_epoch.store(0, Ordering::Relaxed);
         self.table.repacked_experts.fetch_sub(1, Ordering::Relaxed);
         if entry.base_ptr != 0 && entry.cap_bytes > 0 {
             ev.free_slots.push((entry.base_ptr, entry.cap_bytes));
@@ -2058,6 +2595,77 @@ impl R4ExpertCache {
     }
 
     #[inline]
+    pub fn record_cold_bypass(&self, count: usize) {
+        if count > 0 {
+            self.raw_fallbacks_cold_bypass
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_raw_repack_reads(&self, count: usize) {
+        if count > 0 {
+            self.raw_repack_reads.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn cold_bypasses(&self) -> usize {
+        self.raw_fallbacks_cold_bypass.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> R4CacheSnapshot {
+        let (numa_bind_ok_slabs, numa_fallback_slabs) = self.arena.numa_bind_stats();
+        R4CacheSnapshot {
+            hits: self.r4_hits.load(Ordering::Relaxed),
+            cold_raw: self.raw_fallbacks_cold.load(Ordering::Relaxed),
+            budget_raw: self.raw_fallbacks_budget.load(Ordering::Relaxed),
+            cold_bypasses: self.raw_fallbacks_cold_bypass.load(Ordering::Relaxed),
+            raw_repack_reads: self.raw_repack_reads.load(Ordering::Relaxed),
+            evictions: self.table.evictions.load(Ordering::Relaxed),
+            repacked_experts: self.table.repacked_experts.load(Ordering::Relaxed),
+            arena_bytes: self.arena.allocated_bytes(),
+            budget_bytes: self.arena.max_bytes(),
+            numa_bind_ok_slabs,
+            numa_fallback_slabs,
+            backing_is_dax: self.backing_is_dax,
+            cold_window_epochs: self.cold_hit_window_epochs,
+            cold_step_cap: self.cold_step_hit_cap,
+        }
+    }
+
+    #[inline]
+    fn touch_miss_hits(&self, slot: &R4ExpertSlot, m_tok: usize, cap_target: u32) -> u32 {
+        let raw_delta = m_tok.clamp(1, u32::MAX as usize) as u32;
+        let delta = if self.cold_step_hit_cap > 0 {
+            raw_delta.min(self.cold_step_hit_cap)
+        } else {
+            raw_delta
+        };
+        if self.cold_hit_window_epochs > 0 {
+            let cur_ep = self.table.layer_epoch.load(Ordering::Relaxed);
+            let prev_stamped = slot
+                .last_miss_epoch
+                .swap(cur_ep.saturating_add(1), Ordering::Relaxed);
+            if prev_stamped != 0
+                && cur_ep.saturating_sub(prev_stamped - 1) > self.cold_hit_window_epochs
+            {
+                slot.hits.store(delta, Ordering::Relaxed);
+                return delta;
+            }
+        }
+        let prev = slot.hits.load(Ordering::Relaxed);
+        if prev < cap_target {
+            slot.hits
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+        } else {
+            prev
+        }
+    }
+
+    #[inline]
     pub fn n_expert(&self) -> usize {
         self.table.n_expert
     }
@@ -2141,6 +2749,7 @@ impl R4ExpertCache {
                             .is_ok()
                         {
                             vslot.hits.store(0, Ordering::Relaxed);
+                            vslot.last_miss_epoch.store(0, Ordering::Relaxed);
                             self.table.repacked_experts.fetch_sub(1, Ordering::Relaxed);
                             self.table.evictions.fetch_add(1, Ordering::Relaxed);
                             self.table.next_evict_epoch.store(
@@ -2200,14 +2809,8 @@ impl R4ExpertCache {
         need_bytes: usize,
     ) -> bool {
         let slot = self.slot(il, eid);
-        let delta = m_tok.clamp(1, u32::MAX as usize) as u32;
         let evict_req = self.evict_min_hits();
-        let prev = slot.hits.load(Ordering::Relaxed);
-        let hits_now = if prev < evict_req {
-            slot.hits.fetch_add(delta, Ordering::Relaxed).saturating_add(delta)
-        } else {
-            prev
-        };
+        let hits_now = self.touch_miss_hits(slot, m_tok, evict_req);
         if hits_now < self.min_hits {
             return false;
         }
@@ -2496,13 +3099,7 @@ impl R4ExpertCache {
                 continue;
             }
             if use_hit_gate {
-                let delta = m_tok.clamp(1, u32::MAX as usize) as u32;
-                let prev = slot.hits.load(Ordering::Relaxed);
-                let hits_now = if prev < self.min_hits {
-                    slot.hits.fetch_add(delta, Ordering::Relaxed).saturating_add(delta)
-                } else {
-                    prev
-                };
+                let hits_now = self.touch_miss_hits(slot, m_tok, self.min_hits);
                 if hits_now < self.min_hits {
                     continue;
                 }
@@ -2608,6 +3205,7 @@ impl R4ExpertCache {
             slot.state.store(SLOT_READY, Ordering::Release);
         }
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
+        self.raw_repack_reads.fetch_add(n, Ordering::Relaxed);
         batch.published = true;
         let _lk = self.table.wait_mu.lock().unwrap();
         self.table.wait_cv.notify_all();
@@ -2827,6 +3425,7 @@ impl R4ExpertCache {
             }
         }
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
+        self.raw_repack_reads.fetch_add(n, Ordering::Relaxed);
         batch.published = true;
         let _lk = self.table.wait_mu.lock().unwrap();
         self.table.wait_cv.notify_all();
@@ -2837,6 +3436,16 @@ impl R4ExpertCache {
         layers: Vec<RawLayerDesc>,
         pairs: Vec<(usize, usize)>,
         max_arena_bytes: usize,
+    ) -> Option<R4BgPrewarmHandle> {
+        self.start_bg_prewarm_ext(layers, pairs, max_arena_bytes, self.backing_is_dax)
+    }
+
+    pub unsafe fn start_bg_prewarm_ext(
+        &self,
+        layers: Vec<RawLayerDesc>,
+        pairs: Vec<(usize, usize)>,
+        max_arena_bytes: usize,
+        backing_is_dax: bool,
     ) -> Option<R4BgPrewarmHandle> {
         let cap_bytes = max_arena_bytes.min(self.arena.max_bytes());
         if pairs.is_empty() || self.arena.allocated_bytes() >= cap_bytes {
@@ -2850,6 +3459,7 @@ impl R4ExpertCache {
             n_embd: self.n_embd,
             n_ff_exp: self.n_ff_exp,
             iq1m_nolut: self.iq1m_nolut,
+            backing_is_dax,
             table: Arc::clone(&self.table),
             arena: Arc::clone(&self.arena),
             cancel: AtomicBool::new(false),
@@ -2870,6 +3480,33 @@ impl R4ExpertCache {
     pub fn expert_r4_bytes_checked(&self, s: &RawLayerSlices<'_>) -> Option<usize> {
         let desc = self.validate_layer_slices(s).ok()?;
         self.expert_r4_bytes(&desc)
+    }
+
+    pub fn prewarm_pairs_checked(
+        &self,
+        pairs: &[(usize, usize)],
+        layers: &[RawLayerSlices<'_>],
+        max_arena_bytes: usize,
+    ) -> Result<usize, String> {
+        if layers.len() > self.table.n_layers {
+            return Err(format!(
+                "prewarm_pairs_checked layers len {} > {}",
+                layers.len(),
+                self.table.n_layers
+            ));
+        }
+        let mut descs = Vec::with_capacity(layers.len());
+        for s in layers {
+            descs.push(self.validate_layer_slices(s)?);
+        }
+        let batch = self.claim_prewarm_pairs(pairs, &descs, max_arena_bytes);
+        let claimed = batch.claimed_len();
+        for idx in 0..batch.total_items() {
+            // SAFETY: validate_layer_slices verified slice bounds and batch chunks write disjoint ThpArena slices.
+            unsafe { batch.run_item(idx) };
+        }
+        self.publish_prewarm_batch(batch);
+        Ok(claimed)
     }
 }
 
@@ -3128,6 +3765,144 @@ pub unsafe fn matmul_iq2_xs_r4_scalar(
                             let w = gv[j] as i32;
                             let q = yb.qs[gg * 8 + j] as i32;
                             sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
+                        }
+                        acc += scale * sumi;
+                    }
+                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                }
+            }
+        }
+        for t in 0..m_tok {
+            for k in k0..k1 {
+                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+            }
+        }
+    }
+}
+
+pub unsafe fn matmul_iq2_s_r4_scalar(
+    mat: *const BlockIq2SR4,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if row_start >= row_end {
+        return;
+    }
+    let rg_start = row_start / 4;
+    let rg_end = (row_end + 3) / 4;
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let k0 = row_start.saturating_sub(r_base);
+        let k1 = (row_end - r_base).min(4);
+        let g = mat.add(rg * nb);
+        let mut sums = [[0.0f32; 4]; 32];
+
+        for i in 0..nb {
+            let b = &*g.add(i);
+            let yb_base = packed.add(i * m_tok);
+            let mut wd = [0.0f32; 4];
+            let mut ls = [[0i32; 16]; 4];
+            for k in k0..k1 {
+                wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
+                for j in 0..8 {
+                    ls[k][2 * j] = 2 * ((b.sc[k][j] & 0x0f) as i32) + 1;
+                    ls[k][2 * j + 1] = 2 * ((b.sc[k][j] >> 4) as i32) + 1;
+                }
+            }
+            for t in 0..m_tok {
+                let yb = &*yb_base.add(t);
+                for k in k0..k1 {
+                    let mut acc = 0i32;
+                    for ib in 0..8 {
+                        let qh_b = b.qh[k][ib] as usize;
+                        for l in 0..4 {
+                            let gg = ib * 4 + l;
+                            let idx = (b.idx_lo[k][gg] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                            let gv = IQ2S_GRID[idx].to_le_bytes();
+                            let sm = b.signs[k][gg];
+                            let scale = ls[k][gg / 2];
+                            let mut sumi = 0i32;
+                            for j in 0..8 {
+                                let w = gv[j] as i32;
+                                let q = yb.qs[gg * 8 + j] as i32;
+                                sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
+                            }
+                            acc += scale * sumi;
+                        }
+                    }
+                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                }
+            }
+        }
+        for t in 0..m_tok {
+            for k in k0..k1 {
+                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+            }
+        }
+    }
+}
+
+pub unsafe fn matmul_iq3_xxs_r4_scalar(
+    mat: *const BlockIq3XxsR4,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if row_start >= row_end {
+        return;
+    }
+    let rg_start = row_start / 4;
+    let rg_end = (row_end + 3) / 4;
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let k0 = row_start.saturating_sub(r_base);
+        let k1 = (row_end - r_base).min(4);
+        let g = mat.add(rg * nb);
+        let mut sums = [[0.0f32; 4]; 32];
+
+        for i in 0..nb {
+            let b = &*g.add(i);
+            let yb_base = packed.add(i * m_tok);
+            let mut wd = [0.0f32; 4];
+            let mut ls = [[0i32; 8]; 4];
+            for k in k0..k1 {
+                wd[k] = f16_to_f32(b.d[k]) * 0.25f32;
+                for j in 0..4 {
+                    ls[k][2 * j] = 2 * ((b.sc4[k][j] & 0x0f) as i32) + 1;
+                    ls[k][2 * j + 1] = 2 * ((b.sc4[k][j] >> 4) as i32) + 1;
+                }
+            }
+            for t in 0..m_tok {
+                let yb = &*yb_base.add(t);
+                for k in k0..k1 {
+                    let mut acc = 0i32;
+                    for ib in 0..8 {
+                        let scale = ls[k][ib];
+                        let mut sumi = 0i32;
+                        for l in 0..4 {
+                            let gg = ib * 4 + l;
+                            let g1 = IQ3XXS_GRID[b.gidx[k][gg * 2] as usize].to_le_bytes();
+                            let g2 = IQ3XXS_GRID[b.gidx[k][gg * 2 + 1] as usize].to_le_bytes();
+                            let sm = b.signs[k][gg];
+                            for j in 0..4 {
+                                let w1 = g1[j] as i32;
+                                let q1 = yb.qs[gg * 8 + j] as i32;
+                                sumi += if ((sm >> j) & 1) != 0 { -w1 * q1 } else { w1 * q1 };
+                                let w2 = g2[j] as i32;
+                                let q2 = yb.qs[gg * 8 + j + 4] as i32;
+                                sumi += if ((sm >> (j + 4)) & 1) != 0 { -w2 * q2 } else { w2 * q2 };
+                            }
                         }
                         acc += scale * sumi;
                     }

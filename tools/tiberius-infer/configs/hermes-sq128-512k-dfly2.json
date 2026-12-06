@@ -1,0 +1,40 @@
+{
+  "name": "hermes-sq128-512k-dfly2",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "hy4-flash",
+  "reps": 6,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "log_path": "/tmp/ti_hermes-sq128-512k-dfly2.log",
+  "env": {
+    "TI_CPU_SPIN_US": "10000"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--strata", "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata",
+    "--engram", "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
+    "--expert-profile", "/optane-pool/hy4-expert-profile.bin",
+    "--preload-experts",
+    "--threads", "11",
+    "--vram-experts-mib", "15360",
+    "--vcache-frac", "0.94",
+    "--vcache-decay", "0.985",
+    "--vcache-max-swaps", "1",
+    "--moe-act", "hi",
+    "--kv-q8",
+    "--max-slots", "4",
+    "--max-kv-tokens", "524288",
+    "--dsa-kv-host",
+    "--prefill-chunk", "2048",
+    "--prefill-cpu-frac", "0.75",
+    "--draft", "dfly2",
+    "--dfly-max-k", "5",
+    "--dfly-conf", "0.40",
+    "--port", "8080"
+  ]
+}

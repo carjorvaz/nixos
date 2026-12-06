@@ -9,7 +9,7 @@ use ti_format::gguf::{GgmlType, GgufModel};
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
     madvise_willneed, r4_block_bytes_ext, r4_supported, use_cpu_r4, use_r4_eager, R4BgPrewarmHandle,
-    R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
+    R4CacheSnapshot, R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
 };
 use crate::cpu_iq::{
     fmadd_scaled_f32, matmul_r4_m1_slice_ext, matmul_r4_packed_ptr_ext, matmul_rows_m1_slice,
@@ -31,9 +31,13 @@ struct SubBatch {
     mid_off: usize,
 }
 
+const MAX_TAPER_CHUNKS: usize = 128;
+
 #[derive(Clone, Copy)]
 struct DownRowPlan {
     n_chunks: usize,
+    tapered: bool,
+    ends: [u32; MAX_TAPER_CHUNKS],
     q_rg: usize,
     rem_rg: usize,
     fixed_chunk: usize,
@@ -45,7 +49,53 @@ impl DownRowPlan {
     fn new(d: usize, n_workers: usize, max_chunk: usize) -> Self {
         if d % 4 == 0 && n_workers > 1 && max_chunk >= 4 {
             let ng = d / 4;
+            let max_rg = max_chunk / 4;
             let min_chunks = (d + max_chunk - 1) / max_chunk;
+            if max_rg >= 4 && min_chunks >= 2 * n_workers {
+                let min_rg = (max_rg / 4).max(1);
+                let tail_target = (ng / 4).max(n_workers * min_rg).min(ng);
+                let head_rg = ng - tail_target;
+                let mut ends = [0u32; MAX_TAPER_CHUNKS];
+                let mut n_chunks = 0usize;
+                let mut acc = 0usize;
+                while acc + max_rg <= head_rg && n_chunks + 1 < MAX_TAPER_CHUNKS {
+                    acc += max_rg;
+                    ends[n_chunks] = (acc * 4) as u32;
+                    n_chunks += 1;
+                }
+                let rem_start = ng - acc;
+                let mut ok = true;
+                let mut rem = rem_start;
+                while rem > 0 {
+                    if n_chunks + 1 == MAX_TAPER_CHUNKS {
+                        if rem > max_rg {
+                            ok = false;
+                            break;
+                        }
+                        acc += rem;
+                        ends[n_chunks] = (acc * 4) as u32;
+                        n_chunks += 1;
+                        break;
+                    }
+                    let want = min_rg + ((max_rg - min_rg) * rem) / rem_start;
+                    let take = want.clamp(min_rg, max_rg).min(rem);
+                    acc += take;
+                    rem -= take;
+                    ends[n_chunks] = (acc * 4) as u32;
+                    n_chunks += 1;
+                }
+                if ok && n_chunks > 0 && acc == ng {
+                    return Self {
+                        n_chunks,
+                        tapered: true,
+                        ends,
+                        q_rg: 0,
+                        rem_rg: 0,
+                        fixed_chunk: 0,
+                        d,
+                    };
+                }
+            }
             let aligned = ((min_chunks + n_workers - 1) / n_workers) * n_workers;
             if aligned > 0 && aligned <= ng {
                 let q_rg = ng / aligned;
@@ -54,6 +104,8 @@ impl DownRowPlan {
                 if max_rows <= max_chunk {
                     return Self {
                         n_chunks: aligned,
+                        tapered: false,
+                        ends: [0; MAX_TAPER_CHUNKS],
                         q_rg,
                         rem_rg,
                         fixed_chunk: 0,
@@ -64,6 +116,8 @@ impl DownRowPlan {
         }
         Self {
             n_chunks: (d + max_chunk - 1) / max_chunk,
+            tapered: false,
+            ends: [0; MAX_TAPER_CHUNKS],
             q_rg: 0,
             rem_rg: 0,
             fixed_chunk: max_chunk,
@@ -73,7 +127,14 @@ impl DownRowPlan {
 
     #[inline]
     fn range(&self, ci: usize) -> (usize, usize) {
-        if self.fixed_chunk > 0 {
+        if self.tapered {
+            let r0 = if ci == 0 {
+                0
+            } else {
+                self.ends[ci - 1] as usize
+            };
+            (r0, self.ends[ci] as usize)
+        } else if self.fixed_chunk > 0 {
             let r0 = ci * self.fixed_chunk;
             (r0, (r0 + self.fixed_chunk).min(self.d))
         } else {
@@ -141,6 +202,34 @@ struct BgMoeArgs {
     out_len: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertQuantSupport {
+    pub ty: GgmlType,
+    pub cpu_raw: bool,
+    pub cpu_r4: bool,
+    pub gpu_raw: bool,
+    pub gpu_soa16: bool,
+}
+
+#[inline]
+pub const fn expert_quant_support(ty: GgmlType) -> ExpertQuantSupport {
+    let supported = matches!(
+        ty,
+        GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+    );
+    ExpertQuantSupport {
+        ty,
+        cpu_raw: supported,
+        cpu_r4: supported,
+        gpu_raw: supported,
+        gpu_soa16: supported,
+    }
+}
+
 pub struct LayerMoERef {
     pub gate_ptr: *const u8,
     pub gate_ty: GgmlType,
@@ -170,7 +259,7 @@ impl LayerMoERef {
     }
 
     #[inline]
-    fn supports_r4(&self) -> bool {
+    pub(crate) fn supports_r4(&self) -> bool {
         r4_supported(self.gate_ty) && r4_supported(self.up_ty) && r4_supported(self.down_ty)
     }
 }
@@ -247,6 +336,7 @@ impl OwnedCpuMoe {
             n_ff_exp: ff,
             top_k: 6,
             n_expert: n_exp,
+            backing_is_dax: false,
             use_r4,
             r4_cache,
             r4_bg_prewarm: None,
@@ -294,6 +384,7 @@ pub struct CpuMoeExperts {
     pub n_ff_exp: usize,
     pub top_k: usize,
     n_expert: usize,
+    backing_is_dax: bool,
     use_r4: bool,
     r4_cache: Option<R4ExpertCache>,
     r4_bg_prewarm: Option<R4BgPrewarmHandle>,
@@ -319,15 +410,28 @@ pub struct CpuMoeExperts {
 impl CpuMoeExperts {
     pub fn from_gguf(m: &GgufModel, cfg: &Dsv41Config, max_batch: usize) -> io::Result<Self> {
         let mut layers = Vec::with_capacity(cfg.block_count);
+        let mut all_routed_dax = cfg.block_count > 0;
         for il in 0..cfg.block_count {
-            let get_exp = |kind: &str| -> io::Result<(*const u8, GgmlType, usize)> {
+            let mut get_exp = |kind: &str| -> io::Result<(*const u8, GgmlType, usize)> {
                 let name = format!("blk.{il}.ffn_{kind}_exps.weight");
                 let info = m.tensor_info(&name).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, format!("missing {name}"))
                 })?;
+                if !expert_quant_support(info.ggml_type).cpu_raw {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "{name} uses unsupported routed quant {:?} (supported: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS)",
+                            info.ggml_type
+                        ),
+                    ));
+                }
                 let bytes = m.tensor_bytes(&name).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("bad bytes {name}"))
                 })?;
+                if !m.tensor_is_dax(&name) {
+                    all_routed_dax = false;
+                }
                 let per_exp = bytes.len() / cfg.n_expert;
                 Ok((bytes.as_ptr(), info.ggml_type, per_exp))
             };
@@ -349,9 +453,12 @@ impl CpuMoeExperts {
 
         let r4_on = use_cpu_r4();
         let r4_cache = if r4_on {
-            let cache = R4ExpertCache::new(cfg.block_count, cfg.n_expert, cfg.n_embd, cfg.n_ff_exp);
+            let mut cache =
+                R4ExpertCache::new(cfg.block_count, cfg.n_expert, cfg.n_embd, cfg.n_ff_exp);
+            cache.set_backing_is_dax(all_routed_dax);
             if use_r4_eager() {
                 let descs: Vec<RawLayerDesc> = layers.iter().map(LayerMoERef::as_raw_desc).collect();
+                // SAFETY: layers point into live mmap slices for the duration of repack_all_eager.
                 unsafe { cache.repack_all_eager(&descs) };
             }
             Some(cache)
@@ -368,6 +475,7 @@ impl CpuMoeExperts {
             n_ff_exp: cfg.n_ff_exp,
             top_k: cfg.n_expert_used,
             n_expert: cfg.n_expert,
+            backing_is_dax: all_routed_dax,
             use_r4: r4_on,
             r4_cache,
             r4_bg_prewarm: None,
@@ -405,12 +513,14 @@ impl CpuMoeExperts {
     pub fn set_use_r4(&mut self, enabled: bool) {
         self.use_r4 = enabled;
         if enabled && self.r4_cache.is_none() {
-            self.r4_cache = Some(R4ExpertCache::new(
+            let mut cache = R4ExpertCache::new(
                 self.layers.len(),
                 self.n_expert,
                 self.n_embd,
                 self.n_ff_exp,
-            ));
+            );
+            cache.set_backing_is_dax(self.backing_is_dax);
+            self.r4_cache = Some(cache);
         }
     }
 
@@ -442,6 +552,10 @@ impl CpuMoeExperts {
             .r4_cache
             .as_ref()
             .map(|c| (c.evict_min_age_epochs(), c.evict_cooldown_epochs()));
+        let prev_cold = self
+            .r4_cache
+            .as_ref()
+            .map(|c| (c.cold_hit_window_epochs(), c.cold_step_hit_cap()));
         let mut cache = R4ExpertCache::with_limits_mode_ext(
             self.layers.len(),
             self.n_expert,
@@ -453,8 +567,12 @@ impl CpuMoeExperts {
             async_repack,
             iq1m_nolut,
         );
+        cache.set_backing_is_dax(self.backing_is_dax);
         if let Some((min_age, cd)) = prev_evict {
             cache.set_evict_policy(min_age, cd);
+        }
+        if let Some((win, cap)) = prev_cold {
+            cache.set_cold_tail_policy(win, cap);
         }
         self.r4_cache = Some(cache);
     }
@@ -463,6 +581,55 @@ impl CpuMoeExperts {
         if let Some(ref mut cache) = self.r4_cache {
             cache.set_evict_policy(min_age_epochs, cooldown_epochs);
         }
+    }
+
+    pub fn set_r4_cold_tail_policy(&mut self, window_epochs: u64, step_hit_cap: u32) {
+        if let Some(ref mut cache) = self.r4_cache {
+            cache.set_cold_tail_policy(window_epochs, step_hit_cap);
+        }
+    }
+
+    #[inline]
+    pub fn backing_is_dax(&self) -> bool {
+        self.backing_is_dax
+    }
+
+    pub fn set_backing_is_dax(&mut self, is_dax: bool) {
+        self.backing_is_dax = is_dax;
+        if let Some(ref mut cache) = self.r4_cache {
+            cache.set_backing_is_dax(is_dax);
+        }
+    }
+
+    pub fn shrink_r4_budget_bytes(&mut self, new_max_bytes: usize) -> bool {
+        let shrunk = self
+            .r4_cache
+            .as_ref()
+            .is_some_and(|c| c.shrink_budget_bytes(new_max_bytes));
+        if self.r4_arena_bytes() >= new_max_bytes {
+            self.stop_r4_prewarm();
+        }
+        shrunk
+    }
+
+    #[inline]
+    pub fn r4_stats_snapshot(&self) -> R4CacheSnapshot {
+        self.r4_cache
+            .as_ref()
+            .map_or_else(R4CacheSnapshot::default, R4ExpertCache::snapshot)
+    }
+
+    pub fn non_vram_r4_footprint_bytes(&self, per_layer_vram_slots: &[usize]) -> usize {
+        let mut total = 0usize;
+        for (il, lr) in self.layers.iter().enumerate() {
+            let vram_n = per_layer_vram_slots.get(il).copied().unwrap_or(0);
+            let cpu_n = self.n_expert.saturating_sub(vram_n);
+            let per_exp = self
+                .r4_expert_bytes(il)
+                .unwrap_or(lr.gate_mat_bytes + lr.up_mat_bytes + lr.down_mat_bytes);
+            total = total.saturating_add(cpu_n.saturating_mul(per_exp));
+        }
+        total
     }
 
     #[inline]
@@ -541,7 +708,11 @@ impl CpuMoeExperts {
 
         if sync_cap > 0 && sync_time_budget_ms > 0 {
             const PREWARM_BATCH: usize = 8;
+            let skip_madvise = self.backing_is_dax;
             let prefetch_slice = |sl: &[(usize, usize)]| {
+                if skip_madvise {
+                    return;
+                }
                 for &(il, eid) in sl {
                     let lr = &descs[il];
                     // SAFETY: eid < n_expert and layer pointers span n_expert * mat_bytes in backing mmap.
@@ -587,16 +758,18 @@ impl CpuMoeExperts {
 
         let mut bg_queued = 0usize;
         if bg_cap > cache.arena_bytes() && cursor < pairs.len() && pool.n_threads() > 1 {
+            let max_bg_pairs = n_layers.saturating_mul(n_exp);
             let rem: Vec<(usize, usize)> = pairs[cursor..]
                 .iter()
                 .copied()
                 .filter(|&(il, eid)| !cache.is_ready(il, eid))
-                .take(4096)
+                .take(max_bg_pairs)
                 .collect();
             bg_queued = rem.len();
             if !rem.is_empty() {
                 // SAFETY: self.stop_r4_prewarm() runs in Dsv41Runtime::drop and CpuMoeExperts::drop before mmap unmap.
-                self.r4_bg_prewarm = unsafe { cache.start_bg_prewarm(descs, rem, bg_cap) };
+                self.r4_bg_prewarm =
+                    unsafe { cache.start_bg_prewarm_ext(descs, rem, bg_cap, self.backing_is_dax) };
                 if self.r4_bg_prewarm.is_some() {
                     pool.wake_idle_workers();
                 } else {
@@ -705,7 +878,9 @@ impl CpuMoeExperts {
         let mut hits_cnt = 0usize;
         let mut cold_cnt = 0usize;
         let mut budget_cnt = 0usize;
+        let mut cold_bypass_cnt = 0usize;
         let min_hits = cache.min_hits();
+        let evict_min_hits = cache.evict_min_hits();
         for &(eid, m_tok) in &self.r4_reqs {
             if let Some(ptrs) = cache.get_ready(il, eid) {
                 self.r4_ptrs.push(ptrs);
@@ -721,18 +896,26 @@ impl CpuMoeExperts {
                         self.r4_async_candidates.push(eid);
                     }
                 }
-                if allow_repack && cache.slot_hits(il, eid) >= min_hits {
-                    if cache.arena_bytes().saturating_add(need_bytes) > cache.budget_bytes() {
+                let slot_h = cache.slot_hits(il, eid);
+                if allow_repack && slot_h >= min_hits {
+                    if in_evict_mode {
                         budget_cnt += 1;
+                        if slot_h < evict_min_hits {
+                            cold_bypass_cnt += 1;
+                        }
                     } else {
                         cold_cnt += 1;
                     }
                 } else {
                     cold_cnt += 1;
+                    if allow_repack {
+                        cold_bypass_cnt += 1;
+                    }
                 }
             }
         }
         cache.record_stats(hits_cnt, cold_cnt, budget_cnt);
+        cache.record_cold_bypass(cold_bypass_cnt);
         any_r4
     }
 
@@ -751,6 +934,7 @@ impl CpuMoeExperts {
                 exec_pool.parallel_for(plan.copy_items(), &plan, |p, idx| unsafe {
                     p.run_copy_item(idx);
                 });
+                cache.record_raw_repack_reads(1);
                 plan.enqueue();
                 enqueued = true;
             }

@@ -12,7 +12,7 @@
   "run_anthropic": true,
   "log_path": "/tmp/ti_best-sq128-dfly2.log",
   "env": {
-    "TI_CPU_SPIN_US": "2500"
+    "TI_CPU_SPIN_US": "10000"
   },
   "launch_cmd": [
     "ti-server",
@@ -20,17 +20,18 @@
     "--engram", "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
     "--expert-profile", "/optane-pool/hy4-expert-profile.bin",
     "--preload-experts",
-    "--threads", "12",
-    "--vram-experts-mib", "14336",
-    "--vcache-frac", "0.74",
+    "--threads", "11",
+    "--vram-experts-mib", "15360",
+    "--vcache-frac", "0.94",
     "--vcache-decay", "0.985",
-    "--vcache-max-swaps", "2",
+    "--vcache-max-swaps", "1",
     "--moe-act", "hi",
-    "--max-kv-tokens", "36864",
+    "--max-slots", "8",
+    "--max-kv-tokens", "33280",
     "--prefill-chunk", "2048",
     "--prefill-cpu-frac", "0.75",
     "--draft", "dfly2",
-    "--dfly-max-k", "3",
+    "--dfly-max-k", "5",
     "--dfly-conf", "0.40",
     "--port", "8080"
   ]

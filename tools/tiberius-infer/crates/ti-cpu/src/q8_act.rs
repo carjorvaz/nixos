@@ -24,22 +24,75 @@ impl Default for BlockQ8_1G64 {
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
+pub struct ActSb {
+    pub xj: [[i8; 64]; 4],
+    pub xd: [f32; 16],
+    pub xs4: [f32; 16],
+    pub xjb: [[i8; 64]; 4],
+    pub xdb: [f32; 16],
+}
+
+impl Default for ActSb {
+    fn default() -> Self {
+        Self {
+            xj: [[0; 64]; 4],
+            xd: [0.0; 16],
+            xs4: [0.0; 16],
+            xjb: [[0; 64]; 4],
+            xdb: [0.0; 16],
+        }
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct ActSbLo {
+    pub xj: [[i8; 64]; 4],
+    pub xd: [f32; 16],
+    pub xs4: [f32; 16],
+}
+
+impl Default for ActSbLo {
+    fn default() -> Self {
+        Self {
+            xj: [[0; 64]; 4],
+            xd: [0.0; 16],
+            xs4: [0.0; 16],
+        }
+    }
+}
+
+pub const ACT_SB_HI_STRIDE: usize = core::mem::size_of::<ActSb>();
+pub const ACT_SB_LO_STRIDE: usize = core::mem::size_of::<ActSbLo>();
+pub const ACT_SB_XJ_OFF: usize = 0;
+pub const ACT_SB_XD_OFF: usize = 256;
+pub const ACT_SB_XS4_OFF: usize = 320;
+pub const ACT_SB_XJB_OFF: usize = 384;
+pub const ACT_SB_XDB_OFF: usize = 640;
+
+const _: () = {
+    assert!(ACT_SB_HI_STRIDE == 704);
+    assert!(ACT_SB_LO_STRIDE == 384);
+    assert!(core::mem::offset_of!(ActSb, xj) == ACT_SB_XJ_OFF);
+    assert!(core::mem::offset_of!(ActSb, xd) == ACT_SB_XD_OFF);
+    assert!(core::mem::offset_of!(ActSb, xs4) == ACT_SB_XS4_OFF);
+    assert!(core::mem::offset_of!(ActSb, xjb) == ACT_SB_XJB_OFF);
+    assert!(core::mem::offset_of!(ActSb, xdb) == ACT_SB_XDB_OFF);
+    assert!(core::mem::offset_of!(ActSbLo, xj) == ACT_SB_XJ_OFF);
+    assert!(core::mem::offset_of!(ActSbLo, xd) == ACT_SB_XD_OFF);
+    assert!(core::mem::offset_of!(ActSbLo, xs4) == ACT_SB_XS4_OFF);
+};
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
 pub struct ActRow {
-    pub xj: [[[i8; 64]; 4]; HY4_NSB],
-    pub xd: [[f32; 16]; HY4_NSB],
-    pub xs4: [[f32; 16]; HY4_NSB],
-    pub xjb: [[[i8; 64]; 4]; HY4_NSB],
-    pub xdb: [[f32; 16]; HY4_NSB],
+    pub sb: [ActSb; HY4_NSB],
 }
 
 impl Default for ActRow {
     fn default() -> Self {
         Self {
-            xj: [[[0; 64]; 4]; HY4_NSB],
-            xd: [[0.0; 16]; HY4_NSB],
-            xs4: [[0.0; 16]; HY4_NSB],
-            xjb: [[[0; 64]; 4]; HY4_NSB],
-            xdb: [[0.0; 16]; HY4_NSB],
+            sb: [ActSb::default(); HY4_NSB],
         }
     }
 }
@@ -129,14 +182,28 @@ pub struct Align64<T>(pub T);
 
 #[derive(Clone, Copy)]
 pub struct ActPtrs {
-    pub xj: *const [[i8; 64]; 4],
-    pub xd: *const [f32; 16],
-    pub xs4: *const [f32; 16],
-    pub xjb: *const [[i8; 64]; 4],
-    pub xdb: *const [f32; 16],
+    pub base: *const u8,
+    pub sb_stride: usize,
 }
 
+impl ActPtrs {
+    #[inline]
+    pub const fn null() -> Self {
+        Self {
+            base: core::ptr::null(),
+            sb_stride: 0,
+        }
+    }
+
+    #[inline]
+    pub unsafe fn sb_ptr(self, s: usize) -> *const u8 {
+        self.base.add(s * self.sb_stride)
+    }
+}
+
+// SAFETY: ActPtrs is a read-only pointer view into activation slabs synchronized by callers.
 unsafe impl Send for ActPtrs {}
+// SAFETY: ActPtrs is a read-only pointer view into activation slabs synchronized by callers.
 unsafe impl Sync for ActPtrs {}
 
 #[derive(Clone)]
@@ -163,14 +230,16 @@ impl DynActRow {
         }
     }
 
-    #[inline]
-    pub fn as_ptrs(&self) -> ActPtrs {
-        ActPtrs {
-            xj: self.xj.as_ptr() as *const [[i8; 64]; 4],
-            xd: self.xd.as_ptr() as *const [f32; 16],
-            xs4: self.xs4.as_ptr() as *const [f32; 16],
-            xjb: self.xjb.as_ptr() as *const [[i8; 64]; 4],
-            xdb: self.xdb.as_ptr() as *const [f32; 16],
+    pub fn pack_aos(&self, hi: bool, dst: &mut [ActSb]) {
+        assert!(dst.len() >= self.n_sb);
+        for s in 0..self.n_sb {
+            dst[s].xj = self.xj[s].0;
+            dst[s].xd = self.xd[s].0;
+            dst[s].xs4 = self.xs4[s].0;
+            if hi {
+                dst[s].xjb = self.xjb[s].0;
+                dst[s].xdb = self.xdb[s].0;
+            }
         }
     }
 }
@@ -179,11 +248,8 @@ impl ActRow {
     #[inline]
     pub fn as_ptrs(&self) -> ActPtrs {
         ActPtrs {
-            xj: self.xj.as_ptr(),
-            xd: self.xd.as_ptr(),
-            xs4: self.xs4.as_ptr(),
-            xjb: self.xjb.as_ptr(),
-            xdb: self.xdb.as_ptr(),
+            base: self.sb.as_ptr() as *const u8,
+            sb_stride: ACT_SB_HI_STRIDE,
         }
     }
 }
@@ -233,9 +299,32 @@ pub fn store_block_scalar(
     blk: &BlockQ8_1G64,
     blk2: Option<&BlockQ8_1G64>,
 ) {
-    store_block_ptrs_scalar(
-        &mut a.xj, &mut a.xd, &mut a.xs4, &mut a.xjb, &mut a.xdb, b, blk, blk2,
-    );
+    let sb = b >> 2;
+    let l = b & 3;
+    let dst = &mut a.sb[sb];
+    for k in 0..16 {
+        for j in 0..4 {
+            dst.xj[j][l * 16 + k] = blk.qs[4 * k + j];
+        }
+    }
+    for o in 0..4 {
+        dst.xd[l * 4 + o] = blk.d;
+    }
+    if let Some(b2) = blk2 {
+        for k in 0..16 {
+            for j in 0..4 {
+                dst.xjb[j][l * 16 + k] = b2.qs[4 * k + j];
+            }
+        }
+        for o in 0..4 {
+            dst.xdb[l * 4 + o] = b2.d;
+            dst.xs4[l * 4 + o] = 0.25 * (blk.s + b2.s);
+        }
+    } else {
+        for o in 0..4 {
+            dst.xs4[l * 4 + o] = 0.25 * blk.s;
+        }
+    }
 }
 
 pub fn quantize_dyn_act_row_scalar(x: &[f32], hi: bool, out: &mut DynActRow) {

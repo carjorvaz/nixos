@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use ti_cpu::{
@@ -38,13 +38,13 @@ struct RowPoolShared {
     n_threads: usize,
 }
 
-pub struct RowPool {
+struct RowPoolInner {
     shared: Arc<RowPoolShared>,
     threads: Vec<JoinHandle<()>>,
     exec_mu: Mutex<()>,
 }
 
-impl Drop for RowPool {
+impl Drop for RowPoolInner {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         {
@@ -57,9 +57,8 @@ impl Drop for RowPool {
     }
 }
 
-impl RowPool {
-    pub fn new(requested_threads: usize) -> Self {
-        let n_threads = requested_threads.max(1);
+impl RowPoolInner {
+    fn spawn(n_threads: usize) -> Self {
         let phys = detect_physical_cores();
         let shared = Arc::new(RowPoolShared {
             mu: Mutex::new(()),
@@ -75,21 +74,19 @@ impl RowPool {
             n_threads,
         });
 
-        let mut threads = Vec::new();
-        if n_threads > 1 {
-            for tid in 0..n_threads {
-                let sh = Arc::clone(&shared);
-                let pin_cpu = phys.get(tid).copied();
-                threads.push(thread::spawn(move || {
-                    #[cfg(target_os = "linux")]
-                    if let Some(cpu) = pin_cpu {
-                        pin_thread_linux(cpu);
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = pin_cpu;
-                    row_worker_loop(tid, &sh);
-                }));
-            }
+        let mut threads = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let sh = Arc::clone(&shared);
+            let pin_cpu = phys.get(tid).copied();
+            threads.push(thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(cpu) = pin_cpu {
+                    pin_thread_linux(cpu);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = pin_cpu;
+                row_worker_loop(tid, &sh);
+            }));
         }
         Self {
             shared,
@@ -98,21 +95,10 @@ impl RowPool {
         }
     }
 
-    pub fn n_threads(&self) -> usize {
-        self.shared.n_threads
-    }
-
-    pub fn par_rows<F: Fn(usize, usize) + Sync>(&self, nrows: usize, f: F) {
-        if nrows == 0 {
-            return;
-        }
-        let nt = self.shared.n_threads.min(nrows);
-        if nt <= 1 || self.threads.is_empty() {
-            f(0, nrows);
-            return;
-        }
+    fn par_rows<F: Fn(usize, usize) + Sync>(&self, nrows: usize, nt: usize, f: F) {
         let _exec_guard = self.exec_mu.lock().unwrap();
         let trait_obj: &dyn RowTask = &f;
+        // SAFETY: trait_obj stays alive on this stack frame until all workers complete done_workers.
         let (data_ptr, vtable_ptr): (*mut (), *mut ()) = unsafe { core::mem::transmute(trait_obj) };
 
         let sh = &self.shared;
@@ -141,6 +127,37 @@ impl RowPool {
                 break;
             }
         }
+    }
+}
+
+pub struct RowPool {
+    n_threads: usize,
+    inner: OnceLock<RowPoolInner>,
+}
+
+impl RowPool {
+    pub fn new(requested_threads: usize) -> Self {
+        Self {
+            n_threads: requested_threads.max(1),
+            inner: OnceLock::new(),
+        }
+    }
+
+    pub fn n_threads(&self) -> usize {
+        self.n_threads
+    }
+
+    pub fn par_rows<F: Fn(usize, usize) + Sync>(&self, nrows: usize, f: F) {
+        if nrows == 0 {
+            return;
+        }
+        let nt = self.n_threads.min(nrows);
+        if nt <= 1 {
+            f(0, nrows);
+            return;
+        }
+        let inner = self.inner.get_or_init(|| RowPoolInner::spawn(self.n_threads));
+        inner.par_rows(nrows, nt, f);
     }
 }
 

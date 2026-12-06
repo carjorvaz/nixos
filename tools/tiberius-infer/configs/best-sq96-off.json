@@ -12,7 +12,7 @@
   "run_anthropic": true,
   "log_path": "/tmp/ti_best-sq96-off.log",
   "env": {
-    "TI_CPU_SPIN_US": "2500"
+    "TI_CPU_SPIN_US": "10000"
   },
   "launch_cmd": [
     "ti-server",
@@ -20,15 +20,16 @@
     "--engram", "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
     "--expert-profile", "/optane-pool/hy4-sq96-expert-profile.bin",
     "--preload-experts",
-    "--threads", "12",
-    "--vram-experts-mib", "14592",
-    "--vcache-frac", "0.80",
+    "--threads", "11",
+    "--vram-experts-mib", "15360",
+    "--vcache-frac", "0.95",
     "--vcache-decay", "0.985",
-    "--vcache-max-swaps", "2",
+    "--vcache-max-swaps", "1",
     "--moe-act", "hi",
-    "--max-kv-tokens", "36864",
+    "--max-slots", "8",
+    "--max-kv-tokens", "33280",
     "--prefill-chunk", "2048",
-    "--prefill-cpu-frac", "0.75",
+    "--prefill-cpu-frac", "0.68",
     "--draft", "off",
     "--port", "8080"
   ]

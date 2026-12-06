@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -12,9 +12,12 @@ use ti_format::StrataFile;
 
 use crate::q8_act::{
     quantize_dyn_act_row_scalar, quantize_q8_1_g64, residual_blocks_q8_1, store_block_scalar,
-    ActRow, BlockQ8_1G64, DynActRow, HY4_D, HY4_NB,
+    ActPtrs, ActRow, ActSb, BlockQ8_1G64, DynActRow, ACT_SB_HI_STRIDE, HY4_D, HY4_NB,
 };
-use crate::sk_formats::{dot_sk_q8_1_row_scalar, fp16_to_fp32, SkCode};
+use crate::sk_formats::{
+    dot_sk_q8_1_row_scalar, dot_sk_r4_f64_oracle, dot_sk_r4_q8_1_row_scalar, fp16_to_fp32,
+    repack_sk_matrix_row_to_r4_inplace, ExpertArenaLayout, SkCode,
+};
 
 pub const HY4_E: usize = 512;
 pub const HY4_TOPK: usize = 16;
@@ -93,25 +96,81 @@ fn unpack_act_row_blocks(a: &ActRow, hi: bool, q1: &mut [BlockQ8_1G64; HY4_NB], 
     for b in 0..HY4_NB {
         let sb = b >> 2;
         let l = b & 3;
+        let src = &a.sb[sb];
         let mut s1 = 0i32;
         let mut s2 = 0i32;
         for k in 0..16 {
             for j in 0..4 {
-                let v1 = a.xj[sb][j][l * 16 + k];
+                let v1 = src.xj[j][l * 16 + k];
                 q1[b].qs[4 * k + j] = v1;
                 s1 += v1 as i32;
                 if hi {
-                    let v2 = a.xjb[sb][j][l * 16 + k];
+                    let v2 = src.xjb[j][l * 16 + k];
                     q2[b].qs[4 * k + j] = v2;
                     s2 += v2 as i32;
                 }
             }
         }
-        q1[b].d = a.xd[sb][l * 4];
+        q1[b].d = src.xd[l * 4];
         q1[b].s = q1[b].d * (s1 as f32);
         if hi {
-            q2[b].d = a.xdb[sb][l * 4];
+            q2[b].d = src.xdb[l * 4];
             q2[b].s = q2[b].d * (s2 as f32);
+        }
+    }
+}
+
+pub fn parse_arena_layout_env() -> ExpertArenaLayout {
+    match std::env::var("TI_HY4_ARENA_LAYOUT") {
+        Ok(v) => ExpertArenaLayout::parse_env_value(&v).unwrap_or(ExpertArenaLayout::InterleavedR4),
+        Err(_) => ExpertArenaLayout::InterleavedR4,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rows_gemm_dispatch_layout(
+    code: SkCode,
+    layout: ExpertArenaLayout,
+    w: &[u8],
+    nrows: usize,
+    xs: &[*const ActRow],
+    out: &mut [f32],
+    hi: bool,
+    pf_rows: usize,
+) {
+    let eff_layout = code.effective_layout(layout);
+    assert!(w.len() >= nrows * 6 * code.superblock_bytes());
+    assert!(out.len() >= xs.len() * nrows);
+    assert!(xs.iter().all(|p| !p.is_null()));
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_cascadelake_vnni() {
+            // SAFETY: has_cascadelake_vnni verified and input/output slice lengths checked above.
+            unsafe {
+                if eff_layout == ExpertArenaLayout::InterleavedR4 {
+                    crate::avx512_sk::rows_gemm_r4_avx512(code, w, nrows, xs, out, hi, pf_rows);
+                } else {
+                    crate::avx512_sk::rows_gemm_avx512(code, w, nrows, xs, out, hi, pf_rows);
+                }
+            }
+            return;
+        }
+    }
+    let _ = pf_rows;
+    let rbytes = 6 * code.superblock_bytes();
+    let mut q1 = [BlockQ8_1G64::default(); HY4_NB];
+    let mut q2 = [BlockQ8_1G64::default(); HY4_NB];
+    for (ti, &xp) in xs.iter().enumerate() {
+        // SAFETY: caller guarantees every non-null ActRow pointer in xs is valid for this call.
+        let act = unsafe { &*xp };
+        unpack_act_row_blocks(act, hi, &mut q1, &mut q2);
+        for r in 0..nrows {
+            out[ti * nrows + r] = if eff_layout == ExpertArenaLayout::InterleavedR4 {
+                dot_sk_r4_q8_1_row_scalar(w, code, 6, r, &q1, if hi { Some(&q2) } else { None })
+            } else {
+                let row = &w[r * rbytes..(r + 1) * rbytes];
+                dot_sk_q8_1_row_scalar(row, code, &q1, if hi { Some(&q2) } else { None })
+            };
         }
     }
 }
@@ -125,31 +184,16 @@ pub fn rows_gemm_dispatch(
     hi: bool,
     pf_rows: usize,
 ) {
-    assert!(w.len() >= nrows * 6 * code.superblock_bytes());
-    assert!(out.len() >= xs.len() * nrows);
-    assert!(xs.iter().all(|p| !p.is_null()));
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_cascadelake_vnni() {
-            unsafe {
-                crate::avx512_sk::rows_gemm_avx512(code, w, nrows, xs, out, hi, pf_rows);
-            }
-            return;
-        }
-    }
-    let _ = pf_rows;
-    let rbytes = 6 * code.superblock_bytes();
-    let mut q1 = [BlockQ8_1G64::default(); HY4_NB];
-    let mut q2 = [BlockQ8_1G64::default(); HY4_NB];
-    for (ti, &xp) in xs.iter().enumerate() {
-        let act = unsafe { &*xp };
-        unpack_act_row_blocks(act, hi, &mut q1, &mut q2);
-        for r in 0..nrows {
-            let row = &w[r * rbytes..(r + 1) * rbytes];
-            out[ti * nrows + r] =
-                dot_sk_q8_1_row_scalar(row, code, &q1, if hi { Some(&q2) } else { None });
-        }
-    }
+    rows_gemm_dispatch_layout(
+        code,
+        ExpertArenaLayout::RowMajor,
+        w,
+        nrows,
+        xs,
+        out,
+        hi,
+        pf_rows,
+    );
 }
 
 pub fn quantize_dyn_act_row(x: &[f32], hi: bool, out: &mut DynActRow) {
@@ -215,7 +259,17 @@ pub fn rows_gemm_dyn_dispatch(
     #[cfg(target_arch = "x86_64")]
     {
         if has_cascadelake_vnni() {
-            let ptrs: Vec<crate::q8_act::ActPtrs> = xs.iter().map(|a| a.as_ptrs()).collect();
+            let mut packed = vec![ActSb::default(); xs.len() * n_sb];
+            for (ti, a) in xs.iter().enumerate() {
+                a.pack_aos(hi, &mut packed[ti * n_sb..(ti + 1) * n_sb]);
+            }
+            let ptrs: Vec<ActPtrs> = (0..xs.len())
+                .map(|ti| ActPtrs {
+                    base: packed[ti * n_sb..].as_ptr() as *const u8,
+                    sb_stride: ACT_SB_HI_STRIDE,
+                })
+                .collect();
+            // SAFETY: has_cascadelake_vnni verified and packed lives for the full duration of the AVX-512 call.
             unsafe {
                 crate::avx512_sk::rows_gemm_ptrs_avx512(
                     code,
@@ -750,11 +804,34 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
     Ok(dst_slab)
 }
 
+pub fn repack_expert_body_row_to_r4_inplace(meta: &ExpertMeta, body: &mut [u8]) {
+    let g_bytes = 2 * HY4_D * 6 * meta.gu_code.superblock_bytes();
+    let d_bytes = HY4_D * 6 * meta.dn_code.superblock_bytes();
+    assert!(3072 + g_bytes <= meta.dn_off && meta.dn_off + d_bytes <= body.len());
+    if meta.gu_code.supports_r4() {
+        repack_sk_matrix_row_to_r4_inplace(
+            meta.gu_code,
+            2 * HY4_D,
+            6,
+            &mut body[3072..3072 + g_bytes],
+        );
+    }
+    if meta.dn_code.supports_r4() {
+        repack_sk_matrix_row_to_r4_inplace(
+            meta.dn_code,
+            HY4_D,
+            6,
+            &mut body[meta.dn_off..meta.dn_off + d_bytes],
+        );
+    }
+}
+
 pub struct Hy4ExpertArena {
     slabs: Vec<ArenaSlab>,
     arena_bytes: usize,
     n_layers: usize,
     experts: Vec<ExpertMeta>,
+    layout: ExpertArenaLayout,
     _mmap_file: Option<ti_format::MmapFile>,
 }
 
@@ -851,8 +928,25 @@ impl Hy4ExpertArena {
             arena_bytes: total,
             n_layers,
             experts,
+            layout: ExpertArenaLayout::RowMajor,
             _mmap_file: None,
         })
+    }
+
+    pub fn from_synthetic_limit_with_layout(
+        n_layers: usize,
+        populate_experts: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        fill_seed: u64,
+        layout: ExpertArenaLayout,
+    ) -> Result<Self, String> {
+        let mut arena =
+            Self::from_synthetic_limit(n_layers, populate_experts, gu_code, dn_code, fill_seed)?;
+        if layout == ExpertArenaLayout::InterleavedR4 {
+            arena.repack_to_r4_inplace()?;
+        }
+        Ok(arena)
     }
 
     pub fn mmap_strata(path: &Path, max_layers: Option<usize>) -> Result<Self, String> {
@@ -935,11 +1029,21 @@ impl Hy4ExpertArena {
             arena_bytes: total_body_bytes,
             n_layers,
             experts,
+            layout: ExpertArenaLayout::RowMajor,
             _mmap_file: Some(mmap_file),
         })
     }
 
     pub fn load_strata(path: &Path, max_layers: Option<usize>) -> Result<Self, String> {
+        Self::load_strata_with_layout(path, max_layers, parse_arena_layout_env())
+    }
+
+    pub fn load_strata_with_layout(
+        path: &Path,
+        max_layers: Option<usize>,
+        layout: ExpertArenaLayout,
+    ) -> Result<Self, String> {
+        let t_load = Instant::now();
         let sf = StrataFile::open(path)?;
         let dir = sf.experts();
         let s4_off = sf.header().sections[4].file_offset;
@@ -966,8 +1070,14 @@ impl Hy4ExpertArena {
             ndir
         ];
 
+        let max_run_bytes = if layout == ExpertArenaLayout::InterleavedR4 {
+            16usize << 20
+        } else {
+            128usize << 20
+        };
         let mut cursor = 0usize;
-        let mut runs: Vec<(u64, u16, usize, usize)> = Vec::new();
+        let mut expert_order: Vec<usize> = Vec::with_capacity(ndir);
+        let mut runs: Vec<(u64, u16, usize, usize, usize, usize)> = Vec::new();
         for (i, e) in dir.iter().take(ndir).enumerate() {
             let layer = i / HY4_E;
             let eid = e.expert_id as usize;
@@ -987,7 +1097,8 @@ impl Hy4ExpertArena {
             }
             let fo = s4_off + e.body_offset;
             let alen = ((e.body_bytes as usize) + 4095) & !4095;
-            experts[layer * HY4_E + eid] = ExpertMeta {
+            let slot_idx = layer * HY4_E + eid;
+            experts[slot_idx] = ExpertMeta {
                 arena_off: cursor,
                 body_bytes: e.body_bytes as usize,
                 dn_off: e.dn_offset as usize,
@@ -996,17 +1107,20 @@ impl Hy4ExpertArena {
                 resident: true,
                 slab_idx: 0,
             };
+            let ord_idx = expert_order.len();
+            expert_order.push(slot_idx);
             if let Some(last) = runs.last_mut() {
                 if last.0 + (last.3 as u64) == fo
                     && last.2 + last.3 == cursor
-                    && last.3 + alen <= (128 << 20)
+                    && last.3 + alen <= max_run_bytes
                 {
                     last.3 += alen;
+                    last.5 = ord_idx + 1;
                     cursor += alen;
                     continue;
                 }
             }
-            runs.push((fo, 0, cursor, alen));
+            runs.push((fo, 0, cursor, alen, ord_idx, ord_idx + 1));
             cursor += alen;
         }
         drop(sf);
@@ -1030,40 +1144,63 @@ impl Hy4ExpertArena {
 
         let next_run = AtomicUsize::new(0);
         let io_err: Mutex<Option<String>> = Mutex::new(None);
-        let n_readers = runs.len().clamp(1, 8);
+        let cpus = detect_physical_cores();
+        let max_readers = if layout == ExpertArenaLayout::InterleavedR4 {
+            cpus.len().clamp(1, 11)
+        } else {
+            8
+        };
+        let n_readers = runs.len().clamp(1, max_readers);
+        let do_repack = layout == ExpertArenaLayout::InterleavedR4;
         thread::scope(|s| {
-            for _ in 0..n_readers {
-                s.spawn(|| {
+            for tid in 0..n_readers {
+                let pin_cpu = cpus.get(tid).copied();
+                let slabs_r = &slabs;
+                let runs_r = &runs;
+                let experts_r = &experts;
+                let order_r = &expert_order;
+                let next_r = &next_run;
+                let err_r = &io_err;
+                s.spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Some(c) = pin_cpu {
+                            pin_current_thread_linux(c);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = pin_cpu;
                     #[cfg(target_os = "linux")]
                     use std::os::unix::io::AsRawFd;
                     let mut f = match File::open(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            *io_err.lock().unwrap() = Some(format!("open {}: {e}", path.display()));
+                            *err_r.lock().unwrap() = Some(format!("open {}: {e}", path.display()));
                             return;
                         }
                     };
                     loop {
-                        let k = next_run.fetch_add(1, Ordering::Relaxed);
-                        if k >= runs.len() {
+                        let k = next_r.fetch_add(1, Ordering::Relaxed);
+                        if k >= runs_r.len() {
                             break;
                         }
-                        let (fo, sidx, ao, len) = runs[k];
+                        let (fo, sidx, ao, len, exp_s, exp_e) = runs_r[k];
                         if f.seek(SeekFrom::Start(fo)).is_err() {
-                            *io_err.lock().unwrap() = Some(format!("seek {fo} failed"));
+                            *err_r.lock().unwrap() = Some(format!("seek {fo} failed"));
                             return;
                         }
                         let max_avail = file_len.saturating_sub(fo) as usize;
                         let to_read = len.min(max_avail);
                         if to_read > 0 {
+                            // SAFETY: each run claims a disjoint [ao..ao+to_read) slice within slabs[sidx].
                             let dst = unsafe {
                                 core::slice::from_raw_parts_mut(
-                                    slabs[sidx as usize].data_ptr.add(ao),
+                                    slabs_r[sidx as usize].data_ptr.add(ao),
                                     to_read,
                                 )
                             };
                             if let Err(e) = f.read_exact(dst) {
-                                *io_err.lock().unwrap() = Some(format!("read_exact at {fo}: {e}"));
+                                *err_r.lock().unwrap() = Some(format!("read_exact at {fo}: {e}"));
                                 return;
                             }
                             #[cfg(target_os = "linux")]
@@ -1077,6 +1214,19 @@ impl Hy4ExpertArena {
                                     POSIX_FADV_DONTNEED,
                                 );
                             }
+                            if do_repack {
+                                for &slot_idx in &order_r[exp_s..exp_e] {
+                                    let m = &experts_r[slot_idx];
+                                    // SAFETY: m.arena_off..+m.body_bytes lies strictly within this thread's exclusive run slice.
+                                    let body = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            slabs_r[m.slab_idx as usize].data_ptr.add(m.arena_off),
+                                            m.body_bytes,
+                                        )
+                                    };
+                                    repack_expert_body_row_to_r4_inplace(m, body);
+                                }
+                            }
                         }
                     }
                 });
@@ -1085,14 +1235,100 @@ impl Hy4ExpertArena {
         if let Some(err) = io_err.into_inner().unwrap() {
             return Err(err);
         }
+        eprintln!(
+            "[ti-cpu] arena loaded: {:.2} GiB (layout={}, readers={}, {:.2} s)",
+            total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            layout.name(),
+            n_readers,
+            t_load.elapsed().as_secs_f64()
+        );
 
         Ok(Self {
             slabs,
             arena_bytes: total_bytes,
             n_layers,
             experts,
+            layout,
             _mmap_file: None,
         })
+    }
+
+    pub fn repack_to_r4_inplace(&mut self) -> Result<(), String> {
+        if self._mmap_file.is_some() {
+            return Err("cannot repack read-only mmap_strata arena to S_K_R4".to_string());
+        }
+        if self.layout == ExpertArenaLayout::InterleavedR4 {
+            return Ok(());
+        }
+        let resident_idxs: Vec<usize> = self
+            .experts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| if m.resident { Some(idx) } else { None })
+            .collect();
+        if resident_idxs.len() >= 16 {
+            let next_i = AtomicUsize::new(0);
+            let cpus = detect_physical_cores();
+            let n_thr = cpus.len().clamp(1, 11).min(resident_idxs.len());
+            let slabs_r = &self.slabs;
+            let experts_r = &self.experts;
+            let idxs_r = &resident_idxs;
+            thread::scope(|s| {
+                for tid in 0..n_thr {
+                    let pin_cpu = cpus.get(tid).copied();
+                    let next_r = &next_i;
+                    s.spawn(move || {
+                        #[cfg(target_os = "linux")]
+                        {
+                            if let Some(c) = pin_cpu {
+                                pin_current_thread_linux(c);
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = pin_cpu;
+                        loop {
+                            let pos = next_r.fetch_add(1, Ordering::Relaxed);
+                            if pos >= idxs_r.len() {
+                                break;
+                            }
+                            let m = &experts_r[idxs_r[pos]];
+                            // SAFETY: each resident expert owns a disjoint [arena_off..+body_bytes) slice.
+                            let body = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    slabs_r[m.slab_idx as usize].data_ptr.add(m.arena_off),
+                                    m.body_bytes,
+                                )
+                            };
+                            repack_expert_body_row_to_r4_inplace(m, body);
+                        }
+                    });
+                }
+            });
+        } else {
+            for &idx in &resident_idxs {
+                let m = &self.experts[idx];
+                // SAFETY: exclusive &mut self guarantees unique access to each resident expert slice.
+                let body = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.slabs[m.slab_idx as usize].data_ptr.add(m.arena_off),
+                        m.body_bytes,
+                    )
+                };
+                repack_expert_body_row_to_r4_inplace(m, body);
+            }
+        }
+        self.layout = ExpertArenaLayout::InterleavedR4;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn layout(&self) -> ExpertArenaLayout {
+        self.layout
+    }
+
+    #[inline]
+    pub fn expert_layout(&self, code: SkCode) -> ExpertArenaLayout {
+        code.effective_layout(self.layout)
     }
 
     #[inline]
@@ -1163,37 +1399,369 @@ impl Hy4ExpertArena {
     }
 }
 
+pub fn parse_cpu_list(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for tok in s.trim().split(',') {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((a_s, b_s)) = tok.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_s.trim().parse::<usize>(), b_s.trim().parse::<usize>()) {
+                if a <= b && a < 1024 {
+                    let end = b.min(1023);
+                    for c in a..=end {
+                        out.push(c);
+                    }
+                }
+            }
+        } else if let Ok(c) = tok.parse::<usize>() {
+            if c < 1024 {
+                out.push(c);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub fn effective_cpu_candidates(
+    affinity: &[usize],
+    online: &[usize],
+    isolated: &[usize],
+    cgroup_effective: Option<&[usize]>,
+) -> Vec<usize> {
+    let mut aff: Vec<usize> = affinity.iter().copied().filter(|&c| c < 1024).collect();
+    aff.sort_unstable();
+    aff.dedup();
+    if aff.is_empty() || online.is_empty() || isolated.is_empty() {
+        return aff;
+    }
+    let mut aff_mask = [false; 1024];
+    for &c in &aff {
+        aff_mask[c] = true;
+    }
+    let mut iso_mask = [false; 1024];
+    for &c in isolated {
+        if c < 1024 {
+            iso_mask[c] = true;
+        }
+    }
+    let mut cg_mask = [true; 1024];
+    if let Some(cg) = cgroup_effective {
+        if !cg.is_empty() {
+            cg_mask = [false; 1024];
+            for &c in cg {
+                if c < 1024 {
+                    cg_mask[c] = true;
+                }
+            }
+        }
+    }
+    let mut expected_non_iso = 0usize;
+    let mut all_expected_present = true;
+    for &c in online {
+        if c < 1024 && !iso_mask[c] && cg_mask[c] {
+            expected_non_iso += 1;
+            if !aff_mask[c] {
+                all_expected_present = false;
+                break;
+            }
+        }
+    }
+    if expected_non_iso > 0 && all_expected_present {
+        for &c in online {
+            if c < 1024 && iso_mask[c] && cg_mask[c] && !aff_mask[c] {
+                aff_mask[c] = true;
+                aff.push(c);
+            }
+        }
+        aff.sort_unstable();
+    }
+    aff
+}
+
+pub fn partition_physical_and_smt<F>(
+    cpus: &[usize],
+    mut sibling_group_of: F,
+) -> (Vec<usize>, Vec<usize>)
+where
+    F: FnMut(usize) -> usize,
+{
+    let mut seen_groups = std::collections::BTreeSet::new();
+    let mut prim = Vec::new();
+    let mut sec = Vec::new();
+    for &c in cpus {
+        let grp = sibling_group_of(c);
+        if seen_groups.insert(grp) {
+            prim.push(c);
+        } else {
+            sec.push(c);
+        }
+    }
+    (prim, sec)
+}
+
+pub fn prefer_isolated_first(cpus: &[usize], isolated: &[usize]) -> Vec<usize> {
+    if isolated.is_empty() {
+        return cpus.to_vec();
+    }
+    let mut iso_mask = [false; 1024];
+    for &c in isolated {
+        if c < 1024 {
+            iso_mask[c] = true;
+        }
+    }
+    let mut out = Vec::with_capacity(cpus.len());
+    for &c in cpus {
+        if c < 1024 && iso_mask[c] {
+            out.push(c);
+        }
+    }
+    for &c in cpus {
+        if c >= 1024 || !iso_mask[c] {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn select_free_physical_core_for_control<F>(
+    prim: &[usize],
+    worker_cpus: &[usize],
+    isolated: &[usize],
+    mut sibling_group_of: F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> usize,
+{
+    let mut busy_groups = std::collections::BTreeSet::new();
+    for &w in worker_cpus {
+        busy_groups.insert(sibling_group_of(w));
+    }
+    let mut iso_mask = [false; 1024];
+    for &c in isolated {
+        if c < 1024 {
+            iso_mask[c] = true;
+        }
+    }
+    let mut free_non_iso: Option<usize> = None;
+    let mut free_any: Option<usize> = None;
+    for &c in prim {
+        if busy_groups.contains(&sibling_group_of(c)) {
+            continue;
+        }
+        if free_any.is_none() {
+            free_any = Some(c);
+        }
+        if c >= 1024 || !iso_mask[c] {
+            free_non_iso = Some(c);
+            break;
+        }
+    }
+    free_non_iso.or(free_any)
+}
+
+#[inline]
+pub fn build_pinned_cpu_mask(cpus: &[usize]) -> [u64; 16] {
+    let mut mask = [0u64; 16];
+    for &c in cpus {
+        if c < 1024 {
+            mask[c / 64] |= 1u64 << (c % 64);
+        }
+    }
+    mask
+}
+
+#[inline]
+pub fn cpu_mask_contains(mask: &[u64; 16], cpu: usize) -> bool {
+    cpu < 1024 && (mask[cpu / 64] & (1u64 << (cpu % 64))) != 0
+}
+
+#[inline]
+pub fn current_cpu_in_mask(mask: &[u64; 16]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn sched_getcpu() -> i32;
+        }
+        // SAFETY: sched_getcpu is a read-only Linux vDSO query with no pointer arguments.
+        let c = unsafe { sched_getcpu() };
+        c >= 0 && cpu_mask_contains(mask, c as usize)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mask;
+        false
+    }
+}
+
+pub fn order_logical_cpus(prim: &[usize], sec: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(prim.len() + sec.len());
+    out.extend_from_slice(prim);
+    if sec.len() >= 3 {
+        out.extend_from_slice(&sec[1..sec.len() - 1]);
+        out.push(sec[sec.len() - 1]);
+        out.push(sec[0]);
+    } else if sec.len() == 2 {
+        out.push(sec[1]);
+        out.push(sec[0]);
+    } else {
+        out.extend_from_slice(sec);
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
-pub fn detect_physical_cores() -> Vec<usize> {
+fn read_cgroup_effective_cpus_linux() -> Option<Vec<usize>> {
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            let mut parts = line.splitn(3, ':');
+            let _hier = parts.next();
+            let ctrl = parts.next().unwrap_or("");
+            let rel = parts.next().unwrap_or("");
+            if ctrl.is_empty() {
+                let mut cur = rel.trim().trim_start_matches('/').to_string();
+                loop {
+                    let path = if cur.is_empty() {
+                        "/sys/fs/cgroup/cpuset.cpus.effective".to_string()
+                    } else {
+                        format!("/sys/fs/cgroup/{cur}/cpuset.cpus.effective")
+                    };
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let parsed = parse_cpu_list(&raw);
+                        if !parsed.is_empty() {
+                            return Some(parsed);
+                        }
+                    }
+                    if cur.is_empty() {
+                        break;
+                    }
+                    match cur.rfind('/') {
+                        Some(pos) => cur.truncate(pos),
+                        None => cur.clear(),
+                    }
+                }
+            }
+        }
+    }
+    for fallback in [
+        "/sys/fs/cgroup/cpuset.cpus.effective",
+        "/sys/fs/cgroup/cpuset/cpuset.effective_cpus",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(fallback) {
+            let parsed = parse_cpu_list(&raw);
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_cpu_topology_linux() -> (Vec<usize>, Vec<usize>) {
     #[repr(C)]
     struct CpuSet([u64; 16]);
     extern "C" {
         fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
     }
     let mut set = CpuSet([0u64; 16]);
+    // SAFETY: CpuSet matches Linux cpu_set_t layout for 1024 CPUs.
     let rc = unsafe { sched_getaffinity(0, core::mem::size_of::<CpuSet>(), &mut set) };
     if rc != 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let mut prim = Vec::new();
-    let mut sec = Vec::new();
+    let mut affinity = Vec::new();
     for c in 0..1024usize {
-        if (set.0[c / 64] & (1u64 << (c % 64))) == 0 {
-            continue;
-        }
-        let sib_path = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
-        let first = std::fs::read_to_string(&sib_path)
-            .ok()
-            .and_then(|s| s.split([',', '-', '\n']).next()?.trim().parse::<usize>().ok())
-            .unwrap_or(c);
-        if first == c {
-            prim.push(c);
-        } else {
-            sec.push(c);
+        if (set.0[c / 64] & (1u64 << (c % 64))) != 0 {
+            affinity.push(c);
         }
     }
-    prim.extend(sec);
-    prim
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default();
+    let isolated = std::fs::read_to_string("/sys/devices/system/cpu/isolated")
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default();
+    let cgroup = read_cgroup_effective_cpus_linux();
+    let candidates = effective_cpu_candidates(&affinity, &online, &isolated, cgroup.as_deref());
+    let (prim_raw, sec) = partition_physical_and_smt(&candidates, |c| {
+        let sib_path = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
+        std::fs::read_to_string(&sib_path)
+            .ok()
+            .and_then(|s| parse_cpu_list(&s).first().copied())
+            .unwrap_or(c)
+    });
+    let prim = prefer_isolated_first(&prim_raw, &isolated);
+    (prim, sec)
+}
+
+#[cfg(target_os = "linux")]
+static PRE_PIN_AFFINITY: OnceLock<[u64; 16]> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn pin_current_thread_to_free_physical_core(worker_cpus: &[usize]) -> Option<usize> {
+    #[repr(C)]
+    struct CpuSet([u64; 16]);
+    extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
+    }
+    let (prim, _sec) = detect_cpu_topology_linux();
+    if prim.is_empty() {
+        return None;
+    }
+    let isolated = std::fs::read_to_string("/sys/devices/system/cpu/isolated")
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default();
+    let target = select_free_physical_core_for_control(&prim, worker_cpus, &isolated, |c| {
+        let sib_path = format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list");
+        std::fs::read_to_string(&sib_path)
+            .ok()
+            .and_then(|s| parse_cpu_list(&s).first().copied())
+            .unwrap_or(c)
+    })?;
+    let mut prev = CpuSet([0u64; 16]);
+    // SAFETY: CpuSet matches Linux cpu_set_t layout for 1024 CPUs.
+    if unsafe { sched_getaffinity(0, core::mem::size_of::<CpuSet>(), &mut prev) } == 0 {
+        let _ = PRE_PIN_AFFINITY.set(prev.0);
+    }
+    if pin_current_thread_linux_checked(target) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_current_thread_to_free_physical_core(_worker_cpus: &[usize]) -> Option<usize> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn restore_pre_pin_affinity_for_helper_thread() {
+    #[repr(C)]
+    struct CpuSet([u64; 16]);
+    extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_setaffinity_np(thread: usize, cpusetsize: usize, cpuset: *const CpuSet) -> i32;
+    }
+    if let Some(&mask) = PRE_PIN_AFFINITY.get() {
+        let set = CpuSet(mask);
+        // SAFETY: CpuSet matches Linux cpu_set_t layout and mask came from sched_getaffinity(0).
+        unsafe {
+            pthread_setaffinity_np(pthread_self(), core::mem::size_of::<CpuSet>(), &set);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn restore_pre_pin_affinity_for_helper_thread() {}
+
+#[cfg(target_os = "linux")]
+pub fn detect_physical_cores() -> Vec<usize> {
+    detect_cpu_topology_linux().0
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1202,7 +1770,18 @@ pub fn detect_physical_cores() -> Vec<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn pin_current_thread_linux(cpu: usize) {
+pub fn detect_logical_cpus_ordered() -> Vec<usize> {
+    let (prim, sec) = detect_cpu_topology_linux();
+    order_logical_cpus(&prim, &sec)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn detect_logical_cpus_ordered() -> Vec<usize> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread_linux_checked(cpu: usize) -> bool {
     #[repr(C)]
     struct CpuSet([u64; 16]);
     extern "C" {
@@ -1212,10 +1791,18 @@ fn pin_current_thread_linux(cpu: usize) {
     if cpu < 1024 {
         let mut set = CpuSet([0u64; 16]);
         set.0[cpu / 64] |= 1u64 << (cpu % 64);
+        // SAFETY: CpuSet matches Linux cpu_set_t layout for 1024 CPUs and cpu < 1024.
         unsafe {
-            pthread_setaffinity_np(pthread_self(), core::mem::size_of::<CpuSet>(), &set);
+            return pthread_setaffinity_np(pthread_self(), core::mem::size_of::<CpuSet>(), &set)
+                == 0;
         }
     }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread_linux(cpu: usize) {
+    let _ = pin_current_thread_linux_checked(cpu);
 }
 
 #[repr(align(64))]
@@ -1286,6 +1873,7 @@ struct PoolShared {
     spin_us: u64,
     stop: AtomicBool,
     n_threads: usize,
+    pinned_mask: [u64; 16],
     bar: SpinBarrier,
     job: UnsafeCell<PoolJob>,
     plan_state: Mutex<PlanScratch>,
@@ -1414,7 +2002,12 @@ impl MoePool {
         let pinned_cpus: Vec<usize> = if !phys.is_empty() && n_threads <= phys.len() {
             phys.into_iter().take(n_threads).collect()
         } else {
-            Vec::new()
+            let logical = detect_logical_cpus_ordered();
+            if !logical.is_empty() && n_threads <= logical.len() {
+                logical.into_iter().take(n_threads).collect()
+            } else {
+                Vec::new()
+            }
         };
         let spin_us = std::env::var("TI_CPU_SPIN_US")
             .ok()
@@ -1431,6 +2024,7 @@ impl MoePool {
             dn_cc.push(PadCounter(AtomicUsize::new(0)));
         }
 
+        let pinned_mask = build_pinned_cpu_mask(&pinned_cpus);
         let shared = Arc::new(PoolShared {
             mu: Mutex::new((0, 0)),
             cv_work: Condvar::new(),
@@ -1443,6 +2037,7 @@ impl MoePool {
             spin_us,
             stop: AtomicBool::new(false),
             n_threads,
+            pinned_mask,
             bar: SpinBarrier::new(n_threads),
             job: UnsafeCell::new(PlanPtrs::default().job),
             plan_state: Mutex::new(PlanScratch::new(256)),
@@ -1513,8 +2108,8 @@ impl MoePool {
         }))
         .unwrap_or(pf_rows);
         let cur = self.shared.submitted_gen.load(Ordering::Acquire);
-        while self.shared.done_gen.load(Ordering::Acquire) < cur {
-            core::hint::spin_loop();
+        if self.shared.done_gen.load(Ordering::Acquire) < cur {
+            self.wait_layer(cur);
         }
         unsafe {
             *self.shared.job.get() = PoolJob {
@@ -1540,21 +2135,36 @@ impl MoePool {
     }
 
     pub fn wait_layer(&self, target_gen: u64) {
+        if self.shared.done_gen.load(Ordering::Acquire) >= target_gen {
+            return;
+        }
+        if current_cpu_in_mask(&self.shared.pinned_mask) {
+            self.wait_layer_sleep(target_gen);
+            return;
+        }
         let mut spin = 0u32;
         let t0 = Instant::now();
         while self.shared.done_gen.load(Ordering::Acquire) < target_gen {
             core::hint::spin_loop();
             spin = spin.wrapping_add(1);
+            if (spin & 255) == 0 && current_cpu_in_mask(&self.shared.pinned_mask) {
+                self.wait_layer_sleep(target_gen);
+                return;
+            }
             if (spin & 2047) == 0 && (t0.elapsed().as_micros() as u64) >= self.shared.spin_us {
-                self.shared.main_sleeping.store(true, Ordering::SeqCst);
-                let mut st = self.shared.mu.lock().unwrap();
-                while self.shared.done_gen.load(Ordering::Acquire) < target_gen {
-                    st = self.shared.cv_done.wait(st).unwrap();
-                }
-                self.shared.main_sleeping.store(false, Ordering::Release);
+                self.wait_layer_sleep(target_gen);
                 break;
             }
         }
+    }
+
+    fn wait_layer_sleep(&self, target_gen: u64) {
+        self.shared.main_sleeping.store(true, Ordering::SeqCst);
+        let mut st = self.shared.mu.lock().unwrap();
+        while self.shared.done_gen.load(Ordering::SeqCst) < target_gen {
+            st = self.shared.cv_done.wait(st).unwrap();
+        }
+        self.shared.main_sleeping.store(false, Ordering::Release);
     }
 
     pub fn forward_layer(
@@ -1604,9 +2214,8 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
         run_job_on_worker(tid, sh, &mut sense);
 
         if tid == 0 {
-            sh.done_gen.store(seen, Ordering::Release);
-            fence(Ordering::SeqCst);
-            if sh.main_sleeping.load(Ordering::Acquire) {
+            sh.done_gen.store(seen, Ordering::SeqCst);
+            if sh.main_sleeping.load(Ordering::SeqCst) {
                 let _lk = sh.mu.lock().unwrap();
                 sh.cv_done.notify_all();
             }
@@ -1827,8 +2436,10 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                     let pt = unsafe { *pair_tok_ptr.add(p0 + g0 + i) };
                     xp[i] = unsafe { tok_act_ptr.add(pt) as *const ActRow };
                 }
-                rows_gemm_dispatch(
+                let gu_layout = arena.expert_layout(meta.gu_code);
+                rows_gemm_dispatch_layout(
                     meta.gu_code,
+                    gu_layout,
                     wg,
                     HY4_RB,
                     &xp[..mg],
@@ -1836,8 +2447,9 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                     hi,
                     pf_rows,
                 );
-                rows_gemm_dispatch(
+                rows_gemm_dispatch_layout(
                     meta.gu_code,
+                    gu_layout,
                     wu,
                     HY4_RB,
                     &xp[..mg],
@@ -1891,8 +2503,9 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                 for i in 0..mg {
                     xp[i] = unsafe { h2_act_ptr.add(p0 + g0 + i) as *const ActRow };
                 }
-                rows_gemm_dispatch(
+                rows_gemm_dispatch_layout(
                     meta.dn_code,
+                    arena.expert_layout(meta.dn_code),
                     wd,
                     HY4_RB,
                     &xp[..mg],
@@ -1947,35 +2560,58 @@ pub fn expert_forward_f64_oracle(
     meta: &ExpertMeta,
     x_f32: &[f32],
 ) -> Vec<f32> {
+    expert_forward_f64_oracle_layout(body, meta, ExpertArenaLayout::RowMajor, x_f32)
+}
+
+pub fn expert_forward_f64_oracle_layout(
+    body: &[u8],
+    meta: &ExpertMeta,
+    layout: ExpertArenaLayout,
+    x_f32: &[f32],
+) -> Vec<f32> {
     assert_eq!(x_f32.len(), HY4_D);
     let g_row_b = 6 * meta.gu_code.superblock_bytes();
     let d_row_b = 6 * meta.dn_code.superblock_bytes();
+    let gu_r4 = meta.gu_code.effective_layout(layout) == ExpertArenaLayout::InterleavedR4;
+    let dn_r4 = meta.dn_code.effective_layout(layout) == ExpertArenaLayout::InterleavedR4;
     let wgu = &body[3072..];
     let wd = &body[meta.dn_off..];
     let mut h = vec![0.0f32; HY4_D];
 
     for d in 0..HY4_D {
-        let g = crate::sk_formats::dot_sk_f64_oracle(
-            &wgu[d * g_row_b..(d + 1) * g_row_b],
-            meta.gu_code,
-            x_f32,
-        ) as f32;
-        let u = crate::sk_formats::dot_sk_f64_oracle(
-            &wgu[(HY4_D + d) * g_row_b..(HY4_D + d + 1) * g_row_b],
-            meta.gu_code,
-            x_f32,
-        ) as f32;
+        let g = if gu_r4 {
+            dot_sk_r4_f64_oracle(wgu, meta.gu_code, d, x_f32) as f32
+        } else {
+            crate::sk_formats::dot_sk_f64_oracle(
+                &wgu[d * g_row_b..(d + 1) * g_row_b],
+                meta.gu_code,
+                x_f32,
+            ) as f32
+        };
+        let u = if gu_r4 {
+            dot_sk_r4_f64_oracle(wgu, meta.gu_code, HY4_D + d, x_f32) as f32
+        } else {
+            crate::sk_formats::dot_sk_f64_oracle(
+                &wgu[(HY4_D + d) * g_row_b..(HY4_D + d + 1) * g_row_b],
+                meta.gu_code,
+                x_f32,
+            ) as f32
+        };
         let sq = fp16_to_fp32(u16::from_le_bytes([body[d * 2], body[d * 2 + 1]]));
         h[d] = swiglu_limit(g, u, sq);
     }
 
     let mut out = vec![0.0f32; HY4_D];
     for c in 0..HY4_D {
-        out[c] = crate::sk_formats::dot_sk_f64_oracle(
-            &wd[c * d_row_b..(c + 1) * d_row_b],
-            meta.dn_code,
-            &h,
-        ) as f32;
+        out[c] = if dn_r4 {
+            dot_sk_r4_f64_oracle(wd, meta.dn_code, c, &h) as f32
+        } else {
+            crate::sk_formats::dot_sk_f64_oracle(
+                &wd[c * d_row_b..(c + 1) * d_row_b],
+                meta.dn_code,
+                &h,
+            ) as f32
+        };
     }
     out
 }
