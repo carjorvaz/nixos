@@ -79,10 +79,11 @@ let
     }
 
     gpu_temp() {
-      out=$("$nvidiaSmi" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
-        | ${pkgs.gawk}/bin/awk 'NR == 1 && $1 ~ /^[0-9]+$/ { print $1; exit }' || true)
+      local raw out
+      raw=$(${pkgs.coreutils}/bin/timeout 10 "$nvidiaSmi" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || return 1
+      out=$(printf '%s\n' "$raw" | ${pkgs.gawk}/bin/awk 'NR == 1 && $1 ~ /^[0-9]+$/ { print $1; exit }')
       case "$out" in
-        ""|*[!0-9]*) printf '0\n' ;;
+        ""|*[!0-9]*) return 1 ;;
         *) printf '%s\n' "$out" ;;
       esac
     }
@@ -120,7 +121,13 @@ let
     fi
 
     optane=$(max_optane_media)
-    gpu=$(gpu_temp)
+    if ! gpu=$(gpu_temp) || [ -z "$gpu" ]; then
+      # Fail safe to the BMC without latching if nvidia-smi errors or times out,
+      # so a wedged driver cannot silently read 0 C and pin chassis fans to 30%.
+      "$logger" -t tiberius-fan-quiet "GPU temperature read failed; restoring automatic fan control"
+      restore_auto
+      exit 0
+    fi
 
     # Below BMC/Optane critical limits (DIMM 85, Optane 80+, CPU 100, VRM 110),
     # so the manual pin cannot hide a rising thermal trend.

@@ -569,6 +569,7 @@ let
   inferLeaseSvc = tiberius.systemd.services.tiberius-infer-lease;
   strataLeaseSvc = evalTiberiusStrata.config.systemd.services.tiberius-strata-lease;
   xidWatchText = tiberius.systemd.services.tiberius-gpu-xid-watch.serviceConfig.ExecStart.text or "";
+  fanQuietText = tiberius.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart.text or "";
 
   gpuLaneFailures =
     lib.concatMap (
@@ -635,6 +636,22 @@ let
     ++ lib.optional (
       tiberius.hardware.nvidia.open != false || tiberius.hardware.nvidia.gsp.enable != false
     ) "tiberius: hardware.nvidia.open and hardware.nvidia.gsp.enable must stay false"
+    ++ lib.optional (
+      tiberius.hardware.nvidia.modesetting.enable != false
+      || tiberius.hardware.nvidia.powerManagement.enable != false
+      || (tiberius.hardware.nvidia.moduleParams."nvidia-drm".modeset or 0) != 0
+      || (tiberius.hardware.nvidia.moduleParams."nvidia-drm".fbdev or 0) != 0
+      || (tiberius.hardware.nvidia.moduleParams.nvidia.NVreg_PreserveVideoMemoryAllocations or 0) != 0
+    ) "tiberius: headless hardware.nvidia.modesetting.enable and powerManagement.enable must stay false"
+    ++
+      lib.optional
+        (
+          !(lib.hasInfix "/bin/timeout " fanQuietText)
+          || !(lib.hasInfix "return 1" fanQuietText)
+          || !(lib.hasInfix "if ! gpu=$(gpu_temp)" fanQuietText)
+          || !(lib.hasInfix "GPU temperature read failed; restoring automatic fan control" fanQuietText)
+        )
+        "tiberius: tiberius-fan-quiet must bound nvidia-smi with timeout and fail safe to BMC auto on read error"
     ++ lib.optional (
       tiberius.services.tiberius-strata.formatOptane != false
     ) "tiberius: services.tiberius-strata.formatOptane must stay false";

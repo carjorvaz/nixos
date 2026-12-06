@@ -10,7 +10,9 @@
   services.xserver.videoDrivers = [ "nvidia" ];
 
   hardware.nvidia = {
-    modesetting.enable = true;
+    # Headless compute GPU: skip display-only nvidia-drm modeset/fbdev and
+    # suspend/resume VRAM preservation hooks.
+    modesetting.enable = false;
     # Proprietary kernel module, not the open one: this card hit the Turing
     # GSP Xid 119 -> 154 fault mode twice in two days on the open module +
     # GSP (595.71.05), each time costing a host reboot, and
@@ -24,7 +26,7 @@
     nvidiaSettings = false;
     # Keep the card initialized so CUDA contexts survive idle periods.
     nvidiaPersistenced = true;
-    powerManagement.enable = true;
+    powerManagement.enable = false;
     package = lib.mkDefault config.boot.kernelPackages.nvidiaPackages.stable;
   };
 
