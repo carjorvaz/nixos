@@ -116,7 +116,21 @@ let
           (toString cfg.context)
           "--kv"
           cfg.kv
-          "--kv-grow"
+        ]
+        ++ lib.optionals (cfg.ropeScaling == "none") [
+          "--rope-scaling"
+          "none"
+        ]
+        ++ (
+          if cfg.kvResident != null then
+            [
+              "--kv-resident"
+              (toString cfg.kvResident)
+            ]
+          else
+            [ "--kv-grow" ]
+        )
+        ++ [
           "--conversation-cache-mib"
           (toString cfg.conversationCacheMib)
           "--conversation-cache-slots"
@@ -135,15 +149,18 @@ let
         ++ lib.optionals (cfg.hostTierGib <= 0 && cfg.mmapExperts) [
           "--mmap-experts"
         ];
-        user_args = [
-          "--kv-resident"
-          "0"
-          "--conversation-spill-mib"
-          "8192"
-          "--conversation-spill-persist"
-          "--adapt-every"
-          "1"
-        ];
+        user_args =
+          lib.optionals (cfg.kvResident == null) [
+            "--kv-resident"
+            "0"
+          ]
+          ++ [
+            "--conversation-spill-mib"
+            "8192"
+            "--conversation-spill-persist"
+            "--adapt-every"
+            "1"
+          ];
         cwd = "${cfg.package}/share/strata";
         tokenizer = "${selectedLane.packDir}/tokenizer";
         model_name = selectedLane.modelName;
@@ -156,7 +173,6 @@ let
           STRATA_SM75_PERF = "1";
           STRATA_GDN_CONVL2 = "2";
           STRATA_HC_Q8 = "1";
-          STRATA_KV_GROW_HOLD = "1";
           STRATA_PARK_SEGPOOL_MIB = "0";
           STRATA_STAGER_RING = "4";
           STRATA_PREFILL_CPU_SHARE = "0";
@@ -165,6 +181,9 @@ let
           STRATA_PCIE_FRAC_DEFAULT = "old";
           STRATA_BF16_TC = "1";
           STRATA_REFILL_PIN_SRC = "1";
+        }
+        // lib.optionalAttrs (cfg.kvResident == null) {
+          STRATA_KV_GROW_HOLD = "1";
         }
         // lib.optionalAttrs (cfg.hostTierGib <= 0 && cfg.mmapExperts) {
           STRATA_REGISTER_DAX = "1";
@@ -272,9 +291,24 @@ in
     };
 
     context = lib.mkOption {
-      type = lib.types.ints.positive;
+      type = lib.types.ints.between 1 1048576;
       default = defaultContext;
-      description = "Maximum context in tokens (native window 262144).";
+      description = "Maximum context in tokens (1..=1048576; native window 262144, empirically zero-YaRN verified to ~1M with kvResident).";
+    };
+
+    ropeScaling = lib.mkOption {
+      type = lib.types.enum [
+        "none"
+        "default"
+      ];
+      default = "none";
+      description = "RoPE scaling policy (`none` emits `--rope-scaling none` for zero-YaRN; `default` lets strata pick).";
+    };
+
+    kvResident = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional VRAM-resident KV cell budget (`--kv-resident <N>`) for pinned-RAM KV streaming (required above 770048 tokens on 22 GiB VRAM, e.g. 20480 for 1M).";
     };
 
     kv = lib.mkOption {
@@ -354,6 +388,18 @@ in
       {
         assertion = cfg.parallel == 1;
         message = "services.tiberius-strata.parallel (${toString cfg.parallel}) > 1 is incompatible with --kv-grow / STRATA_KV_GROW_HOLD=1 enabled by this profile.";
+      }
+      {
+        assertion = !(cfg.context > 770048 && cfg.kvResident == null);
+        message = "services.tiberius-strata.context (${toString cfg.context}) > 770048 exceeds 22 GiB pure-VRAM --kv-grow capacity; set kvResident (e.g. 20480) for pinned-RAM KV streaming.";
+      }
+      {
+        assertion = cfg.kvResident == null || cfg.kvResident <= cfg.context;
+        message = "services.tiberius-strata.kvResident (${toString cfg.kvResident}) must be <= context (${toString cfg.context}).";
+      }
+      {
+        assertion = cfg.kvResident == null || cfg.kvResident >= 1024;
+        message = "services.tiberius-strata.kvResident (${toString cfg.kvResident}) must be >= 1024 cells for QSA sparse attention.";
       }
       {
         assertion = (!cfg.formatOptane) || cfg.mountOptane;

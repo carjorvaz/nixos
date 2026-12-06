@@ -9,15 +9,16 @@
   zstd,
 }:
 
-# tiberius-infer: Rust + hand-written sm_75 PTX inference engine for Hy4-Flash
-# and DeepSeek-V4.1-Flash on RTX 2080 Ti (22 GiB VRAM) + Cascade Lake-SP
-# (AVX2/FMA/VNNI, 0 AVX512-VBMI).
+# tiberius-infer: Rust + hand-written sm_75 PTX inference engine for Hy4-Flash,
+# DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, and Qwen4-35B-A3B on RTX 2080 Ti
+# (22 GiB VRAM) + Cascade Lake-SP (AVX-512 VNNI, 0 AVX512-VBMI).
 let
   c = cudaPackages;
 
   binaries = [
     "ti-server"
     "ti-hy4-parity"
+    "ti_qwen4_parity"
     "ti-inspect"
     "ti-roofline"
     "ti-dsv41-bench"
@@ -92,6 +93,8 @@ stdenv.mkDerivation {
     done
     "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
       "crates/ti-dsv41/kernels/dsv41_sm75.cu" -o "ptx_out/dsv41_sm75.ptx"
+    "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
+      "crates/ti-qwen4/kernels/qwen4_sm75.cu" -o "ptx_out/qwen4_sm75.ptx"
 
     runHook postBuild
   '';
@@ -107,11 +110,12 @@ stdenv.mkDerivation {
 
     if objdump -d \
       ${lib.concatMapStringsSep " \\\n      " (bin: "target/release/${bin}") binaries} \
-      | grep -qE '(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb)([[:space:]]|$)'; then
+      | grep -qE '(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb|vpcompressw|vpexpandw|vpshld|vpshrd)([[:space:]]|$)'; then
       echo "ERROR: AVX512-VBMI opcode leaked into Cascade Lake binary" >&2
       exit 1
     fi
 
+    test -s ptx_out/qwen4_sm75.ptx
     if grep -qE 'm16n8k16|cp\.async|\.bf16' ptx_out/*.ptx; then
       echo "ERROR: forbidden sm_80+ PTX opcode in precompiled PTX" >&2
       exit 1
@@ -149,7 +153,7 @@ stdenv.mkDerivation {
   };
 
   meta = {
-    description = "tiberius-infer Hy4-Flash & DeepSeek-V4.1-Flash inference server and diagnostics (CUDA sm_75, Cascade Lake-SP)";
+    description = "tiberius-infer Hy4-Flash, DeepSeek-V4.1-Flash, and Qwen4/QFN inference server and diagnostics (CUDA sm_75, Cascade Lake-SP)";
     platforms = [ "x86_64-linux" ];
     mainProgram = "ti-server";
   };

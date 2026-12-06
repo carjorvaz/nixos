@@ -192,8 +192,8 @@ let
     fi
   '';
 
-  # Headless NVML clock offsets for the RTX 2080 Ti 22G in the infer-tuned
-  # specialisation (+1200 MHz real GDDR6 -> 8000 MHz P2 / 8200 MHz P0, with
+  # Headless NVML clock offsets for the RTX 2080 Ti 22G in the default
+  # infer-tuned mode (+1200 MHz real GDDR6 -> 8000 MHz P2 / 8200 MHz P0, with
   # >=200 MHz verified EDC-free headroom up to 8200 MHz P2 / 706.9 GB/s;
   # +150 MHz core V/F offset under the 280 W power limit, >=15 MHz below
   # verified clean +165 MHz). Uses ctypes against libnvidia-ml.so.1 so no X11
@@ -348,6 +348,16 @@ let
     ]
   );
 
+  inferTuned = config.cjv.tiberius.inferTuned;
+
+  # Rebuild turing_unlock.ko against the custom infer-tuned kernel so its
+  # vermagic (non-preemptible 6.18.54) matches at stage-1 initrd load.
+  inferTuringUnlock = pkgs.callPackage ../pkgs/turing-unlock {
+    pkgs = pkgs // {
+      linuxPackages = config.boot.kernelPackages;
+    };
+  };
+
 in
 {
   imports = [
@@ -372,363 +382,379 @@ in
     "${self}/profiles/nixos/turing-unlock.nix"
   ];
 
-  boot = {
-    initrd.availableKernelModules = [
-      "xhci_pci"
-      "ahci"
-      "nvme"
-      "usb_storage"
-      "sd_mod"
-    ];
-    zfs.extraPools = [ "zdata" ];
-    # DMA-from-pmem: allow FSDAX long-term pins (device DMA straight out of the
-    # Optane pmem, no bounce copy). Off unless fsdax_longterm_pin=1 is set.
-    kernelPatches = [
-      {
-        name = "fsdax-longterm-pin";
-        patch = ../pkgs/kernel-patches/fsdax-longterm-pin.patch;
-      }
-    ];
-    # Cap ZFS ARC at 8 GiB on this 156 GiB host: Strata keeps experts in RAM
-    # (ExpertArena) with 16 GiB conversation cache, leaving ~80+ GiB free.
-    kernelParams = [
-      "zfs.zfs_arc_max=8589934592"
-      "fsdax_longterm_pin=1"
-      "console=tty0"
-      "console=ttyS0,115200n8"
-      "console=ttyS1,115200n8"
-    ];
-    # Inherit base.nix's 64 MiB min_free_kbytes (the old 512 MiB + scale 200 were
-    # for the retired 18.5 GB mmapped GGUF loader and forced early kswapd reclaim).
-    # sysrq is armed so the Xid-storm watchdog can force a kernel reboot.
-    kernel.sysctl = {
-      "kernel.sysrq" = 1;
-      "vm.watermark_scale_factor" = lib.mkForce 75;
-      "vm.swappiness" = lib.mkForce 10;
-    };
+  options.cjv.tiberius.inferTuned = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = ''
+      Enable the low-latency Cascade Lake inference kernel, explicit Zone-A/Zone-B
+      NUMA split, worker core isolation, and runtime CPU/PCIe/NVML tuning on
+      tiberius. Set to false in `specialisation.stock-fallback` for a 1-click
+      stock-kernel boot entry.
+    '';
   };
 
-  networking = {
-    hostName = "tiberius";
-    hostId = "5eed08d7";
-    # Static single-NIC host (USB Ethernet). networkd owns the link; the BMC is
-    # the recovery path, not the NIC.
-    useNetworkd = true;
-    # Global useDHCP defaults to true, which lets dhcpcd claim every interface
-    # and silently ignores per-interface static addresses.
-    useDHCP = false;
-    # networkd requires the default gateway to name its interface; scripted
-    # networking accepts both forms.
-    defaultGateway = {
-      address = "192.168.1.1";
-      interface = iface;
-    };
-    nameservers = [ "192.168.1.1" ];
-    # Static in the low zone next to the remoteUnlock .2 precedent: the router
-    # DHCP pool demonstrably covers .140-.217, so "next to trajanus" (.172)
-    # would collide. Wake path is the BMC, not the NIC: the USB NIC cannot
-    # signal wake, so power-on goes through IPMI (ipmitool -I lanplus ...).
-    interfaces.${iface} = {
-      useDHCP = false;
-      ipv4.addresses = [
-        {
-          address = "192.168.1.3";
-          prefixLength = 24;
-        }
-      ];
-    };
-  };
-
-  systemd = {
-    # blocky needs working upstream routes; wait for the USB NIC but ignore
-    # tailscale0 so the wait cannot deadlock. The 60s cap keeps a missing NIC
-    # from holding boot indefinitely (the BMC is the recovery path).
-    network.wait-online = {
-      enable = true;
-      anyInterface = true;
-      ignoredInterfaces = [ "tailscale0" ];
-      timeout = 60;
-    };
-
-    services = {
-      # Start blocky only after the link is online, otherwise its first upstream
-      # probes fail with "network is unreachable".
-      blocky.after = [ "network-online.target" ];
-
-      # The card is factory-capped at 250 W and supports 280 W; under vLLM load
-      # it drew 245 W at ~1724 MHz at the cap and 273-287 W at 1680-1800 MHz
-      # unlocked. The campaign's same-window measurement read +1.6% on the agent
-      # suite (inside the +/-4% single-run band) with the clock rise measured
-      # independently. The limit reverts to 250 W on every driver load, so it is
-      # re-applied here rather than left to a one-off nvidia-smi call.
-      tiberius-gpu-power-limit = {
-        description = "Raise the RTX 2080 Ti power limit to its 280 W maximum";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "nvidia-persistenced.service" ];
-        requires = [ "nvidia-persistenced.service" ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          ExecStart = "${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi -i 0 -pl 280";
-        };
-      };
-
-      # A storm of Xid lines (hundreds per sampling window) means the GPU
-      # channel is wedged: the engine cannot make progress and the driver floods
-      # the journal with preemption retries. Stopping the engine releases the
-      # channel it owns and keeps the exchange readable. Single Xid lines are
-      # ignored; the threshold is deliberately far above transient noise.
-      tiberius-gpu-xid-watch = {
-        description = "Stop the inference engine on a GPU Xid storm";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "multi-user.target" ];
-        serviceConfig = {
-          Type = "simple";
-          Restart = "always";
-          RestartSec = "30s";
-          ExecStart = pkgs.writeShellScript "tiberius-xid-watch" ''
-            set -u
-            # Baseline the ring-buffer count before watching: after a restart of
-            # this unit, Xid lines left over in dmesg are history, not a storm.
-            prev=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
-            while true; do
-              now=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
-              if [ "$now" -lt "$prev" ]; then
-                delta=0 # ring buffer wrapped; rebaseline
-              else
-                delta=$((now - prev))
-              fi
-              prev=$now
-              if [ "$delta" -gt 100 ]; then
-                ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm: +$delta lines; stopping inference engines"
-                ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-infer.service tiberius-qwen38.service tiberius-qwen38-uncensored.service tiberius-ninfer.service 2>/dev/null || true
-                sleep 60
-                after=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
-                if [ "$after" -gt "$((now + 100))" ]; then
-                  # The storm outlived the engine: the driver is wedged, and the
-                  # normal shutdown path is known to hang here. Force a reboot.
-                  ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm continues after engine stop; forcing reboot"
-                  echo s > /proc/sysrq-trigger   # emergency sync: keep the journal record of the storm
-                  echo b > /proc/sysrq-trigger
-                fi
-                prev=$after
-              fi
-              sleep 30
-            done
-          '';
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          ProtectHome = true;
-        };
-      };
-
-      # The two populated chassis fans are the loudest part of this box: the
-      # BMC's automatic curve held SYS_FAN_1 at a fixed 100% duty (1400 RPM) and
-      # swung SYS_FAN_3 between 61% and 90% (1200-2400 RPM) with the CPU while
-      # the inference load kept the Optane DIMM at ~82C of its 85C critical.
-      # The two-duty pin in `fanQuiet` (30% cold / 50% warm) measured the same
-      # DIMM envelope as the automatic curve and drops the fans to 500/900 RPM
-      # whenever nothing is hot.  This timer re-asserts the pin after a BMC
-      # config reset and runs the thermal guard: crossing any threshold hands
-      # the fans back to the BMC until the chassis cools well below the trip
-      # points, so the pin cannot hide a rising trend.  The interface has no UI
-      # or Redfish surface.
-      tiberius-fan-quiet = {
-        description = "Pin the chassis fans quietly, unless the chassis runs hot";
-        serviceConfig = {
-          Type = "oneshot";
-          TimeoutStartSec = "120s";
-          ExecStart = fanQuiet;
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          ProtectHome = true;
-        };
-      };
-    };
-
-    timers.tiberius-fan-quiet = {
-      description = "Re-assert the chassis fan pin and run its thermal guard";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "30s";
-        OnUnitActiveSec = "60s";
-        AccuracySec = "5s";
-      };
-    };
-  };
-
-  # Remote builders are reached by the nix daemon (not by an interactive ssh
-  # session), and the root filesystem rolls back on every boot: without
-  # declarative host keys the daemon fails with "Host key verification failed"
-  # and silently falls back to slow local CUDA builds.
-  programs.ssh.knownHosts = {
-    pius.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKAJul712iSthWHXLAgBh38x4lpjXgsTd2KzlP5Jnf55";
-    trajanus.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPGoGQXDEcTd0T72g+YRzoQO30E09BvbfD9eBtcl3NRf";
-  };
-
-  nix = {
-    settings.builders = [ "@/etc/nix/machines" ];
-    distributedBuilds = true;
-    # Builders over the tailnet; reachable once `sudo tailscale up` has run.
-    buildMachines = [
-      {
-        hostName = "trajanus";
-        sshUser = "nix-ssh";
-        sshKey = "/persist/etc/ssh/builder@tiberius";
-        systems = [ "x86_64-linux" ];
-        protocol = "ssh-ng";
-        maxJobs = 8;
-        speedFactor = 3;
-        supportedFeatures = [
-          "nixos-test"
-          "benchmark"
-          "big-parallel"
-          "kvm"
-        ];
-      }
-      {
-        hostName = "pius";
-        sshUser = "nix-ssh";
-        sshKey = "/persist/etc/ssh/builder@tiberius";
-        systems = [ "x86_64-linux" ];
-        protocol = "ssh-ng";
-        maxJobs = 6;
-        speedFactor = 2;
-        supportedFeatures = [
-          "nixos-test"
-          "benchmark"
-          "big-parallel"
-          "kvm"
-        ];
-      }
-    ];
-    settings.trusted-public-keys = [
-      "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
-      "tiberius-builder-pius:Q6Ykvkqf0OoLCFqNMwjCns04A8OK+sOaZK0Tmy7ZMRE="
-      "tiberius-builder-trajanus:njMvtYYB/ZQbSrjzquwrsuaclPHvIVxLmtJ1bPdyJOU="
-    ];
-  };
-
-  # Override zramSwap.nix's 150% default (~235 GiB on 156 GiB RAM -> ~23 GiB).
-  zramSwap.memoryPercent = lib.mkForce 15;
-
-  environment.systemPackages = [
-    pkgs.strata-hy4
-    pkgs.tiberius-infer
-  ];
-
-  # 4-way 2 MiB-striped LVM2 pool across Optane pmem1..4 (/dev/vg-optane/pool).
-  fileSystems."/optane-pool" = {
-    device = "/dev/disk/by-uuid/10a6705a-9711-4983-a4d3-e31117705d00";
-    fsType = "xfs";
-    options = [
-      "dax=always"
-      "noatime"
-      "nodiratime"
-      "nofail"
-      "x-systemd.device-timeout=30"
-    ];
-    noCheck = true;
-  };
-
-  # DeepSeek-V4.1-Flash (763B IQ2_XXS + 103 GiB Optane Engram-IQ4_NL) is the
-  # boot engine on this host: single-slot 512K context with suffix speculative
-  # decoding (regime b) on 127.0.0.1:8081 behind tiberius-infer-lease on :8080
-  # so background Hindsight traffic on pius yields to interactive turns.
-  services = {
-    lvm.enable = true;
-
-    # A driver Xid storm fills the journal until the unit's own logs are evicted.
-    # Keep the journal on disk with a much larger burst so an incident leaves
-    # evidence; the impermanent root means it does not accumulate across boots.
-    journald = {
-      storage = "persistent";
-      extraConfig = ''
-        RateLimitIntervalSec=10s
-        RateLimitBurst=200000
-        SystemMaxUse=2G
-      '';
-    };
-
-    tiberius-qwen38.enable = true;
-
-    tiberius-infer = {
-      enable = true;
-      model = "dsv41";
-      draftMode = "suffix";
-      specRegime = "b";
-      threads = 12;
-      maxSlots = 1;
-      maxKvTokens = 524288;
-      host = "127.0.0.1";
-      port = 8081;
-      leaseProxy = {
-        enable = true;
-        port = 8080;
-        backgroundHosts = [ "pius" ];
-      };
-    };
-
-    tiberius-strata = {
-      enable = false;
-      package = pkgs.strata-sm75;
-      lane = "gsq-rco-iq3_s";
-      context = 262144;
-      formatOptane = false;
-      kv = "int8";
-      mmapExperts = false;
-      conversationCacheMib = 16384;
-      parallel = 1;
-    };
-
-    tiberius-strata-telemetry.enable = false;
-  };
-
-  # Volatile TU102 tensor-core unlock at boot, back on since 2026-11-23 after
-  # the CachyOS firmware URL rotted: pkgs/turing-unlock now takes gsp_tu10x.bin
-  # from NVIDIA's own 610.43.03 installer, builds v67 from upstream's pure
-  # payload constants, and checks all six images against the set the earlier
-  # generations ran. Measured on this box 2026-11-05: prefill read -5.7 % at
-  # 26,134 tokens, -2.0 % at 8,268, -1.1 % at 4,252, decode unchanged, on
-  # single-boot evidence with a power/thermal risk; the unlock is volatile, a
-  # power cycle re-locks, and a refused unlock logs and continues locked.
-  hardware.turingUnlock.enable = true;
-
-  # Boot-time low-latency inference specialisation (default boot entry remains
-  # untouched on the stock 6.18.54 + fsdax kernel as a 1-click fallback; test
-  # via one-shot `systemctl reboot --boot-loader-entry=...`).
-  # Combines a trimmed Cascade Lake (`-march=cascadelake`, `CONFIG_PREEMPT_NONE`,
-  # `CONFIG_HZ_100`, `CONFIG_NUMA_EMU`, `CONFIG_NUMA_BALANCING=n`, `NR_CPUS=64`)
-  # kernel splitting 4-channel Zone-A (`[0x1000..0x203fffffff]`, 127.65 GiB, all
-  # CPUs local) = node 0 from 1-channel Zone-B (`[0x2040000000..0x283fffffff]`,
-  # 32 GiB) = node 1 via `numa=fake=129G,32G:10,21,21,10`, with factor-isolated
-  # runtime and boot-only levers: perf gov + EPP=performance + EPB=0, Energy
-  # Efficient Turbo disabled in MSR 0x1FC bit 19 while keeping C6 enabled,
-  # 2.4 GHz uncore floor, 2 GiB ZFS ARC cap, THP defrag=defer, RTX 2080 Ti SM
-  # boost floor + headless NVML 8000/+150 MHz V/F offsets + ClockPM cleared,
-  # GPU IRQ->cpu0, `mitigations=off`, `pci=pcie_bus_perf` + `pcie_aspm=off`,
-  # and scheduler-domain + tickless isolation on physical worker cores 1-11.
-  specialisation.infer-tuned.configuration =
-    { config, ... }:
-    let
-      # Rebuild turing_unlock.ko against the specialisation's custom kernel so
-      # its vermagic (non-preemptible 6.18.54) matches at stage-1 initrd load.
-      inferTuringUnlock = pkgs.callPackage ../pkgs/turing-unlock {
-        pkgs = pkgs // {
-          linuxPackages = config.boot.kernelPackages;
-        };
-      };
-    in
+  config = lib.mkMerge [
     {
-      system.nixos.tags = [ "infer-tuned" ];
+      boot = {
+        initrd.availableKernelModules = [
+          "xhci_pci"
+          "ahci"
+          "nvme"
+          "usb_storage"
+          "sd_mod"
+        ];
+        zfs.extraPools = [ "zdata" ];
+        # DMA-from-pmem: allow FSDAX long-term pins (device DMA straight out of the
+        # Optane pmem, no bounce copy). Off unless fsdax_longterm_pin=1 is set.
+        kernelPatches = [
+          {
+            name = "fsdax-longterm-pin";
+            patch = ../pkgs/kernel-patches/fsdax-longterm-pin.patch;
+          }
+        ];
+        kernelParams = [
+          "fsdax_longterm_pin=1"
+          "console=tty0"
+          "console=ttyS0,115200n8"
+          "console=ttyS1,115200n8"
+        ];
+        # Inherit base.nix's 64 MiB min_free_kbytes (the old 512 MiB + scale 200 were
+        # for the retired 18.5 GB mmapped GGUF loader and forced early kswapd reclaim).
+        # sysrq is armed so the Xid-storm watchdog can force a kernel reboot.
+        kernel.sysctl = {
+          "kernel.sysrq" = 1;
+          "vm.watermark_scale_factor" = lib.mkForce 75;
+          "vm.swappiness" = lib.mkForce 10;
+        };
+      };
 
-      powerManagement.cpuFreqGovernor = lib.mkForce "performance";
+      networking = {
+        hostName = "tiberius";
+        hostId = "5eed08d7";
+        # Static single-NIC host (USB Ethernet). networkd owns the link; the BMC is
+        # the recovery path, not the NIC.
+        useNetworkd = true;
+        # Global useDHCP defaults to true, which lets dhcpcd claim every interface
+        # and silently ignores per-interface static addresses.
+        useDHCP = false;
+        # networkd requires the default gateway to name its interface; scripted
+        # networking accepts both forms.
+        defaultGateway = {
+          address = "192.168.1.1";
+          interface = iface;
+        };
+        nameservers = [ "192.168.1.1" ];
+        # Static in the low zone next to the remoteUnlock .2 precedent: the router
+        # DHCP pool demonstrably covers .140-.217, so "next to trajanus" (.172)
+        # would collide. Wake path is the BMC, not the NIC: the USB NIC cannot
+        # signal wake, so power-on goes through IPMI (ipmitool -I lanplus ...).
+        interfaces.${iface} = {
+          useDHCP = false;
+          ipv4.addresses = [
+            {
+              address = "192.168.1.3";
+              prefixLength = 24;
+            }
+          ];
+        };
+      };
 
-      # Replace the stock-kernel turing-unlock module with the one compiled
-      # against this specialisation's custom kernel (default boot entry stays
-      # on hardware.turingUnlock.enable = true with stock vermagic).
+      systemd = {
+        # blocky needs working upstream routes; wait for the USB NIC but ignore
+        # tailscale0 so the wait cannot deadlock. The 60s cap keeps a missing NIC
+        # from holding boot indefinitely (the BMC is the recovery path).
+        network.wait-online = {
+          enable = true;
+          anyInterface = true;
+          ignoredInterfaces = [ "tailscale0" ];
+          timeout = 60;
+        };
+
+        services = {
+          # Start blocky only after the link is online, otherwise its first upstream
+          # probes fail with "network is unreachable".
+          blocky.after = [ "network-online.target" ];
+
+          # The card is factory-capped at 250 W and supports 280 W; under vLLM load
+          # it drew 245 W at ~1724 MHz at the cap and 273-287 W at 1680-1800 MHz
+          # unlocked. The campaign's same-window measurement read +1.6% on the agent
+          # suite (inside the +/-4% single-run band) with the clock rise measured
+          # independently. The limit reverts to 250 W on every driver load, so it is
+          # re-applied here rather than left to a one-off nvidia-smi call.
+          tiberius-gpu-power-limit = {
+            description = "Raise the RTX 2080 Ti power limit to its 280 W maximum";
+            wantedBy = [ "multi-user.target" ];
+            after = [ "nvidia-persistenced.service" ];
+            requires = [ "nvidia-persistenced.service" ];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+              ExecStart = "${lib.getBin config.hardware.nvidia.package}/bin/nvidia-smi -i 0 -pl 280";
+            };
+          };
+
+          # A storm of Xid lines (hundreds per sampling window) means the GPU
+          # channel is wedged: the engine cannot make progress and the driver floods
+          # the journal with preemption retries. Stopping the engine releases the
+          # channel it owns and keeps the exchange readable. Single Xid lines are
+          # ignored; the threshold is deliberately far above transient noise.
+          tiberius-gpu-xid-watch = {
+            description = "Stop the inference engine on a GPU Xid storm";
+            wantedBy = [ "multi-user.target" ];
+            after = [ "multi-user.target" ];
+            serviceConfig = {
+              Type = "simple";
+              Restart = "always";
+              RestartSec = "30s";
+              ExecStart = pkgs.writeShellScript "tiberius-xid-watch" ''
+                set -u
+                # Baseline the ring-buffer count before watching: after a restart of
+                # this unit, Xid lines left over in dmesg are history, not a storm.
+                prev=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
+                while true; do
+                  now=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
+                  if [ "$now" -lt "$prev" ]; then
+                    delta=0 # ring buffer wrapped; rebaseline
+                  else
+                    delta=$((now - prev))
+                  fi
+                  prev=$now
+                  if [ "$delta" -gt 100 ]; then
+                    ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm: +$delta lines; stopping inference engines"
+                    ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-infer.service tiberius-qwen38.service tiberius-qwen38-uncensored.service tiberius-ninfer.service 2>/dev/null || true
+                    sleep 60
+                    after=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
+                    if [ "$after" -gt "$((now + 100))" ]; then
+                      # The storm outlived the engine: the driver is wedged, and the
+                      # normal shutdown path is known to hang here. Force a reboot.
+                      ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm continues after engine stop; forcing reboot"
+                      echo s > /proc/sysrq-trigger   # emergency sync: keep the journal record of the storm
+                      echo b > /proc/sysrq-trigger
+                    fi
+                    prev=$after
+                  fi
+                  sleep 30
+                done
+              '';
+              NoNewPrivileges = true;
+              PrivateTmp = true;
+              ProtectHome = true;
+            };
+          };
+
+          # The two populated chassis fans are the loudest part of this box: the
+          # BMC's automatic curve held SYS_FAN_1 at a fixed 100% duty (1400 RPM) and
+          # swung SYS_FAN_3 between 61% and 90% (1200-2400 RPM) with the CPU while
+          # the inference load kept the Optane DIMM at ~82C of its 85C critical.
+          # The two-duty pin in `fanQuiet` (30% cold / 50% warm) measured the same
+          # DIMM envelope as the automatic curve and drops the fans to 500/900 RPM
+          # whenever nothing is hot.  This timer re-asserts the pin after a BMC
+          # config reset and runs the thermal guard: crossing any threshold hands
+          # the fans back to the BMC until the chassis cools well below the trip
+          # points, so the pin cannot hide a rising trend.  The interface has no UI
+          # or Redfish surface.
+          tiberius-fan-quiet = {
+            description = "Pin the chassis fans quietly, unless the chassis runs hot";
+            serviceConfig = {
+              Type = "oneshot";
+              TimeoutStartSec = "120s";
+              ExecStart = fanQuiet;
+              NoNewPrivileges = true;
+              PrivateTmp = true;
+              ProtectHome = true;
+            };
+          };
+        };
+
+        timers.tiberius-fan-quiet = {
+          description = "Re-assert the chassis fan pin and run its thermal guard";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnBootSec = "30s";
+            OnUnitActiveSec = "60s";
+            AccuracySec = "5s";
+          };
+        };
+      };
+
+      # Remote builders are reached by the nix daemon (not by an interactive ssh
+      # session), and the root filesystem rolls back on every boot: without
+      # declarative host keys the daemon fails with "Host key verification failed"
+      # and silently falls back to slow local CUDA builds.
+      programs.ssh.knownHosts = {
+        pius.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKAJul712iSthWHXLAgBh38x4lpjXgsTd2KzlP5Jnf55";
+        trajanus.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPGoGQXDEcTd0T72g+YRzoQO30E09BvbfD9eBtcl3NRf";
+      };
+
+      nix = {
+        settings.builders = [ "@/etc/nix/machines" ];
+        distributedBuilds = true;
+        # Builders over the tailnet; reachable once `sudo tailscale up` has run.
+        buildMachines = [
+          {
+            hostName = "trajanus";
+            sshUser = "nix-ssh";
+            sshKey = "/persist/etc/ssh/builder@tiberius";
+            systems = [ "x86_64-linux" ];
+            protocol = "ssh-ng";
+            maxJobs = 8;
+            speedFactor = 3;
+            supportedFeatures = [
+              "nixos-test"
+              "benchmark"
+              "big-parallel"
+              "kvm"
+            ];
+          }
+          {
+            hostName = "pius";
+            sshUser = "nix-ssh";
+            sshKey = "/persist/etc/ssh/builder@tiberius";
+            systems = [ "x86_64-linux" ];
+            protocol = "ssh-ng";
+            maxJobs = 6;
+            speedFactor = 2;
+            supportedFeatures = [
+              "nixos-test"
+              "benchmark"
+              "big-parallel"
+              "kvm"
+            ];
+          }
+        ];
+        settings.trusted-public-keys = [
+          "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+          "tiberius-builder-pius:Q6Ykvkqf0OoLCFqNMwjCns04A8OK+sOaZK0Tmy7ZMRE="
+          "tiberius-builder-trajanus:njMvtYYB/ZQbSrjzquwrsuaclPHvIVxLmtJ1bPdyJOU="
+        ];
+      };
+
+      # Override zramSwap.nix's 150% default (~235 GiB on 156 GiB RAM -> ~23 GiB).
+      zramSwap.memoryPercent = lib.mkForce 15;
+
+      environment.systemPackages = [
+        pkgs.strata-hy4
+        pkgs.tiberius-infer
+      ];
+
+      # 4-way 2 MiB-striped LVM2 pool across Optane pmem1..4 (/dev/vg-optane/pool).
+      fileSystems."/optane-pool" = {
+        device = "/dev/disk/by-uuid/10a6705a-9711-4983-a4d3-e31117705d00";
+        fsType = "xfs";
+        options = [
+          "dax=always"
+          "noatime"
+          "nodiratime"
+          "nofail"
+          "x-systemd.device-timeout=30"
+        ];
+        noCheck = true;
+      };
+
+      # Keep standalone pmem0 (/optane) mounted when strata.nix is disabled.
+      fileSystems."/optane" = lib.mkIf (!config.services.tiberius-strata.enable) {
+        device = "/dev/pmem0";
+        fsType = "xfs";
+        options = [
+          "dax=always"
+          "noatime"
+          "nofail"
+          "x-systemd.device-timeout=30"
+        ];
+        noCheck = true;
+      };
+
+      # Qwen3.8-Flash-Next (122B IQ3_S + lossless DFlash2 k=7) is the boot engine
+      # on this host: 4-slot 512K elastic int8 KV + hc-q8 on 127.0.0.1:8081 behind
+      # tiberius-infer-lease on :8080 so background Hindsight traffic on pius
+      # yields to interactive turns.
+      services = {
+        lvm.enable = true;
+
+        # A driver Xid storm fills the journal until the unit's own logs are evicted.
+        # Keep the journal on disk with a much larger burst so an incident leaves
+        # evidence; the impermanent root means it does not accumulate across boots.
+        journald = {
+          storage = "persistent";
+          extraConfig = ''
+            RateLimitIntervalSec=10s
+            RateLimitBurst=200000
+            SystemMaxUse=2G
+          '';
+        };
+
+        tiberius-qwen38.enable = true;
+
+        tiberius-infer = {
+          enable = true;
+          model = "qfn";
+          draftMode = "dflash2";
+          dflash2Path = "/optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack";
+          dflash2MaxK = 7;
+          threads = 12;
+          maxSlots = 4;
+          maxContext = 524288;
+          kvQuant = "int8";
+          kvGrow = true;
+          hcQ8 = true;
+          thinkWrapFrac = 0.80;
+          host = "127.0.0.1";
+          port = 8081;
+          leaseProxy = {
+            enable = true;
+            port = 8080;
+            backgroundHosts = [ "pius" ];
+          };
+        };
+
+        tiberius-strata = {
+          enable = false;
+          package = pkgs.strata-sm75;
+          lane = "gsq-rco-iq3_s";
+          context = 262144;
+          formatOptane = false;
+          kv = "int8";
+          mmapExperts = false;
+          conversationCacheMib = 16384;
+          parallel = 1;
+        };
+
+        tiberius-strata-telemetry.enable = false;
+      };
+
+      # 1-click stock-kernel fallback boot entry (stock 6.18.54 + fsdax kernel,
+      # stock-vermagic hardware.turingUnlock, 8 GiB ZFS ARC, default mitigations
+      # and CPU scheduler without isolcpus/numa=fake/tiberius-infer-tune).
+      specialisation.stock-fallback.configuration = {
+        system.nixos.tags = [ "stock-fallback" ];
+        cjv.tiberius.inferTuned = lib.mkForce false;
+      };
+
+      nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
+
+      system.stateVersion = "26.05";
+    }
+
+    # Default low-latency inference mode on tiberius: combines a trimmed Cascade
+    # Lake (`-march=cascadelake`, `CONFIG_PREEMPT_NONE`, `CONFIG_HZ_100`,
+    # `CONFIG_NUMA_EMU`, `CONFIG_NUMA_BALANCING=n`, `NR_CPUS=64`) kernel splitting
+    # 4-channel Zone-A (`[0x1000..0x203fffffff]`, 127.65 GiB, all CPUs local) =
+    # node 0 from 1-channel Zone-B (`[0x2040000000..0x283fffffff]`, 32 GiB) =
+    # node 1 via `numa=fake=129G,32G:10,21,21,10`, with factor-isolated runtime
+    # and boot-only levers: perf gov + EPP=performance + EPB=0, Energy Efficient
+    # Turbo disabled in MSR 0x1FC bit 19 while keeping C6 enabled, 2.4 GHz uncore
+    # floor, 2 GiB ZFS ARC cap, THP defrag=defer, RTX 2080 Ti SM boost floor +
+    # headless NVML 8000/+150 MHz V/F offsets + ClockPM cleared, GPU IRQ->cpu0,
+    # `mitigations=off`, `pci=pcie_bus_perf` + `pcie_aspm=off`, and scheduler-
+    # domain + tickless isolation on physical worker cores 1-11 (leaving cores 0
+    # and 12-23 for SSH, systemd, ZFS, and maintenance).
+    (lib.mkIf inferTuned {
+      powerManagement.cpuFreqGovernor = "performance";
+
+      # Use turing_unlock.ko rebuilt against the custom infer-tuned kernel
+      # (stock-fallback re-enables hardware.turingUnlock with stock vermagic).
       hardware = {
-        turingUnlock.enable = lib.mkForce false;
+        turingUnlock.enable = false;
         firmware = [ inferTuringUnlock.firmware ];
       };
 
@@ -816,6 +842,8 @@ in
           # page cache overflow cleanly to node 1; ti-dsv41 additionally pins its
           # bounded _R4/DSpark arenas to node 0 with MPOL_BIND.
           tiberius-strata = lib.mkIf config.services.tiberius-strata.enable {
+            wants = [ "tiberius-infer-tune.service" ];
+            after = [ "tiberius-infer-tune.service" ];
             serviceConfig = {
               NUMAPolicy = "preferred";
               NUMAMask = "0";
@@ -823,6 +851,8 @@ in
           };
 
           tiberius-infer = lib.mkIf config.services.tiberius-infer.enable {
+            wants = [ "tiberius-infer-tune.service" ];
+            after = [ "tiberius-infer-tune.service" ];
             serviceConfig = {
               NUMAPolicy = "preferred";
               NUMAMask = "0";
@@ -896,9 +926,13 @@ in
           };
         };
       };
-    };
+    })
 
-  nixpkgs.hostPlatform = lib.mkDefault "x86_64-linux";
-
-  system.stateVersion = "26.05";
+    # Stock-kernel fallback mode (`specialisation.stock-fallback`): restores
+    # stock-vermagic hardware.turingUnlock and 8 GiB ZFS ARC on 156 GiB RAM.
+    (lib.mkIf (!inferTuned) {
+      hardware.turingUnlock.enable = true;
+      boot.kernelParams = [ "zfs.zfs_arc_max=8589934592" ];
+    })
+  ];
 }

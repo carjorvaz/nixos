@@ -30,59 +30,110 @@ let
   dflash2LinkExec = lib.findFirst (lib.hasInfix "strata-link-dflash2") "" (
     strataTiberius.config.systemd.services.tiberius-strata.serviceConfig.ExecStartPre or [ ]
   );
-  udIq2Eval = lib.evalModules {
-    specialArgs = { inherit pkgs; };
-    modules = [
-      ../profiles/nixos/strata.nix
-      {
-        options = {
-          assertions = lib.mkOption {
-            type = lib.types.listOf lib.types.anything;
-            default = [ ];
+  evalStrata =
+    strataCfg:
+    lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        ../profiles/nixos/strata.nix
+        {
+          options = {
+            assertions = lib.mkOption {
+              type = lib.types.listOf lib.types.anything;
+              default = [ ];
+            };
+            warnings = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+            };
+            hardware.nvidia.package = lib.mkOption {
+              type = lib.types.anything;
+              default = tiberius.config.hardware.nvidia.package;
+            };
+            environment.systemPackages = lib.mkOption {
+              type = lib.types.listOf lib.types.anything;
+              default = [ ];
+            };
+            fileSystems = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+            systemd.services = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+            services.logrotate.settings = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
           };
-          warnings = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-          };
-          hardware.nvidia.package = lib.mkOption {
-            type = lib.types.anything;
-            default = tiberius.config.hardware.nvidia.package;
-          };
-          environment.systemPackages = lib.mkOption {
-            type = lib.types.listOf lib.types.anything;
-            default = [ ];
-          };
-          fileSystems = lib.mkOption {
-            type = lib.types.attrsOf lib.types.anything;
-            default = { };
-          };
-          systemd.services = lib.mkOption {
-            type = lib.types.attrsOf lib.types.anything;
-            default = { };
-          };
-          services.logrotate.settings = lib.mkOption {
-            type = lib.types.attrsOf lib.types.anything;
-            default = { };
-          };
-        };
-        config.services.tiberius-strata = {
-          enable = true;
-          package = tiberius.config.services.tiberius-strata.package;
-          lane = "ud-iq2_xs";
-          context = 262144;
-          formatOptane = false;
-          kv = "int8";
-          mmapExperts = false;
-          conversationCacheMib = 16384;
-          parallel = 1;
-        };
-      }
-    ];
+          config.services.tiberius-strata = {
+            enable = true;
+            package = tiberius.config.services.tiberius-strata.package;
+            formatOptane = false;
+            kv = "int8";
+            mmapExperts = false;
+            conversationCacheMib = 16384;
+            parallel = 1;
+          }
+          // strataCfg;
+        }
+      ];
+    };
+
+  allStrataAssertionsPass = cfg: lib.all (a: a.assertion) cfg.config.assertions;
+  hasStrataFailedAssertion =
+    needle: cfg: builtins.any (a: !a.assertion && lib.hasInfix needle a.message) cfg.config.assertions;
+
+  udIq2Eval = evalStrata {
+    lane = "ud-iq2_xs";
+    context = 262144;
   };
+  strata1mEval = evalStrata {
+    lane = "gsq-rco-iq3_s";
+    context = 1048576;
+    ropeScaling = "none";
+    kvResident = 20480;
+  };
+  strataRopeDefaultEval = evalStrata {
+    lane = "gsq-rco-iq3_s";
+    context = 262144;
+    ropeScaling = "default";
+  };
+  badStrata1mNoResident = evalStrata {
+    lane = "gsq-rco-iq3_s";
+    context = 1048576;
+    kvResident = null;
+  };
+  badStrataResidentTooSmall = evalStrata {
+    lane = "gsq-rco-iq3_s";
+    context = 262144;
+    kvResident = 512;
+  };
+  badStrataResidentGtCtx = evalStrata {
+    lane = "gsq-rco-iq3_s";
+    context = 4096;
+    kvResident = 8192;
+  };
+  badStrataCtxOverflow =
+    builtins.tryEval
+      (evalStrata {
+        context = 1048577;
+      }).config.services.tiberius-strata.context;
+  badStrataRopeYarn =
+    builtins.tryEval
+      (evalStrata {
+        ropeScaling = "yarn";
+      }).config.services.tiberius-strata.ropeScaling;
+
   udIq2WantsMounts = lib.toList (
     udIq2Eval.config.systemd.services.tiberius-strata.unitConfig.WantsMountsFor or [ ]
   );
   udIq2ExecStart = udIq2Eval.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
+  strata1mExecStart =
+    strata1mEval.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
+  strataRopeDefaultExecStart =
+    strataRopeDefaultEval.config.systemd.services.tiberius-strata.serviceConfig.ExecStart or "";
 
   # The rendered unit file separates sections with a blank line, so the body of a
   # section runs from its header line up to the first blank or "[Header]" line.
@@ -137,6 +188,7 @@ let
   leaseConflictsLine = lib.findFirst (l: lib.hasPrefix "Conflicts=" l) "" (linesOf leaseUnitSection);
 
   kernelPatchNames = map (p: p.name) tiberius.config.boot.kernelPatches;
+  stockFallbackCfg = tiberius.config.specialisation."stock-fallback".configuration;
   optanePoolFs = tiberius.config.fileSystems."/optane-pool" or null;
 
   failures =
@@ -144,8 +196,11 @@ let
       (tiberius.config.zramSwap.memoryPercent or null) != 15
     ) "hosts/tiberius.nix must override zramSwap.memoryPercent to 15 on 156 GiB RAM"
     ++ lib.optional (
-      !(builtins.elem "zfs.zfs_arc_max=8589934592" tiberius.config.boot.kernelParams)
-    ) "boot.kernelParams must set zfs.zfs_arc_max=8589934592 (8 GiB)"
+      !(builtins.elem "zfs.zfs_arc_max=2147483648" tiberius.config.boot.kernelParams)
+    ) "default infer-tuned boot.kernelParams must set zfs.zfs_arc_max=2147483648 (2 GiB)"
+    ++ lib.optional (
+      !(builtins.elem "zfs.zfs_arc_max=8589934592" stockFallbackCfg.boot.kernelParams)
+    ) "stock-fallback boot.kernelParams must set zfs.zfs_arc_max=8589934592 (8 GiB)"
     ++ lib.optional (
       (tiberius.config.boot.kernel.sysctl."vm.swappiness" or null) != 10
     ) "boot.kernel.sysctl.\"vm.swappiness\" must be 10 on 156 GiB RAM"
@@ -246,7 +301,30 @@ let
     ) "boot.kernelPatches must include the fsdax-longterm-pin patch"
     ++ lib.optional (
       !(builtins.elem "fsdax_longterm_pin=1" tiberius.config.boot.kernelParams)
-    ) "boot.kernelParams must include fsdax_longterm_pin=1";
+    ) "boot.kernelParams must include fsdax_longterm_pin=1"
+    ++ lib.optional (
+      (tiberius.config.services.tiberius-strata.ropeScaling or null) != "none"
+    ) "tiberius-strata must default ropeScaling to \"none\" (zero-YaRN)"
+    ++ lib.optional (
+      (tiberius.config.services.tiberius-strata.kvResident or 0) != null
+    ) "tiberius-strata must default kvResident to null (pure-VRAM --kv-grow)"
+    ++ lib.optional (
+      !(allStrataAssertionsPass strata1mEval)
+    ) "tiberius-strata 1M zero-YaRN config with kvResident = 20480 must pass all NixOS assertions"
+    ++ lib.optional (
+      !(allStrataAssertionsPass strataRopeDefaultEval)
+    ) "tiberius-strata with ropeScaling = \"default\" must pass all NixOS assertions"
+    ++ lib.optional (
+      !(hasStrataFailedAssertion "kvResident" badStrata1mNoResident)
+    ) "tiberius-strata with context = 1048576 and kvResident = null must fail NixOS assertions"
+    ++ lib.optional (
+      !(hasStrataFailedAssertion "1024" badStrataResidentTooSmall)
+    ) "tiberius-strata with kvResident < 1024 must fail NixOS assertions"
+    ++ lib.optional (
+      !(hasStrataFailedAssertion "context" badStrataResidentGtCtx)
+    ) "tiberius-strata with kvResident > context must fail NixOS assertions"
+    ++ lib.optional badStrataCtxOverflow.success "tiberius-strata context must reject values > 1048576 at the Nix type level"
+    ++ lib.optional badStrataRopeYarn.success "tiberius-strata ropeScaling must reject \"yarn\" at the Nix type level";
 
   leaseTestScript = pkgs.writeText "test_strata_lease_proxy.py" ''
     import asyncio
@@ -675,6 +753,8 @@ in
         ''
           cfg=$(printf '%s\n' ${lib.escapeShellArg strataExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
           udiq2_cfg=$(printf '%s\n' ${lib.escapeShellArg udIq2ExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
+          strata_1m_cfg=$(printf '%s\n' ${lib.escapeShellArg strata1mExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
+          rope_def_cfg=$(printf '%s\n' ${lib.escapeShellArg strataRopeDefaultExecStart} | grep -oE '/nix/store/[^[:space:]"]+strata-general\.json' | head -n1)
           fan_quiet=${lib.escapeShellArg fanQuietExec}
           dflash2_link=${lib.escapeShellArg dflash2LinkExec}
           if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
@@ -683,6 +763,14 @@ in
           fi
           if [ -z "$udiq2_cfg" ] || [ ! -f "$udiq2_cfg" ]; then
             echo "missing ud-iq2_xs strata-general.json in ExecStart" >&2
+            exit 1
+          fi
+          if [ -z "$strata_1m_cfg" ] || [ ! -f "$strata_1m_cfg" ]; then
+            echo "missing 1M strata-general.json in ExecStart" >&2
+            exit 1
+          fi
+          if [ -z "$rope_def_cfg" ] || [ ! -f "$rope_def_cfg" ]; then
+            echo "missing ropeScaling=default strata-general.json in ExecStart" >&2
             exit 1
           fi
           if [ -z "$fan_quiet" ] || [ ! -f "$fan_quiet" ]; then
@@ -701,7 +789,7 @@ in
           grep -q -- '-ge 78' "$fan_quiet"
           grep -q -- '\[ -L "\$link" \] || \[ ! -e "\$link" \]' "$dflash2_link"
           grep -q -- '/optane-pool/dflash2' "$dflash2_link"
-          python3 - "$cfg" "$udiq2_cfg" <<'PY'
+          python3 - "$cfg" "$udiq2_cfg" "$strata_1m_cfg" "$rope_def_cfg" <<'PY'
           import json
           import sys
 
@@ -709,14 +797,28 @@ in
               data = json.load(fh)
           with open(sys.argv[2], encoding="utf-8") as fh:
               udiq2 = json.load(fh)
+          with open(sys.argv[3], encoding="utf-8") as fh:
+              strata_1m = json.load(fh)
+          with open(sys.argv[4], encoding="utf-8") as fh:
+              rope_def = json.load(fh)
 
           args = data.get("args", [])
+          user_args = data.get("user_args", [])
           env = data.get("env", {})
 
           assert not any(str(a).startswith("--conversation-park-") for a in args), (
               "strata-general.json must not contain --conversation-park-*"
           )
           assert "--kv-grow" in args, "strata-general.json must enable --kv-grow"
+          assert args[args.index("--rope-scaling") + 1] == "none", (
+              "strata-general.json must pass --rope-scaling none by default for zero-YaRN"
+          )
+          assert user_args[user_args.index("--kv-resident") + 1] == "0", (
+              "default pure-VRAM strata-general.json must keep --kv-resident 0 in user_args"
+          )
+          assert env.get("STRATA_KV_GROW_HOLD") == "1", (
+              "default pure-VRAM strata-general.json must keep STRATA_KV_GROW_HOLD=1"
+          )
           assert "--mmap-experts" not in args, (
               "strata-general.json must omit --mmap-experts when ExpertArena runs in 156 GiB RAM"
           )
@@ -749,6 +851,19 @@ in
           )
           assert udiq2.get("model_name") == "qwen3.8-flash-next-unsloth-ud-iq2_xs"
           assert udiq2.get("drafting") == "dflash2"
+
+          m1_args = strata_1m.get("args", [])
+          m1_uargs = strata_1m.get("user_args", [])
+          m1_env = strata_1m.get("env", {})
+          assert m1_args[m1_args.index("--max-context") + 1] == "1048576"
+          assert m1_args[m1_args.index("--rope-scaling") + 1] == "none"
+          assert m1_args[m1_args.index("--kv-resident") + 1] == "20480"
+          assert "--kv-grow" not in m1_args, "1M kvResident config must omit --kv-grow"
+          assert "--kv-resident" not in m1_uargs, "1M kvResident config must omit --kv-resident 0 from user_args"
+          assert "STRATA_KV_GROW_HOLD" not in m1_env, "1M kvResident config must omit STRATA_KV_GROW_HOLD"
+
+          rd_args = rope_def.get("args", [])
+          assert "--rope-scaling" not in rd_args, "ropeScaling=default must omit --rope-scaling"
           PY
           touch $out
         ''

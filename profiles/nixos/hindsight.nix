@@ -14,7 +14,7 @@ let
   databaseUrl = "postgresql://${postgresqlUser}@/${postgresqlDatabase}?host=/run/postgresql";
   postgresqlUnit = "postgresql.service";
   postgresqlSetupUnit = "postgresql-setup.service";
-  tiberiusModel = "deepseek-v4.1-flash";
+  tiberiusModel = "qwen3.8-flash-next";
   vectorInitScript = pkgs.writeShellScript "hindsight-vector-init" ''
     set -euo pipefail
 
@@ -41,9 +41,9 @@ in
       inherit port;
       stateDir = "/var/lib/hindsight";
       inherit databaseUrl;
-      # tiberius-infer DeepSeek-V4.1-Flash behind tiberius-infer-lease on :8080
+      # tiberius-infer Qwen3.8-Flash-Next behind tiberius-infer-lease on :8080
       # (OpenAI-compatible over the tailnet). Thinking is disabled, concurrency
-      # stays 1 for the single-slot engine, and timeouts cover cold prefills.
+      # stays 1 for background Hindsight jobs, and timeouts cover cold prefills.
       llmProvider = "openai";
       llmModel = tiberiusModel;
       llmBaseUrl = "http://tiberius:8080/v1";

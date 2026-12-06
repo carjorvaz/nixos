@@ -393,13 +393,13 @@ let
     ++ lib.optional (
       piusMsmtp.host != hadrianus.mailserver.fqdn || !(hadrianus.mailserver.accounts ? ${piusMsmtp.user})
     ) "pius msmtp relay host/user must match hadrianus mailserver"
-    # pius hindsight <-> tiberius infer (dsv41 behind lease proxy)
+    # pius hindsight <-> tiberius infer (qfn behind lease proxy)
     ++ lib.optional (
-      pius.services.hindsight.llmModel != "deepseek-v4.1-flash"
+      pius.services.hindsight.llmModel != "qwen3.8-flash-next"
       ||
         pius.services.hindsight.llmBaseUrl
         != "http://tiberius:${toString tiberius.services.tiberius-infer.leaseProxy.port}/v1"
-    ) "pius hindsight llmModel/llmBaseUrl must match tiberius-infer dsv41 lease proxy"
+    ) "pius hindsight llmModel/llmBaseUrl must match tiberius-infer qfn lease proxy"
     # ZFS backup sources (hadrianus, trajanus) <-> pius target
     ++ lib.optional (
       !(pius.services.zfsBackup.target.enable or false)
@@ -570,6 +570,12 @@ let
   strataLeaseSvc = evalTiberiusStrata.config.systemd.services.tiberius-strata-lease;
   xidWatchText = tiberius.systemd.services.tiberius-gpu-xid-watch.serviceConfig.ExecStart.text or "";
   fanQuietText = tiberius.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart.text or "";
+  tiberiusKernelPatches = map (p: p.name) (tiberius.boot.kernelPatches or [ ]);
+  tiberiusHasStockFallback = tiberius.specialisation ? "stock-fallback";
+  tiberiusStockFallback =
+    if tiberiusHasStockFallback then tiberius.specialisation."stock-fallback".configuration else { };
+  tiberiusFallbackKernelPatches = map (p: p.name) (tiberiusStockFallback.boot.kernelPatches or [ ]);
+  tiberiusFallbackParams = tiberiusStockFallback.boot.kernelParams or [ ];
 
   gpuLaneFailures =
     lib.concatMap (
@@ -654,7 +660,78 @@ let
         "tiberius: tiberius-fan-quiet must bound nvidia-smi with timeout and fail safe to BMC auto on read error"
     ++ lib.optional (
       tiberius.services.tiberius-strata.formatOptane != false
-    ) "tiberius: services.tiberius-strata.formatOptane must stay false";
+    ) "tiberius: services.tiberius-strata.formatOptane must stay false"
+    ++ lib.optional (
+      (tiberius.services.tiberius-infer.kvQuant or "") != "int8"
+      || (tiberius.services.tiberius-infer.hcQ8 or false) != true
+      || !(lib.hasInfix "--hc-q8" (
+        tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
+      ))
+    ) "tiberius: services.tiberius-infer must enable int8 KV and hcQ8 (--hc-q8)"
+    # Default infer-tuned promotion & 1-click stock-fallback boot entry
+    ++
+      lib.optional
+        (
+          (tiberius.cjv.tiberius.inferTuned or false) != true
+          || (tiberius.powerManagement.cpuFreqGovernor or "") != "performance"
+          || (tiberius.hardware.turingUnlock.enable or true) != false
+          || !(builtins.elem "turing_unlock" (tiberius.boot.initrd.kernelModules or [ ]))
+          || !(builtins.elem "fsdax-longterm-pin" tiberiusKernelPatches)
+          || !(builtins.elem "numa-emu-explicit-sizes" tiberiusKernelPatches)
+          || !(builtins.elem "x86-cascadelake-march" tiberiusKernelPatches)
+          || !(builtins.elem "infer-tuned-kconfig" tiberiusKernelPatches)
+          || !(builtins.elem "numa=fake=129G,32G:10,21,21,10" (tiberius.boot.kernelParams or [ ]))
+          || !(builtins.elem "isolcpus=domain,managed_irq,1-11" (tiberius.boot.kernelParams or [ ]))
+          || !(builtins.elem "mitigations=off" (tiberius.boot.kernelParams or [ ]))
+          || !(builtins.elem "zfs.zfs_arc_max=2147483648" (tiberius.boot.kernelParams or [ ]))
+          || builtins.elem "zfs.zfs_arc_max=8589934592" (tiberius.boot.kernelParams or [ ])
+          || !(tiberius.systemd.services ? tiberius-infer-tune)
+          || !(builtins.elem "tiberius-infer-tune.service" (
+            tiberius.systemd.services.tiberius-infer.after or [ ]
+          ))
+          || !(builtins.elem "tiberius-infer-tune.service" (
+            tiberius.systemd.services.tiberius-infer.wants or [ ]
+          ))
+          || (tiberius.systemd.services.irqbalance.environment.IRQBALANCE_BANNED_CPULIST or "") != "1-23"
+          || (tiberius.systemd.services.tiberius-infer.serviceConfig.NUMAPolicy or "") != "preferred"
+          || (tiberius.systemd.services.tiberius-infer.serviceConfig.NUMAMask or "") != "0"
+        )
+        "tiberius: default boot entry must enable infer-tuned kernel, Zone-A/B NUMA split, isolcpus, 2 GiB ARC cap, custom-kernel turing_unlock, and tiberius-infer-tune"
+    ++ lib.optional (
+      tiberius.specialisation ? "infer-tuned"
+    ) "tiberius: infer-tuned is now the default and must not remain a redundant specialisation"
+    ++ lib.optional (
+      !tiberiusHasStockFallback
+    ) "tiberius: must expose specialisation.stock-fallback as a 1-click stock-kernel boot entry"
+    ++ lib.optionals tiberiusHasStockFallback (
+      lib.optional (!(lib.all (a: a.assertion) (tiberiusStockFallback.assertions or [ ])))
+        "tiberius: specialisation.stock-fallback must pass all NixOS assertions (incl. stock-kernel turingUnlock vermagic)"
+      ++
+        lib.optional
+          (
+            (tiberiusStockFallback.cjv.tiberius.inferTuned or true) != false
+            || (tiberiusStockFallback.hardware.turingUnlock.enable or false) != true
+            || (tiberiusStockFallback.powerManagement.cpuFreqGovernor or "") != "powersave"
+            || tiberiusFallbackKernelPatches != [ "fsdax-longterm-pin" ]
+            || !(builtins.elem "zfs.zfs_arc_max=8589934592" tiberiusFallbackParams)
+            || !(builtins.elem "turing_unlock.targets=0000:17:00.0" tiberiusFallbackParams)
+            || !(builtins.elem "transparent_hugepage=madvise" tiberiusFallbackParams)
+            || builtins.elem "zfs.zfs_arc_max=2147483648" tiberiusFallbackParams
+            || builtins.any (
+              p: lib.hasPrefix "isolcpus=" p || lib.hasPrefix "numa=fake=" p
+            ) tiberiusFallbackParams
+            || builtins.elem "mitigations=off" tiberiusFallbackParams
+            || builtins.elem "pcie_aspm=off" tiberiusFallbackParams
+            || builtins.elem "nowatchdog" tiberiusFallbackParams
+            || (tiberiusStockFallback.systemd.services ? tiberius-infer-tune)
+            || builtins.elem "tiberius-infer-tune.service" (
+              tiberiusStockFallback.systemd.services.tiberius-infer.after or [ ]
+            )
+            || (tiberiusStockFallback.systemd.services.irqbalance.environment ? IRQBALANCE_BANNED_CPULIST)
+            || !(builtins.elem "stock-fallback" (tiberiusStockFallback.system.nixos.tags or [ ]))
+          )
+          "tiberius: specialisation.stock-fallback must stay on stock 6.18.54 + fsdax kernel, stock hardware.turingUnlock, powersave, 8 GiB ARC, and zero infer-tuned overrides"
+    );
 
   # 6. Impermanence, OOM & Darwin (air) Guardrails
   statefulPersistenceChecks = c: [

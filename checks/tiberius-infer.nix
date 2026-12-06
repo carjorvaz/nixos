@@ -248,6 +248,118 @@ let
         };
       };
 
+      qfnDefaultCfg = evalInfer {
+        model = "qfn";
+      };
+      qfn1mDflash2Cfg = evalInfer {
+        model = "qfn";
+        qsaKvHost = true;
+        hcQ8 = true;
+        kvRot = true;
+        draftMode = "dflash2";
+        dflash2Path = "/optane-pool/dflash2";
+        dflash2MaxK = 6;
+      };
+      qwen435bDefaultCfg = evalInfer {
+        model = "qwen4-35b";
+      };
+      qwen435bDflash2Cfg = evalInfer {
+        model = "qwen4-35b";
+        draftMode = "dflash2";
+        dflash2Path = "/optane-pool/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack";
+        dflash2MaxK = 7;
+      };
+
+      badQfn1mNoHostKv = evalInfer {
+        model = "qfn";
+        maxContext = 1048576;
+        qsaKvHost = false;
+      };
+      badQfnDflash2NoPath = evalInfer {
+        model = "qfn";
+        draftMode = "dflash2";
+      };
+      badDsv41Dflash2Path = evalInfer {
+        model = "dsv41";
+        dflash2Path = "/optane-pool/dflash2";
+      };
+      badQwen435bDflash2NoPath = evalInfer {
+        model = "qwen4-35b";
+        draftMode = "dflash2";
+      };
+      badQfnDflash2ZeroK = evalInfer {
+        model = "qfn";
+        draftMode = "dflash2";
+        dflash2Path = "/optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack";
+        dflash2MaxK = 0;
+      };
+      badQwen435bMtpZero = evalInfer {
+        model = "qwen4-35b";
+        draftMode = "mtp";
+        mtpDraftLen = 0;
+      };
+      badQwen435b1mNoGrowNoHost = evalInfer {
+        model = "qwen4-35b";
+        maxContext = 1048576;
+        kvGrow = false;
+        qsaKvHost = false;
+      };
+      badQfnDraftDfly2 = evalInfer {
+        model = "qfn";
+        draftMode = "dfly2";
+      };
+      badQwen435bDraftDfly2 = evalInfer {
+        model = "qwen4-35b";
+        draftMode = "dfly2";
+      };
+      badDsv41Qwen4Flags = evalInfer {
+        model = "dsv41";
+        hcQ8 = true;
+      };
+      badKvQuantSub8Bit =
+        builtins.tryEval
+          (evalInfer {
+            model = "qfn";
+            kvQuant = "q4_0";
+          }).config.services.tiberius-infer.kvQuant;
+      badMaxContextTooLarge =
+        builtins.tryEval
+          (evalInfer {
+            model = "qfn";
+            maxContext = 2000000;
+          }).config.services.tiberius-infer.maxContext;
+      badMtpDraftLenTooLarge =
+        builtins.tryEval
+          (evalInfer {
+            model = "qwen4-35b";
+            mtpDraftLen = 8;
+          }).config.services.tiberius-infer.mtpDraftLen;
+
+      qfnSvc = qfnDefaultCfg.config.systemd.services.tiberius-infer;
+      qfnWantsMounts = lib.toList (qfnSvc.unitConfig.WantsMountsFor or [ ]);
+      qfnExec = qfnSvc.serviceConfig.ExecStart or "";
+      qfnEnv = qfnSvc.environment or { };
+
+      qfn1mSvc = qfn1mDflash2Cfg.config.systemd.services.tiberius-infer;
+      qfn1mExec = qfn1mSvc.serviceConfig.ExecStart or "";
+      qfn1mExecStartPre = lib.concatStringsSep "\n" (
+        lib.toList (qfn1mSvc.serviceConfig.ExecStartPre or [ ])
+      );
+      qfn1mEnv = qfn1mSvc.environment or { };
+
+      qwen435bSvc = qwen435bDefaultCfg.config.systemd.services.tiberius-infer;
+      qwen435bWantsMounts = lib.toList (qwen435bSvc.unitConfig.WantsMountsFor or [ ]);
+      qwen435bExec = qwen435bSvc.serviceConfig.ExecStart or "";
+      qwen435bEnv = qwen435bSvc.environment or { };
+
+      qwen435bDf2Svc = qwen435bDflash2Cfg.config.systemd.services.tiberius-infer;
+      qwen435bDf2WantsMounts = lib.toList (qwen435bDf2Svc.unitConfig.WantsMountsFor or [ ]);
+      qwen435bDf2Exec = qwen435bDf2Svc.serviceConfig.ExecStart or "";
+      qwen435bDf2ExecStartPre = lib.concatStringsSep "\n" (
+        lib.toList (qwen435bDf2Svc.serviceConfig.ExecStartPre or [ ])
+      );
+      qwen435bDf2Env = qwen435bDf2Svc.environment or { };
+
       sq128Svc = sq128Cfg.config.systemd.services.tiberius-infer;
       sq128UnitCfg = sq128Svc.unitConfig or { };
       sq128SvcCfg = sq128Svc.serviceConfig or { };
@@ -277,6 +389,7 @@ let
       expectedBinaries = [
         "ti-server"
         "ti-hy4-parity"
+        "ti_qwen4_parity"
         "ti-inspect"
         "ti-roofline"
         "ti-dsv41-bench"
@@ -294,28 +407,40 @@ let
         lib.optional
           (
             !(tiberiusInferCfg.enable or false)
-            || tiberiusInferCfg.model != "dsv41"
-            || tiberiusInferCfg.draftMode != "suffix"
-            || tiberiusInferCfg.specRegime != "b"
-            || tiberiusInferCfg.maxSlots != 1
-            || tiberiusInferCfg.maxKvTokens != 524288
+            || tiberiusInferCfg.model != "qfn"
+            || tiberiusInferCfg.draftMode != "dflash2"
+            || tiberiusInferCfg.dflash2Path != "/optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+            || tiberiusInferCfg.dflash2MaxK != 7
+            || tiberiusInferCfg.threads != 12
+            || tiberiusInferCfg.maxSlots != 4
+            || tiberiusInferCfg.maxContext != 524288
+            || tiberiusInferCfg.kvQuant != "int8"
+            || tiberiusInferCfg.kvGrow != true
+            || tiberiusInferCfg.hcQ8 != true
+            || tiberiusInferCfg.thinkWrapFrac != 0.80
             || tiberiusInferCfg.host != "127.0.0.1"
             || tiberiusInferCfg.port != 8081
             || !(tiberiusInferCfg.leaseProxy.enable or false)
             || tiberiusInferCfg.leaseProxy.port != 8080
           )
-          "hosts/tiberius.nix must enable services.tiberius-infer (dsv41, suffix, regime b, 1 slot, 512K ctx, loopback :8081 behind lease proxy :8080)"
+          "hosts/tiberius.nix must enable services.tiberius-infer (qfn, dflash2 k=7, 4 slots, 512K elastic int8 KV + hcQ8, loopback :8081 behind lease proxy :8080)"
         ++
           lib.optional
             (
-              !(lib.hasInfix "--max-slots 1" tiberiusInferExec)
-              || !(lib.hasInfix "--max-kv-tokens 524288" tiberiusInferExec)
+              !(lib.hasInfix "--model-id qwen3.8-flash-next" tiberiusInferExec)
+              || !(lib.hasInfix "--dflash2 /optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack" tiberiusInferExec)
+              || !(lib.hasInfix "--dflash2-max-k 7" tiberiusInferExec)
+              || !(lib.hasInfix "--max-slots 4" tiberiusInferExec)
+              || !(lib.hasInfix "--max-context 524288" tiberiusInferExec)
+              || !(lib.hasInfix "--kv-quant int8" tiberiusInferExec)
+              || !(lib.hasInfix "--kv-grow" tiberiusInferExec)
+              || !(lib.hasInfix "--hc-q8" tiberiusInferExec)
+              || !(lib.hasInfix "--prefill-chunk 16384" tiberiusInferExec)
               || !(lib.hasInfix "--host 127.0.0.1" tiberiusInferExec)
               || !(lib.hasInfix "--port 8081" tiberiusInferExec)
-              || (tiberiusInferEnv.TI_DSV41_SPEC_MODE or "") != "suffix"
-              || (tiberiusInferEnv.TI_DSV41_SPEC_REGIME or "") != "b"
+              || (tiberiusInferEnv.TI_QWEN4_SPEC_MODE or "") != "dflash2"
             )
-            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 1-slot 512K dsv41 suffix regime b on 127.0.0.1:8081"
+            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 4-slot 512K qfn dflash2 k=7 with --hc-q8 and 16K prefill chunk on 127.0.0.1:8081"
         ++
           lib.optional
             (
@@ -332,6 +457,13 @@ let
         ++
           lib.optional (!(lib.hasInfix "systemctl start --no-block tiberius-infer-lease.service" inferSvcSec))
             "tiberius-infer.service [Service] ExecStartPost= must start tiberius-infer-lease.service after ExecStartPre passes"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "tiberius-infer-tune.service" (lineWith "After=" inferUnitSec))
+              || !(lib.hasInfix "tiberius-infer-tune.service" (lineWith "Wants=" inferUnitSec))
+            )
+            "hosts/tiberius.nix tiberius-infer.service must order Wants=/After= tiberius-infer-tune.service when inferTuned is enabled"
         ++ lib.optional (
           !(lib.hasInfix "tiberius-strata-lease.service" (lineWith "Conflicts=" inferUnitSec))
         ) "tiberius-infer.service [Unit] Conflicts= must include tiberius-strata-lease.service"
@@ -571,6 +703,146 @@ let
           !(hasFailedAssertion "leaseProxy" badLeasePortCollision)
         ) "leaseProxy with port == leaseProxy.port must fail NixOS assertions"
         ++ lib.optional (
+          !(allAssertionsPass qfnDefaultCfg)
+        ) "qfn default preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              qfnDefaultCfg.config.services.tiberius-infer.draftMode != "auto"
+              || qfnDefaultCfg.config.services.tiberius-infer.maxContext != 262144
+              || qfnDefaultCfg.config.services.tiberius-infer.kvQuant != "int8"
+              || qfnDefaultCfg.config.services.tiberius-infer.kvGrow != true
+              || qfnDefaultCfg.config.services.tiberius-infer.qsaKvHost != false
+              || qfnDefaultCfg.config.services.tiberius-infer.hcQ8 != false
+              || qfnDefaultCfg.config.services.tiberius-infer.kvRot != false
+              || qfnDefaultCfg.config.services.tiberius-infer.thinkWrapFrac != 0.80
+            )
+            "qfn preset must default to auto draftMode, 262K maxContext, int8 KV, kvGrow=true, thinkWrapFrac=0.80"
+        ++ lib.optional (
+          !(builtins.elem "/optane-pool" qfnWantsMounts)
+        ) "qfn preset [Unit] WantsMountsFor= must include /optane-pool"
+        ++
+          lib.optional
+            (
+              (qfnEnv.TI_QWEN4_SPEC_MODE or "") != "auto"
+              || (qfnEnv.TI_QWEN4_CPU_R4 or "") != "1"
+              || (qfnEnv.TI_QWEN4_R4_EAGER or "") != "1"
+              || (qfnEnv.TI_QWEN4_CPU_WARM or "") != "1"
+              || (qfnEnv.TI_QWEN4_OPT_GPU_SOA or "") != "1"
+              || (qfnEnv ? TI_QWEN4_VCACHE_MAX_SWAPS)
+            )
+            "qfn default preset must export TI_QWEN4_{SPEC_MODE=auto,CPU_R4=1,R4_EAGER=1,CPU_WARM=1,OPT_GPU_SOA=1} and avoid hardcoding TI_QWEN4_VCACHE_MAX_SWAPS"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "--gguf /optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf" qfnExec)
+              || !(lib.hasInfix "--model-id qwen3.8-flash-next" qfnExec)
+              || !(lib.hasInfix "--expert-profile /optane-pool/qfn-expert-profile.bin" qfnExec)
+              || !(lib.hasInfix "--max-context 262144" qfnExec)
+              || !(lib.hasInfix "--kv-quant int8" qfnExec)
+              || !(lib.hasInfix "--kv-grow" qfnExec)
+              || !(lib.hasInfix "--prefill-chunk 16384" qfnExec)
+              || !(lib.hasInfix "--prefill-pcie-frac 0.75" qfnExec)
+              || !(lib.hasInfix "--decode-pcie-auto" qfnExec)
+              || !(lib.hasInfix "--think-wrap-frac 0.8" qfnExec)
+              || lib.hasInfix "--qsa-kv-host" qfnExec
+              || lib.hasInfix "--hc-q8" qfnExec
+              || lib.hasInfix "--kv-rot" qfnExec
+              || lib.hasInfix "--dflash2" qfnExec
+              || lib.hasInfix "--strata" qfnExec
+            )
+            "qfn default ExecStart must wire QFN GGUF, profile, 262K ctx, int8 KV, --kv-grow, --decode-pcie-auto, and omit disabled optional flags"
+        ++ lib.optional (
+          !(allAssertionsPass qfn1mDflash2Cfg)
+        ) "qfn 1M qsaKvHost + hcQ8 + kvRot + dflash2 preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              qfn1mDflash2Cfg.config.services.tiberius-infer.maxContext != 1048576
+              || (qfn1mEnv.TI_QWEN4_SPEC_MODE or "") != "dflash2"
+              || !(lib.hasInfix "--max-context 1048576" qfn1mExec)
+              || !(lib.hasInfix "--qsa-kv-host" qfn1mExec)
+              || !(lib.hasInfix "--hc-q8" qfn1mExec)
+              || !(lib.hasInfix "--kv-rot" qfn1mExec)
+              || !(lib.hasInfix "--dflash2 /optane-pool/dflash2" qfn1mExec)
+              || !(lib.hasInfix "--dflash2-max-k 6" qfn1mExec)
+              || !(lib.hasInfix "/optane-pool/dflash2" qfn1mExecStartPre)
+            )
+            "qfn 1M dflash2 preset must default maxContext to 1048576, wire --qsa-kv-host/--hc-q8/--kv-rot/--dflash2, and verify dflash2Path in ExecStartPre"
+        ++ lib.optional (
+          !(allAssertionsPass qwen435bDefaultCfg)
+        ) "qwen4-35b default preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              qwen435bDefaultCfg.config.services.tiberius-infer.draftMode != "auto"
+              || qwen435bDefaultCfg.config.services.tiberius-infer.maxContext != 1048576
+              || qwen435bDefaultCfg.config.services.tiberius-infer.mtpDraftLen != 3
+              || qwen435bWantsMounts != [ ]
+              || (qwen435bEnv.TI_QWEN4_SPEC_MODE or "") != "auto"
+              || (qwen435bEnv.TI_QWEN4_OPT_GPU_SOA or "") != "1"
+              || (qwen435bEnv ? TI_QWEN4_CPU_R4)
+              || !(lib.hasInfix "--gguf /dev/shm/qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf" qwen435bExec)
+              || !(lib.hasInfix "--model-id qwen4-35b-a3b" qwen435bExec)
+              || !(lib.hasInfix "--max-context 1048576" qwen435bExec)
+              || !(lib.hasInfix "--kv-quant int8" qwen435bExec)
+              || !(lib.hasInfix "--kv-grow" qwen435bExec)
+              || !(lib.hasInfix "--mtp-draft-len 3" qwen435bExec)
+              || !(lib.hasInfix "--prefill-chunk 16384" qwen435bExec)
+              || !(lib.hasInfix "--think-wrap-frac 0.8" qwen435bExec)
+              || lib.hasInfix "--expert-profile" qwen435bExec
+              || lib.hasInfix "--prefill-pcie-frac" qwen435bExec
+              || lib.hasInfix "--dflash2" qwen435bExec
+            )
+            "qwen4-35b preset must wire /dev/shm GGUF, 1M maxContext, int8 KV, --kv-grow, --mtp-draft-len 3, --prefill-chunk 16384, and omit QFN-only CPU R4/profile flags"
+        ++ lib.optional (
+          !(allAssertionsPass qwen435bDflash2Cfg)
+        ) "qwen4-35b dflash2 preset must pass all NixOS assertions"
+        ++
+          lib.optional
+            (
+              !(builtins.elem "/optane-pool" qwen435bDf2WantsMounts)
+              || (qwen435bDf2Env.TI_QWEN4_SPEC_MODE or "") != "dflash2"
+              || !(lib.hasInfix "--dflash2 /optane-pool/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack" qwen435bDf2Exec)
+              || !(lib.hasInfix "--dflash2-max-k 7" qwen435bDf2Exec)
+              || !(lib.hasInfix "--prefill-chunk 16384" qwen435bDf2Exec)
+              || !(lib.hasInfix "/optane-pool/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack" qwen435bDf2ExecStartPre)
+            )
+            "qwen4-35b dflash2 preset must wire WantsMountsFor=/optane-pool, --dflash2, --dflash2-max-k 7, --prefill-chunk 16384, and ExecStartPre check"
+        ++ lib.optional (
+          !(hasFailedAssertion "qsaKvHost" badQfn1mNoHostKv)
+        ) "qfn with maxContext = 1048576 and qsaKvHost = false must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "dflash2Path" badQfnDflash2NoPath)
+        ) "qfn with draftMode = \"dflash2\" and null dflash2Path must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "dflash2Path" badDsv41Dflash2Path)
+        ) "dsv41 with non-null dflash2Path must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "dflash2Path" badQwen435bDflash2NoPath)
+        ) "qwen4-35b with draftMode = \"dflash2\" and null dflash2Path must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "dflash2MaxK" badQfnDflash2ZeroK)
+        ) "qfn with draftMode = \"dflash2\" and dflash2MaxK = 0 must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "mtpDraftLen" badQwen435bMtpZero)
+        ) "qwen4-35b with draftMode = \"mtp\" and mtpDraftLen = 0 must fail NixOS assertions"
+        ++
+          lib.optional (!(hasFailedAssertion "kvGrow" badQwen435b1mNoGrowNoHost))
+            "qwen4-35b with maxContext = 1048576, kvGrow = false, qsaKvHost = false must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "qfn" badQfnDraftDfly2)
+        ) "qfn with draftMode = \"dfly2\" must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "qwen4-35b" badQwen435bDraftDfly2)
+        ) "qwen4-35b with draftMode = \"dfly2\" must fail NixOS assertions"
+        ++ lib.optional (
+          !(hasFailedAssertion "qsaKvHost,hcQ8,kvRot" badDsv41Qwen4Flags)
+        ) "dsv41 with hcQ8 = true must fail NixOS assertions"
+        ++ lib.optional badKvQuantSub8Bit.success "kvQuant must reject < 8-bit formats such as q4_0 at the Nix type level"
+        ++ lib.optional badMaxContextTooLarge.success "maxContext must reject values > 1048576 at the Nix type level"
+        ++ lib.optional badMtpDraftLenTooLarge.success "mtpDraftLen must reject values > 7 at the Nix type level"
+        ++ lib.optional (
           (pkg.pname or "") != "tiberius-infer"
         ) "pkgs.tiberius-infer pname must be tiberius-infer"
         ++ lib.optional (
@@ -580,26 +852,33 @@ let
           (pkg.meta.platforms or [ ]) != [ "x86_64-linux" ]
         ) "pkgs.tiberius-infer meta.platforms must be [ \"x86_64-linux\" ]"
         ++ lib.optional (!(pkg.doCheck or false)) "pkgs.tiberius-infer must keep doCheck = true"
-        ++ lib.optional (
-          !(lib.hasInfix "-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" (
-            pkg.buildPhase or ""
-          ))
-        ) "pkgs.tiberius-infer buildPhase must pin cascadelake without avx512vbmi/avx512vbmi2"
+        ++
+          lib.optional
+            (
+              !(lib.hasInfix "-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" (
+                pkg.buildPhase or ""
+              ))
+              || !(lib.hasInfix "crates/ti-qwen4/kernels/qwen4_sm75.cu" (pkg.buildPhase or ""))
+              || !(lib.hasInfix "ptx_out/qwen4_sm75.ptx" (pkg.buildPhase or ""))
+            )
+            "pkgs.tiberius-infer buildPhase must pin cascadelake without avx512vbmi/avx512vbmi2 and compile qwen4_sm75.cu -> ptx_out/qwen4_sm75.ptx"
         ++
           lib.optional
             (
               !(lib.hasInfix "cargo test --workspace --offline --locked" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "target/release/ti_qwen4_parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-roofline" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-sim" (pkg.checkPhase or ""))
               || !(lib.hasInfix "vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb" (
                 pkg.checkPhase or ""
               ))
+              || !(lib.hasInfix "ptx_out/qwen4_sm75.ptx" (pkg.checkPhase or ""))
               || !(lib.hasInfix "m16n8k16|cp\\.async|\\.bf16" (pkg.checkPhase or ""))
             )
-            "pkgs.tiberius-infer checkPhase must run workspace tests, full VBMI objdump audit (incl. ti-roofline, ti-sim, vpcompressb|vpexpandb), and sm_75 PTX audit"
-        ++ lib.optional (
-          !(builtins.all (b: builtins.elem b pkgBinaries) expectedBinaries)
-        ) "pkgs.tiberius-infer passthru.binaries must include all 13 workspace binaries including ti-sim";
+            "pkgs.tiberius-infer checkPhase must run workspace tests, full VBMI objdump audit (incl. ti_qwen4_parity, ti-roofline, ti-sim, vpcompressb|vpexpandb), and sm_75 PTX audit incl. qwen4_sm75.ptx"
+        ++
+          lib.optional (!(builtins.all (b: builtins.elem b pkgBinaries) expectedBinaries))
+            "pkgs.tiberius-infer passthru.binaries must include all 14 workspace binaries including ti_qwen4_parity and ti-sim";
     in
     if failures == [ ] then
       pkgs.runCommand "tiberius-infer-module-eval" { } ''
