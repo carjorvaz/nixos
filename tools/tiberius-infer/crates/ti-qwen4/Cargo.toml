@@ -1,0 +1,12 @@
+[package]
+name = "ti-qwen4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Qwen4 / Qwen3.8-Flash-Next (qwen4exp) GGUF inference engine, sm_75 CUDA kernels, and Cascade Lake AVX-512 VNNI MoE"
+
+[dependencies]
+ti-cuda = { path = "../ti-cuda" }
+ti-format = { path = "../ti-format" }
+ti-kv = { path = "../ti-kv" }
+ti-sched = { path = "../ti-sched" }

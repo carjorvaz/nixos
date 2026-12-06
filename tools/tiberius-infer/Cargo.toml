@@ -8,6 +8,7 @@ members = [
     "crates/ti-cpu",
     "crates/ti-hy4",
     "crates/ti-dsv41",
+    "crates/ti-qwen4",
     "crates/ti-kv",
     "crates/ti-sched",
     "crates/ti-server",

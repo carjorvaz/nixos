@@ -52,6 +52,16 @@ name = "ti-kv"
 version = "0.1.0"
 
 [[package]]
+name = "ti-qwen4"
+version = "0.1.0"
+dependencies = [
+ "ti-cuda",
+ "ti-format",
+ "ti-kv",
+ "ti-sched",
+]
+
+[[package]]
 name = "ti-roofline"
 version = "0.1.0"
 
@@ -70,6 +80,7 @@ dependencies = [
  "ti-format",
  "ti-hy4",
  "ti-kv",
+ "ti-qwen4",
  "ti-sched",
 ]
 
@@ -84,6 +95,7 @@ dependencies = [
  "ti-format",
  "ti-hy4",
  "ti-kv",
+ "ti-qwen4",
  "ti-roofline",
  "ti-sched",
  "ti-server",

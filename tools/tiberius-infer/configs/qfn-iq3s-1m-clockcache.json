@@ -1,0 +1,38 @@
+{
+  "name": "qfn-iq3s-1m-clockcache",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "qwen3.8-flash-next",
+  "reps": 6,
+  "concurrencies": [1, 4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000, 250000, 480000, 980000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "log_path": "/tmp/ti_qfn-iq3s-1m-clockcache.log",
+  "env": {
+    "TI_QWEN4_SPEC_MODE": "auto",
+    "TI_QWEN4_CPU_R4": "1",
+    "TI_QWEN4_R4_EAGER": "1",
+    "TI_QWEN4_OPT_GPU_SOA": "1",
+    "TI_QWEN4_VCACHE_MAX_SWAPS": "2",
+    "TI_CPU_SPIN_US": "2500"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--gguf", "${TI_QFN_GGUF:-/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf}",
+    "--model-id", "qwen3.8-flash-next",
+    "--expert-profile", "${TI_QWEN4_EXPERT_PROFILE:-/optane-pool/qfn-expert-profile.bin}",
+    "--threads", "12",
+    "--max-context", "1048576",
+    "--max-slots", "1",
+    "--kv-quant", "int8",
+    "--qsa-kv-host",
+    "--prefill-chunk", "16384",
+    "--prefill-pcie-frac", "0.75",
+    "--decode-pcie-auto",
+    "--think-wrap-frac", "0.80",
+    "--port", "8080"
+  ]
+}
