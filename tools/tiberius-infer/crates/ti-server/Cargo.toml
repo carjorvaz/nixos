@@ -8,6 +8,7 @@ description = "Zero-dependency HTTP/1.1 + SSE OpenAI/Anthropic server and Hy4 Se
 ti-dsv41 = { path = "../ti-dsv41" }
 ti-format = { path = "../ti-format" }
 ti-kv = { path = "../ti-kv" }
+ti-qwen4 = { path = "../ti-qwen4" }
 ti-sched = { path = "../ti-sched" }
 ti-hy4 = { path = "../ti-hy4" }
 

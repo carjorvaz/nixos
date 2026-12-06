@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ti_kv::{
-    KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE, MLA_ROW_F16_BYTES, MLA_ROW_Q8_BYTES,
+    KvDtype, PagedKvPool, SeqKvState, DEFAULT_MAX_SWA_CACHE_BYTES, KV_BLOCK_SIZE,
+    MLA_ROW_F16_BYTES, MLA_ROW_Q8_BYTES,
 };
 
 use crate::harness::{check_invariant, FaultConfig, SimClock, SimConfig, SimFailure, SimReport, SimRng};
@@ -732,15 +733,250 @@ fn run_chaotic_kv_sim(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     Ok((checks + 3, trace_hash))
 }
 
+fn run_wave11_long_ctx_radix_and_swa_budget_dst(
+    seed: u64,
+    is_heavy: bool,
+    is_first: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "wave11_radix_cursor_swa_budget_and_ologn_evict";
+    let is_swa = hy4_is_swa_layout();
+    let mut checks = 0u64;
+
+    let mut pool = PagedKvPool::new(is_swa.clone(), 512, KvDtype::Q8, 128, 4);
+    pool.set_require_swa_snapshots(true);
+    let base = ((seed & 0xFFFF) as i32) * 3 + 100;
+    let toks64: Vec<i32> = (0..64 * KV_BLOCK_SIZE).map(|i| base + i as i32).collect();
+
+    let (mut seq, init_swa) = pool
+        .allocate_seq(&toks64)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "cold allocate 64-blk", e))?;
+    let cur0 = pool.cursor_for_ring(seq.swa_ring_id);
+    pool.reserve_positions(&mut seq, 40 * KV_BLOCK_SIZE)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "reserve 40 blks", e))?;
+    pool.commit_prefix(&seq, &toks64[..40 * KV_BLOCK_SIZE], &[]);
+    let cur40 = pool.cursor_for_ring(seq.swa_ring_id);
+    let miss_win_40 = pool.missing_swa_blocks_in_window(&seq, &toks64[..40 * KV_BLOCK_SIZE]);
+    let exp_win_40: Vec<usize> = (8..40).collect();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        init_swa.is_empty()
+            && cur0 == (0, 0)
+            && cur40.0 == 40
+            && cur40.1 > 0
+            && miss_win_40 == exp_win_40,
+        "O(delta) ring_cursor advances on DSA-only commit and missing_swa_blocks_in_window isolates active 512-tok window",
+        || format!("cur0={cur0:?} cur40={cur40:?} miss={miss_win_40:?}"),
+    )?;
+
+    let snaps_40: Vec<(usize, Arc<Vec<u8>>)> = miss_win_40
+        .iter()
+        .map(|&b| (b, Arc::new(vec![(b & 0xFF) as u8; 64])))
+        .collect();
+    pool.commit_prefix(&seq, &toks64[..40 * KV_BLOCK_SIZE], &snaps_40);
+    let miss_win_40_post = pool.missing_swa_blocks_in_window(&seq, &toks64[..40 * KV_BLOCK_SIZE]);
+
+    pool.reserve_positions(&mut seq, 24 * KV_BLOCK_SIZE)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "reserve +24 blks", e))?;
+    pool.commit_prefix(&seq, &toks64, &[]);
+    let cur64 = pool.cursor_for_ring(seq.swa_ring_id);
+    let miss_win_64 = pool.missing_swa_blocks_in_window(&seq, &toks64);
+    let exp_win_64: Vec<usize> = (40..64).collect();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        miss_win_40_post.is_empty()
+            && cur64.0 == 64
+            && cur64.1 > 0
+            && cur64.1 != cur40.1
+            && miss_win_64 == exp_win_64,
+        "incremental cursor commit preserves prior window SWA blobs and only reports newly crossed window blocks",
+        || {
+            format!(
+                "post40={miss_win_40_post:?} cur64={cur64:?} miss64={miss_win_64:?}"
+            )
+        },
+    )?;
+
+    let ring_id = seq.swa_ring_id;
+    pool.rollback_seq(&mut seq, 48 * KV_BLOCK_SIZE);
+    let cur_after_rb = pool.cursor_for_ring(ring_id);
+    pool.commit_prefix(&seq, &toks64[..48 * KV_BLOCK_SIZE], &[]);
+    let cur_after_recommit = pool.cursor_for_ring(ring_id);
+    pool.free_seq(seq);
+    let cur_after_free = pool.cursor_for_ring(ring_id);
+
+    let mut follow = toks64[..40 * KV_BLOCK_SIZE].to_vec();
+    follow.push(base + 999_999);
+    let (seq_hit, swa_hit) = pool
+        .allocate_seq(&follow)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "allocate prefix hit", e))?;
+    let cur_hit = pool.cursor_for_ring(seq_hit.swa_ring_id);
+    pool.free_seq(seq_hit);
+    audit_pool_invariants(&pool, &[], scenario, seed, 3)?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        cur_after_rb == (0, 0)
+            && cur_after_recommit.0 == 48
+            && cur_after_free == (0, 0)
+            && cur_hit.0 == 40
+            && cur_hit.1 > 0
+            && swa_hit.len() == 32,
+        "rollback_seq and free_seq reset ring_cursors cleanly while prefix hit initializes cursor and 32 window SWA blobs",
+        || {
+            format!(
+                "rb={cur_after_rb:?} recom={cur_after_recommit:?} free={cur_after_free:?} hit={cur_hit:?} swa={}",
+                swa_hit.len()
+            )
+        },
+    )?;
+    checks += 3;
+
+    let mut budget_pool = PagedKvPool::new(is_swa.clone(), 512, KvDtype::Q8, 64, 2);
+    let def_budget_ok = budget_pool.radix.max_swa_cache_bytes() == DEFAULT_MAX_SWA_CACHE_BYTES
+        && DEFAULT_MAX_SWA_CACHE_BYTES == 512 * 1024 * 1024;
+    let blob_sz = 1024usize;
+    let budget_blks = 8usize;
+    budget_pool
+        .radix
+        .set_max_swa_cache_bytes(budget_blks * blob_sz);
+    let b_toks: Vec<i32> = (0..20 * KV_BLOCK_SIZE).map(|i| 200_000 + i as i32).collect();
+    let (mut b_seq, _) = budget_pool
+        .allocate_seq(&b_toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "budget allocate", e))?;
+    budget_pool
+        .reserve_positions(&mut b_seq, b_toks.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "budget reserve", e))?;
+    for b in 0..20usize {
+        let upto = (b + 1) * KV_BLOCK_SIZE;
+        let snap = [(b, Arc::new(vec![(b & 0xFF) as u8; blob_sz]))];
+        budget_pool.commit_prefix(&b_seq, &b_toks[..upto], &snap);
+    }
+    let bytes_after_20 = budget_pool.radix.swa_cache_bytes();
+    let dsa_cached_20 = budget_pool.radix.num_cached_blocks();
+    let miss_after_20 = budget_pool.radix.missing_swa_blocks(&b_toks);
+    let exp_miss_20: Vec<usize> = (0..12).collect();
+    budget_pool.radix.set_max_swa_cache_bytes(3 * blob_sz);
+    let bytes_after_shrink = budget_pool.radix.swa_cache_bytes();
+    let dsa_cached_shrink = budget_pool.radix.num_cached_blocks();
+    budget_pool.free_seq(b_seq);
+    audit_pool_invariants(&budget_pool, &[], scenario, seed, 4)?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        def_budget_ok
+            && bytes_after_20 == budget_blks * blob_sz
+            && dsa_cached_20 == 20
+            && miss_after_20 == exp_miss_20
+            && bytes_after_shrink == 3 * blob_sz
+            && dsa_cached_shrink == 20,
+        "SWA LRU cache enforces max_swa_cache_bytes by pruning oldest SWA blobs while preserving 100% of DSA prefix blocks",
+        || {
+            format!(
+                "def={def_budget_ok} b20={bytes_after_20} dsa20={dsa_cached_20} miss={miss_after_20:?} bsh={bytes_after_shrink} dsash={dsa_cached_shrink}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let scale_blocks = if is_first {
+        65_536usize
+    } else if is_heavy {
+        16_384usize
+    } else {
+        256usize
+    };
+    let mut big_pool = PagedKvPool::new(is_swa, 512, KvDtype::Q8, scale_blocks, 2);
+    let s1_toks: Vec<i32> = (0..scale_blocks * KV_BLOCK_SIZE)
+        .map(|i| 1_000_000 + i as i32)
+        .collect();
+    let (mut s1, _) = big_pool
+        .allocate_seq(&s1_toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "scale allocate s1", e))?;
+    big_pool
+        .reserve_positions(&mut s1, s1_toks.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "scale reserve s1", e))?;
+    big_pool.commit_prefix(&s1, &s1_toks, &[]);
+    big_pool.free_seq(s1);
+    let slots_after_s1 = big_pool.radix.total_node_slots();
+    let free_after_s1 = big_pool.radix.free_node_count();
+
+    let s2_toks: Vec<i32> = (0..scale_blocks * KV_BLOCK_SIZE)
+        .map(|i| 50_000_000 + i as i32)
+        .collect();
+    let (mut s2, _) = big_pool
+        .allocate_seq(&s2_toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "scale allocate s2", e))?;
+    big_pool
+        .reserve_positions(&mut s2, s2_toks.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "scale reserve s2 (full O(log N) evict)", e))?;
+    let free_mid = big_pool.radix.free_node_count();
+    big_pool.commit_prefix(&s2, &s2_toks, &[]);
+    big_pool.free_seq(s2);
+    let slots_after_s2 = big_pool.radix.total_node_slots();
+    let free_after_s2 = big_pool.radix.free_node_count();
+    let inv_s2 = big_pool.check_invariants();
+
+    let half_blocks = scale_blocks / 2;
+    let s3_toks: Vec<i32> = (0..half_blocks * KV_BLOCK_SIZE)
+        .map(|i| 90_000_000 + i as i32)
+        .collect();
+    let (mut s3, _) = big_pool
+        .allocate_seq(&s3_toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "scale allocate s3", e))?;
+    big_pool
+        .reserve_positions(&mut s3, s3_toks.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "scale reserve s3", e))?;
+    let free_half = big_pool.radix.free_node_count();
+    let slots_half = big_pool.radix.total_node_slots();
+    let inv_half = big_pool.check_invariants();
+    big_pool.free_seq(s3);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        slots_after_s1 == scale_blocks + 1
+            && free_after_s1 == 0
+            && free_mid == scale_blocks
+            && slots_after_s2 == scale_blocks + 1
+            && free_after_s2 == 0
+            && inv_s2.is_ok()
+            && free_half == half_blocks
+            && slots_half == scale_blocks + 1
+            && inv_half.is_ok(),
+        "O(log N) evict_lru_leaf and free_nodes freelist recycle 100% of radix slots with zero Vec leak up to 65K blocks",
+        || {
+            format!(
+                "n={scale_blocks} slots=({slots_after_s1},{slots_after_s2},{slots_half}) free=({free_after_s1},{free_mid},{free_after_s2},{free_half}) inv=({inv_s2:?},{inv_half:?})"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_seed_hash: Option<(u64, u64)> = None;
 
-    for &seed in &cfg.seeds {
+    for (idx, &seed) in cfg.seeds.iter().enumerate() {
+        let is_heavy = idx < cfg.heavy_seeds().len();
         let mut checks = 0u64;
         checks += check_dtype_and_vram_layout(seed)?;
         checks += run_swa_snapshot_guard_scenario(seed)?;
         checks += run_duplicate_commit_and_oom_scenario(seed)?;
+        checks += run_wave11_long_ctx_radix_and_swa_budget_dst(seed, is_heavy, idx == 0)?;
         let (sim_checks, trace_hash) = run_chaotic_kv_sim(seed, cfg.ticks)?;
         checks += sim_checks;
 
@@ -749,7 +985,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         }
 
         report.seeds_run += 1;
-        report.ticks_total += cfg.ticks + 15;
+        report.ticks_total += cfg.ticks + 22;
         report.checks_passed += checks;
     }
 

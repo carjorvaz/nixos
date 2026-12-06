@@ -74,10 +74,17 @@ pub struct PhaseTelemetryData {
     pub vram_bytes_moved: u64,
     pub ddr4_bytes_moved: u64,
     pub pcie_bytes_moved: u64,
+    pub optane_dax_bytes_moved: u64,
+    pub r4_hits: u64,
+    pub r4_misses: u64,
+    pub r4_cold_bypasses: u64,
+    pub r4_evictions: u64,
     pub vcache_hit_ratio: f64,
+    pub r4_hit_ratio: f64,
     pub gddr6_roofline_util: f64,
     pub ddr4_roofline_util: f64,
     pub pcie_roofline_util: f64,
+    pub optane_dax_roofline_util: f64,
 }
 
 impl PhaseTelemetryData {
@@ -102,10 +109,17 @@ impl PhaseTelemetryData {
             vram_bytes_moved: t.vram_bytes_moved,
             ddr4_bytes_moved: t.ddr4_bytes_moved,
             pcie_bytes_moved: t.pcie_bytes_moved,
+            optane_dax_bytes_moved: 0,
+            r4_hits: 0,
+            r4_misses: 0,
+            r4_cold_bypasses: 0,
+            r4_evictions: 0,
             vcache_hit_ratio: sanitize_ratio(t.vcache_hit_ratio()),
+            r4_hit_ratio: 0.0,
             gddr6_roofline_util: sanitize_ratio(t.gddr6_roofline_util()),
             ddr4_roofline_util: sanitize_ratio(t.ddr4_roofline_util()),
             pcie_roofline_util: sanitize_ratio(t.pcie_roofline_util()),
+            optane_dax_roofline_util: 0.0,
         }
     }
 
@@ -130,10 +144,17 @@ impl PhaseTelemetryData {
             vram_bytes_moved: t.vram_bytes_moved,
             ddr4_bytes_moved: t.ddr4_bytes_moved,
             pcie_bytes_moved: t.pcie_bytes_moved,
+            optane_dax_bytes_moved: t.optane_dax_bytes_moved,
+            r4_hits: t.r4_hits,
+            r4_misses: t.r4_misses,
+            r4_cold_bypasses: t.r4_cold_bypasses,
+            r4_evictions: t.r4_evictions,
             vcache_hit_ratio: sanitize_ratio(t.vcache_hit_ratio()),
+            r4_hit_ratio: sanitize_ratio(t.r4_hit_ratio()),
             gddr6_roofline_util: sanitize_ratio(t.gddr6_roofline_util()),
             ddr4_roofline_util: sanitize_ratio(t.ddr4_roofline_util()),
             pcie_roofline_util: sanitize_ratio(t.pcie_roofline_util()),
+            optane_dax_roofline_util: sanitize_ratio(t.optane_dax_roofline_util()),
         }
     }
 }
@@ -183,10 +204,17 @@ pub struct AtomicPhaseTelemetry {
     vram_bytes_moved: AtomicU64,
     ddr4_bytes_moved: AtomicU64,
     pcie_bytes_moved: AtomicU64,
+    optane_dax_bytes_moved: AtomicU64,
+    r4_hits: AtomicU64,
+    r4_misses: AtomicU64,
+    r4_cold_bypasses: AtomicU64,
+    r4_evictions: AtomicU64,
     vcache_hit_ratio_bits: AtomicU64,
+    r4_hit_ratio_bits: AtomicU64,
     gddr6_roofline_util_bits: AtomicU64,
     ddr4_roofline_util_bits: AtomicU64,
     pcie_roofline_util_bits: AtomicU64,
+    optane_dax_roofline_util_bits: AtomicU64,
 }
 
 impl AtomicPhaseTelemetry {
@@ -212,10 +240,17 @@ impl AtomicPhaseTelemetry {
             vram_bytes_moved: AtomicU64::new(0),
             ddr4_bytes_moved: AtomicU64::new(0),
             pcie_bytes_moved: AtomicU64::new(0),
+            optane_dax_bytes_moved: AtomicU64::new(0),
+            r4_hits: AtomicU64::new(0),
+            r4_misses: AtomicU64::new(0),
+            r4_cold_bypasses: AtomicU64::new(0),
+            r4_evictions: AtomicU64::new(0),
             vcache_hit_ratio_bits: AtomicU64::new(zero_bits),
+            r4_hit_ratio_bits: AtomicU64::new(zero_bits),
             gddr6_roofline_util_bits: AtomicU64::new(zero_bits),
             ddr4_roofline_util_bits: AtomicU64::new(zero_bits),
             pcie_roofline_util_bits: AtomicU64::new(zero_bits),
+            optane_dax_roofline_util_bits: AtomicU64::new(zero_bits),
         }
     }
 
@@ -248,8 +283,20 @@ impl AtomicPhaseTelemetry {
             .store(snap.ddr4_bytes_moved, Ordering::Relaxed);
         self.pcie_bytes_moved
             .store(snap.pcie_bytes_moved, Ordering::Relaxed);
+        self.optane_dax_bytes_moved
+            .store(snap.optane_dax_bytes_moved, Ordering::Relaxed);
+        self.r4_hits.store(snap.r4_hits, Ordering::Relaxed);
+        self.r4_misses.store(snap.r4_misses, Ordering::Relaxed);
+        self.r4_cold_bypasses
+            .store(snap.r4_cold_bypasses, Ordering::Relaxed);
+        self.r4_evictions
+            .store(snap.r4_evictions, Ordering::Relaxed);
         self.vcache_hit_ratio_bits.store(
             sanitize_ratio(snap.vcache_hit_ratio).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.r4_hit_ratio_bits.store(
+            sanitize_ratio(snap.r4_hit_ratio).to_bits(),
             Ordering::Relaxed,
         );
         self.gddr6_roofline_util_bits.store(
@@ -262,6 +309,10 @@ impl AtomicPhaseTelemetry {
         );
         self.pcie_roofline_util_bits.store(
             sanitize_ratio(snap.pcie_roofline_util).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.optane_dax_roofline_util_bits.store(
+            sanitize_ratio(snap.optane_dax_roofline_util).to_bits(),
             Ordering::Relaxed,
         );
         self.seq.fetch_add(1, Ordering::Release);
@@ -287,8 +338,16 @@ impl AtomicPhaseTelemetry {
             vram_bytes_moved: self.vram_bytes_moved.load(Ordering::Relaxed),
             ddr4_bytes_moved: self.ddr4_bytes_moved.load(Ordering::Relaxed),
             pcie_bytes_moved: self.pcie_bytes_moved.load(Ordering::Relaxed),
+            optane_dax_bytes_moved: self.optane_dax_bytes_moved.load(Ordering::Relaxed),
+            r4_hits: self.r4_hits.load(Ordering::Relaxed),
+            r4_misses: self.r4_misses.load(Ordering::Relaxed),
+            r4_cold_bypasses: self.r4_cold_bypasses.load(Ordering::Relaxed),
+            r4_evictions: self.r4_evictions.load(Ordering::Relaxed),
             vcache_hit_ratio: sanitize_ratio(f64::from_bits(
                 self.vcache_hit_ratio_bits.load(Ordering::Relaxed),
+            )),
+            r4_hit_ratio: sanitize_ratio(f64::from_bits(
+                self.r4_hit_ratio_bits.load(Ordering::Relaxed),
             )),
             gddr6_roofline_util: sanitize_ratio(f64::from_bits(
                 self.gddr6_roofline_util_bits.load(Ordering::Relaxed),
@@ -298,6 +357,9 @@ impl AtomicPhaseTelemetry {
             )),
             pcie_roofline_util: sanitize_ratio(f64::from_bits(
                 self.pcie_roofline_util_bits.load(Ordering::Relaxed),
+            )),
+            optane_dax_roofline_util: sanitize_ratio(f64::from_bits(
+                self.optane_dax_roofline_util_bits.load(Ordering::Relaxed),
             )),
         }
     }
@@ -387,6 +449,35 @@ pub fn append_prometheus_roofline(
         "tiberius_infer_vcache_hit_ratio{{engine=\"{eng}\"}} {:.6}",
         sanitize_ratio(snap.vcache_hit_ratio)
     );
+    if snap.engine == EngineKind::Dsv41 {
+        let _ = writeln!(out, "# TYPE tiberius_infer_r4_hit_ratio gauge");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_r4_hit_ratio{{engine=\"{eng}\"}} {:.6}",
+            sanitize_ratio(snap.r4_hit_ratio)
+        );
+        let _ = writeln!(out, "# TYPE tiberius_infer_r4_events_total counter");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_r4_events_total{{engine=\"{eng}\",kind=\"hit\"}} {}",
+            snap.r4_hits
+        );
+        let _ = writeln!(
+            out,
+            "tiberius_infer_r4_events_total{{engine=\"{eng}\",kind=\"miss\"}} {}",
+            snap.r4_misses
+        );
+        let _ = writeln!(
+            out,
+            "tiberius_infer_r4_events_total{{engine=\"{eng}\",kind=\"cold_bypass\"}} {}",
+            snap.r4_cold_bypasses
+        );
+        let _ = writeln!(
+            out,
+            "tiberius_infer_r4_events_total{{engine=\"{eng}\",kind=\"eviction\"}} {}",
+            snap.r4_evictions
+        );
+    }
     let _ = writeln!(out, "# TYPE tiberius_infer_roofline_util_ratio gauge");
     let _ = writeln!(
         out,
@@ -403,6 +494,11 @@ pub fn append_prometheus_roofline(
         "tiberius_infer_roofline_util_ratio{{engine=\"{eng}\",resource=\"pcie\"}} {:.6}",
         sanitize_ratio(snap.pcie_roofline_util)
     );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_roofline_util_ratio{{engine=\"{eng}\",resource=\"optane_dax\"}} {:.6}",
+        sanitize_ratio(snap.optane_dax_roofline_util)
+    );
     let _ = writeln!(out, "# TYPE tiberius_infer_bytes_moved_total counter");
     let _ = writeln!(
         out,
@@ -418,6 +514,11 @@ pub fn append_prometheus_roofline(
         out,
         "tiberius_infer_bytes_moved_total{{engine=\"{eng}\",resource=\"pcie\"}} {}",
         snap.pcie_bytes_moved
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_bytes_moved_total{{engine=\"{eng}\",resource=\"optane_dax\"}} {}",
+        snap.optane_dax_bytes_moved
     );
     let _ = writeln!(out, "# TYPE tiberius_infer_actor_queue_depth gauge");
     let _ = writeln!(out, "tiberius_infer_actor_queue_depth {actor_queue_depth}");

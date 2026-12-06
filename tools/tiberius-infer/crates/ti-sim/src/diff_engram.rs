@@ -1,6 +1,7 @@
 use ti_engram::{
-    dequant_engram_row_scalar, engram_hash, engram_hash_tree, EngramReader, ENGRAM_ROWS_PER_PAGE,
-    ENGRAM_ROW_BYTES, ENGRAM_ROW_DIM,
+    dequant_engram_row_scalar, engram_hash, engram_hash_batch, engram_hash_tree,
+    engram_partition_range, EngramReader, ENGRAM_MAX_WORKERS, ENGRAM_PARALLEL_MIN_ROWS,
+    ENGRAM_ROWS_PER_PAGE, ENGRAM_ROW_BYTES, ENGRAM_ROW_DIM,
 };
 use ti_format::sha256::sha256;
 use ti_format::{EngramCfg, StrataFile, StrataProfile, STRATA_MAGIC, STRATA_NUM_SECTIONS, STRATA_PAGE_SIZE};
@@ -347,7 +348,179 @@ fn run_engram_reader_parity(seed: u64) -> Result<u64, SimFailure> {
         )?;
     }
 
-    Ok(6)
+    for &n_q in &[3usize, 17, 64] {
+        let mut rids = Vec::with_capacity(n_q);
+        for i in 0..n_q {
+            rids.push(if i % 7 == 0 {
+                seeded_row
+            } else {
+                rng.next_usize(n_rows as usize) as u64
+            });
+        }
+        let mut raw_full = vec![0u8; n_q * ENGRAM_ROW_BYTES];
+        let full_stats = reader
+            .fetch_raw(&rids, &mut raw_full)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + n_q as u64, "fetch_raw", e))?;
+        let mut raw_part = vec![0u8; n_q * ENGRAM_ROW_BYTES];
+        let mut sum_hits = 0usize;
+        let mut sum_misses = 0usize;
+        let mut sum_lookups = 0usize;
+        let n_workers = 4usize;
+        for tid in 0..n_workers {
+            let (st, en) = engram_partition_range(n_q, tid, n_workers);
+            let ps = reader
+                .fetch_raw_range(&rids, &mut raw_part, st, en)
+                .map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 20 + tid as u64, "fetch_raw_range", e)
+                })?;
+            sum_hits += ps.seed_hits;
+            sum_misses += ps.fsdax_misses;
+            sum_lookups += ps.lookups;
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            30 + n_q as u64,
+            raw_part == raw_full
+                && sum_hits == full_stats.seed_hits
+                && sum_misses == full_stats.fsdax_misses
+                && sum_lookups == full_stats.lookups,
+            "fetch_raw_range across engram_partition_range matches fetch_raw bit-exact",
+            || {
+                format!(
+                    "n_q={n_q} hits={sum_hits}/{} misses={sum_misses}/{}",
+                    full_stats.seed_hits, full_stats.fsdax_misses
+                )
+            },
+        )?;
+    }
+    let bad_ids = [seeded_row, n_rows];
+    let mut bad_buf = vec![0u8; bad_ids.len() * ENGRAM_ROW_BYTES];
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        99,
+        reader.fetch_raw(&bad_ids, &mut bad_buf).is_err()
+            && reader.fetch_raw_range(&bad_ids, &mut bad_buf, 1, 2).is_err(),
+        "out-of-range engram row id returns deterministic Err on fetch_raw and fetch_raw_range",
+        || format!("n_rows={n_rows} did not error"),
+    )?;
+
+    Ok(9)
+}
+
+fn run_engram_batch_and_partition_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "engram_hash_batch_and_partition_range_diff";
+    let mut rng = SimRng::new(seed ^ 0xE116_8A7C);
+    let cfg = make_random_engram_cfg(&mut rng);
+    let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        ENGRAM_PARALLEL_MIN_ROWS == 4096 && ENGRAM_MAX_WORKERS == 8,
+        "Wave-8B Engram parallel constants match contract",
+        || format!("min={} max_w={}", ENGRAM_PARALLEL_MIN_ROWS, ENGRAM_MAX_WORKERS),
+    )?;
+    checks += 1;
+
+    for &n_rows in &[0usize, 1, 7, 16, 255, 256, 257, 512, 4095, 4096, 4097] {
+        for n_w in 1..=ENGRAM_MAX_WORKERS {
+            let mut prev_end = 0usize;
+            let mut min_len = usize::MAX;
+            let mut max_len = 0usize;
+            let mut ok = true;
+            for tid in 0..n_w {
+                let (st, en) = engram_partition_range(n_rows, tid, n_w);
+                if st != prev_end || en < st || en > n_rows {
+                    ok = false;
+                }
+                let len = en - st;
+                min_len = min_len.min(len);
+                max_len = max_len.max(len);
+                prev_end = en;
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                ((n_rows << 4) | n_w) as u64,
+                ok && prev_end == n_rows && max_len - min_len <= 1,
+                "engram_partition_range forms exact balanced disjoint cover of 0..n_rows",
+                || format!("n_rows={n_rows} n_w={n_w} prev_end={prev_end} min={min_len} max={max_len}"),
+            )?;
+        }
+    }
+    checks += 2;
+
+    let batch_m = rng.range_usize(4, 16);
+    let mut hists: Vec<Vec<i32>> = Vec::with_capacity(batch_m);
+    let mut positions: Vec<u32> = Vec::with_capacity(batch_m);
+    for i in 0..batch_m {
+        let len = rng.range_usize(1, 20);
+        let mut h = Vec::with_capacity(len);
+        for _ in 0..len {
+            if rng.chance(1, 7) {
+                h.push(-5);
+            } else if rng.chance(1, 7) {
+                h.push(cfg.token_map.len() as i32 + 9);
+            } else {
+                h.push(rng.range_i32(0, cfg.token_map.len() as i32 - 1));
+            }
+        }
+        let pos = match i {
+            0 => 0usize,
+            1 if len >= 2 => 1usize,
+            _ => rng.next_usize(len),
+        };
+        hists.push(h);
+        positions.push(pos as u32);
+    }
+    let hist_refs: Vec<&[i32]> = hists.iter().map(|v| v.as_slice()).collect();
+
+    for mod_idx in 0..cfg.n_mod {
+        let mut batch_rids = vec![0u64; batch_m * cfg.n_cols];
+        let mut batch_valid = vec![0u8; batch_m * cfg.n_cols];
+        engram_hash_batch(
+            &cfg,
+            mod_idx,
+            &hist_refs,
+            &positions,
+            &mut batch_rids,
+            &mut batch_valid,
+        );
+        let mut ref_rids = vec![0u64; batch_m * cfg.n_cols];
+        let mut ref_valid = vec![0u8; batch_m * cfg.n_cols];
+        for i in 0..batch_m {
+            let p = positions[i] as usize;
+            let base = i * cfg.n_cols;
+            engram_hash(
+                &cfg,
+                mod_idx,
+                hist_refs[i],
+                p,
+                p + 1,
+                &mut ref_rids[base..base + cfg.n_cols],
+                &mut ref_valid[base..base + cfg.n_cols],
+            );
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + mod_idx as u64,
+            batch_rids == ref_rids && batch_valid == ref_valid,
+            "engram_hash_batch matches looped single-position engram_hash bit-exact",
+            || format!("mod={mod_idx} batch_m={batch_m}"),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
 }
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
@@ -356,6 +529,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let mut checks = 0u64;
         checks += run_engram_hash_diff(seed)?;
+        checks += run_engram_batch_and_partition_diff(seed)?;
         if idx < cfg.heavy_seeds().len() {
             checks += run_engram_reader_parity(seed)?;
         }

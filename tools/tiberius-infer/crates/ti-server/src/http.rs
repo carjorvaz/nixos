@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -7,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ti_format::json::{parse_json, JVal};
 use ti_sched::{
-    EngineMetrics, FinishReason, ModelRunner, Priority, RequestSubmission, SamplingParams,
-    Scheduler, SchedulerConfig, StepDelta,
+    EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress, RequestSubmission,
+    SamplingParams, Scheduler, SchedulerConfig, SharedPromptProgress, StepDelta, ThinkGuardConfig,
+    DEFAULT_THINK_WRAP_FRAC,
 };
 
 pub use crate::telemetry::{
@@ -16,8 +18,9 @@ pub use crate::telemetry::{
 };
 use crate::telemetry::append_prometheus_roofline;
 use crate::tokenizer::{
-    json_escape, jval_to_json, ChatMessage, Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder,
-    ToolCall, ToolSpec,
+    json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatDialect, ChatMessage,
+    Hy4Tokenizer, PromptEncoder, ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolOrderStabilizer,
+    ToolSpec, DSV41_DSML_CALLS_OPEN, QWEN_TOOL_CALL_OPEN, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN,
 };
 
 pub const MAX_CONNECTIONS: usize = 64;
@@ -27,9 +30,206 @@ pub const MAX_HEADER_COUNT: usize = 128;
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const THINK_WRAP_PROMPT_TEXT: &str =
+    "\n\nI have thought about this long enough; time to give my answer.\n";
+
+pub fn build_think_guard(tok: &Hy4Tokenizer, wrap_frac: f32) -> Option<ThinkGuardConfig> {
+    let close_id = tok.think_close_id?;
+    let mut wrap_tokens = tok.encode_segment(THINK_WRAP_PROMPT_TEXT, false);
+    wrap_tokens.push(close_id);
+    Some(ThinkGuardConfig {
+        think_open_id: tok.think_open_id,
+        think_close_id: Some(close_id),
+        wrap_tokens,
+        wrap_frac: if wrap_frac.is_finite() {
+            wrap_frac.clamp(0.0, 0.98)
+        } else {
+            DEFAULT_THINK_WRAP_FRAC
+        },
+        enable_loop_break: true,
+    })
+}
 
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_COMPLETION_TOKENS: usize = 131_072;
+const MAX_LEADING_WS_HOLDBACK: usize = 64;
+const HY4_TOOL_OPEN_MARKERS: &[&str] = &[TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN];
+const DSV41_TOOL_OPEN_MARKERS: &[&str] = &[DSV41_DSML_CALLS_OPEN];
+const QWEN_TOOL_OPEN_MARKERS: &[&str] = &[QWEN_TOOL_CALL_OPEN];
+
+pub struct ToolTagHoldback {
+    markers: &'static [&'static str],
+    leading_ws: String,
+    buf: String,
+    emitted_any: bool,
+    in_tool: bool,
+}
+
+impl ToolTagHoldback {
+    pub fn for_dialect(dialect: ChatDialect) -> Self {
+        let markers = match dialect {
+            ChatDialect::Hy4 => HY4_TOOL_OPEN_MARKERS,
+            ChatDialect::DeepSeekV41 => DSV41_TOOL_OPEN_MARKERS,
+            ChatDialect::Qwen35 | ChatDialect::Qwen4 => QWEN_TOOL_OPEN_MARKERS,
+        };
+        Self {
+            markers,
+            leading_ws: String::new(),
+            buf: String::new(),
+            emitted_any: false,
+            in_tool: false,
+        }
+    }
+
+    pub fn leading_ws_only() -> Self {
+        Self {
+            markers: &[],
+            leading_ws: String::new(),
+            buf: String::new(),
+            emitted_any: false,
+            in_tool: false,
+        }
+    }
+
+    pub fn in_tool(&self) -> bool {
+        self.in_tool
+    }
+
+    pub fn emitted_any(&self) -> bool {
+        self.emitted_any
+    }
+
+    pub fn discard_leading_ws(&mut self) {
+        if !self.emitted_any {
+            self.leading_ws.clear();
+            self.buf.clear();
+        }
+    }
+
+    fn emit_segment(&mut self, seg: String) -> String {
+        if seg.is_empty() {
+            return seg;
+        }
+        if !self.emitted_any {
+            if seg.trim().is_empty()
+                && self.leading_ws.len().saturating_add(seg.len()) <= MAX_LEADING_WS_HOLDBACK
+            {
+                self.leading_ws.push_str(&seg);
+                return String::new();
+            }
+            self.emitted_any = true;
+            if self.leading_ws.is_empty() {
+                return seg;
+            }
+            let mut out = std::mem::take(&mut self.leading_ws);
+            out.push_str(&seg);
+            return out;
+        }
+        seg
+    }
+
+    pub fn push(&mut self, piece: &str) -> String {
+        if self.in_tool || piece.is_empty() {
+            return String::new();
+        }
+        if self.markers.is_empty() {
+            return self.emit_segment(piece.to_string());
+        }
+        self.buf.push_str(piece);
+
+        let mut earliest_match: Option<usize> = None;
+        for &m in self.markers {
+            if let Some(pos) = self.buf.find(m) {
+                earliest_match = Some(match earliest_match {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(pos) = earliest_match {
+            let prefix = self.buf[..pos].to_string();
+            self.buf.clear();
+            self.in_tool = true;
+            if !self.emitted_any && prefix.trim().is_empty() {
+                self.leading_ws.clear();
+                return String::new();
+            }
+            return self.emit_segment(prefix);
+        }
+
+        let max_marker_len = self.markers.iter().map(|m| m.len()).max().unwrap_or(0);
+        let mut start = self
+            .buf
+            .len()
+            .saturating_sub(max_marker_len.saturating_sub(1));
+        while start < self.buf.len() && !self.buf.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut hold_start = self.buf.len();
+        for (rel, _) in self.buf[start..].char_indices() {
+            let idx = start + rel;
+            let suffix = &self.buf[idx..];
+            if self.markers.iter().any(|m| m.starts_with(suffix)) {
+                hold_start = idx;
+                break;
+            }
+        }
+        if hold_start == 0 {
+            return String::new();
+        }
+        let emit_raw = if hold_start == self.buf.len() {
+            std::mem::take(&mut self.buf)
+        } else {
+            let s = self.buf[..hold_start].to_string();
+            self.buf.drain(..hold_start);
+            s
+        };
+        self.emit_segment(emit_raw)
+    }
+
+    pub fn flush(&mut self) -> String {
+        if self.in_tool {
+            self.leading_ws.clear();
+            self.buf.clear();
+            return String::new();
+        }
+        if self.leading_ws.is_empty() && self.buf.is_empty() {
+            return String::new();
+        }
+        self.emitted_any = true;
+        let mut out = std::mem::take(&mut self.leading_ws);
+        out.push_str(&self.buf);
+        self.buf.clear();
+        out
+    }
+}
+
+pub fn is_fatal_cuda_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    const FATAL_PATTERNS: &[&str] = &[
+        "curesult=700",
+        "curesult=701",
+        "curesult=702",
+        "curesult=709",
+        "curesult=710",
+        "curesult=715",
+        "curesult=716",
+        "curesult=719",
+        "curesult=999",
+        "illegal memory access",
+        "illegal_address",
+        "context is destroyed",
+        "context_is_destroyed",
+        "device-side assert",
+        "misaligned address",
+        "illegal instruction",
+        "hardware stack error",
+        "ecc uncorrectable",
+        "unspecified launch failure",
+    ];
+    FATAL_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
 
 #[inline]
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -110,6 +310,9 @@ pub struct EngineHandle {
     max_queue: usize,
     next_req_id: AtomicU64,
     pub tokenizer: Arc<Hy4Tokenizer>,
+    prompt_encoder: Mutex<PromptEncoder>,
+    tool_order: Mutex<ToolOrderStabilizer>,
+    prompt_progress: SharedPromptProgress,
     pub metrics: Arc<EngineMetrics>,
     pub phase_telemetry: Arc<AtomicPhaseTelemetry>,
     pub cfg: ServerConfig,
@@ -134,9 +337,67 @@ impl EngineHandle {
         srv_cfg: ServerConfig,
         max_queue: usize,
     ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_options(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            max_queue,
+            DEFAULT_THINK_WRAP_FRAC,
+        )
+    }
+
+    pub fn try_spawn_with_think_wrap_frac<
+        R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
+    >(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Hy4Tokenizer,
+        srv_cfg: ServerConfig,
+        think_wrap_frac: f32,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_options(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            MAX_ENGINE_QUEUE,
+            think_wrap_frac,
+        )
+    }
+
+    pub fn try_spawn_with_options<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Hy4Tokenizer,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+        think_wrap_frac: f32,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_shared_tokenizer(
+            runner,
+            sched_cfg,
+            Arc::new(tokenizer),
+            srv_cfg,
+            max_queue,
+            think_wrap_frac,
+        )
+    }
+
+    pub fn try_spawn_with_shared_tokenizer<
+        R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
+    >(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Arc<Hy4Tokenizer>,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+        think_wrap_frac: f32,
+    ) -> Result<Arc<Self>, String> {
         if max_queue == 0 {
             return Err("max_queue must be >= 1".to_string());
         }
+        let think_guard = build_think_guard(&tokenizer, think_wrap_frac);
         let metrics = Arc::new(EngineMetrics::default());
         metrics
             .vram_bytes_used
@@ -146,6 +407,7 @@ impl EngineHandle {
             .store(srv_cfg.vram_experts_loaded as u64, Ordering::Relaxed);
         let engine_kind = runner.engine_kind();
         let phase_telemetry = Arc::new(AtomicPhaseTelemetry::new(engine_kind));
+        let prompt_progress: SharedPromptProgress = Arc::new(Mutex::new(BTreeMap::new()));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ActorCommand>(max_queue.saturating_add(1));
         let channel_depth = Arc::new(AtomicUsize::new(0));
         let sched_pending = Arc::new(AtomicUsize::new(0));
@@ -153,6 +415,7 @@ impl EngineHandle {
 
         let m_w = Arc::clone(&metrics);
         let telemetry_w = Arc::clone(&phase_telemetry);
+        let progress_w = Arc::clone(&prompt_progress);
         let sched_pending_w = Arc::clone(&sched_pending);
         let shutdown_w = Arc::clone(&shutdown_flag);
         let worker = thread::Builder::new()
@@ -161,9 +424,17 @@ impl EngineHandle {
                 let mut runner = runner;
                 if let Err(e) = runner.on_worker_start() {
                     eprintln!("[ti-scheduler] worker init error: {e}");
+                    if is_fatal_cuda_error(&e) {
+                        shutdown_w.store(true, Ordering::Release);
+                        return;
+                    }
                 }
                 telemetry_w.publish(&runner.phase_metrics_snapshot());
                 let mut sched = Scheduler::new(runner, sched_cfg, m_w);
+                if let Some(tg) = think_guard {
+                    sched.set_think_guard(tg);
+                }
+                sched.set_progress_tracker(progress_w);
                 let mut shutdown_requested = false;
                 let mut mock_steps = 0u64;
                 let mut mock_other_us = 0u64;
@@ -219,6 +490,13 @@ impl EngineHandle {
                         match step_res {
                             Err(e) => {
                                 eprintln!("[ti-scheduler] step error: {e}");
+                                if is_fatal_cuda_error(&e) {
+                                    eprintln!(
+                                        "[ti-scheduler] unrecoverable CUDA error; failing active requests and exiting worker"
+                                    );
+                                    shutdown_w.store(true, Ordering::Release);
+                                    break;
+                                }
                                 thread::sleep(Duration::from_millis(5));
                             }
                             Ok(0) => {
@@ -263,7 +541,10 @@ impl EngineHandle {
             rejected_total: AtomicU64::new(0),
             max_queue,
             next_req_id: AtomicU64::new(1),
-            tokenizer: Arc::new(tokenizer),
+            tokenizer,
+            prompt_encoder: Mutex::new(PromptEncoder::new()),
+            tool_order: Mutex::new(ToolOrderStabilizer::new()),
+            prompt_progress,
             metrics,
             phase_telemetry,
             cfg: srv_cfg,
@@ -282,6 +563,33 @@ impl EngineHandle {
             Ok(h) => h,
             Err(e) => panic!("{e}"),
         }
+    }
+
+    pub fn stabilize_tools(&self, tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        let mut guard = lock_unpoisoned(&self.tool_order);
+        guard.stabilize(tools)
+    }
+
+    pub fn prompt_progress(&self, req_id: u64) -> Option<PromptProgress> {
+        let guard = lock_unpoisoned(&self.prompt_progress);
+        guard.get(&req_id).copied()
+    }
+
+    pub fn encode_chat_prompt_cached(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> Vec<i32> {
+        let mut guard = lock_unpoisoned(&self.prompt_encoder);
+        guard.encode_chat_prompt(
+            &self.tokenizer,
+            messages,
+            tools,
+            effort,
+            add_generation_prompt,
+        )
     }
 
     pub fn try_submit(
@@ -897,6 +1205,11 @@ fn send_sse_event(w: &mut TcpStream, event: &str, json: &str) -> bool {
     w.write_all(msg.as_bytes()).is_ok() && w.flush().is_ok()
 }
 
+fn send_sse_comment(w: &mut TcpStream, comment: &str) -> bool {
+    let msg = format!(": {comment}\n\n");
+    w.write_all(msg.as_bytes()).is_ok() && w.flush().is_ok()
+}
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -907,6 +1220,9 @@ fn unix_secs() -> u64 {
 fn dispatch_request(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandle) -> bool {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
+            if engine.is_shutting_down() {
+                return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
+            }
             let body = format!(
                 "{{\"status\":\"ok\",\"model\":{},\"loaded\":true,\"max_context\":{},\"vram_experts\":{},\"vram_bytes\":{}}}",
                 json_escape(&engine.cfg.model_id),
@@ -975,17 +1291,30 @@ fn parse_priority(root: &JVal, req: &HttpRequest) -> Priority {
 }
 
 pub fn parse_effort_openai(root: &JVal) -> ReasoningEffort {
-    if let Some(s) = root.get("reasoning_effort").and_then(|v| v.as_str().ok()) {
-        return match s.to_ascii_lowercase().as_str() {
-            "max" => ReasoningEffort::Max,
-            "none" | "no_think" | "disabled" | "off" => ReasoningEffort::NoThink,
-            _ => ReasoningEffort::High,
-        };
+    if matches!(root.get("enable_thinking"), Some(JVal::Bool(false))) {
+        return ReasoningEffort::NoThink;
     }
     if let Some(JVal::Obj(kw)) = root.get("chat_template_kwargs") {
         if let Some(JVal::Bool(false)) = kw.get("enable_thinking") {
             return ReasoningEffort::NoThink;
         }
+    }
+    let effort_str = root
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str().ok())
+        .or_else(|| {
+            root.get("chat_template_kwargs")
+                .and_then(|kw| kw.get("reasoning_effort"))
+                .and_then(|v| v.as_str().ok())
+        });
+    if let Some(s) = effort_str {
+        return match s.to_ascii_lowercase().as_str() {
+            "max" | "xhigh" => ReasoningEffort::Max,
+            "medium" => ReasoningEffort::Medium,
+            "low" => ReasoningEffort::Low,
+            "none" | "no_think" | "disabled" | "off" => ReasoningEffort::NoThink,
+            _ => ReasoningEffort::High,
+        };
     }
     ReasoningEffort::High
 }
@@ -1098,9 +1427,176 @@ pub fn format_tool_calls_json(calls: &[ToolCall], include_index: bool) -> String
     format!("[{}]", items.join(","))
 }
 
+fn send_openai_delta(
+    w: &mut TcpStream,
+    chat_id: &str,
+    model: &str,
+    created: u64,
+    is_think: bool,
+    text: &str,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let delta_field = if is_think {
+        format!("{{\"reasoning_content\":{}}}", json_escape(text))
+    } else {
+        format!("{{\"content\":{}}}", json_escape(text))
+    };
+    let chunk = format!(
+        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{delta_field},\"finish_reason\":null}}]}}",
+        json_escape(chat_id),
+        json_escape(model),
+    );
+    send_sse_data(w, &chunk)
+}
+
+fn format_openai_timings_json(
+    prompt_total: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    t_submit: Instant,
+    t_first_tok: Option<Instant>,
+    t_done: Instant,
+) -> String {
+    let cache_n = cached_tokens.min(prompt_total);
+    let prompt_n = prompt_total.saturating_sub(cache_n);
+    let prompt_end = t_first_tok.unwrap_or(t_done);
+    let prompt_ms = prompt_end.duration_since(t_submit).as_secs_f64() * 1000.0;
+    let predicted_ms = t_first_tok
+        .map(|t1| t_done.duration_since(t1).as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let prompt_per_tok = if prompt_n > 0 {
+        prompt_ms / (prompt_n as f64)
+    } else {
+        0.0
+    };
+    let prompt_per_sec = if prompt_n > 0 && prompt_ms > 0.0 {
+        (prompt_n as f64) / (prompt_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let decode_spans = if completion_tokens >= 2 {
+        (completion_tokens - 1) as f64
+    } else if completion_tokens == 1 && predicted_ms > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let pred_per_tok = if decode_spans > 0.0 && predicted_ms > 0.0 {
+        predicted_ms / decode_spans
+    } else {
+        0.0
+    };
+    let pred_per_sec = if decode_spans > 0.0 && predicted_ms > 0.0 {
+        decode_spans / (predicted_ms / 1000.0)
+    } else {
+        0.0
+    };
+    format!(
+        "{{\"cache_n\":{cache_n},\"prompt_n\":{prompt_n},\"prompt_ms\":{prompt_ms:.2},\"prompt_per_token_ms\":{prompt_per_tok:.3},\"prompt_per_second\":{prompt_per_sec:.2},\"predicted_n\":{completion_tokens},\"predicted_ms\":{predicted_ms:.2},\"predicted_per_token_ms\":{pred_per_tok:.3},\"predicted_per_second\":{pred_per_sec:.2}}}"
+    )
+}
+
+fn checked_openai_n(root: &JVal) -> Result<(), String> {
+    if let Some(v) = root.get("n") {
+        match v {
+            JVal::Int(1) | JVal::Null => Ok(()),
+            _ => Err("n: only 1 choice per request is supported".to_string()),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn checked_openai_stream_options(root: &JVal, stream: bool) -> Result<bool, String> {
+    let Some(opts) = root.get("stream_options") else {
+        return Ok(false);
+    };
+    if matches!(opts, JVal::Null) {
+        return Ok(false);
+    }
+    let JVal::Obj(_) = opts else {
+        return Err("stream_options: expected an object".to_string());
+    };
+    let Some(inc) = opts.get("include_usage") else {
+        return Ok(false);
+    };
+    match inc {
+        JVal::Bool(b) => Ok(*b && stream),
+        JVal::Null => Ok(false),
+        _ => Err("stream_options.include_usage: expected a boolean".to_string()),
+    }
+}
+
+fn checked_openai_return_progress(root: &JVal, stream: bool) -> Result<bool, String> {
+    let Some(v) = root.get("return_progress") else {
+        return Ok(false);
+    };
+    match v {
+        JVal::Bool(b) => Ok(*b && stream),
+        JVal::Null => Ok(false),
+        _ => Err("return_progress: expected a boolean".to_string()),
+    }
+}
+
+fn send_openai_progress_chunk(
+    w: &mut TcpStream,
+    chat_id: &str,
+    model: &str,
+    created: u64,
+    prog: PromptProgress,
+    t_submit: Instant,
+) -> bool {
+    let time_ms = t_submit.elapsed().as_secs_f64() * 1000.0;
+    let chunk = format!(
+        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":null}},\"finish_reason\":null}}],\"prompt_progress\":{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{time_ms:.2}}}}}",
+        json_escape(chat_id),
+        json_escape(model),
+        prog.total,
+        prog.cache,
+        prog.processed,
+    );
+    send_sse_data(w, &chunk)
+}
+
+fn count_reasoning_tokens(tok: &Hy4Tokenizer, token_ids: &[i32], started_in_think: bool) -> usize {
+    let mut in_think = started_in_think;
+    let mut seen_close = false;
+    let mut count = 0usize;
+    for &tid in token_ids {
+        if tok.stop_tokens.contains(&tid) {
+            continue;
+        }
+        if in_think {
+            if tok.think_close_id == Some(tid) {
+                in_think = false;
+                seen_close = true;
+            } else if tok.think_open_id != Some(tid) {
+                count += 1;
+            }
+        } else if tok.think_open_id == Some(tid) && !seen_close && count == 0 {
+            in_think = true;
+        }
+    }
+    count
+}
+
 fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandle) -> bool {
     let root = match parse_json(&req.body, true) {
         Ok(v) => v,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    if let Err(e) = checked_openai_n(&root) {
+        return write_json_error(w, "400 Bad Request", &e, req.close_conn);
+    }
+    let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));
+    let include_usage = match checked_openai_stream_options(&root, stream) {
+        Ok(b) => b,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let return_progress = match checked_openai_return_progress(&root, stream) {
+        Ok(b) => b,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
     let msg_arr = match root.get("messages").and_then(|v| v.as_arr().ok()) {
@@ -1110,18 +1606,29 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         }
     };
     let mut messages = Vec::with_capacity(msg_arr.len());
+    let mut tool_call_ids: Vec<Option<String>> = Vec::with_capacity(msg_arr.len());
     for item in msg_arr {
         let role = item
             .get("role")
             .and_then(|v| v.as_str().ok())
             .unwrap_or("user")
             .to_string();
-        let content = item
+        let raw_content = item
             .get("content")
             .map(extract_text_content)
             .unwrap_or_default();
+        let content = if role == "system" || role == "developer" {
+            pin_billing_stamp(&raw_content)
+        } else {
+            raw_content
+        };
         let reasoning_content = item
             .get("reasoning_content")
+            .or_else(|| item.get("reasoning"))
+            .and_then(|v| v.as_str().ok())
+            .map(ToString::to_string);
+        let tc_id = item
+            .get("tool_call_id")
             .and_then(|v| v.as_str().ok())
             .map(ToString::to_string);
         let mut tool_calls = Vec::new();
@@ -1156,23 +1663,35 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
             reasoning_content,
             tool_calls,
         });
+        tool_call_ids.push(tc_id);
     }
+    reorder_tool_messages(&mut messages, &tool_call_ids);
 
-    let tools = parse_openai_tools(&root);
+    let tools = engine.stabilize_tools(parse_openai_tools(&root));
     let effort = parse_effort_openai(&root);
-    let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));
     let priority = parse_priority(&root, req);
     let sampling = parse_sampling(&root, &engine.tokenizer.stop_tokens);
 
-    let prompt_str = engine.tokenizer.format_prompt(&messages, &tools, effort, true);
-    let prompt_tokens = engine.tokenizer.encode(&prompt_str, false);
+    let prompt_tokens = engine.encode_chat_prompt_cached(&messages, &tools, effort, true);
     let prompt_count = prompt_tokens.len();
+    if engine.cfg.max_context > 0 && prompt_count >= engine.cfg.max_context {
+        return write_json_error(
+            w,
+            "400 Bad Request",
+            &format!(
+                "prompt length {prompt_count} exceeds max_context {}",
+                engine.cfg.max_context
+            ),
+            req.close_conn,
+        );
+    }
     let model = root
         .get("model")
         .and_then(|v| v.as_str().ok())
         .unwrap_or(&engine.cfg.model_id)
         .to_string();
 
+    let t_submit = Instant::now();
     let (req_id, rx) = match engine.try_submit(priority, prompt_tokens, sampling) {
         Ok(pair) => pair,
         Err(SubmitError::QueueFull) => {
@@ -1197,10 +1716,14 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         let mut completion_tokens = 0usize;
         let mut finish_reason = None;
         let mut completed = false;
+        let mut t_first_tok: Option<Instant> = None;
         while let Ok(ev) = rx.recv() {
             cached_tokens = ev.cached_tokens;
             completion_tokens = ev.completion_tokens;
             if let Some(tid) = ev.token_id {
+                if t_first_tok.is_none() {
+                    t_first_tok = Some(Instant::now());
+                }
                 if !engine.tokenizer.stop_tokens.contains(&tid) {
                     tok_ids.push(tid);
                 }
@@ -1211,11 +1734,14 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
                 break;
             }
         }
-        if !completed && completion_tokens == 0 && engine.is_shutting_down() {
+        let t_done = Instant::now();
+        if !completed && engine.is_shutting_down() {
             return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
         }
-        let raw = engine.tokenizer.decode(&tok_ids, true);
-        let parsed = engine.tokenizer.parse_completion(&raw, started_in_think);
+        let reasoning_tokens = count_reasoning_tokens(&engine.tokenizer, &tok_ids, started_in_think);
+        let parsed = engine
+            .tokenizer
+            .parse_completion_tokens_with_tools(&tok_ids, started_in_think, &tools);
         let fr = openai_finish_reason_str(finish_reason, !parsed.tool_calls.is_empty());
 
         let content_json = if parsed.content.is_empty() && !parsed.tool_calls.is_empty() {
@@ -1236,8 +1762,16 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
                 format_tool_calls_json(&parsed.tool_calls, false)
             ));
         }
+        let timings = format_openai_timings_json(
+            prompt_count,
+            cached_tokens,
+            completion_tokens,
+            t_submit,
+            t_first_tok,
+            t_done,
+        );
         let body = format!(
-            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{extra_fields}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}}}}}}",
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json}{extra_fields}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{reasoning_tokens}}}}},\"timings\":{timings}}}",
             json_escape(&chat_id),
             json_escape(&model),
             json_escape(fr),
@@ -1260,42 +1794,129 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
 
     let mut dec = StreamUtf8Decoder::default();
     let mut in_think = started_in_think;
-    let mut in_tool = false;
-    let mut raw_full = String::new();
+    let use_id_tools = engine.tokenizer.uses_token_id_tool_markup();
+    let mut in_tool_by_id = false;
+    let mut seen_tool_by_id = false;
+    let mut tool_filter = if use_id_tools {
+        ToolTagHoldback::leading_ws_only()
+    } else {
+        ToolTagHoldback::for_dialect(engine.tokenizer.dialect)
+    };
+    let mut tok_ids: Vec<i32> = Vec::new();
     let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut finish_reason = None;
+    let mut completed = false;
+    let mut t_first_tok: Option<Instant> = None;
+    let mut reading_prompt = return_progress;
+    let mut last_sent_progress: Option<PromptProgress> = None;
+    let mut last_ping = Instant::now();
 
-    while let Ok(ev) = rx.recv() {
+    loop {
+        let wait_dur = if reading_prompt {
+            Duration::from_millis(100)
+        } else {
+            SSE_KEEPALIVE_INTERVAL
+        };
+        let ev = match rx.recv_timeout(wait_dur) {
+            Ok(ev) => ev,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if reading_prompt {
+                    if let Some(p) = engine.prompt_progress(req_id) {
+                        if last_sent_progress != Some(p) {
+                            if !send_openai_progress_chunk(w, &chat_id, &model, created, p, t_submit)
+                            {
+                                return false;
+                            }
+                            last_sent_progress = Some(p);
+                        }
+                    }
+                    if last_ping.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+                        if !send_sse_comment(w, "ping") {
+                            return false;
+                        }
+                        last_ping = Instant::now();
+                    }
+                    continue;
+                }
+                if !send_sse_comment(w, "ping") {
+                    return false;
+                }
+                last_ping = Instant::now();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if reading_prompt {
+            reading_prompt = false;
+            let final_p = PromptProgress {
+                total: prompt_count,
+                cache: ev.cached_tokens.min(prompt_count),
+                processed: prompt_count,
+            };
+            if last_sent_progress != Some(final_p) {
+                if !send_openai_progress_chunk(w, &chat_id, &model, created, final_p, t_submit) {
+                    return false;
+                }
+                last_sent_progress = Some(final_p);
+            }
+        }
         cached_tokens = ev.cached_tokens;
         completion_tokens = ev.completion_tokens;
         if let Some(tid) = ev.token_id {
+            if t_first_tok.is_none() {
+                t_first_tok = Some(Instant::now());
+            }
             if !engine.tokenizer.stop_tokens.contains(&tid) {
-                if engine.tokenizer.think_open_id == Some(tid) {
+                tok_ids.push(tid);
+                if use_id_tools && engine.tokenizer.tool_call_open_id == Some(tid) && !in_think {
+                    let flushed = dec.flush();
+                    if !flushed.is_empty() {
+                        let emit = tool_filter.push(&flushed);
+                        if !send_openai_delta(w, &chat_id, &model, created, false, &emit) {
+                            return false;
+                        }
+                    }
+                    tool_filter.discard_leading_ws();
+                    in_tool_by_id = true;
+                    seen_tool_by_id = true;
+                } else if use_id_tools && engine.tokenizer.tool_call_close_id == Some(tid) && in_tool_by_id {
+                    let _ = dec.flush();
+                    in_tool_by_id = false;
+                } else if in_tool_by_id {
+                    continue;
+                } else if engine.tokenizer.think_open_id == Some(tid) {
+                    if !in_think {
+                        if use_id_tools {
+                            tool_filter.discard_leading_ws();
+                        } else {
+                            let pending = tool_filter.flush();
+                            if !send_openai_delta(w, &chat_id, &model, created, false, &pending) {
+                                return false;
+                            }
+                        }
+                    }
                     in_think = true;
-                    raw_full.push_str(engine.tokenizer.think_open_str);
                 } else if engine.tokenizer.think_close_id == Some(tid) {
+                    let flushed = dec.flush();
+                    if !flushed.is_empty()
+                        && !send_openai_delta(w, &chat_id, &model, created, true, &flushed)
+                    {
+                        return false;
+                    }
                     in_think = false;
-                    raw_full.push_str(engine.tokenizer.think_close_str);
                 } else {
                     let piece = dec.push_token(&engine.tokenizer, tid, true);
-                    raw_full.push_str(&piece);
-                    if engine.tokenizer.is_tool_call_marker(&piece, &raw_full) {
-                        in_tool = true;
-                    }
-                    if !piece.is_empty() && !in_tool {
-                        let delta_field = if in_think {
-                            format!("{{\"reasoning_content\":{}}}", json_escape(&piece))
+                    if !piece.is_empty() {
+                        if in_think {
+                            if !send_openai_delta(w, &chat_id, &model, created, true, &piece) {
+                                return false;
+                            }
                         } else {
-                            format!("{{\"content\":{}}}", json_escape(&piece))
-                        };
-                        let chunk = format!(
-                            "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{delta_field},\"finish_reason\":null}}]}}",
-                            json_escape(&chat_id),
-                            json_escape(&model),
-                        );
-                        if !send_sse_data(w, &chunk) {
-                            return false;
+                            let emit = tool_filter.push(&piece);
+                            if !send_openai_delta(w, &chat_id, &model, created, false, &emit) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -1303,28 +1924,36 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         }
         if ev.finished {
             finish_reason = ev.finish_reason;
+            completed = true;
             break;
         }
     }
-    let tail = dec.flush();
-    if !tail.is_empty() {
-        raw_full.push_str(&tail);
-        if !in_tool {
-            let delta_field = if in_think {
-                format!("{{\"reasoning_content\":{}}}", json_escape(&tail))
+    if !completed && engine.is_shutting_down() {
+        return false;
+    }
+    let t_done = Instant::now();
+    if !in_tool_by_id {
+        let tail = dec.flush();
+        if !tail.is_empty() {
+            if in_think {
+                let _ = send_openai_delta(w, &chat_id, &model, created, true, &tail);
             } else {
-                format!("{{\"content\":{}}}", json_escape(&tail))
-            };
-            let chunk = format!(
-                "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{delta_field},\"finish_reason\":null}}]}}",
-                json_escape(&chat_id),
-                json_escape(&model),
-            );
-            let _ = send_sse_data(w, &chunk);
+                let emit = tool_filter.push(&tail);
+                let _ = send_openai_delta(w, &chat_id, &model, created, false, &emit);
+            }
+        }
+        if !use_id_tools || !seen_tool_by_id || tool_filter.emitted_any() {
+            let held = tool_filter.flush();
+            if !held.is_empty() {
+                let _ = send_openai_delta(w, &chat_id, &model, created, false, &held);
+            }
         }
     }
 
-    let parsed = engine.tokenizer.parse_completion(&raw_full, started_in_think);
+    let reasoning_tokens = count_reasoning_tokens(&engine.tokenizer, &tok_ids, started_in_think);
+    let parsed = engine
+        .tokenizer
+        .parse_completion_tokens_with_tools(&tok_ids, started_in_think, &tools);
     if !parsed.tool_calls.is_empty() {
         let tc_delta = format!(
             "{{\"tool_calls\":{}}}",
@@ -1339,14 +1968,41 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
     }
 
     let fr = openai_finish_reason_str(finish_reason, !parsed.tool_calls.is_empty());
-    let final_chunk = format!(
-        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}}}}}}",
-        json_escape(&chat_id),
-        json_escape(&model),
-        json_escape(fr),
+    let timings = format_openai_timings_json(
+        prompt_count,
+        cached_tokens,
+        completion_tokens,
+        t_submit,
+        t_first_tok,
+        t_done,
+    );
+    let usage_json = format!(
+        "{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{reasoning_tokens}}}}}",
         prompt_count + completion_tokens,
     );
-    let _ = send_sse_data(w, &final_chunk);
+    if include_usage {
+        let final_chunk = format!(
+            "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":null,\"timings\":{timings}}}",
+            json_escape(&chat_id),
+            json_escape(&model),
+            json_escape(fr),
+        );
+        let _ = send_sse_data(w, &final_chunk);
+        let usage_chunk = format!(
+            "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[],\"usage\":{usage_json}}}",
+            json_escape(&chat_id),
+            json_escape(&model),
+        );
+        let _ = send_sse_data(w, &usage_chunk);
+    } else {
+        let final_chunk = format!(
+            "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{usage_json},\"timings\":{timings}}}",
+            json_escape(&chat_id),
+            json_escape(&model),
+            json_escape(fr),
+        );
+        let _ = send_sse_data(w, &final_chunk);
+    }
     let _ = w.write_all(b"data: [DONE]\n\n");
     let _ = w.flush();
     false
@@ -1356,6 +2012,70 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
 enum AnthropicBlockKind {
     Thinking,
     Text,
+}
+
+fn ensure_anthropic_block(
+    w: &mut TcpStream,
+    open_block: &mut Option<AnthropicBlockKind>,
+    block_idx: &mut usize,
+    want: AnthropicBlockKind,
+) -> bool {
+    if *open_block == Some(want) {
+        return true;
+    }
+    if open_block.is_some() {
+        let stop = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *block_idx);
+        if !send_sse_event(w, "content_block_stop", &stop) {
+            return false;
+        }
+        *block_idx += 1;
+    }
+    let payload = match want {
+        AnthropicBlockKind::Thinking => format!(
+            "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}",
+            *block_idx
+        ),
+        AnthropicBlockKind::Text => format!(
+            "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}",
+            *block_idx
+        ),
+    };
+    *open_block = Some(want);
+    send_sse_event(w, "content_block_start", &payload)
+}
+
+fn send_anthropic_delta(
+    w: &mut TcpStream,
+    open_block: &mut Option<AnthropicBlockKind>,
+    block_idx: &mut usize,
+    is_think: bool,
+    text: &str,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let bkind = if is_think {
+        AnthropicBlockKind::Thinking
+    } else {
+        AnthropicBlockKind::Text
+    };
+    if !ensure_anthropic_block(w, open_block, block_idx, bkind) {
+        return false;
+    }
+    let delta = if is_think {
+        format!(
+            "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{}}}}}",
+            *block_idx,
+            json_escape(text)
+        )
+    } else {
+        format!(
+            "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}",
+            *block_idx,
+            json_escape(text)
+        )
+    };
+    send_sse_event(w, "content_block_delta", &delta)
 }
 
 fn handle_anthropic_messages(
@@ -1368,8 +2088,9 @@ fn handle_anthropic_messages(
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
     let mut messages = Vec::new();
+    let mut tool_call_ids: Vec<Option<String>> = Vec::new();
     if let Some(sys) = root.get("system") {
-        let st = extract_text_content(sys);
+        let st = pin_billing_stamp(&extract_text_content(sys));
         if !st.is_empty() {
             messages.push(ChatMessage {
                 role: "system".to_string(),
@@ -1377,6 +2098,7 @@ fn handle_anthropic_messages(
                 reasoning_content: None,
                 tool_calls: vec![],
             });
+            tool_call_ids.push(None);
         }
     }
     let Some(msg_arr) = root.get("messages").and_then(|v| v.as_arr().ok()) else {
@@ -1396,12 +2118,13 @@ fn handle_anthropic_messages(
                     reasoning_content: None,
                     tool_calls: vec![],
                 });
+                tool_call_ids.push(None);
             }
             Some(JVal::Arr(blocks)) => {
                 let mut text = String::new();
                 let mut thinking = String::new();
                 let mut tool_calls = Vec::new();
-                let mut tool_results = Vec::new();
+                let mut tool_results: Vec<(String, Option<String>)> = Vec::new();
                 for b in blocks {
                     let btype = b.get("type").and_then(|v| v.as_str().ok()).unwrap_or("text");
                     match btype {
@@ -1441,19 +2164,33 @@ fn handle_anthropic_messages(
                                 .get("content")
                                 .map(extract_text_content)
                                 .unwrap_or_default();
-                            tool_results.push(res);
+                            let tu_id = b
+                                .get("tool_use_id")
+                                .and_then(|v| v.as_str().ok())
+                                .map(ToString::to_string);
+                            tool_results.push((res, tu_id));
                         }
                         _ => {}
                     }
                 }
                 if !tool_results.is_empty() {
-                    for tr in tool_results {
+                    for (tr, tu_id) in tool_results {
                         messages.push(ChatMessage {
                             role: "tool".to_string(),
                             content: tr,
                             reasoning_content: None,
                             tool_calls: vec![],
                         });
+                        tool_call_ids.push(tu_id);
+                    }
+                    if !text.is_empty() {
+                        messages.push(ChatMessage {
+                            role,
+                            content: text,
+                            reasoning_content: None,
+                            tool_calls: vec![],
+                        });
+                        tool_call_ids.push(None);
                     }
                 } else {
                     messages.push(ChatMessage {
@@ -1466,11 +2203,13 @@ fn handle_anthropic_messages(
                         },
                         tool_calls,
                     });
+                    tool_call_ids.push(None);
                 }
             }
             _ => {}
         }
     }
+    reorder_tool_messages(&mut messages, &tool_call_ids);
 
     let mut tools = Vec::new();
     if let Some(JVal::Arr(arr)) = root.get("tools") {
@@ -1492,6 +2231,8 @@ fn handle_anthropic_messages(
         }
     }
 
+    let tools = engine.stabilize_tools(tools);
+
     let effort = match root
         .get("thinking")
         .and_then(|t| t.get("type"))
@@ -1504,9 +2245,19 @@ fn handle_anthropic_messages(
     let priority = parse_priority(&root, req);
     let sampling = parse_sampling(&root, &engine.tokenizer.stop_tokens);
 
-    let prompt_str = engine.tokenizer.format_prompt(&messages, &tools, effort, true);
-    let prompt_tokens = engine.tokenizer.encode(&prompt_str, false);
+    let prompt_tokens = engine.encode_chat_prompt_cached(&messages, &tools, effort, true);
     let input_tokens = prompt_tokens.len();
+    if engine.cfg.max_context > 0 && input_tokens >= engine.cfg.max_context {
+        return write_json_error(
+            w,
+            "400 Bad Request",
+            &format!(
+                "prompt length {input_tokens} exceeds max_context {}",
+                engine.cfg.max_context
+            ),
+            req.close_conn,
+        );
+    }
     let model = root
         .get("model")
         .and_then(|v| v.as_str().ok())
@@ -1550,11 +2301,12 @@ fn handle_anthropic_messages(
                 break;
             }
         }
-        if !completed && out_tokens == 0 && engine.is_shutting_down() {
+        if !completed && engine.is_shutting_down() {
             return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
         }
-        let raw = engine.tokenizer.decode(&tok_ids, true);
-        let parsed = engine.tokenizer.parse_completion(&raw, started_in_think);
+        let parsed = engine
+            .tokenizer
+            .parse_completion_tokens_with_tools(&tok_ids, started_in_think, &tools);
         let mut blocks = Vec::new();
         if !parsed.reasoning_content.is_empty() {
             blocks.push(format!(
@@ -1600,91 +2352,122 @@ fn handle_anthropic_messages(
     if !begin_sse(w) {
         return false;
     }
-    let start_ev = format!(
-        "{{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{input_tokens},\"cache_read_input_tokens\":0,\"output_tokens\":0}}}}}}",
-        json_escape(&msg_id),
-        json_escape(&model),
-    );
-    if !send_sse_event(w, "message_start", &start_ev) {
-        return false;
-    }
 
     let mut block_idx = 0usize;
     let mut open_block: Option<AnthropicBlockKind> = None;
     let mut dec = StreamUtf8Decoder::default();
     let mut in_think = started_in_think;
-    let mut in_tool = false;
-    let mut raw_full = String::new();
+    let use_id_tools = engine.tokenizer.uses_token_id_tool_markup();
+    let mut in_tool_by_id = false;
+    let mut seen_tool_by_id = false;
+    let mut tool_filter = if use_id_tools {
+        ToolTagHoldback::leading_ws_only()
+    } else {
+        ToolTagHoldback::for_dialect(engine.tokenizer.dialect)
+    };
+    let mut tok_ids: Vec<i32> = Vec::new();
+    let mut cached_tokens = 0usize;
     let mut out_tokens = 0usize;
     let mut finish_reason = None;
+    let mut completed = false;
+    let mut sent_start = false;
 
-    let ensure_block = |w: &mut TcpStream,
-                        open_block: &mut Option<AnthropicBlockKind>,
-                        block_idx: &mut usize,
-                        want: AnthropicBlockKind|
-     -> bool {
-        if *open_block == Some(want) {
-            return true;
-        }
-        if open_block.is_some() {
-            let stop = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *block_idx);
-            if !send_sse_event(w, "content_block_stop", &stop) {
+    loop {
+        let ev = match rx.recv_timeout(SSE_KEEPALIVE_INTERVAL) {
+            Ok(ev) => ev,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !send_sse_event(w, "ping", r#"{"type":"ping"}"#) {
+                    return false;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        cached_tokens = ev.cached_tokens;
+        out_tokens = ev.completion_tokens;
+        if !sent_start {
+            let start_ev = format!(
+                "{{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{input_tokens},\"cache_read_input_tokens\":{cached_tokens},\"output_tokens\":0}}}}}}",
+                json_escape(&msg_id),
+                json_escape(&model),
+            );
+            if !send_sse_event(w, "message_start", &start_ev) {
                 return false;
             }
-            *block_idx += 1;
+            sent_start = true;
         }
-        let payload = match want {
-            AnthropicBlockKind::Thinking => format!(
-                "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}",
-                *block_idx
-            ),
-            AnthropicBlockKind::Text => format!(
-                "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}",
-                *block_idx
-            ),
-        };
-        *open_block = Some(want);
-        send_sse_event(w, "content_block_start", &payload)
-    };
-
-    while let Ok(ev) = rx.recv() {
-        out_tokens = ev.completion_tokens;
         if let Some(tid) = ev.token_id {
             if !engine.tokenizer.stop_tokens.contains(&tid) {
-                if engine.tokenizer.think_open_id == Some(tid) {
-                    in_think = true;
-                    raw_full.push_str(engine.tokenizer.think_open_str);
-                } else if engine.tokenizer.think_close_id == Some(tid) {
-                    in_think = false;
-                    raw_full.push_str(engine.tokenizer.think_close_str);
-                } else {
-                    let piece = dec.push_token(&engine.tokenizer, tid, true);
-                    raw_full.push_str(&piece);
-                    if engine.tokenizer.is_tool_call_marker(&piece, &raw_full) {
-                        in_tool = true;
-                    }
-                    if !piece.is_empty() && !in_tool {
-                        let bkind = if in_think {
-                            AnthropicBlockKind::Thinking
-                        } else {
-                            AnthropicBlockKind::Text
-                        };
-                        if !ensure_block(w, &mut open_block, &mut block_idx, bkind) {
+                tok_ids.push(tid);
+                if use_id_tools && engine.tokenizer.tool_call_open_id == Some(tid) && !in_think {
+                    let flushed = dec.flush();
+                    if !flushed.is_empty() {
+                        let emit = tool_filter.push(&flushed);
+                        if !send_anthropic_delta(w, &mut open_block, &mut block_idx, false, &emit) {
                             return false;
                         }
-                        let delta = if in_think {
-                            format!(
-                                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{}}}}}",
-                                json_escape(&piece)
-                            )
+                    }
+                    tool_filter.discard_leading_ws();
+                    in_tool_by_id = true;
+                    seen_tool_by_id = true;
+                } else if use_id_tools
+                    && engine.tokenizer.tool_call_close_id == Some(tid)
+                    && in_tool_by_id
+                {
+                    let _ = dec.flush();
+                    in_tool_by_id = false;
+                } else if in_tool_by_id {
+                    continue;
+                } else if engine.tokenizer.think_open_id == Some(tid) {
+                    if !in_think {
+                        if use_id_tools {
+                            tool_filter.discard_leading_ws();
                         } else {
-                            format!(
-                                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}",
-                                json_escape(&piece)
-                            )
-                        };
-                        if !send_sse_event(w, "content_block_delta", &delta) {
-                            return false;
+                            let pending = tool_filter.flush();
+                            if !send_anthropic_delta(
+                                w,
+                                &mut open_block,
+                                &mut block_idx,
+                                false,
+                                &pending,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    in_think = true;
+                } else if engine.tokenizer.think_close_id == Some(tid) {
+                    let flushed = dec.flush();
+                    if !flushed.is_empty()
+                        && !send_anthropic_delta(w, &mut open_block, &mut block_idx, true, &flushed)
+                    {
+                        return false;
+                    }
+                    in_think = false;
+                } else {
+                    let piece = dec.push_token(&engine.tokenizer, tid, true);
+                    if !piece.is_empty() {
+                        if in_think {
+                            if !send_anthropic_delta(
+                                w,
+                                &mut open_block,
+                                &mut block_idx,
+                                true,
+                                &piece,
+                            ) {
+                                return false;
+                            }
+                        } else {
+                            let emit = tool_filter.push(&piece);
+                            if !send_anthropic_delta(
+                                w,
+                                &mut open_block,
+                                &mut block_idx,
+                                false,
+                                &emit,
+                            ) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -1692,31 +2475,37 @@ fn handle_anthropic_messages(
         }
         if ev.finished {
             finish_reason = ev.finish_reason;
+            completed = true;
             break;
         }
     }
-    let tail = dec.flush();
-    if !tail.is_empty() {
-        raw_full.push_str(&tail);
-        if !in_tool {
-            let bkind = if in_think {
-                AnthropicBlockKind::Thinking
+    if !completed && engine.is_shutting_down() {
+        return false;
+    }
+    if !sent_start {
+        let start_ev = format!(
+            "{{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{input_tokens},\"cache_read_input_tokens\":{cached_tokens},\"output_tokens\":0}}}}}}",
+            json_escape(&msg_id),
+            json_escape(&model),
+        );
+        if !send_sse_event(w, "message_start", &start_ev) {
+            return false;
+        }
+    }
+    if !in_tool_by_id {
+        let tail = dec.flush();
+        if !tail.is_empty() {
+            if in_think {
+                let _ = send_anthropic_delta(w, &mut open_block, &mut block_idx, true, &tail);
             } else {
-                AnthropicBlockKind::Text
-            };
-            if ensure_block(w, &mut open_block, &mut block_idx, bkind) {
-                let delta = if in_think {
-                    format!(
-                        "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{}}}}}",
-                        json_escape(&tail)
-                    )
-                } else {
-                    format!(
-                        "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}",
-                        json_escape(&tail)
-                    )
-                };
-                let _ = send_sse_event(w, "content_block_delta", &delta);
+                let emit = tool_filter.push(&tail);
+                let _ = send_anthropic_delta(w, &mut open_block, &mut block_idx, false, &emit);
+            }
+        }
+        if !use_id_tools || !seen_tool_by_id || tool_filter.emitted_any() {
+            let held = tool_filter.flush();
+            if !held.is_empty() {
+                let _ = send_anthropic_delta(w, &mut open_block, &mut block_idx, false, &held);
             }
         }
     }
@@ -1726,7 +2515,9 @@ fn handle_anthropic_messages(
         block_idx += 1;
     }
 
-    let parsed = engine.tokenizer.parse_completion(&raw_full, started_in_think);
+    let parsed = engine
+        .tokenizer
+        .parse_completion_tokens_with_tools(&tok_ids, started_in_think, &tools);
     for tc in &parsed.tool_calls {
         let bs = format!(
             "{{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{{}}}}}}",
@@ -1752,7 +2543,7 @@ fn handle_anthropic_messages(
         "end_turn"
     };
     let md = format!(
-        "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{out_tokens}}}}}",
+        "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{},\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{input_tokens},\"cache_read_input_tokens\":{cached_tokens},\"output_tokens\":{out_tokens}}}}}",
         json_escape(stop_reason),
     );
     let _ = send_sse_event(w, "message_delta", &md);

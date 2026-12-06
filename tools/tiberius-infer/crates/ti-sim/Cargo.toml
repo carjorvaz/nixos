@@ -16,6 +16,7 @@ ti-engram = { path = "../ti-engram" }
 ti-format = { path = "../ti-format" }
 ti-hy4 = { path = "../ti-hy4" }
 ti-kv = { path = "../ti-kv" }
+ti-qwen4 = { path = "../ti-qwen4" }
 ti-roofline = { path = "../ti-roofline" }
 ti-sched = { path = "../ti-sched" }
 ti-server = { path = "../ti-server" }

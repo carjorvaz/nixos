@@ -2,25 +2,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use ti_cpu::{
-    dot_sk_q8_1_row_scalar, expert_forward_f64_oracle, fp32_to_fp16_bits, quantize_act_row,
-    quantize_dyn_act_row, quantize_q8_1_g64, residual_blocks_q8_1, round_f16, rows_gemm_dispatch,
-    rows_gemm_dyn_dispatch, ActRow, BlockQ8_1G64, DynActRow, Hy4ExpertArena, MoePool, SkCode,
-    HY4_D, HY4_E, HY4_NB, HY4_TOPK,
+    dot_sk_q8_1_row_scalar, expert_forward_f64_oracle, fp16_to_fp32, fp32_to_fp16_bits,
+    quantize_act_row, quantize_dyn_act_row, quantize_q8_1_g64, residual_blocks_q8_1, round_f16,
+    rows_gemm_dispatch, rows_gemm_dyn_dispatch, ActRow, BlockQ8_1G64, DynActRow, ExpertArenaLayout,
+    Hy4ExpertArena, MoePool, SkCode, HY4_D, HY4_E, HY4_NB, HY4_TOPK,
 };
-use ti_format::Hy4Config;
-use ti_hy4::attn::rope64_interleaved;
+use ti_engram::{
+    engram_hash, EngramReader, ENGRAM_COLS, ENGRAM_ROWS_PER_PAGE, ENGRAM_ROW_BYTES, ENGRAM_ROW_DIM,
+};
+use ti_format::sha256::sha256;
+use ti_format::{
+    Hy4Config, StrataFile, StrataProfile, STRATA_MAGIC, STRATA_NUM_SECTIONS, STRATA_PAGE_SIZE,
+};
+use ti_hy4::attn::{attention_layer, rope64_interleaved, AttnPrecision, LayerAttnCache};
 use ti_hy4::dfly2::{
-    dfly_should_accept_conf, dfly_tensor_candidates, resolve_dfly_tensor, DraftMode, DFLY_BMAX,
-    DFLY_KMAX, DFLY_MASK_ID, DFLY_NH, DFLY_TARGET_KV_LAYERS,
+    dfly_should_accept_conf, dfly_tensor_candidates, resolve_dfly_tensor, DflyAdaptiveController,
+    DflyLoopCtrl, DflyLoopOut, DflyPreDraftAction, DraftMode, DFLY_BMAX, DFLY_DEFAULT_MAX_K,
+    DFLY_HY4_BATCHED_VERIFY_PRIOR_RATIOS, DFLY_HY4_SHARE_SLOPE_CURVE,
+    DFLY_HY4_VERIFY_PRIOR_RATIOS, DFLY_J1_SINGLE_ROW_MIN_P1, DFLY_KMAX, DFLY_LOOP_CTRL_BYTES,
+    DFLY_LOOP_OUT_BYTES, DFLY_LOOP_OUT_GREEDY_BYTES, DFLY_MASK_ID, DFLY_NH,
+    DFLY_SINGLE_MAX_VERIFY_M, DFLY_TARGET_KV_LAYERS, DFLY_TOPN_CANDS, DFLY_WAVE10_BASE_MAX_K,
+    DFLY_WAVE8_EXPAND_MAX_K,
 };
+use ti_hy4::engram_layer::{apply_engram_layer, EngramRuntime};
 use ti_hy4::fast_moe::{
-    decode_schedule_mode, has_fast_avx512, DecodeScheduleMode, FastMoePool,
+    decode_schedule_mode, fetch_engram_raw_parallel, has_fast_avx512, DecodeScheduleMode,
+    EngramFetchPool, FastMoePool,
 };
 use ti_hy4::gpu_runtime::{
-    audit_ptx, choose_hy4_prefill_pcie_take, load_or_compile_ptx, use_4w_f32_gemv, use_4w_sk_gemv,
-    GpuRuntimeOptions, Hy4PhaseTelemetry, ATTN_SUBCHUNK, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
-    HC_PRE_SPLITS, MAX_LOGIT_ROWS, MAX_PREFILL_CHUNK, PCIE_ROOFLINE_BPS,
-    PREFILL_D2D_MAX_SWAPS_PER_LAYER,
+    audit_ptx, choose_hy4_prefill_pcie_take, compute_hy4_runtime_reserve_bytes,
+    load_or_compile_ptx, plan_hy4_vram_budget, use_4w_f32_gemv, use_4w_sk_gemv, GpuRuntimeOptions,
+    Hy4PhaseTelemetry, Hy4ScratchAliasLayout, Hy4ScratchPoolId, Hy4VramBudgetInput, ATTN_SUBCHUNK,
+    DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, HC_PRE_SPLITS, MAX_LOGIT_ROWS, MAX_PREFILL_CHUNK,
+    PCIE_ROOFLINE_BPS, PREFILL_CPU_BW_CONTENDED_BPS_MS, PREFILL_CPU_BW_SOLO_BPS_MS,
+    PREFILL_CPU_PER_PAIR_MS, PREFILL_D2D_MAX_SWAPS_PER_LAYER, PREFILL_PCIE_MIN_CNT,
+    VRAM_DEFAULT_PEAK_CAP_BYTES, VRAM_DEFAULT_SPLIT_W_F16, VRAM_PINNED_ARENA_BASE_GIB,
+    VRAM_PINNED_ARENA_PER_GIB_BYTES, VRAM_RESERVE_DFLY2_BYTES, VRAM_RESERVE_OFF_BYTES,
+    VRAM_RESERVE_OFF_EXTRA_BYTES, VRAM_SAFE_PEAK_TARGET_BYTES, VRAM_WATCHDOG_CAP_BYTES,
 };
 use ti_hy4::mhc::{add_rms_post, hc_pre_mix_norm};
 use ti_hy4::moe_layer::route_topk;
@@ -31,11 +49,14 @@ use ti_hy4::profile::{
 use ti_hy4::vcache::{
     align4k, AdaptiveVcache, GpuExpertEntry, VcachePromoteCmd, VcacheSlotState,
     VCACHE_ADMIT_MIN_HITS, VCACHE_CROSS_CLASS_PENALTY, VCACHE_DECAY,
-    VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT, VCACHE_HYST_STEADY, VCACHE_HYST_WARMUP,
-    VCACHE_PREFILL_SCORE_CAP, VCACHE_PREFILL_VICTIM_DECODE_DISCOUNT,
-    VCACHE_STALE_PREFILL_VICTIM_DISCOUNT, VCACHE_WARMUP_STEPS, VPROM_MAX_PER_LAYER,
+    VCACHE_DECODE_VICTIM_PREFILL_DISCOUNT, VCACHE_DEFAULT_MIN_EVICT_AGE, VCACHE_HIT_HALVE_TOKENS,
+    VCACHE_HYST_STEADY, VCACHE_HYST_WARMUP, VCACHE_LONG_DECAY, VCACHE_LONG_FREQ_WEIGHT,
+    VCACHE_PREFILL_D2D_MIN_CNT, VCACHE_PREFILL_SCORE_CAP,
+    VCACHE_PREFILL_VICTIM_DECODE_DISCOUNT, VCACHE_STALE_PREFILL_VICTIM_DISCOUNT,
+    VCACHE_STEP_SWAP_BUDGET, VCACHE_WARMUP_STEPS, VPROM_MAX_PER_LAYER,
 };
-use ti_hy4::RowPool;
+use ti_hy4::{Hy4Weights, RowPool};
+use ti_sched::VERIFY_COST_MAX_M;
 
 use crate::diff_cpu::{independent_dot_and_l1_sk_f64, independent_dot_sk_f64};
 use crate::harness::{
@@ -2303,7 +2324,14 @@ fn oracle_hy4_prefill_pcie_cost(
     }
     let rem_bytes = miss_total_bytes.saturating_sub(pcie_bytes);
     let rem_pairs = miss_total_pairs.saturating_sub(pcie_pairs);
-    let t_cpu = (1.0 + (rem_bytes as f64) / 34.0e6 + 0.0016 * (rem_pairs as f64)) * scale;
+    let cpu_bw = if k == 0 {
+        PREFILL_CPU_BW_SOLO_BPS_MS
+    } else {
+        PREFILL_CPU_BW_CONTENDED_BPS_MS
+    };
+    let t_cpu_bw = (rem_bytes as f64) / cpu_bw;
+    let t_cpu_compute = PREFILL_CPU_PER_PAIR_MS * (rem_pairs as f64);
+    let t_cpu = (1.0 + t_cpu_bw.max(t_cpu_compute)) * scale;
     let t_gpu_exec =
         0.4 + 0.045 * ((gpu_res_experts + k) as f64) + 0.00016 * ((gpu_res_pairs + pcie_pairs) as f64);
     let t_pcie = if k == 0 {
@@ -2364,6 +2392,10 @@ fn run_hy4_prefill_pcie_and_fp16_boundary_diff(seed: u64) -> Result<u64, SimFail
             && ATTN_SUBCHUNK == 256
             && MAX_PREFILL_CHUNK == 2048
             && PREFILL_D2D_MAX_SWAPS_PER_LAYER == 20
+            && PREFILL_PCIE_MIN_CNT == 8
+            && (PREFILL_CPU_BW_SOLO_BPS_MS - 44.0e6).abs() < 1e-6
+            && (PREFILL_CPU_BW_CONTENDED_BPS_MS - 37.0e6).abs() < 1e-6
+            && (PREFILL_CPU_PER_PAIR_MS - 0.0040).abs() < 1e-9
             && (def_opts.prefill_cpu_frac - 0.75).abs() < 1e-6,
         "Hy4 GpuRuntimeOptions defaults and prefill constants exact",
         || {
@@ -5761,8 +5793,12 @@ fn run_hy4_w6_c4_multirow_gemv_and_launch_geometry_diff(
                 && prefill_src.contains("else if ((mc >= 2 && n >= 1024) || n >= 65536) && (n & 7) == 0")
                 && prefill_src.contains("if use_4w && mc >= 2 && n >= 256 && (n & 1) == 0")
                 && prefill_src.contains("if sub_m <= MAX_LOGIT_ROWS && cfg.hidden == 3072 && (nout == 4 || nout == 8)")
-                && prefill_src.contains("self.kernels.k_hc_pre_dot_split.launch(\n                    (HC_PRE_SPLITS as u32, sub_m as u32, 1),\n                    (256, 1, 1),")
-                && prefill_src.contains("self.kernels.k_mla_vup_gate_sk.launch(\n                        (16, l.nh as u32, 1),\n                        (128, 1, 1),\n                        (sub_m * 512 * 4) as u32,"),
+                && prefill_src.contains("self.kernels.k_hc_pre_dot_split.launch(")
+                && (prefill_src.contains("(HC_PRE_SPLITS as u32, sub_m as u32, 1),")
+                    || prefill_src.contains("(splits as u32, sub_m as u32, 1),"))
+                && prefill_src.contains("self.kernels.k_mla_vup_gate_sk.launch(")
+                && prefill_src.contains("(16, l.nh as u32, 1),")
+                && prefill_src.contains("(sub_m * 512 * 4) as u32,"),
             "prefill.rs pins exact Hy4 C4 multi-row SK/F32 GEMV thresholds and HC/MLA launch geometries",
             || "prefill.rs missing Wave-6 C4 dispatch or launch marker".to_string(),
         )?;
@@ -6261,6 +6297,4672 @@ fn run_hy4_w6_c4_multirow_gemv_and_launch_geometry_diff(
     Ok(checks)
 }
 
+fn build_large_nact_routing(
+    m: usize,
+    nact: usize,
+    pop: usize,
+    shift: usize,
+) -> (Vec<i32>, Vec<f32>) {
+    assert!(m >= 3 && nact <= pop && nact >= 4);
+    let n_shared = 4usize;
+    let n_single = nact - n_shared;
+    assert!(n_shared * m + n_single <= m * HY4_TOPK);
+    let mut eids = vec![-1i32; m * HY4_TOPK];
+    let mut ew = vec![0.0f32; m * HY4_TOPK];
+    let mut tok_slot = vec![0usize; m];
+    for a in 0..n_shared {
+        let eid = ((a + shift) % pop) as i32;
+        for t in 0..m {
+            let s = tok_slot[t];
+            eids[t * HY4_TOPK + s] = eid;
+            ew[t * HY4_TOPK + s] = 0.08 + 0.02 * (s as f32) + 0.005 * (t as f32);
+            tok_slot[t] = s + 1;
+        }
+    }
+    for u in 0..n_single {
+        let eid = ((n_shared + u + shift) % pop) as i32;
+        let t = u % m;
+        let s = tok_slot[t];
+        assert!(s < HY4_TOPK);
+        eids[t * HY4_TOPK + s] = eid;
+        ew[t * HY4_TOPK + s] = 0.06 + 0.015 * ((u % 7) as f32);
+        tok_slot[t] = s + 1;
+    }
+    (eids, ew)
+}
+
+fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w8_odd_batch_12t_cpu_moe_f64_diff";
+    let mut rng = SimRng::new(seed ^ 0x4748_0012);
+    let mut checks = 0u64;
+
+    const ODD_MS: [usize; 4] = [3, 5, 6, 7];
+    const SK_CODES: [SkCode; 5] = [
+        SkCode::S3K,
+        SkCode::S4K,
+        SkCode::S5K,
+        SkCode::S6K,
+        SkCode::S8K,
+    ];
+    let selected_codes: Vec<SkCode> = if exhaustive {
+        SK_CODES.to_vec()
+    } else {
+        let i0 = (seed as usize) % SK_CODES.len();
+        let i1 = (i0 + 2) % SK_CODES.len();
+        vec![SK_CODES[i0], SK_CODES[i1]]
+    };
+
+    let max_m = 7usize;
+    let mut xs_f32: Vec<Vec<f32>> = Vec::with_capacity(max_m);
+    let mut acts_lo = vec![ActRow::default(); max_m];
+    let mut acts_hi = vec![ActRow::default(); max_m];
+    let mut q1s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+    let mut q2s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+    for t in 0..max_m {
+        let sc = 0.5 + rng.next_f32() * 1.8;
+        let x: Vec<f32> = (0..HY4_D).map(|_| rng.signed_f32(sc)).collect();
+        quantize_act_row(&x, false, &mut acts_lo[t]);
+        quantize_act_row(&x, true, &mut acts_hi[t]);
+        quantize_q8_1_g64(&x, &mut q1s[t]);
+        residual_blocks_q8_1(&x, &q1s[t], &mut q2s[t]);
+        xs_f32.push(x);
+    }
+
+    let nrows_list: &[usize] = if exhaustive { &[1, 3, 4, 5, 7, 8, 9] } else { &[3, 5, 8] };
+    for &code in &selected_codes {
+        let row_b = 6 * code.superblock_bytes();
+        let max_rows = *nrows_list.iter().max().unwrap();
+        let mut w_full = Vec::with_capacity(max_rows * row_b);
+        for _ in 0..max_rows {
+            w_full.extend_from_slice(&make_random_sk_row_hy4(code, 6, &mut rng));
+        }
+        let mut ref_lo = vec![0.0f32; max_m * max_rows];
+        let mut ref_hi = vec![0.0f32; max_m * max_rows];
+        let mut ref_f64 = vec![(0.0f64, 0.0f64); max_m * max_rows];
+        for r in 0..max_rows {
+            let row = &w_full[r * row_b..(r + 1) * row_b];
+            for t in 0..max_m {
+                ref_lo[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
+                ref_hi[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
+                ref_f64[t * max_rows + r] = independent_dot_and_l1_sk_f64(row, code, &xs_f32[t]);
+            }
+        }
+        for &nrows in nrows_list {
+            let w_sub = &w_full[..nrows * row_b];
+            for &m in &ODD_MS {
+                let ptrs_lo: Vec<*const ActRow> =
+                    (0..m).map(|t| &acts_lo[t] as *const ActRow).collect();
+                let ptrs_hi: Vec<*const ActRow> =
+                    (0..m).map(|t| &acts_hi[t] as *const ActRow).collect();
+                let mut out_lo = vec![0.0f32; m * nrows];
+                let mut out_hi = vec![0.0f32; m * nrows];
+                rows_gemm_dispatch(code, w_sub, nrows, &ptrs_lo, &mut out_lo, false, 2);
+                rows_gemm_dispatch(code, w_sub, nrows, &ptrs_hi, &mut out_hi, true, 2);
+                for t in 0..m {
+                    for r in 0..nrows {
+                        let (rf64, l1) = ref_f64[t * max_rows + r];
+                        let atol_sc = 1e-4 + 1e-5 * l1;
+                        let atol_f64 = 5e-2 + 5e-4 * l1;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                            &format!("odd-batch {code:?} m={m} nrows={nrows} lo vs scalar"),
+                            out_lo[t * nrows + r] as f64,
+                            ref_lo[t * max_rows + r] as f64,
+                            atol_sc,
+                            1e-5,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                            &format!("odd-batch {code:?} m={m} nrows={nrows} hi vs scalar"),
+                            out_hi[t * nrows + r] as f64,
+                            ref_hi[t * max_rows + r] as f64,
+                            atol_sc,
+                            1e-5,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                            &format!("odd-batch {code:?} m={m} nrows={nrows} hi vs f64 oracle"),
+                            out_hi[t * nrows + r] as f64,
+                            rf64,
+                            atol_f64,
+                            5e-3,
+                        )?;
+                    }
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    let pool12 = FastMoePool::new(12);
+    let ref_pool = MoePool::new(4);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        pool12.n_threads() == 12
+            && decode_schedule_mode(10, 12) == DecodeScheduleMode::SuperblockAligned
+            && decode_schedule_mode(35, 12) == DecodeScheduleMode::SuperblockAligned
+            && decode_schedule_mode(36, 12) == DecodeScheduleMode::WholeExpert,
+        "FastMoePool(12) covers SuperblockAligned (nact=10) and WholeExpert (nact=36) regimes",
+        || format!("threads={}", pool12.n_threads()),
+    )?;
+    checks += 1;
+
+    const COMBOS: [(SkCode, SkCode); 5] = [
+        (SkCode::S3K, SkCode::S4K),
+        (SkCode::S4K, SkCode::S5K),
+        (SkCode::S5K, SkCode::S6K),
+        (SkCode::S6K, SkCode::S8K),
+        (SkCode::S8K, SkCode::S8K),
+    ];
+    let selected_combos: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
+        COMBOS.iter().copied().enumerate().collect()
+    } else {
+        let ci = (seed as usize) % COMBOS.len();
+        vec![(ci, COMBOS[ci])]
+    };
+
+    const POP: usize = 40;
+    for (ci, (gu, dn)) in selected_combos {
+        let arena = Hy4ExpertArena::from_synthetic_limit(
+            1,
+            POP,
+            gu,
+            dn,
+            seed ^ (0x5812_0000 + ci as u64),
+        )
+        .map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, ci as u64, "from_synthetic_limit", e)
+        })?;
+
+        for &m in &ODD_MS {
+            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
+            let sb_counts: &[usize] = match m {
+                3 => &[3, 3, 2, 2, 2, 1, 1, 1, 1, 1],
+                5 => &[5, 4, 3, 3, 2, 2, 1, 1, 1, 1],
+                6 => &[6, 5, 4, 3, 2, 2, 1, 1, 1, 1],
+                7 => &[7, 5, 4, 3, 3, 2, 2, 1, 1, 1],
+                _ => unreachable!(),
+            };
+            let (eids_sb, ew_sb) = build_decode_routing_for_counts(m, sb_counts, POP, ci);
+            let (eids_we, ew_we) = build_large_nact_routing(m, 36, POP, ci + 3);
+
+            for &hi in &[true, false] {
+                let tol_ref = if hi { 1e-4 } else { 5e-4 };
+                for (mode_idx, (eids, ew, label)) in [
+                    (&eids_sb, &ew_sb, "sb_nact10"),
+                    (&eids_we, &ew_we, "we_nact36"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut out_a = vec![0.0f32; m * HY4_D];
+                    let mut out_b = vec![0.0f32; m * HY4_D];
+                    let mut out_ref = vec![0.0f32; m * HY4_D];
+                    pool12.forward_layer_f32(&arena, 0, m, &z, eids, ew, &mut out_a, hi, 2);
+                    pool12.forward_layer_f32(&arena, 0, m, &z, eids, ew, &mut out_b, hi, 2);
+                    ref_pool.forward_layer(&arena, 0, m, &z, eids, ew, &mut out_ref, hi, 2);
+                    let diff_ref = rel_l2_f32(&out_a, &out_ref);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((ci << 8) | (m << 4) | (mode_idx << 1) | (hi as usize)) as u64,
+                        out_a.iter().all(|v| v.is_finite())
+                            && out_a
+                                .iter()
+                                .zip(&out_b)
+                                .all(|(a, b)| a.to_bits() == b.to_bits())
+                            && diff_ref <= tol_ref,
+                        "FastMoePool(12) odd-batch decode is bit-deterministic and matches MoePool",
+                        || {
+                            format!(
+                                "{label} {gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_ref:.3e} tol={tol_ref:.3e}"
+                            )
+                        },
+                    )?;
+
+                    let run_oracle = (mode_idx == 0 && (m == 3 || ci == 0 || !exhaustive))
+                        || (mode_idx == 1 && hi && (m == 3 || m == 5) && (ci == 0 || !exhaustive));
+                    if run_oracle {
+                        let mut oracle = vec![0.0f32; m * HY4_D];
+                        for t in 0..m {
+                            for s in 0..HY4_TOPK {
+                                let e = eids[t * HY4_TOPK + s];
+                                if e >= 0 {
+                                    let (meta, body) = arena.expert(0, e as usize).unwrap();
+                                    let y = expert_forward_f64_oracle(
+                                        body,
+                                        meta,
+                                        &z[t * HY4_D..(t + 1) * HY4_D],
+                                    );
+                                    for d in 0..HY4_D {
+                                        oracle[t * HY4_D + d] += ew[t * HY4_TOPK + s] * y[d];
+                                    }
+                                }
+                            }
+                        }
+                        let diff_o = rel_l2_f32(&out_a, &oracle);
+                        let tol_o = if hi { 1e-3 } else { 2.5e-2 };
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            1000 + ((ci << 8) | (m << 4) | (mode_idx << 1) | (hi as usize)) as u64,
+                            diff_o <= tol_o,
+                            "FastMoePool(12) odd-batch matches independent pure-f64 expert oracle",
+                            || {
+                                format!(
+                                    "{label} {gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_o:.3e} tol={tol_o:.3e}"
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+            checks += 2;
+        }
+    }
+
+    Ok(checks)
+}
+
+fn encode_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 32);
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x50]);
+    if payload.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00]);
+        return out;
+    }
+    const MAX_RAW_BLK: usize = 128 * 1024;
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let end = (pos + MAX_RAW_BLK).min(payload.len());
+        let len = end - pos;
+        let is_last = end == payload.len();
+        let hdr = ((len as u32) << 3) | (if is_last { 1u32 } else { 0u32 });
+        out.push((hdr & 0xFF) as u8);
+        out.push(((hdr >> 8) & 0xFF) as u8);
+        out.push(((hdr >> 16) & 0xFF) as u8);
+        out.extend_from_slice(&payload[pos..end]);
+        pos = end;
+    }
+    out
+}
+
+fn oracle_rmsnorm_f64(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+    let n = x.len();
+    let ss: f64 = x.iter().map(|&v| v * v).sum();
+    let inv = 1.0 / (ss / (n as f64) + eps).sqrt();
+    (0..n).map(|i| x[i] * inv * w[i]).collect()
+}
+
+fn oracle_rope64_f64(v: &mut [f64], pos: usize, theta: f64) {
+    assert_eq!(v.len(), 64);
+    for i in 0..32 {
+        let freq = 1.0 / theta.powf((2 * i) as f64 / 64.0);
+        let ang = (pos as f64) * freq;
+        let sn = ang.sin();
+        let cs = ang.cos();
+        let x0 = v[2 * i];
+        let x1 = v[2 * i + 1];
+        v[2 * i] = x0 * cs - x1 * sn;
+        v[2 * i + 1] = x0 * sn + x1 * cs;
+    }
+}
+
+fn oracle_matvec_f64(w: &[f32], n: usize, k: usize, x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0f64; n];
+    for r in 0..n {
+        let mut s = 0.0f64;
+        for c in 0..k {
+            s += (w[r * k + c] as f64) * x[c];
+        }
+        out[r] = s;
+    }
+    out
+}
+
+struct OracleAttnState {
+    kcache: Vec<[f64; 576]>,
+    ivg: Vec<Vec<f64>>,
+    pooled: Vec<Vec<f64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn oracle_hy4_attention_layer_f64(
+    tensors: &BTreeMap<String, Vec<f32>>,
+    state: &mut OracleAttnState,
+    il: usize,
+    is_swa: bool,
+    window: usize,
+    nh: usize,
+    hid: usize,
+    q_lora: usize,
+    kpool: usize,
+    index_topk: usize,
+    n_idx_head: usize,
+    idx_dim: usize,
+    p0: usize,
+    t: usize,
+    x: &mut [f64],
+) {
+    let nhc = 4usize;
+    let rms_eps = 1e-5f64;
+    let hc_eps = 1e-6f64;
+    let hc_mag = 2.0f64;
+    let theta = if is_swa { 1e4f64 } else { 1e7f64 };
+    let l_p = format!("model.layers.{il}");
+    let pa = format!("{l_p}.self_attn");
+
+    let hfn = &tensors[&format!("{l_p}.hc_attn_layer.hc_pre.hc_fn")];
+    let hsc = &tensors[&format!("{l_p}.hc_attn_layer.hc_pre.hc_scale")];
+    let hbs = &tensors[&format!("{l_p}.hc_attn_layer.hc_pre.hc_base")];
+    let in_ln: Vec<f64> = tensors[&format!("{l_p}.input_layernorm.weight")]
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+
+    let mut cur = vec![vec![0.0f64; hid]; t];
+    let mut post = vec![[0.0f64; 4]; t];
+    let k_hc = nhc * hid;
+    for tok in 0..t {
+        let xt = &x[tok * k_hc..(tok + 1) * k_hc];
+        let ss: f64 = xt.iter().map(|&v| v * v).sum();
+        let inv = 1.0 / (ss / (k_hc as f64) + rms_eps).sqrt();
+        let mut pre = [0.0f64; 4];
+        for h in 0..4 {
+            let d1: f64 = (0..k_hc).map(|i| xt[i] * (hfn[h * k_hc + i] as f64)).sum();
+            pre[h] = 1.0 / (1.0 + (-(d1 * inv * (hsc[0] as f64) + hbs[h] as f64)).exp()) + hc_eps;
+            let d2: f64 = (0..k_hc)
+                .map(|i| xt[i] * (hfn[(4 + h) * k_hc + i] as f64))
+                .sum();
+            post[tok][h] = hc_mag
+                / (1.0 + (-(d2 * inv * (hsc[1] as f64) + hbs[4 + h] as f64)).exp())
+                + hc_eps;
+        }
+        let mut mixed = vec![0.0f64; hid];
+        for d in 0..hid {
+            mixed[d] = (0..4).map(|h| pre[h] * xt[h * hid + d]).sum();
+        }
+        cur[tok] = oracle_rmsnorm_f64(&mixed, &in_ln, rms_eps);
+    }
+
+    let w_qa = &tensors[&format!("{pa}.q_a_proj.weight")];
+    let qa_ln: Vec<f64> = tensors[&format!("{pa}.q_a_layernorm.weight")]
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+    let w_qb = &tensors[&format!("{pa}.q_b_proj.weight")];
+    let w_gate = &tensors[&format!("{pa}.linear_gate.weight")];
+    let w_kva = &tensors[&format!("{pa}.kv_a_proj_with_mqa.weight")];
+    let kva_ln: Vec<f64> = tensors[&format!("{pa}.kv_a_layernorm.weight")]
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+    let w_kvb = &tensors[&format!("{pa}.kv_b_proj.weight")];
+    let sinks = &tensors[&format!("{pa}.learnable_sink_param")];
+    let w_o = &tensors[&format!("{pa}.o_proj.weight")];
+    let post_ln: Vec<f64> = tensors[&format!("{pa}.post_proj_norm.weight")]
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+
+    let mut qr = Vec::with_capacity(t);
+    let mut qa = Vec::with_capacity(t);
+    let mut gate = Vec::with_capacity(t);
+    for tok in 0..t {
+        let pos = p0 + tok;
+        let q_a = oracle_matvec_f64(w_qa, q_lora, hid, &cur[tok]);
+        let qr_t = oracle_rmsnorm_f64(&q_a, &qa_ln, rms_eps);
+        let q_b = oracle_matvec_f64(w_qb, nh * 256, q_lora, &qr_t);
+        let gate_t = oracle_matvec_f64(w_gate, nh * 256, hid, &cur[tok]);
+        let kv_a = oracle_matvec_f64(w_kva, 576, hid, &cur[tok]);
+        let kv_norm = oracle_rmsnorm_f64(&kv_a[..512], &kva_ln, rms_eps);
+        let mut k_pe = [0.0f64; 64];
+        k_pe.copy_from_slice(&kv_a[512..576]);
+        oracle_rope64_f64(&mut k_pe, pos, theta);
+        let mut row576 = [0.0f64; 576];
+        row576[..512].copy_from_slice(&kv_norm);
+        row576[512..576].copy_from_slice(&k_pe);
+        if state.kcache.len() <= pos {
+            state.kcache.resize(pos + 1, [0.0f64; 576]);
+        }
+        state.kcache[pos] = row576;
+
+        let mut qa_tok = vec![[0.0f64; 576]; nh];
+        for h in 0..nh {
+            let qb_h = &q_b[h * 256..(h + 1) * 256];
+            let wk_base = h * 448 * 512;
+            for k in 0..512 {
+                let mut acc = 0.0f64;
+                for i in 0..192 {
+                    acc += qb_h[i] * (w_kvb[wk_base + i * 512 + k] as f64);
+                }
+                qa_tok[h][k] = acc;
+            }
+            let mut qpe = [0.0f64; 64];
+            qpe.copy_from_slice(&qb_h[192..256]);
+            oracle_rope64_f64(&mut qpe, pos, theta);
+            qa_tok[h][512..576].copy_from_slice(&qpe);
+        }
+        qr.push(qr_t);
+        qa.push(qa_tok);
+        gate.push(gate_t);
+    }
+
+    let mut sparse_keys: Option<Vec<Vec<usize>>> = None;
+    if !is_swa {
+        let p_idx = format!("{pa}.compressed_indexer");
+        let w_tk = &tensors[&format!("{p_idx}.token_key_projection.weight")];
+        let tk_nw: Vec<f64> = tensors[&format!("{p_idx}.token_key_norm.weight")]
+            .iter()
+            .map(|&v| v as f64)
+            .collect();
+        let w_kv = &tensors[&format!("{p_idx}.key_value_projection.weight")];
+        let w_kg = &tensors[&format!("{p_idx}.key_gate_projection.weight")];
+        let ape = &tensors[&format!("{p_idx}.intra_group_ape")];
+        let knw: Vec<f64> = tensors[&format!("{p_idx}.key_norm.weight")]
+            .iter()
+            .map(|&v| v as f64)
+            .collect();
+        for tok in 0..t {
+            let pos = p0 + tok;
+            let ik_f = oracle_matvec_f64(w_tk, idx_dim, hid, &cur[tok]);
+            let ik_h = oracle_rmsnorm_f64(&ik_f, &tk_nw, rms_eps);
+            let iv_f = oracle_matvec_f64(w_kv, idx_dim, idx_dim, &ik_h);
+            let ig_f = oracle_matvec_f64(w_kg, idx_dim, idx_dim, &ik_h);
+            let mut ivg_row = vec![0.0f64; 2 * idx_dim];
+            ivg_row[..idx_dim].copy_from_slice(&iv_f);
+            ivg_row[idx_dim..].copy_from_slice(&ig_f);
+            if state.ivg.len() <= pos {
+                state.ivg.resize(pos + 1, vec![0.0f64; 2 * idx_dim]);
+            }
+            state.ivg[pos] = ivg_row;
+        }
+        let g_lo = p0 / kpool;
+        let n_grp_total = (p0 + t) / kpool;
+        if state.pooled.len() < n_grp_total {
+            state.pooled.resize(n_grp_total, vec![0.0f64; idx_dim]);
+        }
+        for g in g_lo..n_grp_total {
+            let mut acc = vec![0.0f64; idx_dim];
+            for d in 0..idx_dim {
+                let mut l = [0.0f64; 4];
+                let mut mx = f64::NEG_INFINITY;
+                for j in 0..4 {
+                    let v = state.ivg[4 * g + j][idx_dim + d] + (ape[j * idx_dim + d] as f64);
+                    l[j] = v;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut s = 0.0f64;
+                for lv in &mut l {
+                    *lv = (*lv - mx).exp();
+                    s += *lv;
+                }
+                let mut wv = 0.0f64;
+                for j in 0..4 {
+                    wv += (l[j] / s) * state.ivg[4 * g + j][d];
+                }
+                acc[d] = wv;
+            }
+            let mut normed = oracle_rmsnorm_f64(&acc, &knw, rms_eps);
+            oracle_rope64_f64(&mut normed[64..128], 4 * g, theta);
+            state.pooled[g] = normed;
+        }
+
+        if p0 + t > index_topk {
+            let w_iq = &tensors[&format!("{p_idx}.query_projection.weight")];
+            let w_hw = &tensors[&format!("{p_idx}.head_weight_projection.weight")];
+            let hscale = 1.0 / ((idx_dim * n_idx_head) as f64).sqrt();
+            let n_top = index_topk / kpool - 1;
+            let mut per_tok = Vec::with_capacity(t);
+            for tok in 0..t {
+                let pos = p0 + tok;
+                let grp = pos / kpool;
+                let mut iq = oracle_matvec_f64(w_iq, n_idx_head * idx_dim, q_lora, &qr[tok]);
+                let hw = oracle_matvec_f64(w_hw, n_idx_head, hid, &cur[tok]);
+                for h in 0..n_idx_head {
+                    oracle_rope64_f64(&mut iq[h * idx_dim + 64..h * idx_dim + 128], pos, theta);
+                }
+                if grp <= n_top {
+                    per_tok.push((0..=pos).collect());
+                } else {
+                    let mut scored: Vec<(f64, usize)> = (0..grp)
+                        .map(|g| {
+                            let pk = &state.pooled[g];
+                            let mut res = 0.0f64;
+                            for h in 0..n_idx_head {
+                                let qh = &iq[h * idx_dim..(h + 1) * idx_dim];
+                                let dsum: f64 = (0..idx_dim).map(|d| qh[d] * pk[d]).sum();
+                                res += dsum.max(0.0) * hw[h] * hscale;
+                            }
+                            (res, g)
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut kl = Vec::new();
+                    for &(_, g) in scored.iter().take(n_top) {
+                        for j in 0..kpool {
+                            kl.push(g * kpool + j);
+                        }
+                    }
+                    for p_own in (grp * kpool)..=pos {
+                        kl.push(p_own);
+                    }
+                    per_tok.push(kl);
+                }
+            }
+            sparse_keys = Some(per_tok);
+        }
+    }
+
+    for tok in 0..t {
+        let pos = p0 + tok;
+        let keys: Vec<usize> = if let Some(ref sk) = sparse_keys {
+            sk[tok].clone()
+        } else if is_swa {
+            ((pos + 1).saturating_sub(window)..=pos).collect()
+        } else {
+            (0..=pos).collect()
+        };
+        let mut o_buf = vec![0.0f64; nh * 256];
+        for h in 0..nh {
+            let qa_h = &qa[tok][h];
+            let mut max_s = sinks[h] as f64;
+            let mut logits = Vec::with_capacity(keys.len());
+            for &kp in &keys {
+                let kr = &state.kcache[kp];
+                let d: f64 = (0..576).map(|i| qa_h[i] * kr[i]).sum();
+                let s = d * 0.0625;
+                if s > max_s {
+                    max_s = s;
+                }
+                logits.push((kp, s));
+            }
+            let mut l_sum = (sinks[h] as f64 - max_s).exp();
+            let mut ctx = [0.0f64; 512];
+            for &(kp, s) in &logits {
+                let w_exp = (s - max_s).exp();
+                l_sum += w_exp;
+                let vr = &state.kcache[kp];
+                for d in 0..512 {
+                    ctx[d] += w_exp * vr[d];
+                }
+            }
+            for v in &mut ctx {
+                *v /= l_sum;
+            }
+            let wv_base = (h * 448 + 192) * 512;
+            for j in 0..256 {
+                let mut acc = 0.0f64;
+                for d in 0..512 {
+                    acc += (w_kvb[wv_base + j * 512 + d] as f64) * ctx[d];
+                }
+                let sig = 1.0 / (1.0 + (-gate[tok][h * 256 + j]).exp());
+                o_buf[h * 256 + j] = acc * sig;
+            }
+        }
+        let o_proj = oracle_matvec_f64(w_o, hid, nh * 256, &o_buf);
+        let o_norm = oracle_rmsnorm_f64(&o_proj, &post_ln, rms_eps);
+        for h in 0..nhc {
+            for d in 0..hid {
+                x[(tok * nhc + h) * hid + d] += o_norm[d] * post[tok][h];
+            }
+        }
+    }
+}
+
+fn run_hy4_attn_and_engram_layer_f64_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_attn_swa_dsa_and_engram_layer_f64_oracle";
+    let mut rng = SimRng::new(seed ^ 0x4748_A77E);
+    let mut checks = 0u64;
+
+    const HID: usize = 256;
+    const Q_LORA: usize = 256;
+    const NH: usize = 2;
+    const WINDOW: usize = 4;
+    const KPOOL: usize = 4;
+    const INDEX_TOPK: usize = 8;
+    const N_IDX_HEAD: usize = 2;
+    const IDX_DIM: usize = 128;
+    const NHC: usize = 4;
+
+    let mut tensors: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut s1_bytes: Vec<u8> = Vec::new();
+    let mut manifest_entries: Vec<String> = Vec::new();
+    let mut add_tensor = |name: String, shape: &[usize], vals: Vec<f32>| {
+        let off = s1_bytes.len();
+        let nbytes = vals.len() * 4;
+        for &v in &vals {
+            s1_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let shape_s = shape
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<String>>()
+            .join(",");
+        manifest_entries.push(format!(
+            "{{\"name\":\"{name}\",\"format\":\"F32\",\"shape\":[{shape_s}],\"offset\":{off},\"bytes\":{nbytes}}}"
+        ));
+        tensors.insert(name, vals);
+    };
+
+    let rand_vec = |n: usize, scale: f32, r: &mut SimRng| -> Vec<f32> {
+        (0..n).map(|_| r.signed_f32(scale)).collect()
+    };
+    let pos_vec = |n: usize, lo: f32, span: f32, r: &mut SimRng| -> Vec<f32> {
+        (0..n).map(|_| lo + r.next_f32() * span).collect()
+    };
+
+    for il in 0..2usize {
+        let l_p = format!("model.layers.{il}");
+        let pa = format!("{l_p}.self_attn");
+        add_tensor(format!("{l_p}.hc_attn_layer.hc_pre.hc_fn"), &[8, NHC * HID], rand_vec(8 * NHC * HID, 0.12, &mut rng));
+        add_tensor(format!("{l_p}.hc_attn_layer.hc_pre.hc_scale"), &[2], pos_vec(2, 0.4, 0.8, &mut rng));
+        add_tensor(format!("{l_p}.hc_attn_layer.hc_pre.hc_base"), &[8], rand_vec(8, 0.3, &mut rng));
+        add_tensor(format!("{l_p}.input_layernorm.weight"), &[HID], pos_vec(HID, 0.6, 0.8, &mut rng));
+        add_tensor(format!("{pa}.q_a_proj.weight"), &[Q_LORA, HID], rand_vec(Q_LORA * HID, 0.12, &mut rng));
+        add_tensor(format!("{pa}.q_a_layernorm.weight"), &[Q_LORA], pos_vec(Q_LORA, 0.6, 0.8, &mut rng));
+        add_tensor(format!("{pa}.q_b_proj.weight"), &[NH * 256, Q_LORA], rand_vec(NH * 256 * Q_LORA, 0.10, &mut rng));
+        add_tensor(format!("{pa}.linear_gate.weight"), &[NH * 256, HID], rand_vec(NH * 256 * HID, 0.10, &mut rng));
+        add_tensor(format!("{pa}.kv_a_proj_with_mqa.weight"), &[576, HID], rand_vec(576 * HID, 0.10, &mut rng));
+        add_tensor(format!("{pa}.kv_a_layernorm.weight"), &[512], pos_vec(512, 0.6, 0.8, &mut rng));
+        add_tensor(format!("{pa}.kv_b_proj.weight"), &[NH * 448, 512], rand_vec(NH * 448 * 512, 0.08, &mut rng));
+        add_tensor(format!("{pa}.learnable_sink_param"), &[NH], rand_vec(NH, 0.5, &mut rng));
+        add_tensor(format!("{pa}.o_proj.weight"), &[HID, NH * 256], rand_vec(HID * NH * 256, 0.08, &mut rng));
+        add_tensor(format!("{pa}.post_proj_norm.weight"), &[HID], pos_vec(HID, 0.6, 0.8, &mut rng));
+
+        if il == 1 {
+            let p_idx = format!("{pa}.compressed_indexer");
+            add_tensor(format!("{p_idx}.token_key_projection.weight"), &[IDX_DIM, HID], rand_vec(IDX_DIM * HID, 0.15, &mut rng));
+            add_tensor(format!("{p_idx}.token_key_norm.weight"), &[IDX_DIM], pos_vec(IDX_DIM, 0.6, 0.8, &mut rng));
+            add_tensor(format!("{p_idx}.key_value_projection.weight"), &[IDX_DIM, IDX_DIM], rand_vec(IDX_DIM * IDX_DIM, 0.15, &mut rng));
+            add_tensor(format!("{p_idx}.key_gate_projection.weight"), &[IDX_DIM, IDX_DIM], rand_vec(IDX_DIM * IDX_DIM, 0.15, &mut rng));
+            add_tensor(format!("{p_idx}.intra_group_ape"), &[4 * IDX_DIM], rand_vec(4 * IDX_DIM, 0.4, &mut rng));
+            add_tensor(format!("{p_idx}.key_norm.weight"), &[IDX_DIM], pos_vec(IDX_DIM, 0.6, 0.8, &mut rng));
+            add_tensor(format!("{p_idx}.query_projection.weight"), &[N_IDX_HEAD * IDX_DIM, Q_LORA], rand_vec(N_IDX_HEAD * IDX_DIM * Q_LORA, 0.15, &mut rng));
+            add_tensor(format!("{p_idx}.head_weight_projection.weight"), &[N_IDX_HEAD, HID], rand_vec(N_IDX_HEAD * HID, 0.2, &mut rng));
+
+            let pe = format!("{l_p}.engram_layer");
+            let er_dim = ENGRAM_COLS * ENGRAM_ROW_DIM;
+            for c in 0..ENGRAM_COLS {
+                add_tensor(format!("{pe}.lookup_per_head_norms.{c}.weight"), &[ENGRAM_ROW_DIM], pos_vec(ENGRAM_ROW_DIM, 0.6, 0.8, &mut rng));
+            }
+            for j in 0..NHC {
+                add_tensor(format!("{pe}.key_projs.{j}.weight"), &[HID, er_dim], rand_vec(HID * er_dim, 0.08, &mut rng));
+                add_tensor(format!("{pe}.key_projs.{j}.bias"), &[HID], rand_vec(HID, 0.2, &mut rng));
+                add_tensor(format!("{pe}.norm_key.{j}.weight"), &[HID], pos_vec(HID, 0.5, 0.9, &mut rng));
+                add_tensor(format!("{pe}.norm_query.{j}.weight"), &[HID], pos_vec(HID, 0.5, 0.9, &mut rng));
+                add_tensor(format!("{pe}.unified_per_hc_scales.{j}"), &[HID], rand_vec(HID, 0.3, &mut rng));
+            }
+            add_tensor(format!("{pe}.value_proj.weight"), &[HID, er_dim], rand_vec(HID * er_dim, 0.08, &mut rng));
+            add_tensor(format!("{pe}.value_proj.bias"), &[HID], rand_vec(HID, 0.2, &mut rng));
+            add_tensor(format!("{pe}.unified_pre_gamma"), &[HID], pos_vec(HID, 0.5, 0.8, &mut rng));
+        }
+    }
+
+    let n_eng_pages = 2u64;
+    let n_eng_rows = n_eng_pages * ENGRAM_ROWS_PER_PAGE;
+    let mut shard = vec![0u8; (1 + n_eng_pages as usize) * STRATA_PAGE_SIZE];
+    shard[0..8].copy_from_slice(&STRATA_MAGIC);
+    shard[8..12].copy_from_slice(&1u32.to_le_bytes());
+    shard[12..14].copy_from_slice(&(StrataProfile::EngramShard as u16).to_le_bytes());
+    shard[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+    let mut eng_scales = vec![0.0f32; n_eng_rows as usize];
+    let mut eng_qs = vec![[0i8; ENGRAM_ROW_DIM]; n_eng_rows as usize];
+    for r in 0..n_eng_rows as usize {
+        let page = r / (ENGRAM_ROWS_PER_PAGE as usize);
+        let in_p = r % (ENGRAM_ROWS_PER_PAGE as usize);
+        let off = STRATA_PAGE_SIZE + page * STRATA_PAGE_SIZE + in_p * ENGRAM_ROW_BYTES;
+        let sc = 0.04f32 + rng.next_f32() * 0.6;
+        eng_scales[r] = sc;
+        shard[off..off + 4].copy_from_slice(&sc.to_le_bytes());
+        for k in 0..ENGRAM_ROW_DIM {
+            let q = rng.range_i32(-120, 120) as i8;
+            eng_qs[r][k] = q;
+            shard[off + 4 + k] = q as u8;
+        }
+    }
+    let shard_sha = sha256(&shard[STRATA_PAGE_SIZE..]);
+    let s4_hdr = 0x10 + 4 * 64;
+    shard[s4_hdr..s4_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+    shard[s4_hdr + 8..s4_hdr + 16].copy_from_slice(&(n_eng_pages * STRATA_PAGE_SIZE as u64).to_le_bytes());
+    shard[s4_hdr + 16..s4_hdr + 48].copy_from_slice(&shard_sha);
+
+    let primes = [7u64; ENGRAM_COLS];
+    let offs: [i64; ENGRAM_COLS] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60];
+    let token_map: [i32; 8] = [10, 11, 12, 13, 14, 15, -1, 17];
+    let mult: [u64; 3] = [3, 5, 7];
+    let manifest_json = format!(
+        concat!(
+            "{{\"config\":{{\"text_config\":{{",
+            "\"num_hidden_layers\":2,\"hidden_size\":256,\"hc_mult\":4,\"vocab_size\":64,",
+            "\"rms_norm_eps\":1e-5,\"hc_eps\":1e-6,\"hc_magnitude\":2.0,",
+            "\"q_lora_rank\":256,\"kv_lora_rank\":512,\"qk_nope_head_dim\":192,\"qk_rope_head_dim\":64,",
+            "\"qk_head_dim\":256,\"v_head_dim\":256,\"sliding_window\":4,",
+            "\"compressed_indexer_compress_ratio\":4,\"index_topk\":8,",
+            "\"compressed_indexer_num_attention_heads\":2,\"compressed_indexer_head_dim\":128,",
+            "\"swiglu_limit\":10.0,\"routed_scaling_factor\":3.998,\"n_routed_experts\":512,",
+            "\"num_experts_per_tok\":16,\"num_attention_heads\":2,\"swa_num_attention_heads\":2,",
+            "\"bos_token_id\":1,\"eos_token_id\":2,",
+            "\"rope_parameters\":{{\"deepseek_sparse_attention\":{{\"rope_theta\":10000000.0}},\"sliding_attention\":{{\"rope_theta\":10000.0}}}},",
+            "\"layer_types\":[\"sliding_attention\",\"deepseek_sparse_attention\"]",
+            "}}}},",
+            "\"engram_meta\":{{",
+            "\"ple_layers\":[1],\"ple_ngram_size\":3,\"ple_heads_per_ngram\":8,\"engram_pad_id\":1,",
+            "\"engram_token_map\":[10,11,12,13,14,15,-1,17],\"ple_layer_multipliers\":[3,5,7],",
+            "\"ple_head_vocab_sizes\":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],",
+            "\"ple_head_offsets\":[0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60]",
+            "}},",
+            "\"trunk_tensors\":[{}]",
+            "}}"
+        ),
+        manifest_entries.join(",")
+    );
+    let s0_zstd = encode_zstd_raw_frame(manifest_json.as_bytes());
+    let s0_off = STRATA_PAGE_SIZE;
+    let s1_off = align4k(s0_off + s0_zstd.len());
+    let s2_off = align4k(s1_off + s1_bytes.len());
+    let s3_off = s2_off + STRATA_PAGE_SIZE;
+    let s3_len = HY4_E * 32;
+    let total_len = align4k(s3_off + s3_len);
+
+    let mut strata = vec![0u8; total_len];
+    strata[0..8].copy_from_slice(&STRATA_MAGIC);
+    strata[8..12].copy_from_slice(&1u32.to_le_bytes());
+    strata[12..14].copy_from_slice(&(StrataProfile::Tiered as u16).to_le_bytes());
+    strata[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+    strata[0x190..0x1B0].copy_from_slice(&shard_sha);
+
+    let write_sec = |buf: &mut [u8], idx: usize, off: usize, len: usize| {
+        let h = 0x10 + idx * 64;
+        buf[h..h + 8].copy_from_slice(&(off as u64).to_le_bytes());
+        buf[h + 8..h + 16].copy_from_slice(&(len as u64).to_le_bytes());
+    };
+    write_sec(&mut strata, 0, s0_off, s0_zstd.len());
+    write_sec(&mut strata, 1, s1_off, s1_bytes.len());
+    write_sec(&mut strata, 2, s2_off, STRATA_PAGE_SIZE);
+    write_sec(&mut strata, 3, s3_off, s3_len);
+
+    strata[s0_off..s0_off + s0_zstd.len()].copy_from_slice(&s0_zstd);
+    strata[s1_off..s1_off + s1_bytes.len()].copy_from_slice(&s1_bytes);
+
+    let seeded_row = 3u64;
+    let s2 = &mut strata[s2_off..s2_off + STRATA_PAGE_SIZE];
+    s2[0..4].copy_from_slice(b"ENGR");
+    s2[4..8].copy_from_slice(&8u32.to_le_bytes());
+    s2[8..12].copy_from_slice(&1u32.to_le_bytes());
+    s2[12..16].copy_from_slice(&(ENGRAM_ROW_BYTES as u32).to_le_bytes());
+    s2[16..48].copy_from_slice(&shard_sha);
+    s2[64..72].copy_from_slice(&seeded_row.to_le_bytes());
+    s2[72..76].copy_from_slice(&0u32.to_le_bytes());
+    let seed_off = STRATA_PAGE_SIZE + (seeded_row as usize) * ENGRAM_ROW_BYTES;
+    s2[128..128 + ENGRAM_ROW_BYTES].copy_from_slice(&shard[seed_off..seed_off + ENGRAM_ROW_BYTES]);
+
+    for eid in 0..HY4_E {
+        let p = s3_off + eid * 32;
+        strata[p..p + 2].copy_from_slice(&(eid as u16).to_le_bytes());
+        strata[p + 2] = SkCode::S4K as u8;
+        strata[p + 3] = SkCode::S4K as u8;
+    }
+
+    let strata_guard = TempFileGuard::new("hy4_synth_trunk", seed, "strata");
+    let shard_guard = TempFileGuard::new("hy4_synth_engram", seed, "strata");
+    std::fs::write(strata_guard.path(), &strata).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "write synth strata", e.to_string())
+    })?;
+    std::fs::write(shard_guard.path(), &shard).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "write synth engram shard", e.to_string())
+    })?;
+
+    let weights = Hy4Weights::open(strata_guard.path(), true, Some(0), 2).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "Hy4Weights::open", e)
+    })?;
+    let eng_rt = EngramRuntime::open(shard_guard.path(), &weights.sf).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 2, "EngramRuntime::open", e)
+    })?;
+
+    {
+        let t_total = 6usize;
+        let x_init: Vec<f32> = rand_vec(t_total * NHC * HID, 0.8, &mut rng);
+        let mut x_got = x_init.clone();
+        let mut x_q8 = x_init.clone();
+        let mut x_ref: Vec<f64> = x_init.iter().map(|&v| v as f64).collect();
+        let mut cache_f32 = LayerAttnCache::new(true, WINDOW);
+        let mut cache_q8 = LayerAttnCache::new(true, WINDOW);
+        let mut o_state = OracleAttnState {
+            kcache: Vec::new(),
+            ivg: Vec::new(),
+            pooled: Vec::new(),
+        };
+        let s4 = 4 * NHC * HID;
+        let s5 = 5 * NHC * HID;
+        attention_layer(&weights, &mut cache_f32, 0, 0, 4, &mut x_got[..s4], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "SWA prefill", e))?;
+        attention_layer(&weights, &mut cache_f32, 0, 4, 1, &mut x_got[s4..s5], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "SWA wrap decode 4", e))?;
+        attention_layer(&weights, &mut cache_f32, 0, 5, 1, &mut x_got[s5..], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "SWA wrap decode 5", e))?;
+
+        let prec_q8 = AttnPrecision { kv_q8: true, fp16_act: true };
+        attention_layer(&weights, &mut cache_q8, 0, 0, 4, &mut x_q8[..s4], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "SWA q8 prefill", e))?;
+        attention_layer(&weights, &mut cache_q8, 0, 4, 1, &mut x_q8[s4..s5], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "SWA q8 wrap decode 4", e))?;
+        attention_layer(&weights, &mut cache_q8, 0, 5, 1, &mut x_q8[s5..], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "SWA q8 wrap decode 5", e))?;
+
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_state, 0, true, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 0, 4, &mut x_ref[..s4],
+        );
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_state, 0, true, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 4, 1, &mut x_ref[s4..s5],
+        );
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_state, 0, true, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 5, 1, &mut x_ref[s5..],
+        );
+        let x_ref_f32: Vec<f32> = x_ref.iter().map(|&v| v as f32).collect();
+        let err_swa = rel_l2_f32(&x_got, &x_ref_f32);
+        let err_swa_q8 = rel_l2_f32(&x_q8, &x_ref_f32);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            x_got.iter().all(|v| v.is_finite())
+                && x_q8.iter().all(|v| v.is_finite())
+                && err_swa < 1e-4
+                && err_swa_q8 < 5e-2,
+            "Hy4 SWA attention_layer (prefill + single-token ring wrap, FP32 & KvQ8/FP16) matches pure-f64 oracle",
+            || format!("err_swa={err_swa:.3e} err_swa_q8={err_swa_q8:.3e}"),
+        )?;
+        checks += 2;
+
+        let mut x_mt = x_init.clone();
+        let mut x_mt_q8 = x_init.clone();
+        let mut cache_mt = LayerAttnCache::new(true, WINDOW);
+        let mut cache_mt_q8 = LayerAttnCache::new(true, WINDOW);
+        attention_layer(&weights, &mut cache_mt, 0, 0, 4, &mut x_mt[..s4], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "SWA mt prefill", e))?;
+        attention_layer(&weights, &mut cache_mt, 0, 4, 2, &mut x_mt[s4..], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "SWA mt ring wrap p0=4 t=2", e))?;
+        attention_layer(&weights, &mut cache_mt_q8, 0, 0, 4, &mut x_mt_q8[..s4], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "SWA mt q8 prefill", e))?;
+        attention_layer(&weights, &mut cache_mt_q8, 0, 4, 2, &mut x_mt_q8[s4..], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "SWA mt q8 ring wrap p0=4 t=2", e))?;
+        let err_mt = rel_l2_f32(&x_mt, &x_ref_f32);
+        let err_mt_vs_1t = rel_l2_f32(&x_mt, &x_got);
+        let err_mt_q8 = rel_l2_f32(&x_mt_q8, &x_ref_f32);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            8,
+            x_mt.iter().all(|v| v.is_finite())
+                && x_mt_q8.iter().all(|v| v.is_finite())
+                && err_mt < 1e-4
+                && err_mt_vs_1t < 1e-5
+                && err_mt_q8 < 5e-2,
+            "Hy4 SWA multi-token ring wrap (p0=4, t=2, window=4, FP32 & KvQ8/FP16) matches pure-f64 oracle",
+            || format!("err_mt={err_mt:.3e} err_mt_vs_1t={err_mt_vs_1t:.3e} err_mt_q8={err_mt_q8:.3e}"),
+        )?;
+        checks += 3;
+
+        let t_over = 8usize;
+        let x_over_init: Vec<f32> = rand_vec(t_over * NHC * HID, 0.8, &mut rng);
+        let mut x_over = x_over_init.clone();
+        let mut x_over_q8 = x_over_init.clone();
+        let mut x_over_ref: Vec<f64> = x_over_init.iter().map(|&v| v as f64).collect();
+        let mut cache_over = LayerAttnCache::new(true, WINDOW);
+        let mut cache_over_q8 = LayerAttnCache::new(true, WINDOW);
+        let mut o_over = OracleAttnState {
+            kcache: Vec::new(),
+            ivg: Vec::new(),
+            pooled: Vec::new(),
+        };
+        let s6 = 6 * NHC * HID;
+        attention_layer(&weights, &mut cache_over, 0, 0, 6, &mut x_over[..s6], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "SWA t>window p0=0 t=6", e))?;
+        attention_layer(&weights, &mut cache_over, 0, 6, 2, &mut x_over[s6..], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "SWA t>window followup p0=6 t=2", e))?;
+        attention_layer(&weights, &mut cache_over_q8, 0, 0, 6, &mut x_over_q8[..s6], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "SWA q8 t>window p0=0 t=6", e))?;
+        attention_layer(&weights, &mut cache_over_q8, 0, 6, 2, &mut x_over_q8[s6..], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "SWA q8 t>window followup p0=6 t=2", e))?;
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_over, 0, true, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 0, 6, &mut x_over_ref[..s6],
+        );
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_over, 0, true, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 6, 2, &mut x_over_ref[s6..],
+        );
+        let x_over_ref_f32: Vec<f32> = x_over_ref.iter().map(|&v| v as f32).collect();
+        let err_over = rel_l2_f32(&x_over, &x_over_ref_f32);
+        let err_over_q8 = rel_l2_f32(&x_over_q8, &x_over_ref_f32);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            9,
+            x_over.iter().all(|v| v.is_finite())
+                && x_over_q8.iter().all(|v| v.is_finite())
+                && err_over < 1e-4
+                && err_over_q8 < 5e-2,
+            "Hy4 SWA t>window single-call prefill (p0=0, t=6 > window=4) + multi-token wrap (p0=6, t=2) matches pure-f64 oracle",
+            || format!("err_over={err_over:.3e} err_over_q8={err_over_q8:.3e}"),
+        )?;
+        checks += 2;
+    }
+
+    {
+        let t_total = 12usize;
+        let x_init: Vec<f32> = rand_vec(t_total * NHC * HID, 0.8, &mut rng);
+        let mut x_got = x_init.clone();
+        let mut x_q8 = x_init.clone();
+        let mut x_ref: Vec<f64> = x_init.iter().map(|&v| v as f64).collect();
+        let mut cache_dsa = LayerAttnCache::new(false, WINDOW);
+        let mut cache_dsa_q8 = LayerAttnCache::new(false, WINDOW);
+        let mut o_state = OracleAttnState {
+            kcache: Vec::new(),
+            ivg: Vec::new(),
+            pooled: Vec::new(),
+        };
+        let s10 = 10 * NHC * HID;
+        attention_layer(&weights, &mut cache_dsa, 1, 0, 10, &mut x_got[..s10], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "DSA prefill > index_topk", e))?;
+        attention_layer(&weights, &mut cache_dsa, 1, 10, 2, &mut x_got[s10..], AttnPrecision::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "DSA decode > index_topk", e))?;
+
+        let prec_q8 = AttnPrecision { kv_q8: true, fp16_act: true };
+        attention_layer(&weights, &mut cache_dsa_q8, 1, 0, 10, &mut x_q8[..s10], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "DSA q8 prefill", e))?;
+        attention_layer(&weights, &mut cache_dsa_q8, 1, 10, 2, &mut x_q8[s10..], prec_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "DSA q8 decode", e))?;
+
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_state, 1, false, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 0, 10, &mut x_ref[..s10],
+        );
+        oracle_hy4_attention_layer_f64(
+            &tensors, &mut o_state, 1, false, WINDOW, NH, HID, Q_LORA, KPOOL, INDEX_TOPK, N_IDX_HEAD, IDX_DIM, 10, 2, &mut x_ref[s10..],
+        );
+        let x_ref_f32: Vec<f32> = x_ref.iter().map(|&v| v as f32).collect();
+        let err_dsa = rel_l2_f32(&x_got, &x_ref_f32);
+        let err_dsa_q8 = rel_l2_f32(&x_q8, &x_ref_f32);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            14,
+            x_got.iter().all(|v| v.is_finite())
+                && x_q8.iter().all(|v| v.is_finite())
+                && cache_dsa.pooled.len() >= 3 * IDX_DIM
+                && err_dsa < 2e-4
+                && err_dsa_q8 < 5e-2,
+            "Hy4 DSA sparse attention_layer (kpool=4 + index_topk=8 indexer + FP32 & KvQ8/FP16) matches pure-f64 oracle",
+            || {
+                format!(
+                    "err_dsa={err_dsa:.3e} err_dsa_q8={err_dsa_q8:.3e} pooled_len={}",
+                    cache_dsa.pooled.len()
+                )
+            },
+        )?;
+        checks += 2;
+    }
+
+    {
+        let toks = [0i32, 2, 3, 5, 6];
+        let p0 = 2usize;
+        let t = 3usize;
+        let mut rids = vec![0u64; t * ENGRAM_COLS];
+        let mut valid = vec![0u8; t * ENGRAM_COLS];
+        engram_hash(&weights.manifest.engram, 0, &toks, p0, p0 + t, &mut rids, &mut valid);
+        let mut raw_probe = vec![0u8; t * ENGRAM_COLS * ENGRAM_ROW_BYTES];
+        let probe_stats = eng_rt.reader.fetch_raw(&rids, &mut raw_probe).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 19, "EngramReader::fetch_raw probe", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            19,
+            eng_rt.reader.seed_rows() == 1
+                && probe_stats.seed_hits >= 1
+                && probe_stats.fsdax_misses >= 1,
+            "EngramRuntime exercises both Section-2 seed hit and FSDAX miss paths",
+            || {
+                format!(
+                    "seed_rows={} hits={} misses={}",
+                    eng_rt.reader.seed_rows(),
+                    probe_stats.seed_hits,
+                    probe_stats.fsdax_misses
+                )
+            },
+        )?;
+
+        let x_init: Vec<f32> = rand_vec(t * NHC * HID, 0.8, &mut rng);
+        let mut x_got = x_init.clone();
+        apply_engram_layer(&weights, &eng_rt, 0, 1, &toks, p0, t, &mut x_got)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "apply_engram_layer", e))?;
+
+        let inv_tok_off = 2 * NHC * HID;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            21,
+            x_got[inv_tok_off..]
+                .iter()
+                .zip(&x_init[inv_tok_off..])
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "apply_engram_layer leaves unmapped invalid token row bit-identically untouched",
+            || "invalid engram token modified output".to_string(),
+        )?;
+
+        let pe = "model.layers.1.engram_layer";
+        let er_dim = ENGRAM_COLS * ENGRAM_ROW_DIM;
+        let eps = 1.1920929e-7f64;
+        let mut x_ref: Vec<f64> = x_init.iter().map(|&v| v as f64).collect();
+        let w_val = &tensors[&format!("{pe}.value_proj.weight")];
+        let b_val = &tensors[&format!("{pe}.value_proj.bias")];
+        let pre_gamma = &tensors[&format!("{pe}.unified_pre_gamma")];
+        for tok in 0..2usize {
+            let pos = p0 + tok;
+            let u0 = token_map[toks[pos] as usize] as u64;
+            let u1 = token_map[toks[pos - 1] as usize] as u64;
+            let u2 = token_map[toks[pos - 2] as usize] as u64;
+            let h1 = u0.wrapping_mul(mult[0]) ^ u1.wrapping_mul(mult[1]);
+            let h2 = h1 ^ u2.wrapping_mul(mult[2]);
+            let mut er = vec![0.0f64; er_dim];
+            for c in 0..ENGRAM_COLS {
+                let h = if c < 8 { h1 } else { h2 };
+                let rid = ((h % primes[c]) + (offs[c] as u64)) as usize;
+                let sc = eng_scales[rid] as f64;
+                let raw96: Vec<f64> = eng_qs[rid].iter().map(|&q| (q as f64) * sc).collect();
+                let nw: Vec<f64> = tensors[&format!("{pe}.lookup_per_head_norms.{c}.weight")]
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect();
+                let normed = oracle_rmsnorm_f64(&raw96, &nw, eps);
+                er[c * ENGRAM_ROW_DIM..(c + 1) * ENGRAM_ROW_DIM].copy_from_slice(&normed);
+            }
+            let val_raw = oracle_matvec_f64(w_val, HID, er_dim, &er);
+            let vv: Vec<f64> = (0..HID).map(|d| val_raw[d] + b_val[d] as f64).collect();
+            let sv: f64 = vv.iter().map(|&v| v * v).sum();
+            let vi = 1.0 / (sv / (HID as f64) + eps).sqrt();
+            for j in 0..NHC {
+                let w_k = &tensors[&format!("{pe}.key_projs.{j}.weight")];
+                let b_k = &tensors[&format!("{pe}.key_projs.{j}.bias")];
+                let nk = &tensors[&format!("{pe}.norm_key.{j}.weight")];
+                let nq = &tensors[&format!("{pe}.norm_query.{j}.weight")];
+                let hc = &tensors[&format!("{pe}.unified_per_hc_scales.{j}")];
+                let k_raw = oracle_matvec_f64(w_k, HID, er_dim, &er);
+                let kk: Vec<f64> = (0..HID).map(|d| k_raw[d] + b_k[d] as f64).collect();
+                let xs = &mut x_ref[(tok * NHC + j) * HID..(tok * NHC + j + 1) * HID];
+                let sx: f64 = xs.iter().map(|&v| v * v).sum();
+                let sk: f64 = kk.iter().map(|&v| v * v).sum();
+                let xi = 1.0 / (sx / (HID as f64) + eps).sqrt();
+                let ki = 1.0 / (sk / (HID as f64) + eps).sqrt();
+                let mut dot = 0.0f64;
+                for d in 0..HID {
+                    dot += (xs[d] * xi) * (kk[d] * ki) * ((nk[d] * nq[d]) as f64);
+                }
+                dot /= (HID as f64).sqrt();
+                let mag = dot.abs().max(1e-6).sqrt();
+                let gate = 1.0 / (1.0 + (-(if dot < 0.0 { -mag } else { mag })).exp());
+                for d in 0..HID {
+                    xs[d] += (vv[d] * vi * (pre_gamma[d] as f64)) * (gate + hc[d] as f64);
+                }
+            }
+        }
+        let x_ref_f32: Vec<f32> = x_ref.iter().map(|&v| v as f32).collect();
+        let err_eng = rel_l2_f32(&x_got, &x_ref_f32);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            22,
+            x_got.iter().all(|v| v.is_finite()) && err_eng < 1e-4,
+            "Hy4 apply_engram_layer (seed hit + FSDAX miss + 4-stream HC gating) matches pure-f64 oracle",
+            || format!("err_eng={err_eng:.3e}"),
+        )?;
+        checks += 3;
+    }
+
+    Ok(checks)
+}
+
+fn run_hy4_w8_vcache_policy_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "hy4_w8_vcache_policy_global_seed_age_density_spec_dst";
+    let mut rng = SimRng::new(seed ^ 0x4748_00C4);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x8A00_C401;
+
+    const SMALL: usize = 3_121_152;
+    const MID: usize = 4_005_888;
+    const LARGE: usize = 6_070_272;
+
+    {
+        let mut vc = AdaptiveVcache::new_with_slots(
+            3,
+            vec![8192, 8192 + SMALL, 8192 + SMALL + MID],
+            vec![SMALL, MID, LARGE],
+            8192,
+        );
+        vc.enable_wave8_policy();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            (vc.long_freq_weight() - VCACHE_LONG_FREQ_WEIGHT).abs() < 1e-6
+                && vc.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+                && vc.byte_normalized_cross_class()
+                && (VCACHE_LONG_DECAY - 0.996).abs() < 1e-6
+                && VCACHE_HIT_HALVE_TOKENS == 64,
+            "enable_wave8_policy configures long_freq_weight=0.25, min_evict_age=4, byte_normalized_cross_class=true",
+            || {
+                format!(
+                    "lfw={} age={} bnorm={}",
+                    vc.long_freq_weight(),
+                    vc.min_evict_age(),
+                    vc.byte_normalized_cross_class()
+                )
+            },
+        )?;
+
+        let mut res = vec![None; 3 * HY4_E];
+        res[0 * HY4_E + 1] = Some(GpuExpertEntry {
+            dev_offset: 8192,
+            dn_off: 1024,
+            gu_code: SkCode::S4K,
+            dn_code: SkCode::S4K,
+            vcache_slot: 0,
+        });
+        res[1 * HY4_E + 2] = Some(GpuExpertEntry {
+            dev_offset: 8192 + SMALL,
+            dn_off: 1024,
+            gu_code: SkCode::S5K,
+            dn_code: SkCode::S5K,
+            vcache_slot: 1,
+        });
+        vc.slots[0] = VcacheSlotState::Ready { ml: 0, eid: 1 };
+        vc.slots[1] = VcacheSlotState::Ready { ml: 1, eid: 2 };
+        let mut counts = vec![0u64; 3 * HY4_E];
+        counts[0 * HY4_E + 1] = 10_000;
+        counts[1 * HY4_E + 2] = 1_000;
+        vc.seed_profile_global(&counts, &res, 2);
+        let eff_hot = vc.effective_score(0, 1);
+        let eff_skew = vc.effective_score(1, 2);
+        let long_hot = vc.long_score(0, 1);
+        let long_skew = vc.long_score(1, 2);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            eff_hot > eff_skew
+                && long_hot > 3.9
+                && long_skew < 0.5
+                && (long_hot - 4.0).abs() < 1e-3
+                && (long_skew - 0.4).abs() < 1e-3,
+            "seed_profile_global preserves cross-layer rank under 10x skew and seeds persistent long_vscore prior",
+            || format!("eff=({eff_hot},{eff_skew}) long=({long_hot},{long_skew})"),
+        )?;
+
+        let s0_before = vc.score(0, 1);
+        let l0_before = vc.long_score(0, 1);
+        vc.advance_step_tokens(4);
+        let s0_after4 = vc.score(0, 1);
+        let l0_after4 = vc.long_score(0, 1);
+        let exp_s4 = (s0_before as f64) * VCACHE_DECAY.powi(4);
+        let exp_l4 = (l0_before as f64) * VCACHE_LONG_DECAY.powi(4);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            vc.token_count() == 4
+                && ((s0_after4 as f64) - exp_s4).abs() < 1e-4
+                && ((l0_after4 as f64) - exp_l4).abs() < 1e-4,
+            "advance_step_tokens(4) applies decay.powi(4) to short and long scores and advances token_count",
+            || format!("tok={} s={s0_after4}/{exp_s4} l={l0_after4}/{exp_l4}", vc.token_count()),
+        )?;
+
+        vc.advance_step_tokens(8);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            vc.token_count() == 12,
+            "advance_step_tokens(8) advances token_count cleanly",
+            || format!("tok={}", vc.token_count()),
+        )?;
+
+        let mut vc_tok = AdaptiveVcache::new(2, 1, SMALL, 8192);
+        vc_tok.enable_wave8_policy();
+        let mut res_tok = vec![None; 2 * HY4_E];
+        vc_tok.slots[0] = VcacheSlotState::Ready { ml: 0, eid: 5 };
+        res_tok[5] = Some(GpuExpertEntry {
+            dev_offset: 8192,
+            dn_off: 1024,
+            gu_code: SkCode::S4K,
+            dn_code: SkCode::S4K,
+            vcache_slot: 0,
+        });
+        vc_tok.seed_expert(0, 5, 0.05, 2);
+        vc_tok.record_access(1, 9, 5.0);
+        for _ in 0..8 {
+            vc_tok.advance_step_tokens(8);
+        }
+        let blocked_after_halve = vc_tok.try_promote_eid_with_active(
+            1,
+            9,
+            &mut res_tok,
+            SMALL,
+            1024,
+            SkCode::S4K,
+            SkCode::S4K,
+            None,
+        );
+        vc_tok.record_access(1, 9, 5.0);
+        vc_tok.record_access(1, 9, 5.0);
+        let ok_after_rehit = vc_tok.try_promote_eid_with_active(
+            1,
+            9,
+            &mut res_tok,
+            SMALL,
+            1024,
+            SkCode::S4K,
+            SkCode::S4K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            vc_tok.token_count() == VCACHE_HIT_HALVE_TOKENS
+                && blocked_after_halve.is_none()
+                && ok_after_rehit.is_some(),
+            "token-counted access_hits halving fires at VCACHE_HIT_HALVE_TOKENS=64",
+            || format!("tok={} blk={blocked_after_halve:?} ok={ok_after_rehit:?}", vc_tok.token_count()),
+        )?;
+        checks += 4;
+    }
+
+    {
+        let mut vc = AdaptiveVcache::new_with_slots(2, vec![8192], vec![LARGE], 8192);
+        vc.enable_wave8_policy();
+        let mut res = vec![None; 2 * HY4_E];
+        vc.seed_expert(0, 10, 5.0, 4);
+        let cmd0 = vc
+            .try_promote_eid_with_active(0, 10, &mut res, SMALL, 1024, SkCode::S4K, SkCode::S4K, None)
+            .unwrap();
+        vc.complete_promotion(&cmd0, &mut res);
+        vc.set_slot_body_bytes(0, SMALL);
+
+        vc.seed_expert(1, 20, 40.0, 6);
+        let blocked_age0 = vc.try_promote_eid_with_active(
+            1,
+            20,
+            &mut res,
+            LARGE,
+            1024,
+            SkCode::S8K,
+            SkCode::S8K,
+            None,
+        );
+        for _ in 0..3 {
+            vc.advance_step();
+        }
+        let blocked_age3 = vc.try_promote_eid_with_active(
+            1,
+            20,
+            &mut res,
+            LARGE,
+            1024,
+            SkCode::S8K,
+            SkCode::S8K,
+            None,
+        );
+        vc.advance_step();
+        let reclaimed_age4 = vc.try_promote_eid_with_active(
+            1,
+            20,
+            &mut res,
+            LARGE,
+            1024,
+            SkCode::S8K,
+            SkCode::S8K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            blocked_age0.is_none()
+                && blocked_age3.is_none()
+                && reclaimed_age4
+                    .as_ref()
+                    .is_some_and(|c| c.vslot == 0 && c.evicted == Some((0, 10))),
+            "min_evict_age=4 protects freshly promoted decode slot until step_count-ready_step >= 4",
+            || format!("age0={blocked_age0:?} age3={blocked_age3:?} age4={reclaimed_age4:?}"),
+        )?;
+
+        let mut vc_den = AdaptiveVcache::new_with_slots(2, vec![8192], vec![LARGE], 8192);
+        vc_den.enable_wave8_policy();
+        vc_den.set_min_evict_age(0);
+        let mut res_den = vec![None; 2 * HY4_E];
+        vc_den.slots[0] = VcacheSlotState::Ready { ml: 0, eid: 1 };
+        res_den[1] = Some(GpuExpertEntry {
+            dev_offset: 8192,
+            dn_off: 1024,
+            gu_code: SkCode::S4K,
+            dn_code: SkCode::S4K,
+            vcache_slot: 0,
+        });
+        vc_den.set_slot_body_bytes(0, SMALL);
+        vc_den.seed_expert(0, 1, 10.0, 4);
+        vc_den.seed_expert(1, 2, 7.5, 4);
+        let density_reclaim = vc_den.try_promote_eid_with_active(
+            1,
+            2,
+            &mut res_den,
+            LARGE,
+            1024,
+            SkCode::S8K,
+            SkCode::S8K,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            11,
+            density_reclaim
+                .as_ref()
+                .is_some_and(|c| c.vslot == 0 && c.evicted == Some((0, 1))),
+            "byte_normalized_cross_class allows 6 MiB expert (score 7.5) to reclaim large slot from 3 MiB spillover (score 10.0)",
+            || format!("reclaim={density_reclaim:?}"),
+        )?;
+
+        let mut vc_sp = AdaptiveVcache::new(2, 2, SMALL, 8192);
+        vc_sp.enable_wave8_policy();
+        let tok0 = vc_sp.token_count();
+        vc_sp.begin_spec_verify();
+        vc_sp.record_spec_row_access(0, 0, 10, 1.0, None);
+        vc_sp.record_spec_row_access(1, 0, 11, 1.0, None);
+        vc_sp.record_spec_row_access(2, 0, 12, 1.0, None);
+        vc_sp.record_spec_row_access(3, 0, 13, 1.0, None);
+        let anchor_immediate = vc_sp.score(0, 10) > 0.5;
+        let pending_hidden =
+            vc_sp.score(0, 11) == 0.0 && vc_sp.score(0, 12) == 0.0 && vc_sp.score(0, 13) == 0.0;
+        vc_sp.commit_spec_verify(1);
+        let post_commit_ok = vc_sp.score(0, 11) > 0.5
+            && vc_sp.score(0, 12) == 0.0
+            && vc_sp.score(0, 13) == 0.0
+            && vc_sp.long_score(0, 12) == 0.0
+            && vc_sp.token_count() == tok0 + 2;
+        vc_sp.begin_spec_verify();
+        vc_sp.record_spec_row_access(1, 0, 14, 1.0, None);
+        vc_sp.abort_spec_verify();
+        let post_abort_ok = vc_sp.score(0, 14) == 0.0 && vc_sp.token_count() == tok0 + 2;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            12,
+            anchor_immediate && pending_hidden && post_commit_ok && post_abort_ok,
+            "begin/record/commit/abort_spec_verify isolates rejected draft rows from vcache scores and advances by 1+accepted",
+            || {
+                format!(
+                    "imm={anchor_immediate} hid={pending_hidden} com={post_commit_ok} ab={post_abort_ok}"
+                )
+            },
+        )?;
+        checks += 3;
+    }
+
+    let n_layers = 4usize;
+    let layout = [SMALL, SMALL, MID, MID, MID, LARGE, LARGE, LARGE];
+    let mut slot_offsets = Vec::with_capacity(layout.len());
+    let mut slot_caps = Vec::with_capacity(layout.len());
+    let mut cursor = 8192usize;
+    for &cap in &layout {
+        slot_offsets.push(cursor);
+        slot_caps.push(cap);
+        cursor += cap;
+    }
+    let mut exp_bytes = vec![SMALL; n_layers * HY4_E];
+    for ml in 0..n_layers {
+        for eid in 0..HY4_E {
+            exp_bytes[ml * HY4_E + eid] = if eid < 16 {
+                SMALL
+            } else if eid < 48 {
+                MID
+            } else {
+                LARGE
+            };
+        }
+    }
+    let mut vc = AdaptiveVcache::new_with_slots(n_layers, slot_offsets.clone(), slot_caps.clone(), 8192);
+    vc.enable_wave8_policy();
+    let mut res = vec![None; n_layers * HY4_E];
+    let mut inflight: Vec<VcachePromoteCmd> = Vec::new();
+    let meta_of = |ml: usize, eid: usize| -> Option<(usize, usize, SkCode, SkCode)> {
+        let bsz = exp_bytes[ml * HY4_E + eid];
+        let c = if bsz == SMALL {
+            SkCode::S4K
+        } else if bsz == MID {
+            SkCode::S5K
+        } else {
+            SkCode::S8K
+        };
+        Some((bsz, 1024, c, c))
+    };
+
+    let sim_ticks = ticks.clamp(32, 80);
+    for t in 0..sim_ticks {
+        if !inflight.is_empty() && (t % 2 == 0 || inflight.len() >= 3) {
+            let pick = rng.next_usize(inflight.len());
+            let cmd = inflight.swap_remove(pick);
+            vc.complete_promotion(&cmd, &mut res);
+            vc.set_slot_body_bytes(cmd.vslot, exp_bytes[cmd.ml * HY4_E + cmd.eid]);
+        }
+        let ml = rng.next_usize(n_layers);
+        let mut misses = Vec::new();
+        if t % 3 == 0 {
+            vc.begin_spec_verify();
+            for row in 0..4usize {
+                let eid = rng.next_usize(80);
+                let slot = res[ml * HY4_E + eid].map(|e: GpuExpertEntry| e.vcache_slot as usize);
+                vc.record_spec_row_access(row, ml, eid, 0.7, slot);
+                if row == 0 && slot.is_none() {
+                    misses.push((eid, 0.7f32));
+                }
+            }
+            let acc = rng.next_usize(4);
+            vc.commit_spec_verify(acc);
+        } else {
+            let bt = if t % 5 == 0 { 4 } else { 8 };
+            for _ in 0..6 {
+                let eid = rng.next_usize(80);
+                let slot = res[ml * HY4_E + eid].map(|e: GpuExpertEntry| e.vcache_slot as usize);
+                vc.touch_decode_hit(ml, eid, 0.8, slot);
+                if slot.is_none() {
+                    misses.push((eid, 0.8f32));
+                }
+            }
+            vc.advance_step_tokens(bt);
+        }
+        let cmds = vc.plan_layer_promotions_with_active(
+            ml,
+            &misses,
+            &mut res,
+            meta_of,
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        for cmd in cmds {
+            trace_hash = trace_hash
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((cmd.vslot as u64) << 16)
+                ^ ((cmd.ml as u64) << 8)
+                ^ (cmd.eid as u64);
+            inflight.push(cmd);
+        }
+        audit_hy4_vcache_state(
+            scenario,
+            seed,
+            100 + t,
+            &vc,
+            &res,
+            &slot_offsets,
+            &slot_caps,
+            &exp_bytes,
+            1000.0,
+        )?;
+    }
+    for cmd in inflight.drain(..) {
+        vc.complete_promotion(&cmd, &mut res);
+    }
+    audit_hy4_vcache_state(
+        scenario,
+        seed,
+        999,
+        &vc,
+        &res,
+        &slot_offsets,
+        &slot_caps,
+        &exp_bytes,
+        1000.0,
+    )?;
+    trace_hash ^= vc.token_count() ^ (vc.promotes_total << 24);
+    checks += 2;
+    Ok((checks, trace_hash))
+}
+
+fn run_hy4_w8_vram_budget_and_scratch_alias_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w8_vram_budget_and_scratch_alias_disjoint_lifetimes";
+    let mut rng = SimRng::new(seed ^ 0x4748_72A1);
+    let mut checks = 0u64;
+
+    const MIB: usize = 1024 * 1024;
+    let tracks: [(&str, usize, usize, usize); 4] = [
+        ("hy4-sq96-off", 5_754 * MIB, 0, VRAM_RESERVE_OFF_BYTES),
+        ("hy4-sq96-dfly2", 5_754 * MIB, 423 * MIB, VRAM_RESERVE_DFLY2_BYTES),
+        ("hy4-sq128-off", 7_002 * MIB, 0, VRAM_RESERVE_OFF_BYTES),
+        ("hy4-sq128-dfly2", 7_002 * MIB, 423 * MIB, VRAM_RESERVE_DFLY2_BYTES),
+    ];
+    for (ti, &(name, trunk, dfly, reserve)) in tracks.iter().enumerate() {
+        let inp = Hy4VramBudgetInput {
+            trunk_bytes: trunk,
+            dsa_kv_bytes: 768 * MIB,
+            swa_kv_bytes: 120 * MIB,
+            scratch_bytes: 310 * MIB,
+            dfly_bytes: dfly,
+            pcie_scratch_bytes: 12 * MIB,
+            cuda_runtime_reserve_bytes: reserve,
+            requested_experts_mib: 16_000,
+            peak_cap_bytes: VRAM_WATCHDOG_CAP_BYTES,
+        };
+        let plan = plan_hy4_vram_budget(&inp).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, ti as u64, "plan_hy4_vram_budget", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            ti as u64,
+            plan.projected_peak_bytes <= VRAM_SAFE_PEAK_TARGET_BYTES
+                && VRAM_DEFAULT_PEAK_CAP_BYTES == VRAM_SAFE_PEAK_TARGET_BYTES
+                && VRAM_DEFAULT_SPLIT_W_F16
+                && VRAM_RESERVE_OFF_BYTES == 436 * MIB
+                && VRAM_RESERVE_DFLY2_BYTES == 496 * MIB
+                && plan.projected_peak_bytes < VRAM_WATCHDOG_CAP_BYTES
+                && plan.watchdog_headroom_bytes == VRAM_WATCHDOG_CAP_BYTES - plan.projected_peak_bytes
+                && plan.watchdog_headroom_bytes >= 64 * MIB
+                && plan.expert_budget_bytes > 10_000 * MIB,
+            "plan_hy4_vram_budget caps all 4 Hy4 tracks <= 21,440 MiB safe target with >= 64 MiB watchdog headroom",
+            || format!("track={name} plan={plan:?}"),
+        )?;
+        checks += 1;
+    }
+
+    let over_inp = Hy4VramBudgetInput {
+        trunk_bytes: 21_200 * MIB,
+        dsa_kv_bytes: 512 * MIB,
+        swa_kv_bytes: 128 * MIB,
+        scratch_bytes: 256 * MIB,
+        dfly_bytes: 0,
+        pcie_scratch_bytes: 16 * MIB,
+        cuda_runtime_reserve_bytes: VRAM_RESERVE_OFF_BYTES,
+        requested_experts_mib: 1024,
+        peak_cap_bytes: VRAM_WATCHDOG_CAP_BYTES,
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        plan_hy4_vram_budget(&over_inp).is_err(),
+        "plan_hy4_vram_budget rejects fixed VRAM exceeding safe cap",
+        || "expected Err on over-budget input".to_string(),
+    )?;
+    checks += 1;
+
+    for &split_w_f16 in &[false, true] {
+        for &pcie_slot in &[4_890_624usize, 6_070_272usize] {
+            let layout = Hy4ScratchAliasLayout::new(
+                MAX_PREFILL_CHUNK,
+                3072,
+                64,
+                9216,
+                131_072,
+                28_311_552,
+                pcie_slot,
+                split_w_f16,
+            );
+            let verify_res = layout.verify_disjoint_lifetimes();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + (split_w_f16 as u64) * 2 + ((pcie_slot > 5_000_000) as u64),
+                verify_res.is_ok()
+                    && layout.pcie_aliased_in_qb
+                    && layout.saved_bytes >= 50 * MIB
+                    && layout.aliased_total_bytes + layout.saved_bytes == layout.unaliased_total_bytes,
+                "Hy4ScratchAliasLayout (max_nh=64) aliases PCIe scratch in QB, verifies zero overlap across all 11 phases, and saves >= 50 MiB",
+                || format!("split={split_w_f16} pcie={pcie_slot} qb_alias={} res={verify_res:?} saved={}", layout.pcie_aliased_in_qb, layout.saved_bytes),
+            )?;
+            checks += 1;
+        }
+    }
+
+    for k in 0..8u64 {
+        let split = (k & 1) == 1;
+        let max_nh = if rng.chance(1, 2) { 32 } else { 64 };
+        let pcie = rng.range_usize(2_000_000, 12_000_000);
+        let w_elems = rng.range_usize(12_000_000, 36_000_000);
+        let layout = Hy4ScratchAliasLayout::new(
+            MAX_PREFILL_CHUNK,
+            3072,
+            max_nh,
+            9216,
+            131_072,
+            w_elems,
+            pcie,
+            split,
+        );
+        let vr = layout.verify_disjoint_lifetimes();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            40 + k,
+            vr.is_ok()
+                && layout.aliased_total_bytes + layout.saved_bytes == layout.unaliased_total_bytes,
+            "randomized Hy4ScratchAliasLayout preserves disjoint lifetimes and exact byte accounting",
+            || format!("k={k} vr={vr:?}"),
+        )?;
+    }
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_hy4_w8_dfly_adaptive_controller_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w8_dfly_adaptive_controller_dst";
+    let mut rng = SimRng::new(seed ^ 0x4748_DF12);
+    let mut checks = 0u64;
+
+    let mut det = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.55,
+        true,
+    );
+    let act_det = det.plan_pre_draft(0, &[1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5], 6, DFLY_KMAX);
+    let j1_det = det.decide_after_j1(0.60, 3);
+    let j1_det_abort = det.decide_after_j1(0.40, 3);
+    let k_det = det.select_post_draft_k(&[0.80, 0.60, 0.40, 0.90]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        act_det == DflyPreDraftAction::RunDfly { k_req: 3, min_conf_j1: 0.55 }
+            && !j1_det.abort_all
+            && j1_det.lm_head_rows == 3
+            && j1_det_abort.abort_all
+            && j1_det_abort.lm_head_rows == 0
+            && k_det == 2,
+        "DflyAdaptiveController deterministic freeze preserves exact legacy threshold behavior",
+        || format!("act={act_det:?} j1={j1_det:?} ab={j1_det_abort:?} k={k_det}"),
+    )?;
+    checks += 1;
+
+    let mut ctrl = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.45,
+        false,
+    );
+    let rep_hist = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 10, 20, 30, 40, 50, 60];
+    let suf_act = ctrl.plan_pre_draft(1, &rep_hist, 70, DFLY_KMAX);
+    let suf_ok = matches!(suf_act, DflyPreDraftAction::SuffixDraft(sm) if sm.len >= 1 && sm.tokens[0] == 80);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        suf_ok && ctrl.suffix_drafts_total == 1,
+        "DflyAdaptiveController triggers SuffixDraft cascade on >=6-token repeating suffix",
+        || format!("suf_act={suf_act:?} total={}", ctrl.suffix_drafts_total),
+    )?;
+
+    ctrl.reset_slot(1);
+    for _ in 0..8 {
+        ctrl.observe_step(3, 0, &[0.55, 0.50, 0.48], 4, 48.0, 3.0, 3.6, false);
+    }
+    let skip_act = ctrl.plan_pre_draft(1, &[1, 2, 3, 4], 5, DFLY_KMAX);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        skip_act == DflyPreDraftAction::Skip && ctrl.entropy_skips_total >= 1,
+        "DflyAdaptiveController gates off drafting via entropy/zero-accept cooldown",
+        || format!("skip_act={skip_act:?} skips={}", ctrl.entropy_skips_total),
+    )?;
+
+    let mut ctrl2 = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.30,
+        false,
+    );
+    for _ in 0..6 {
+        ctrl2.observe_step(1, 1, &[0.90], 1, 30.0, 2.0, 0.3, false);
+        ctrl2.observe_step(1, 1, &[0.90], 2, 42.0, 2.0, 0.3, false);
+        ctrl2.observe_step(2, 2, &[0.90, 0.90], 3, 95.0, 2.0, 0.3, false);
+    }
+    let dec_abort_low = ctrl2.decide_after_j1(0.25, 3);
+    let dec_abort_roi = ctrl2.decide_after_j1(0.32, 3);
+    let dec_one_row = ctrl2.decide_after_j1(0.85, 3);
+    let k_hi = ctrl2.select_post_draft_k(&[0.95, 0.92, 0.90]);
+    let k_lo = ctrl2.select_post_draft_k(&[0.20, 0.95]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        dec_abort_low.abort_all
+            && dec_abort_roi.abort_all
+            && !dec_one_row.abort_all
+            && dec_one_row.lm_head_rows == 1
+            && k_hi >= 1
+            && k_lo == 0,
+        "decide_after_j1 enforces threshold abort, ROI abort, and 1-row lm_head cap; select_post_draft_k respects cost curve",
+        || format!("low={dec_abort_low:?} roi={dec_abort_roi:?} one={dec_one_row:?} k_hi={k_hi} k_lo={k_lo}"),
+    )?;
+
+    for c in 2..=4usize {
+        let thr = ctrl2.min_batched_k1_conf(c, 0.8 + rng.next_f32() * 1.5);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + c as u64,
+            thr.is_finite() && (0.45..=0.95).contains(&thr),
+            "min_batched_k1_conf returns finite clamped threshold in [0.45, 0.95]",
+            || format!("c={c} thr={thr}"),
+        )?;
+    }
+    checks += 4;
+    Ok(checks)
+}
+
+fn run_hy4_w9a_dfly_isolation_and_roi_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w9a_dfly_cost_isolation_and_batched_roi_dst";
+    let mut rng = SimRng::new(seed ^ 0x4749_DF12);
+    let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        DFLY_SINGLE_MAX_VERIFY_M == 6
+            && (DFLY_J1_SINGLE_ROW_MIN_P1 - 0.45).abs() < 1e-6
+            && DFLY_HY4_BATCHED_VERIFY_PRIOR_RATIOS[1] == 1.0
+            && DFLY_HY4_BATCHED_VERIFY_PRIOR_RATIOS[8] > DFLY_HY4_BATCHED_VERIFY_PRIOR_RATIOS[4],
+        "Wave-9A DFly2 constants match single-slot M<=6 cap and monotonic batched priors",
+        || {
+            format!(
+                "max_m={DFLY_SINGLE_MAX_VERIFY_M} p1={DFLY_J1_SINGLE_ROW_MIN_P1} priors={DFLY_HY4_BATCHED_VERIFY_PRIOR_RATIOS:?}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut ctrl = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.40,
+        false,
+    );
+    let single_ms = [0.0f32, 31.0, 41.0, 50.0, 60.0, 68.0, 76.0];
+    for _ in 0..8 {
+        for m in 1..=DFLY_SINGLE_MAX_VERIFY_M {
+            ctrl.observe_single_verify_ms(m, single_ms[m]);
+        }
+        ctrl.cost_tracker.observe_draft_ms(3.0);
+    }
+    let mut single_snap = [0u32; DFLY_SINGLE_MAX_VERIFY_M + 1];
+    for m in 1..=DFLY_SINGLE_MAX_VERIFY_M {
+        single_snap[m] = ctrl.single_cost_tracker().cost_ms(m).to_bits();
+    }
+    let batched_m4_before = ctrl.batched_cost_tracker().cost_ms(4);
+    for _ in 0..12 {
+        ctrl.observe_batched_verify_ms(4, 92.0 + rng.next_f32() * 4.0);
+        ctrl.observe_batched_verify_ms(6, 124.0 + rng.next_f32() * 4.0);
+        ctrl.observe_batched_verify_ms(8, 158.0 + rng.next_f32() * 6.0);
+        ctrl.observe_single_verify_ms(7, 210.0);
+        ctrl.observe_single_verify_ms(8, 260.0);
+    }
+    let mut single_isolated = true;
+    for m in 1..=DFLY_SINGLE_MAX_VERIFY_M {
+        if ctrl.single_cost_tracker().cost_ms(m).to_bits() != single_snap[m] {
+            single_isolated = false;
+        }
+    }
+    let batched_m4_after = ctrl.batched_cost_tracker().cost_ms(4);
+    let k_after_batch = ctrl.select_post_draft_k(&[0.86, 0.84, 0.82, 0.80, 0.78]);
+    let single_m1_before = ctrl.single_cost_tracker().cost_ms(1);
+    let batched_m1_before = ctrl.batched_cost_tracker().cost_ms(1);
+    for _ in 0..6 {
+        ctrl.observe_single_verify_ms(1, 28.0);
+    }
+    let m1_synced = ctrl.single_cost_tracker().cost_ms(1) < single_m1_before
+        && ctrl.batched_cost_tracker().cost_ms(1) < batched_m1_before
+        && (ctrl.single_cost_tracker().cost_ms(1) - ctrl.batched_cost_tracker().cost_ms(1)).abs()
+            < 1e-4;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        single_isolated
+            && batched_m4_after > batched_m4_before
+            && batched_m4_after > ctrl.single_cost_tracker().cost_ms(4) + 15.0
+            && k_after_batch >= 3
+            && m1_synced,
+        "single_cost_tracker is strictly isolated from c>=2 batched verify_ms and m>6 while m=1 anchors both trackers",
+        || {
+            format!(
+                "iso={single_isolated} bm4=({batched_m4_before:.2}->{batched_m4_after:.2}) sm4={:.2} k={k_after_batch} m1_sync={m1_synced}",
+                ctrl.single_cost_tracker().cost_ms(4)
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut j1_ctrl = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.40,
+        false,
+    );
+    for _ in 0..6 {
+        for m in 1..=DFLY_SINGLE_MAX_VERIFY_M {
+            j1_ctrl.observe_single_verify_ms(m, single_ms[m]);
+        }
+        j1_ctrl.cost_tracker.observe_draft_ms(3.0);
+    }
+    let dec_hi = j1_ctrl.decide_after_j1(0.75, 5);
+    let dec_top = j1_ctrl.decide_after_j1(0.92, 5);
+    let dec_mid = j1_ctrl.decide_after_j1(0.42, 5);
+    let mut ab_ok = true;
+    for _ in 0..3 {
+        let ab = j1_ctrl.decide_after_j1(0.20, 5);
+        if !ab.abort_all || ab.lm_head_rows != 0 {
+            ab_ok = false;
+        }
+    }
+    let skip1 = j1_ctrl.plan_pre_draft(7, &[1, 2, 3, 4], 5, DFLY_KMAX);
+    let skip2 = j1_ctrl.plan_pre_draft(7, &[1, 2, 3, 4, 5], 6, DFLY_KMAX);
+    let rec3 = j1_ctrl.plan_pre_draft(7, &[1, 2, 3, 4, 5, 6], 7, DFLY_KMAX);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        !dec_hi.abort_all
+            && dec_hi.lm_head_rows >= 2
+            && !dec_top.abort_all
+            && dec_top.lm_head_rows == 5
+            && !dec_mid.abort_all
+            && dec_mid.lm_head_rows == 1
+            && ab_ok
+            && j1_ctrl.j1_aborts_total == 3
+            && skip1 == DflyPreDraftAction::Skip
+            && skip2 == DflyPreDraftAction::Skip
+            && matches!(rec3, DflyPreDraftAction::RunDfly { k_req, .. } if k_req >= 1),
+        "decide_after_j1 graduates rows across p1>=0.45..0.92, caps to 1 row when p1<0.45, and 3 consecutive j1 aborts trigger 2-step skip + recovery",
+        || {
+            format!(
+                "hi={dec_hi:?} top={dec_top:?} mid={dec_mid:?} ab_ok={ab_ok} aborts={} s1={skip1:?} s2={skip2:?} r3={rec3:?}",
+                j1_ctrl.j1_aborts_total
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut det_ctrl = DflyAdaptiveController::new(3, 5, 0.40, true);
+    let det_disallowed = (2..=4).all(|c| !det_ctrl.allow_batched_dfly(c));
+    let mut roi_ctrl = DflyAdaptiveController::new(3, 5, 0.40, false);
+    let oob_disallowed = !roi_ctrl.allow_batched_dfly(0)
+        && !roi_ctrl.allow_batched_dfly(1)
+        && !roi_ctrl.allow_batched_dfly(5);
+    let init_allowed = (2..=4).all(|c| roi_ctrl.allow_batched_dfly(c));
+    for _ in 0..8 {
+        roi_ctrl.observe_batched_verify_ms(4, 80.0);
+    }
+    for _ in 0..5 {
+        roi_ctrl.observe_batched_spec_outcome(4, 8, 132.0, 6.0, 4, 1);
+    }
+    let bad_gain = roi_ctrl.batched_net_gain_ms_per_tok(4);
+    let mut cd_skips = 0usize;
+    for _ in 0..8 {
+        if !roi_ctrl.allow_batched_dfly(4) {
+            cd_skips += 1;
+        }
+    }
+    let clean_probe = roi_ctrl.allow_batched_dfly(4);
+    for _ in 0..6 {
+        roi_ctrl.observe_batched_spec_outcome(4, 7, 90.0, 1.5, 4, 3);
+    }
+    let good_gain = roi_ctrl.batched_net_gain_ms_per_tok(4);
+    let stays_allowed = roi_ctrl.allow_batched_dfly(4);
+    let suf_thr_ok = (2..=4).all(|c| {
+        let p = roi_ctrl.batched_suffix_min_accept(c);
+        p.is_finite() && (0.35..=0.96).contains(&p)
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        det_disallowed
+            && oob_disallowed
+            && init_allowed
+            && bad_gain < -0.05
+            && cd_skips == 8
+            && roi_ctrl.batched_dfly_roi_skips >= 8
+            && clean_probe
+            && good_gain > 0.0
+            && stays_allowed
+            && suf_thr_ok,
+        "allow_batched_dfly enforces deterministic/bounds guards, enters 8-step cooldown on negative ROI, resets on clean probe, and stays active on positive ROI",
+        || {
+            format!(
+                "det={det_disallowed} oob={oob_disallowed} init={init_allowed} bad={bad_gain:.3} cd={cd_skips} skips={} probe={clean_probe} good={good_gain:.3} stay={stays_allowed}",
+                roi_ctrl.batched_dfly_roi_skips
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_hy4_w9a_vcache_policy_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "hy4_w9a_vcache_batch_decay_budget_early_exit_dst";
+    let mut rng = SimRng::new(seed ^ 0x4749_CACE);
+    let mut checks = 0u64;
+    let mut trace_hash = 0x5A5A_99A1_u64 ^ seed;
+
+    let mut vc_w8 = AdaptiveVcache::new(2, 4, 4096, 4096);
+    vc_w8.enable_wave8_policy();
+    let mut vc_w9 = AdaptiveVcache::new(2, 4, 4096, 4096);
+    vc_w9.enable_wave9_policy();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        (vc_w8.long_decay() - VCACHE_LONG_DECAY).abs() < 1e-12
+            && (vc_w8.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+            && vc_w8.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+            && (vc_w9.long_decay() - VCACHE_LONG_DECAY).abs() < 1e-12
+            && (vc_w9.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+            && vc_w9.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+            && vc_w9.step_swap_budget() == usize::MAX
+            && vc_w9.byte_normalized_cross_class()
+            && VCACHE_PREFILL_D2D_MIN_CNT == 8,
+        "enable_wave9_policy configures non-starving Wave-9 defaults while enable_wave8_policy preserves legacy Wave-8 defaults",
+        || {
+            format!(
+                "w8=({}, {}, {}) w9=({}, {}, {}, {})",
+                vc_w8.long_decay(),
+                vc_w8.hyst_steady(),
+                vc_w8.min_evict_age(),
+                vc_w9.long_decay(),
+                vc_w9.hyst_steady(),
+                vc_w9.min_evict_age(),
+                vc_w9.step_swap_budget()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut vc_s = AdaptiveVcache::new(1, 4, 4096, 4096);
+    let mut vc_t = AdaptiveVcache::new(1, 4, 4096, 4096);
+    let mut vc_b = AdaptiveVcache::new(1, 4, 4096, 4096);
+    vc_s.enable_wave9_policy();
+    vc_t.enable_wave9_policy();
+    vc_b.enable_wave9_policy();
+    vc_s.seed_expert(0, 1, 10.0, 2);
+    vc_t.seed_expert(0, 1, 10.0, 2);
+    vc_b.seed_expert(0, 1, 10.0, 2);
+    vc_s.seed_expert_long(0, 1, 10.0);
+    vc_t.seed_expert_long(0, 1, 10.0);
+    vc_b.seed_expert_long(0, 1, 10.0);
+    let mut exp_b_short = 10.0f64;
+    let mut exp_b_long = 10.0f64;
+    let eff_exp8 = (8.0f64 / 8.0f64.sqrt()).clamp(1.0, 4.0);
+    for _ in 0..30 {
+        vc_s.advance_step_batch(8, 1);
+        vc_t.advance_step_tokens(8);
+        vc_b.advance_step_batch(8, 8);
+        exp_b_short *= VCACHE_DECAY.powf(eff_exp8);
+        exp_b_long *= VCACHE_LONG_DECAY.powi(8);
+    }
+    let single_bit_eq = vc_s.score(0, 1).to_bits() == vc_t.score(0, 1).to_bits()
+        && vc_s.long_score(0, 1).to_bits() == vc_t.long_score(0, 1).to_bits();
+    let batch_short_err = (vc_b.score(0, 1) as f64 - exp_b_short).abs();
+    let batch_long_err = (vc_b.long_score(0, 1) as f64 - exp_b_long).abs();
+    let admit_c8 = vc_b.admit_min_hits();
+    let halve_u_b = vc_b.hit_halve_units();
+    let halve_u_s = vc_s.hit_halve_units();
+    let tok_cnt_b = vc_b.token_count();
+    vc_b.set_batch_concurrency(1);
+    let c1_fast_ok = (vc_b.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_b.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_b.step_swap_budget() == usize::MAX
+        && vc_b.admit_min_hits() == VCACHE_ADMIT_MIN_HITS;
+    vc_b.set_batch_concurrency(2);
+    let c2_nonstarving_ok = (vc_b.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_b.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_b.step_swap_budget() == usize::MAX
+        && vc_b.admit_min_hits() == VCACHE_ADMIT_MIN_HITS;
+    let admit_c2 = vc_b.admit_min_hits();
+    vc_b.set_batch_concurrency(4);
+    let admit_c4 = vc_b.admit_min_hits();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        single_bit_eq
+            && batch_short_err < 1e-4
+            && batch_long_err < 1e-4
+            && vc_b.score(0, 1) > vc_t.score(0, 1) * 1.5
+            && c1_fast_ok
+            && c2_nonstarving_ok
+            && admit_c8 == VCACHE_ADMIT_MIN_HITS
+            && admit_c4 == VCACHE_ADMIT_MIN_HITS
+            && admit_c2 == VCACHE_ADMIT_MIN_HITS
+            && halve_u_b == 30
+            && halve_u_s == 240
+            && tok_cnt_b == 240,
+        "advance_step_batch matches f64 sqrt-softened decay oracle, keeps non-starving thresholds across c1/c4/c8, and scales hit_halve_units by distinct_seqs",
+        || {
+            format!(
+                "eq={single_bit_eq} err=({batch_short_err:.3e},{batch_long_err:.3e}) sc_b={:.3} sc_t={:.3} c1={c1_fast_ok} c2={c2_nonstarving_ok} admit=({admit_c2},{admit_c4},{admit_c8}) hu=({halve_u_b},{halve_u_s}) tok={tok_cnt_b}",
+                vc_b.score(0, 1),
+                vc_t.score(0, 1)
+            )
+        },
+    )?;
+    checks += 1;
+
+    let caps12: Vec<usize> = (1..=12usize).map(|k| k * 4096).collect();
+    let mut offs12 = Vec::with_capacity(12);
+    let mut off_cur12 = 4096usize;
+    for &c in &caps12 {
+        offs12.push(off_cur12);
+        off_cur12 += c;
+    }
+    let mut vc12 = AdaptiveVcache::new_with_slots(2, offs12.clone(), caps12.clone(), 4096);
+    vc12.enable_wave9_policy();
+    let mut res12: Vec<Option<GpuExpertEntry>> = vec![None; 2 * HY4_E];
+    for s in 0..12usize {
+        vc12.slots[s] = VcacheSlotState::Ready { ml: 0, eid: s };
+        res12[s] = Some(GpuExpertEntry {
+            dev_offset: offs12[s],
+            dn_off: 1024,
+            gu_code: SkCode::S4K,
+            dn_code: SkCode::S4K,
+            vcache_slot: s as i32,
+        });
+        vc12.seed_expert(0, s, 0.05, 2);
+        vc12.set_slot_body_bytes(s, caps12[s]);
+    }
+    vc12.sync_free_slots();
+    vc12.seed_expert(1, 9, 40.0, 4);
+    let cmds12 = vc12.plan_layer_promotions(
+        1,
+        &[(9, 1.0)],
+        &mut res12,
+        |_, _| Some((11 * 4096, 1024, SkCode::S8K, SkCode::S8K)),
+        1,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        15,
+        cmds12.len() == 1 && cmds12[0].vslot == 10 && cmds12[0].dev_offset == offs12[10],
+        "12-distinct-size-class vcache selects exact class slot without >8 class overflow",
+        || format!("cmds={:?}", cmds12.iter().map(|c| (c.vslot, c.dev_offset)).collect::<Vec<_>>()),
+    )?;
+    checks += 1;
+
+    let mut vc_reg = AdaptiveVcache::new(2, 1, 4096, 4096);
+    vc_reg.enable_wave9_policy();
+    vc_reg.set_step_regime(1, true);
+    let pf_regime_ok = (vc_reg.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_reg.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_reg.step_swap_budget() == usize::MAX
+        && vc_reg.admit_min_hits() == VCACHE_ADMIT_MIN_HITS;
+    vc_reg.advance_step_prefill();
+    let pf_after_adv_ok = (vc_reg.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_reg.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_reg.step_swap_budget() == usize::MAX;
+    vc_reg.set_step_regime(4, true);
+    let pf4_ok = (vc_reg.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_reg.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_reg.step_swap_budget() == usize::MAX
+        && vc_reg.admit_min_hits() == VCACHE_ADMIT_MIN_HITS;
+    vc_reg.set_step_regime(4, false);
+    let batch4_ok = (vc_reg.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_reg.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_reg.step_swap_budget() == usize::MAX
+        && vc_reg.admit_min_hits() == VCACHE_ADMIT_MIN_HITS;
+    vc_reg.set_step_regime(1, false);
+    let dec_regime_ok = (vc_reg.hyst_steady() - VCACHE_HYST_STEADY).abs() < 1e-6
+        && vc_reg.min_evict_age() == VCACHE_DEFAULT_MIN_EVICT_AGE
+        && vc_reg.step_swap_budget() == usize::MAX
+        && vc_reg.admit_min_hits() == VCACHE_ADMIT_MIN_HITS;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        16,
+        pf_regime_ok && pf_after_adv_ok && pf4_ok && batch4_ok && dec_regime_ok,
+        "set_step_regime keeps non-starving adaptation across prefill, c1, and batched decode",
+        || format!("pf={pf_regime_ok} adv={pf_after_adv_ok} pf4={pf4_ok} b4={batch4_ok} dec={dec_regime_ok}"),
+    )?;
+    checks += 1;
+
+    let mut vc_hot = AdaptiveVcache::new(2, 1, 4096, 4096);
+    vc_hot.enable_wave9_policy();
+    vc_hot.set_step_regime(1, true);
+    let mut res_hot: Vec<Option<GpuExpertEntry>> = vec![None; 2 * HY4_E];
+    vc_hot.slots[0] = VcacheSlotState::Ready { ml: 0, eid: 1 };
+    res_hot[1] = Some(GpuExpertEntry {
+        dev_offset: 4096,
+        dn_off: 1024,
+        gu_code: SkCode::S4K,
+        dn_code: SkCode::S4K,
+        vcache_slot: 0,
+    });
+    vc_hot.sync_free_slots();
+    vc_hot.seed_expert(0, 1, 20.0, 4);
+    vc_hot.record_prefill_chunk_access(0, 1, 64, Some(0));
+    vc_hot.seed_expert(1, 2, 12.0, 4);
+    let evicted_hot = vc_hot.try_promote_prefill_eid_with_active(
+        1,
+        2,
+        &mut res_hot,
+        4096,
+        1024,
+        SkCode::S4K,
+        SkCode::S4K,
+        None,
+    );
+    let hot_prefill_only = vc_hot.slot_is_prefill_only(0);
+    let mut vc_cold = AdaptiveVcache::new(2, 1, 4096, 4096);
+    vc_cold.enable_wave9_policy();
+    vc_cold.set_step_regime(1, true);
+    let mut res_cold: Vec<Option<GpuExpertEntry>> = vec![None; 2 * HY4_E];
+    vc_cold.slots[0] = VcacheSlotState::Ready { ml: 0, eid: 1 };
+    res_cold[1] = Some(GpuExpertEntry {
+        dev_offset: 4096,
+        dn_off: 1024,
+        gu_code: SkCode::S4K,
+        dn_code: SkCode::S4K,
+        vcache_slot: 0,
+    });
+    vc_cold.sync_free_slots();
+    vc_cold.seed_expert(0, 1, 20.0, 4);
+    vc_cold.record_prefill_chunk_access(0, 1, 4, Some(0));
+    vc_cold.seed_expert(1, 2, 12.0, 4);
+    let evicted_cold = vc_cold.try_promote_prefill_eid_with_active(
+        1,
+        2,
+        &mut res_cold,
+        4096,
+        1024,
+        SkCode::S4K,
+        SkCode::S4K,
+        None,
+    );
+    let cold_prefill_only = vc_cold.slot_is_prefill_only(0);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        17,
+        evicted_hot.is_some_and(|c| c.vslot == 0 && c.evicted == Some((0, 1)))
+            && hot_prefill_only
+            && evicted_cold.is_some_and(|c| c.vslot == 0 && c.evicted == Some((0, 1)))
+            && cold_prefill_only,
+        "decode slots under for_prefill=true uniformly evict at Wave-8 0.10x discount and convert to prefill-only tier",
+        || {
+            format!(
+                "hot=({:?},{hot_prefill_only}) cold=({:?},{cold_prefill_only})",
+                evicted_hot.map(|c| c.evicted),
+                evicted_cold.map(|c| c.evicted)
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut vc_bud = AdaptiveVcache::new(24, 24, 4096, 4096);
+    vc_bud.enable_wave9_policy();
+    vc_bud.set_step_swap_budget(VCACHE_STEP_SWAP_BUDGET);
+    let mut res_bud: Vec<Option<GpuExpertEntry>> = vec![None; 24 * HY4_E];
+    for s in 0..24usize {
+        let idx = s * HY4_E;
+        vc_bud.slots[s] = VcacheSlotState::Ready { ml: s, eid: 0 };
+        res_bud[idx] = Some(GpuExpertEntry {
+            dev_offset: 4096 + s * 4096,
+            dn_off: 1024,
+            gu_code: SkCode::S4K,
+            dn_code: SkCode::S4K,
+            vcache_slot: s as i32,
+        });
+        vc_bud.seed_expert(s, 0, 0.1, 2);
+    }
+    vc_bud.sync_free_slots();
+    let free_after_fill = vc_bud.n_free_slots();
+    let unadmitted = vc_bud.plan_layer_promotions(
+        0,
+        &[(5, 1.0)],
+        &mut res_bud,
+        |_, _| Some((4096, 1024, SkCode::S4K, SkCode::S4K)),
+        2,
+    );
+    let mut total_planned = 0usize;
+    let mut post_cap_cmds = 0usize;
+    for ml in 0..24usize {
+        vc_bud.seed_expert(ml, 7, 50.0, 4);
+        let cmds = vc_bud.plan_layer_promotions(
+            ml,
+            &[(7, 1.0)],
+            &mut res_bud,
+            |_, _| Some((4096, 1024, SkCode::S4K, SkCode::S4K)),
+            1,
+        );
+        if total_planned >= VCACHE_STEP_SWAP_BUDGET {
+            post_cap_cmds += cmds.len();
+        }
+        total_planned += cmds.len();
+    }
+    let used_at_cap = vc_bud.step_swaps_used();
+    let rem_at_cap = vc_bud.remaining_step_swap_budget();
+    vc_bud.reset_step_swap_budget();
+    let rem_after_reset = vc_bud.remaining_step_swap_budget();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        free_after_fill == 0
+            && unadmitted.is_empty()
+            && total_planned == VCACHE_STEP_SWAP_BUDGET
+            && used_at_cap == VCACHE_STEP_SWAP_BUDGET
+            && rem_at_cap == 0
+            && post_cap_cmds == 0
+            && rem_after_reset == VCACHE_STEP_SWAP_BUDGET,
+        "Wave-9 vcache enforces n_free_slots==0 early exit, global step_swap_budget=16 cap across layers, and clean budget reset",
+        || {
+            format!(
+                "free={free_after_fill} unad={} tot={total_planned} used={used_at_cap} rem={rem_at_cap} post={post_cap_cmds} reset={rem_after_reset}",
+                unadmitted.len()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let caps = vec![4096usize, 8192, 12288, 16384];
+    let offs = vec![4096usize, 8192, 16384, 28672];
+    let mut vc_rat = AdaptiveVcache::new_with_slots(1, offs, caps.clone(), 4096);
+    let body_cases = [0usize, 3072, 12288, 20000];
+    let mut ratio_ok = true;
+    for (s, (&cap, &bb)) in caps.iter().zip(body_cases.iter()).enumerate() {
+        vc_rat.set_slot_body_bytes(s, bb);
+        let exp = (bb.clamp(1, cap) as f32) / (cap as f32);
+        if vc_rat.slot_byte_ratio(s).to_bits() != exp.to_bits() {
+            ratio_ok = false;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        ratio_ok && vc_rat.slot_byte_ratio(99) == 1.0,
+        "precomputed slot_byte_ratio matches exact clamped body_bytes/cap bit-for-bit across edge sizes",
+        || format!("ratio_ok={ratio_ok}"),
+    )?;
+    checks += 1;
+
+    const SMALL: usize = 4096;
+    const MID: usize = 8192;
+    const LARGE: usize = 12288;
+    let n_layers = 4usize;
+    let slot_caps = vec![
+        SMALL, SMALL, SMALL, SMALL, MID, MID, MID, MID, LARGE, LARGE, LARGE, LARGE,
+    ];
+    let mut slot_offsets = Vec::with_capacity(slot_caps.len());
+    let mut cur = 8192usize;
+    for &c in &slot_caps {
+        slot_offsets.push(cur);
+        cur += c;
+    }
+    let mut exp_bytes = vec![SMALL; n_layers * HY4_E];
+    for ml in 0..n_layers {
+        for eid in 0..HY4_E {
+            exp_bytes[ml * HY4_E + eid] = if eid < 20 {
+                SMALL
+            } else if eid < 48 {
+                MID
+            } else {
+                LARGE
+            };
+        }
+    }
+    let mut vc =
+        AdaptiveVcache::new_with_slots(n_layers, slot_offsets.clone(), slot_caps.clone(), 8192);
+    vc.enable_wave9_policy();
+    vc.set_step_swap_budget(3);
+    let mut res = vec![None; n_layers * HY4_E];
+    let mut inflight: Vec<VcachePromoteCmd> = Vec::new();
+    let meta_of = |ml: usize, eid: usize| -> Option<(usize, usize, SkCode, SkCode)> {
+        let bsz = exp_bytes[ml * HY4_E + eid];
+        let c = if bsz == SMALL {
+            SkCode::S4K
+        } else if bsz == MID {
+            SkCode::S5K
+        } else {
+            SkCode::S8K
+        };
+        Some((bsz, 1024, c, c))
+    };
+
+    let sim_ticks = ticks.clamp(32, 80);
+    for t in 0..sim_ticks {
+        if !inflight.is_empty() && (t % 2 == 0 || inflight.len() >= 3) {
+            let pick = rng.next_usize(inflight.len());
+            let cmd = inflight.swap_remove(pick);
+            vc.complete_promotion(&cmd, &mut res);
+            vc.set_slot_body_bytes(cmd.vslot, exp_bytes[cmd.ml * HY4_E + cmd.eid]);
+        }
+        let ml = rng.next_usize(n_layers);
+        let mut misses = Vec::new();
+        if t % 3 == 0 {
+            let seqs = 2 + rng.next_usize(3);
+            let rows = (seqs * 2).min(8);
+            vc.begin_spec_verify();
+            for row in 0..rows {
+                let eid = rng.next_usize(80);
+                let slot = res[ml * HY4_E + eid].map(|e: GpuExpertEntry| e.vcache_slot as usize);
+                vc.record_spec_row_access(row, ml, eid, 0.75, slot);
+                if row < seqs && slot.is_none() {
+                    misses.push((eid, 0.75f32));
+                }
+            }
+            let mask = ((1u32 << seqs) - 1) | ((rng.next_u64() as u32) & ((1u32 << rows) - 1));
+            let committed = (mask.count_ones() as usize).max(seqs);
+            vc.commit_spec_rows_mask_batch(mask, committed, seqs);
+        } else {
+            let seqs = match t % 4 {
+                0 => 1,
+                1 => 4,
+                _ => 8,
+            };
+            for _ in 0..6 {
+                let eid = rng.next_usize(80);
+                let slot = res[ml * HY4_E + eid].map(|e: GpuExpertEntry| e.vcache_slot as usize);
+                vc.touch_decode_hit(ml, eid, 0.8, slot);
+                if slot.is_none() {
+                    misses.push((eid, 0.8f32));
+                }
+            }
+            vc.advance_step_batch(seqs, seqs);
+        }
+        let cmds = vc.plan_layer_promotions_with_active(
+            ml,
+            &misses,
+            &mut res,
+            meta_of,
+            VPROM_MAX_PER_LAYER,
+            None,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + t,
+            vc.step_swaps_used() <= vc.step_swap_budget(),
+            "Wave-9 vcache never exceeds configured step_swap_budget in chaotic mixed-batch DST",
+            || format!("t={t} used={} bud={}", vc.step_swaps_used(), vc.step_swap_budget()),
+        )?;
+        for cmd in cmds {
+            trace_hash = trace_hash
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((cmd.vslot as u64) << 16)
+                ^ ((cmd.ml as u64) << 8)
+                ^ (cmd.eid as u64);
+            inflight.push(cmd);
+        }
+        let expected_free = vc
+            .slots
+            .iter()
+            .filter(|st| matches!(st, VcacheSlotState::Free))
+            .count();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + t,
+            vc.n_free_slots() == expected_free,
+            "AdaptiveVcache n_free_slots stays exact at every tick",
+            || format!("t={t} tracked={} actual={expected_free}", vc.n_free_slots()),
+        )?;
+        audit_hy4_vcache_state(
+            scenario,
+            seed,
+            300 + t,
+            &vc,
+            &res,
+            &slot_offsets,
+            &slot_caps,
+            &exp_bytes,
+            1000.0,
+        )?;
+    }
+    for cmd in inflight.drain(..) {
+        vc.complete_promotion(&cmd, &mut res);
+    }
+    audit_hy4_vcache_state(
+        scenario,
+        seed,
+        999,
+        &vc,
+        &res,
+        &slot_offsets,
+        &slot_caps,
+        &exp_bytes,
+        1000.0,
+    )?;
+    trace_hash ^= vc.token_count() ^ (vc.promotes_total << 24) ^ (vc.n_free_slots() as u64);
+    checks += 3;
+    Ok((checks, trace_hash))
+}
+
+fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
+    seed: u64,
+    exhaustive: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w8_fast_moe_downrow_prefill_engram_pool_rowpool_diff";
+    let mut rng = SimRng::new(seed ^ 0x4748_E001);
+    let mut checks = 0u64;
+
+    const POP: usize = 40;
+    let arena = Hy4ExpertArena::from_synthetic_limit(
+        1,
+        POP,
+        SkCode::S4K,
+        SkCode::S6K,
+        seed ^ 0x8A12_3456_789A_BCDE,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "synthetic arena", e))?;
+    let ref_pool = MoePool::new(4);
+
+    let thread_counts: &[usize] = if exhaustive { &[4, 8, 12] } else { &[8, 12] };
+    for &nt in thread_counts {
+        let pool = FastMoePool::new(nt);
+        let nact_cases: &[usize] = if exhaustive { &[6, 12, 24, 30, 36] } else { &[12, 30, 36] };
+        let m_cases: &[usize] = if exhaustive { &[1, 3, 5, 8, 16] } else { &[1, 5, 8] };
+        for &nact in nact_cases {
+            for &m in m_cases {
+                let eff_nact = nact.min(m * HY4_TOPK);
+                let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+                let mut eids = vec![-1i32; m * HY4_TOPK];
+                let mut ew = vec![0.0f32; m * HY4_TOPK];
+                for u in 0..eff_nact {
+                    let t = u % m;
+                    let s = u / m;
+                    eids[t * HY4_TOPK + s] = (u % POP) as i32;
+                    ew[t * HY4_TOPK + s] = 0.08 + 0.01 * ((u % 5) as f32);
+                }
+                for t in 0..m {
+                    for s in 0..HY4_TOPK {
+                        if eids[t * HY4_TOPK + s] < 0 && s < 4 {
+                            eids[t * HY4_TOPK + s] = (s % eff_nact.max(1)) as i32;
+                            ew[t * HY4_TOPK + s] = 0.12 + 0.02 * (s as f32);
+                        }
+                    }
+                }
+                for &hi in &[true, false] {
+                    let mut out_a = vec![0.0f32; m * HY4_D];
+                    let mut out_b = vec![0.0f32; m * HY4_D];
+                    let mut out_ref = vec![0.0f32; m * HY4_D];
+                    pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_a, hi, 2);
+                    pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_b, hi, 2);
+                    ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, hi, 2);
+                    let diff = rel_l2_f32(&out_a, &out_ref);
+                    let tol = if hi { 1e-4 } else { 5e-4 };
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((nt << 12) | (nact << 6) | (m << 1) | (hi as usize)) as u64,
+                        out_a.iter().all(|v| v.is_finite())
+                            && out_a
+                                .iter()
+                                .zip(&out_b)
+                                .all(|(a, b)| a.to_bits() == b.to_bits())
+                            && diff <= tol,
+                        "FastMoePool DownRowPlan(128)/LPT/units_per_exp={12,6}/WholeExpert is bit-deterministic and matches MoePool",
+                        || format!("nt={nt} nact={eff_nact} m={m} hi={hi} diff={diff:.3e} tol={tol:.3e}"),
+                    )?;
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    let pool12 = FastMoePool::new(12);
+    let prefill_ms: &[usize] = if exhaustive { &[257, 516, 1032] } else { &[257, 516] };
+    for &m in prefill_ms {
+        let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+        let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+        let mut eids = vec![-1i32; m * HY4_TOPK];
+        let mut ew = vec![0.0f32; m * HY4_TOPK];
+        for t in 0..m {
+            for s in 0..4usize {
+                eids[t * HY4_TOPK + s] = ((t * 7 + s * 5) % POP) as i32;
+                ew[t * HY4_TOPK + s] = 0.25;
+            }
+        }
+        let mut out_f32 = vec![0.0f32; m * HY4_D];
+        let mut out_f16 = vec![0.0f32; m * HY4_D];
+        let mut out_ref = vec![0.0f32; m * HY4_D];
+        pool12.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_f32, false, 2);
+        pool12.forward_layer_f16(&arena, 0, m, &z_f16, &eids, &ew, &mut out_f16, false, 2);
+        ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, false, 2);
+        let diff_f32 = rel_l2_f32(&out_f32, &out_ref);
+        let diff_f16 = rel_l2_f32(&out_f16, &out_ref);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            500 + m as u64,
+            out_f32.iter().all(|v| v.is_finite())
+                && out_f16.iter().all(|v| v.is_finite())
+                && diff_f32 <= 5e-4
+                && diff_f16 <= 1.5e-2,
+            "FastMoePool fused prefill (M=4 dot_unpacked_4r_m + single-pass W_down + 2048 lock buckets) matches MoePool",
+            || format!("m={m} diff_f32={diff_f32:.3e} diff_f16={diff_f16:.3e}"),
+        )?;
+        checks += 1;
+    }
+
+    {
+        let n_pages = 3u64;
+        let n_rows = n_pages * ENGRAM_ROWS_PER_PAGE;
+        let mut shard = vec![0u8; (1 + n_pages as usize) * STRATA_PAGE_SIZE];
+        shard[0..8].copy_from_slice(&STRATA_MAGIC);
+        shard[8..12].copy_from_slice(&1u32.to_le_bytes());
+        shard[12..14].copy_from_slice(&(StrataProfile::EngramShard as u16).to_le_bytes());
+        shard[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+        for r in 0..n_rows as usize {
+            let pg = r / (ENGRAM_ROWS_PER_PAGE as usize);
+            let ip = r % (ENGRAM_ROWS_PER_PAGE as usize);
+            let off = STRATA_PAGE_SIZE + pg * STRATA_PAGE_SIZE + ip * ENGRAM_ROW_BYTES;
+            let sc = 0.05f32 + rng.next_f32() * 0.5;
+            shard[off..off + 4].copy_from_slice(&sc.to_le_bytes());
+            for k in 0..ENGRAM_ROW_DIM {
+                shard[off + 4 + k] = rng.next_u8();
+            }
+        }
+        let sec4_sha = sha256(&shard[STRATA_PAGE_SIZE..]);
+        let s4_hdr = 0x10 + 4 * 64;
+        shard[s4_hdr..s4_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+        shard[s4_hdr + 8..s4_hdr + 16]
+            .copy_from_slice(&(n_pages * STRATA_PAGE_SIZE as u64).to_le_bytes());
+        shard[s4_hdr + 16..s4_hdr + 48].copy_from_slice(&sec4_sha);
+
+        let seeded_row = 11u64;
+        let mut trunk = vec![0u8; 2 * STRATA_PAGE_SIZE];
+        trunk[0..8].copy_from_slice(&STRATA_MAGIC);
+        trunk[8..12].copy_from_slice(&1u32.to_le_bytes());
+        trunk[12..14].copy_from_slice(&(StrataProfile::Tiered as u16).to_le_bytes());
+        trunk[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+        trunk[0x190..0x1B0].copy_from_slice(&sec4_sha);
+        let s2_hdr = 0x10 + 2 * 64;
+        trunk[s2_hdr..s2_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+        trunk[s2_hdr + 8..s2_hdr + 16].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+        let s2 = &mut trunk[STRATA_PAGE_SIZE..2 * STRATA_PAGE_SIZE];
+        s2[0..4].copy_from_slice(b"ENGR");
+        s2[4..8].copy_from_slice(&8u32.to_le_bytes());
+        s2[8..12].copy_from_slice(&1u32.to_le_bytes());
+        s2[12..16].copy_from_slice(&(ENGRAM_ROW_BYTES as u32).to_le_bytes());
+        s2[16..48].copy_from_slice(&sec4_sha);
+        s2[64..72].copy_from_slice(&seeded_row.to_le_bytes());
+        s2[72..76].copy_from_slice(&0u32.to_le_bytes());
+        let seed_off = STRATA_PAGE_SIZE + (seeded_row as usize) * ENGRAM_ROW_BYTES;
+        s2[128..128 + ENGRAM_ROW_BYTES]
+            .copy_from_slice(&shard[seed_off..seed_off + ENGRAM_ROW_BYTES]);
+
+        let sh_g = TempFileGuard::new("hy4_w8_eng_sh", seed, "strata");
+        let tr_g = TempFileGuard::new("hy4_w8_eng_tr", seed, "strata");
+        std::fs::write(sh_g.path(), &shard)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "write shard", e.to_string()))?;
+        std::fs::write(tr_g.path(), &trunk)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "write trunk", e.to_string()))?;
+        let tr_sf = StrataFile::open(tr_g.path())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 601, "open trunk", e))?;
+        let reader = EngramReader::open(sh_g.path(), Some(&tr_sf))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 602, "open reader", e))?;
+
+        let local_pool = EngramFetchPool::new();
+        let n_cases: &[usize] = if exhaustive { &[16, 255, 256, 512, 4096] } else { &[16, 255, 256, 512] };
+        for &n in n_cases {
+            let rids: Vec<u64> = (0..n)
+                .map(|i| {
+                    if i % 13 == 0 {
+                        seeded_row
+                    } else {
+                        rng.next_usize(n_rows as usize) as u64
+                    }
+                })
+                .collect();
+            let mut ref_out = vec![0u8; n * ENGRAM_ROW_BYTES];
+            let ref_st = reader
+                .fetch_raw(&rids, &mut ref_out)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 610, "fetch_raw", e))?;
+            for &mt in &[1usize, 4, 8] {
+                let mut got_a = vec![0u8; n * ENGRAM_ROW_BYTES];
+                let mut got_b = vec![0u8; n * ENGRAM_ROW_BYTES];
+                let st_a = local_pool
+                    .fetch_raw_parallel(&reader, &rids, &mut got_a, mt)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 611, "pool fetch", e))?;
+                let st_b = fetch_engram_raw_parallel(&reader, &rids, &mut got_b, mt)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 612, "shared fetch", e))?;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((n << 4) | mt) as u64,
+                    got_a == ref_out
+                        && got_b == ref_out
+                        && st_a.lookups == ref_st.lookups
+                        && st_a.seed_hits == ref_st.seed_hits
+                        && st_a.fsdax_misses == ref_st.fsdax_misses
+                        && st_b.seed_hits == ref_st.seed_hits
+                        && st_b.fsdax_misses == ref_st.fsdax_misses,
+                    "EngramFetchPool and fetch_engram_raw_parallel match fetch_raw bit-exact across n and threads",
+                    || format!("n={n} mt={mt} ref={ref_st:?} a={st_a:?} b={st_b:?}"),
+                )?;
+            }
+        }
+        let mut bad_rids = vec![seeded_row; 512];
+        bad_rids[300] = n_rows + 5;
+        let mut bad_out = vec![0u8; 512 * ENGRAM_ROW_BYTES];
+        let e1 = fetch_engram_raw_parallel(&reader, &bad_rids, &mut bad_out, 8);
+        let e2 = fetch_engram_raw_parallel(&reader, &bad_rids, &mut bad_out, 8);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            650,
+            e1.is_err() && e1.as_ref().err() == e2.as_ref().err(),
+            "fetch_engram_raw_parallel returns deterministic Err on out-of-range row_id",
+            || format!("e1={e1:?} e2={e2:?}"),
+        )?;
+        checks += 3;
+    }
+
+    {
+        let unused_lazy = RowPool::new(12);
+        drop(unused_lazy);
+        let pool12 = RowPool::new(12);
+        let nrows = 259usize;
+        let ncols = 32usize;
+        let w: Vec<f32> = (0..nrows * ncols).map(|_| rng.signed_f32(1.0)).collect();
+        let x: Vec<f32> = (0..ncols).map(|_| rng.signed_f32(1.0)).collect();
+        let got = Mutex::new(vec![0.0f64; nrows]);
+        let cov = Mutex::new(vec![0u32; nrows]);
+        pool12.par_rows(nrows, |r0, r1| {
+            let mut local = Vec::with_capacity(r1 - r0);
+            for r in r0..r1 {
+                let mut s = 0.0f64;
+                for c in 0..ncols {
+                    s += (w[r * ncols + c] as f64) * (x[c] as f64);
+                }
+                local.push(s);
+            }
+            let mut g = got.lock().unwrap();
+            let mut cv = cov.lock().unwrap();
+            for (i, v) in local.into_iter().enumerate() {
+                g[r0 + i] = v;
+                cv[r0 + i] += 1;
+            }
+        });
+        let g = got.into_inner().unwrap();
+        let cv = cov.into_inner().unwrap();
+        let mut ok = cv.iter().all(|&c| c == 1);
+        for r in 0..nrows {
+            let mut exp = 0.0f64;
+            for c in 0..ncols {
+                exp += (w[r * ncols + c] as f64) * (x[c] as f64);
+            }
+            if (g[r] - exp).abs() > 1e-12 {
+                ok = false;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            700,
+            ok,
+            "lazy OnceLock RowPool::new(12) covers every row exactly once and matches pure-f64 oracle",
+            || "RowPool(12) coverage or oracle mismatch".to_string(),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(
+    seed: u64,
+    exhaustive: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff";
+    let mut rng = SimRng::new(seed ^ 0x4749_F160);
+    let mut checks = 0u64;
+
+    const POP: usize = 48;
+    let code_pairs: &[(SkCode, SkCode)] = if exhaustive {
+        &[
+            (SkCode::S4K, SkCode::S6K),
+            (SkCode::S3K, SkCode::S8K),
+            (SkCode::S1_5, SkCode::S4K),
+        ]
+    } else {
+        &[(SkCode::S4K, SkCode::S6K)]
+    };
+
+    let pool1 = FastMoePool::new(1);
+    let pool12 = FastMoePool::new(12);
+    let ref_pool = MoePool::new(4);
+
+    for (pi, &(gu_code, dn_code)) in code_pairs.iter().enumerate() {
+        let arena = Hy4ExpertArena::from_synthetic_limit(
+            1,
+            POP,
+            gu_code,
+            dn_code,
+            seed ^ 0x9A16_0001u64.wrapping_add((pi as u64) * 0x101),
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, pi as u64, "synthetic arena", e))?;
+
+        for &m in &[1usize, 4] {
+            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+            let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+            let mut eids = vec![-1i32; m * HY4_TOPK];
+            let mut ew = vec![0.0f32; m * HY4_TOPK];
+            for t in 0..m {
+                for s in 0..4usize {
+                    eids[t * HY4_TOPK + s] = ((t * 5 + s * 3) % POP) as i32;
+                    ew[t * HY4_TOPK + s] = 0.15 + 0.03 * (s as f32);
+                }
+            }
+            for &hi in &[true, false] {
+                let mut ref1_f32 = vec![0.0f32; m * HY4_D];
+                let mut out1_f32_to_f16 = vec![0xDEADu16; m * HY4_D];
+                pool1.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut ref1_f32, hi, 2);
+                pool1.forward_layer_f32_out_f16(
+                    &arena,
+                    0,
+                    m,
+                    &z,
+                    &eids,
+                    &ew,
+                    &mut out1_f32_to_f16,
+                    hi,
+                    2,
+                );
+                let exact_f32_1t = ref1_f32
+                    .iter()
+                    .zip(&out1_f32_to_f16)
+                    .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+
+                let mut ref1_f16 = vec![0.0f32; m * HY4_D];
+                let mut out1_f16_to_f16 = vec![0xDEADu16; m * HY4_D];
+                pool1.forward_layer_f16(&arena, 0, m, &z_f16, &eids, &ew, &mut ref1_f16, hi, 2);
+                pool1.forward_layer_f16_out_f16(
+                    &arena,
+                    0,
+                    m,
+                    &z_f16,
+                    &eids,
+                    &ew,
+                    &mut out1_f16_to_f16,
+                    hi,
+                    2,
+                );
+                let exact_f16_1t = ref1_f16
+                    .iter()
+                    .zip(&out1_f16_to_f16)
+                    .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+
+                let mut ref12_f32 = vec![0.0f32; m * HY4_D];
+                let mut out12_a = vec![0xDEADu16; m * HY4_D];
+                let mut out12_b = vec![0xBEEFu16; m * HY4_D];
+                pool12.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut ref12_f32, hi, 2);
+                pool12.forward_layer_f32_out_f16(&arena, 0, m, &z, &eids, &ew, &mut out12_a, hi, 2);
+                pool12.forward_layer_f32_out_f16(&arena, 0, m, &z, &eids, &ew, &mut out12_b, hi, 2);
+                let dec12_a: Vec<f32> = out12_a.iter().map(|&h| fp16_to_fp32(h)).collect();
+                let diff12 = rel_l2_f32(&dec12_a, &ref12_f32);
+
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((pi << 8) | (m << 2) | (hi as usize)) as u64,
+                    exact_f32_1t
+                        && exact_f16_1t
+                        && out12_a == out12_b
+                        && dec12_a.iter().all(|v| v.is_finite())
+                        && diff12 < 5e-4,
+                    "FastMoePool decode forward_layer_{f32,f16}_out_f16 is 0-ULP exact on 1T and deterministic (<5e-4) on 12T",
+                    || format!("pi={pi} m={m} hi={hi} ex=({exact_f32_1t},{exact_f16_1t}) det={} diff12={diff12:.3e}", out12_a == out12_b),
+                )?;
+                checks += 1;
+            }
+        }
+
+        let m_mask = 4usize;
+        let z_mask: Vec<f32> = (0..m_mask * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+        let z_mask_f16: Vec<u16> = z_mask.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+        let eids_mask = vec![-1i32; m_mask * HY4_TOPK];
+        let ew_mask = vec![0.0f32; m_mask * HY4_TOPK];
+        let mut out_mask_1 = vec![0xDEADu16; m_mask * HY4_D];
+        let mut out_mask_12 = vec![0xBEEFu16; m_mask * HY4_D];
+        pool1.forward_layer_f32_out_f16(
+            &arena,
+            0,
+            m_mask,
+            &z_mask,
+            &eids_mask,
+            &ew_mask,
+            &mut out_mask_1,
+            false,
+            2,
+        );
+        pool12.forward_layer_f16_out_f16(
+            &arena,
+            0,
+            m_mask,
+            &z_mask_f16,
+            &eids_mask,
+            &ew_mask,
+            &mut out_mask_12,
+            false,
+            2,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + pi as u64,
+            out_mask_1.iter().all(|&h| h == 0) && out_mask_12.iter().all(|&h| h == 0),
+            "FastMoePool masked nact=0 zeroes all FP16 outputs on 1T and 12T",
+            || format!("pi={pi} non_zero_1={} non_zero_12={}", out_mask_1.iter().filter(|&&h| h != 0).count(), out_mask_12.iter().filter(|&&h| h != 0).count()),
+        )?;
+        checks += 1;
+
+        let m_pf = 300usize;
+        let z_pf: Vec<f32> = (0..m_pf * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+        let z_pf_f16: Vec<u16> = z_pf.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+        let mut eids_pf = vec![-1i32; m_pf * HY4_TOPK];
+        let mut ew_pf = vec![0.0f32; m_pf * HY4_TOPK];
+        for t in 0..m_pf {
+            eids_pf[t * HY4_TOPK] = (t % 4) as i32;
+            ew_pf[t * HY4_TOPK] = 0.40;
+            if t < 64 {
+                eids_pf[t * HY4_TOPK + 1] = (4 + (t % 10)) as i32;
+                ew_pf[t * HY4_TOPK + 1] = 0.35;
+            }
+            if t < 18 {
+                eids_pf[t * HY4_TOPK + 2] = (14 + (t % 6)) as i32;
+                ew_pf[t * HY4_TOPK + 2] = 0.25;
+            }
+        }
+        let mut pf1_f32 = vec![0.0f32; m_pf * HY4_D];
+        let mut pf1_f32_out_f16 = vec![0xDEADu16; m_pf * HY4_D];
+        pool1.forward_layer_f32(&arena, 0, m_pf, &z_pf, &eids_pf, &ew_pf, &mut pf1_f32, false, 2);
+        pool1.forward_layer_f32_out_f16(
+            &arena,
+            0,
+            m_pf,
+            &z_pf,
+            &eids_pf,
+            &ew_pf,
+            &mut pf1_f32_out_f16,
+            false,
+            2,
+        );
+        let pf_exact_1t = pf1_f32
+            .iter()
+            .zip(&pf1_f32_out_f16)
+            .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+
+        let mut pf12_f32 = vec![0.0f32; m_pf * HY4_D];
+        let mut pf12_f16 = vec![0.0f32; m_pf * HY4_D];
+        let mut pf12_f32_out_f16 = vec![0xDEADu16; m_pf * HY4_D];
+        let mut pf12_f16_out_f16_a = vec![0xDEADu16; m_pf * HY4_D];
+        let mut pf12_f16_out_f16_b = vec![0xBEEFu16; m_pf * HY4_D];
+        let mut pf_ref = vec![0.0f32; m_pf * HY4_D];
+        pool12.forward_layer_f32(&arena, 0, m_pf, &z_pf, &eids_pf, &ew_pf, &mut pf12_f32, false, 2);
+        pool12.forward_layer_f16(
+            &arena,
+            0,
+            m_pf,
+            &z_pf_f16,
+            &eids_pf,
+            &ew_pf,
+            &mut pf12_f16,
+            false,
+            2,
+        );
+        pool12.forward_layer_f32_out_f16(
+            &arena,
+            0,
+            m_pf,
+            &z_pf,
+            &eids_pf,
+            &ew_pf,
+            &mut pf12_f32_out_f16,
+            false,
+            2,
+        );
+        pool12.forward_layer_f16_out_f16(
+            &arena,
+            0,
+            m_pf,
+            &z_pf_f16,
+            &eids_pf,
+            &ew_pf,
+            &mut pf12_f16_out_f16_a,
+            false,
+            2,
+        );
+        pool12.forward_layer_f16_out_f16(
+            &arena,
+            0,
+            m_pf,
+            &z_pf_f16,
+            &eids_pf,
+            &ew_pf,
+            &mut pf12_f16_out_f16_b,
+            false,
+            2,
+        );
+        ref_pool.forward_layer(&arena, 0, m_pf, &z_pf, &eids_pf, &ew_pf, &mut pf_ref, false, 2);
+
+        let dec_f32_out: Vec<f32> = pf12_f32_out_f16.iter().map(|&h| fp16_to_fp32(h)).collect();
+        let dec_f16_out: Vec<f32> = pf12_f16_out_f16_a.iter().map(|&h| fp16_to_fp32(h)).collect();
+        let diff_f32_ref = rel_l2_f32(&pf12_f32, &pf_ref);
+        let diff_f32_out = rel_l2_f32(&dec_f32_out, &pf12_f32);
+        let diff_f16_out = rel_l2_f32(&dec_f16_out, &pf12_f16);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + pi as u64,
+            pf_exact_1t
+                && pf12_f16_out_f16_a == pf12_f16_out_f16_b
+                && dec_f32_out.iter().all(|v| v.is_finite())
+                && dec_f16_out.iter().all(|v| v.is_finite())
+                && diff_f32_ref < 5e-4
+                && diff_f32_out < 5e-4
+                && diff_f16_out < 5e-4,
+            "FastMoePool t=300 tiled prefill (m=3, 6..7, 75 experts) and FP16-out match MoePool and 1T 0-ULP oracle",
+            || {
+                format!(
+                    "pi={pi} ex1t={pf_exact_1t} det={} ref={diff_f32_ref:.3e} f32_out={diff_f32_out:.3e} f16_out={diff_f16_out:.3e}",
+                    pf12_f16_out_f16_a == pf12_f16_out_f16_b
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn f32_order_key(x: f32) -> u32 {
+    let bits = x.to_bits();
+    if (bits >> 31) != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+fn oracle_radix22_topk_groups(scores: &[f32], n_top: usize) -> Vec<usize> {
+    let n = scores.len();
+    if n_top == 0 || n == 0 {
+        return Vec::new();
+    }
+    if n <= n_top {
+        return (0..n).collect();
+    }
+    let keys: Vec<u32> = scores.iter().map(|&s| f32_order_key(s)).collect();
+    let mut hist0 = [0usize; 2048];
+    for &k in &keys {
+        hist0[(k >> 21) as usize] += 1;
+    }
+    let mut rem = n_top;
+    let mut top11 = 0u32;
+    for b in (0..2048usize).rev() {
+        let c = hist0[b];
+        if c >= rem {
+            top11 = b as u32;
+            break;
+        }
+        rem -= c;
+    }
+    let mut hist1 = [0usize; 2048];
+    for &k in &keys {
+        if (k >> 21) == top11 {
+            hist1[((k >> 10) & 0x7FF) as usize] += 1;
+        }
+    }
+    let mut mid11 = 0u32;
+    for b in (0..2048usize).rev() {
+        let c = hist1[b];
+        if c >= rem {
+            mid11 = b as u32;
+            break;
+        }
+        rem -= c;
+    }
+    let pivot22 = (top11 << 11) | mid11;
+    let mut selected = Vec::with_capacity(n_top);
+    let mut eq_bucket: Vec<(u32, usize)> = Vec::new();
+    for (g, &k) in keys.iter().enumerate() {
+        let hi22 = k >> 10;
+        if hi22 > pivot22 {
+            selected.push(g);
+        } else if hi22 == pivot22 {
+            eq_bucket.push((k, g));
+        }
+    }
+    eq_bucket.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let need = n_top.saturating_sub(selected.len());
+    for &(_, g) in eq_bucket.iter().take(need) {
+        selected.push(g);
+    }
+    selected.sort_unstable();
+    selected
+}
+
+fn oracle_pool_group_f64(
+    ivg_rows: &[&[f64]],
+    ape: &[f64],
+    knw: &[f64],
+    g: usize,
+    idx_dim: usize,
+    rms_eps: f64,
+    theta: f64,
+) -> Vec<f64> {
+    assert_eq!(ivg_rows.len(), 4);
+    let mut acc = vec![0.0f64; idx_dim];
+    for d in 0..idx_dim {
+        let mut l = [0.0f64; 4];
+        let mut mx = f64::NEG_INFINITY;
+        for j in 0..4 {
+            let v = ivg_rows[j][idx_dim + d] + ape[j * idx_dim + d];
+            l[j] = v;
+            if v > mx {
+                mx = v;
+            }
+        }
+        let mut s = 0.0f64;
+        for j in 0..4 {
+            l[j] = (l[j] - mx).exp();
+            s += l[j];
+        }
+        let mut wv = 0.0f64;
+        for j in 0..4 {
+            wv += (l[j] / s) * ivg_rows[j][d];
+        }
+        acc[d] = wv;
+    }
+    let mut normed = oracle_rmsnorm_f64(&acc, knw, rms_eps);
+    if idx_dim >= 128 {
+        oracle_rope64_f64(&mut normed[64..128], 4 * g, theta);
+    }
+    normed
+}
+
+fn run_hy4_w9_dsa_indexer_oracle_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "hy4_w9_dsa_indexer_oracle_dst";
+    let mut rng = SimRng::new(seed ^ 0x5739_3141_4453_4131);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let fold_u64 = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let special_vals: [f32; 14] = [
+        -1.0e6,
+        -2.5,
+        -1.0,
+        -1.0e-38,
+        -0.0,
+        0.0,
+        1.0e-38,
+        0.25,
+        1.0,
+        1.0 + f32::EPSILON,
+        1.0 + 2.0 * f32::EPSILON,
+        2.5,
+        1.0e3,
+        1.0e6,
+    ];
+    let mut order_bijection_ok = true;
+    for i in 0..special_vals.len() {
+        for j in 0..special_vals.len() {
+            let a = special_vals[i];
+            let b = special_vals[j];
+            if a.total_cmp(&b) != f32_order_key(a).cmp(&f32_order_key(b)) {
+                order_bijection_ok = false;
+            }
+        }
+    }
+    let mut adv_scores = vec![0.0f32; 96];
+    let tie_val = (rng.next_f64() * 2.0 - 1.0) as f32;
+    for (g, s) in adv_scores.iter_mut().enumerate() {
+        *s = match g % 7 {
+            0 => tie_val,
+            1 => f32::from_bits(tie_val.to_bits().wrapping_add((g & 3) as u32)),
+            2 => -0.0,
+            3 => 0.0,
+            _ => (rng.next_f64() * 4.0 - 2.0) as f32,
+        };
+    }
+    let n_top_adv = 17usize;
+    let mut ref_scored: Vec<(f32, usize)> = adv_scores
+        .iter()
+        .enumerate()
+        .map(|(g, &s)| (s, g))
+        .collect();
+    ref_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut ref_top: Vec<usize> = ref_scored.iter().take(n_top_adv).map(|&(_, g)| g).collect();
+    ref_top.sort_unstable();
+    let radix_top = oracle_radix22_topk_groups(&adv_scores, n_top_adv);
+    for &g in &radix_top {
+        fold_u64(&mut trace_hash, g as u64);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        order_bijection_ok && radix_top == ref_top,
+        "2-pass 11-bit IEEE-754 radix select matches attn.rs total_cmp + ascending group tie-break across +/-0, ULP neighbors, and boundary ties",
+        || format!("bij={order_bijection_ok} radix={radix_top:?} ref={ref_top:?}"),
+    )?;
+    checks += 1;
+
+    let cases: [(usize, usize, usize, usize, usize); 2] = [
+        (4, 8, 4, 3, 16),
+        (4, 24, 80 + ((seed as usize) % 4) * 4, 4, 16),
+    ];
+    let d_k = 16usize;
+    let d_v = 12usize;
+    let attn_scale = 1.0 / (d_k as f64).sqrt();
+    for (ci, &(kpool, index_topk, p0, tile_u, _)) in cases.iter().enumerate() {
+        let bq = 32usize;
+        let max_pos = p0 + bq - 1;
+        let total_kv = max_pos + 1;
+        let max_grp = max_pos / kpool;
+        let n_top = index_topk / kpool - 1;
+        let sink = -0.35 + 0.2 * (ci as f64) + 0.05 * rng.next_f64();
+
+        let mut kv_k = vec![vec![0.0f64; d_k]; total_kv];
+        let mut kv_v = vec![vec![0.0f64; d_v]; total_kv];
+        for kp in 0..total_kv {
+            for d in 0..d_k {
+                kv_k[kp][d] = (rng.next_f64() - 0.5) * 0.8;
+            }
+            for d in 0..d_v {
+                kv_v[kp][d] = (rng.next_f64() - 0.5) * 1.2;
+            }
+        }
+        let mut q_vecs = vec![vec![0.0f64; d_k]; bq];
+        for q in 0..bq {
+            for d in 0..d_k {
+                q_vecs[q][d] = (rng.next_f64() - 0.5) * 0.8;
+            }
+        }
+        let needle_grp = if max_grp > 2 { 1usize } else { 0usize };
+        let decoy_grp = if max_grp > 3 { 2usize } else { 0usize };
+        for d in 0..d_k {
+            kv_k[needle_grp * kpool][d] = 2.5;
+            kv_k[decoy_grp * kpool][d] = 2.5;
+        }
+        for d in 0..d_v {
+            kv_v[needle_grp * kpool][d] = 9.0;
+            kv_v[decoy_grp * kpool][d] = -9.0;
+        }
+        for d in 0..d_k {
+            q_vecs[bq - 1][d] = 1.5;
+        }
+
+        let mut per_q_ref_keys: Vec<Vec<usize>> = Vec::with_capacity(bq);
+        let mut per_q_selected_grps: Vec<Vec<usize>> = Vec::with_capacity(bq);
+        let mut g_bits = vec![0u32; max_grp + 1];
+        for q in 0..bq {
+            let pos = p0 + q;
+            let grp = pos / kpool;
+            if grp <= n_top {
+                per_q_ref_keys.push((0..=pos).collect());
+                let grps: Vec<usize> = (0..=grp).collect();
+                for &g in &grps {
+                    g_bits[g] |= 1u32 << q;
+                }
+                per_q_selected_grps.push(grps);
+            } else {
+                let mut scores = vec![0.0f32; grp];
+                let tie_s = 0.75f32;
+                for g in 0..grp {
+                    scores[g] = if g == needle_grp {
+                        4.0
+                    } else if g == decoy_grp {
+                        -4.0
+                    } else if g % 5 == 0 {
+                        tie_s
+                    } else {
+                        (rng.next_f64() * 2.0 - 1.0) as f32
+                    };
+                }
+                let mut scored: Vec<(f32, usize)> =
+                    scores.iter().enumerate().map(|(g, &s)| (s, g)).collect();
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut kl = Vec::with_capacity(index_topk);
+                let mut grps = oracle_radix22_topk_groups(&scores, n_top);
+                let mut ref_grps: Vec<usize> =
+                    scored.iter().take(n_top).map(|&(_, g)| g).collect();
+                ref_grps.sort_unstable();
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    10 + (ci as u64) * 40 + q as u64,
+                    grps == ref_grps,
+                    "per-query radix top-k matches attn.rs sort_by in 32-query block",
+                    || format!("ci={ci} q={q} grps={grps:?} ref={ref_grps:?}"),
+                )?;
+                checks += 1;
+                for &(_, g) in scored.iter().take(n_top) {
+                    for j in 0..kpool {
+                        kl.push(g * kpool + j);
+                    }
+                }
+                for p_own in (grp * kpool)..=pos {
+                    kl.push(p_own);
+                }
+                grps.push(grp);
+                grps.sort_unstable();
+                grps.dedup();
+                for &g in &grps {
+                    g_bits[g] |= 1u32 << q;
+                }
+                per_q_ref_keys.push(kl);
+                per_q_selected_grps.push(grps);
+            }
+        }
+
+        let mut union_u: Vec<usize> = Vec::new();
+        let mut u_masks: Vec<u32> = Vec::new();
+        for (g, &mask) in g_bits.iter().enumerate() {
+            if mask != 0 {
+                union_u.push(g);
+                u_masks.push(mask);
+            }
+        }
+        let u_strict_asc = union_u.windows(2).all(|w| w[0] < w[1]);
+        fold_u64(&mut trace_hash, union_u.len() as u64);
+
+        let eval_tiled_union = |masks: &[u32]| -> (Vec<Vec<f64>>, Vec<BTreeSet<usize>>) {
+            let mut out = vec![vec![0.0f64; d_v]; bq];
+            let mut active_sets = vec![BTreeSet::new(); bq];
+            for q in 0..bq {
+                let pos = p0 + q;
+                let mut m_run = sink;
+                let mut l_run = 1.0f64;
+                let mut acc = vec![0.0f64; d_v];
+                let mut u0 = 0usize;
+                while u0 < union_u.len() {
+                    let u1 = (u0 + tile_u).min(union_u.len());
+                    let mut tile_scores = Vec::with_capacity((u1 - u0) * kpool);
+                    let mut tile_kps = Vec::with_capacity((u1 - u0) * kpool);
+                    let mut tile_max = f64::NEG_INFINITY;
+                    for u in u0..u1 {
+                        let g = union_u[u];
+                        let q_active = ((masks[u] >> q) & 1) != 0;
+                        for j in 0..kpool {
+                            let kp = g * kpool + j;
+                            let sc = if q_active && kp <= pos {
+                                active_sets[q].insert(kp);
+                                let mut dot = 0.0f64;
+                                for d in 0..d_k {
+                                    dot += q_vecs[q][d] * kv_k[kp][d];
+                                }
+                                dot * attn_scale
+                            } else {
+                                f64::NEG_INFINITY
+                            };
+                            if sc > tile_max {
+                                tile_max = sc;
+                            }
+                            tile_scores.push(sc);
+                            tile_kps.push(kp);
+                        }
+                    }
+                    let m_new = m_run.max(tile_max);
+                    let alpha = (m_run - m_new).exp();
+                    l_run *= alpha;
+                    for v in &mut acc {
+                        *v *= alpha;
+                    }
+                    for (&sc, &kp) in tile_scores.iter().zip(tile_kps.iter()) {
+                        if sc.is_finite() {
+                            let p = (sc - m_new).exp();
+                            l_run += p;
+                            for d in 0..d_v {
+                                acc[d] += p * kv_v[kp][d];
+                            }
+                        }
+                    }
+                    m_run = m_new;
+                    u0 = u1;
+                }
+                for d in 0..d_v {
+                    out[q][d] = acc[d] / l_run;
+                }
+            }
+            (out, active_sets)
+        };
+
+        let (union_out, union_sets) = eval_tiled_union(&u_masks);
+        let mut max_abs_err = 0.0f64;
+        let mut exact_sets_ok = true;
+        for q in 0..bq {
+            let ref_set: BTreeSet<usize> = per_q_ref_keys[q].iter().copied().collect();
+            if ref_set != union_sets[q] {
+                exact_sets_ok = false;
+            }
+            let mut max_s = sink;
+            let mut logits = Vec::with_capacity(per_q_ref_keys[q].len());
+            for &kp in &per_q_ref_keys[q] {
+                let mut dot = 0.0f64;
+                for d in 0..d_k {
+                    dot += q_vecs[q][d] * kv_k[kp][d];
+                }
+                let s = dot * attn_scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                logits.push((kp, s));
+            }
+            let mut denom = (sink - max_s).exp();
+            let mut ref_acc = vec![0.0f64; d_v];
+            for &(kp, s) in &logits {
+                let p = (s - max_s).exp();
+                denom += p;
+                for d in 0..d_v {
+                    ref_acc[d] += p * kv_v[kp][d];
+                }
+            }
+            for d in 0..d_v {
+                let r_val = ref_acc[d] / denom;
+                let err = (union_out[q][d] - r_val).abs();
+                if err > max_abs_err {
+                    max_abs_err = err;
+                }
+            }
+        }
+        let mut neg_path_detected = true;
+        if let Some(u_decoy) = union_u.iter().position(|&g| g == decoy_grp) {
+            if ((u_masks[u_decoy] >> (bq - 1)) & 1) == 0 {
+                let mut bad_masks = u_masks.clone();
+                bad_masks[u_decoy] |= 1u32 << (bq - 1);
+                let (bad_out, _) = eval_tiled_union(&bad_masks);
+                let bad_diff = (0..d_v)
+                    .map(|d| (bad_out[bq - 1][d] - union_out[bq - 1][d]).abs())
+                    .fold(0.0f64, f64::max);
+                neg_path_detected = bad_diff > 1e-2;
+            }
+        } else if let Some(u_needle) = union_u.iter().position(|&g| g == needle_grp) {
+            let mut bad_masks = u_masks.clone();
+            bad_masks[u_needle] &= !(1u32 << (bq - 1));
+            let (bad_out, _) = eval_tiled_union(&bad_masks);
+            let bad_diff = (0..d_v)
+                .map(|d| (bad_out[bq - 1][d] - union_out[bq - 1][d]).abs())
+                .fold(0.0f64, f64::max);
+            neg_path_detected = bad_diff > 1e-2;
+        }
+        let needle_recalled = per_q_selected_grps[bq - 1].contains(&needle_grp);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + ci as u64,
+            u_strict_asc && exact_sets_ok && max_abs_err < 1e-12 && needle_recalled && neg_path_detected,
+            "32-query block-union + u_masks tiled sparse FA2 is algebraically equivalent to attn.rs:226-374 with 100% needle recall",
+            || {
+                format!(
+                    "ci={ci} asc={u_strict_asc} sets={exact_sets_ok} err={max_abs_err:.3e} needle={needle_recalled} neg={neg_path_detected}"
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    let want_splits = 8usize;
+    let split_grps: Vec<usize> = (0..11usize).map(|i| i * 3 + 1).collect();
+    let own_grp = 40usize;
+    let split_pos = own_grp * 4 + ((seed as usize) & 3);
+    let mut split_kps: Vec<usize> = Vec::new();
+    for &g in &split_grps {
+        for j in 0..4 {
+            split_kps.push(g * 4 + j);
+        }
+    }
+    for kp in (own_grp * 4)..=split_pos {
+        split_kps.push(kp);
+    }
+    let sk_max_kp = split_pos + 1;
+    let mut sk_k = vec![vec![0.0f64; d_k]; sk_max_kp];
+    let mut sk_v = vec![vec![0.0f64; d_v]; sk_max_kp];
+    for kp in 0..sk_max_kp {
+        for d in 0..d_k {
+            sk_k[kp][d] = (rng.next_f64() - 0.5) * 0.9;
+        }
+        for d in 0..d_v {
+            sk_v[kp][d] = (rng.next_f64() - 0.5) * 1.1;
+        }
+    }
+    let sk_q: Vec<f64> = (0..d_k).map(|_| (rng.next_f64() - 0.5) * 0.9).collect();
+    let sk_sink = -0.25f64;
+    let run_fixed_splits = |kps: &[usize]| -> Vec<f64> {
+        let mut part_m = vec![f64::NEG_INFINITY; want_splits];
+        let mut part_l = vec![0.0f64; want_splits];
+        let mut part_acc = vec![vec![0.0f64; d_v]; want_splits];
+        let n_k = kps.len();
+        for sp in 0..want_splits {
+            let lo = (sp * n_k) / want_splits;
+            let hi = ((sp + 1) * n_k) / want_splits;
+            if lo >= hi {
+                continue;
+            }
+            let mut ms = f64::NEG_INFINITY;
+            let mut scs = Vec::with_capacity(hi - lo);
+            for &kp in &kps[lo..hi] {
+                let mut dot = 0.0f64;
+                for d in 0..d_k {
+                    dot += sk_q[d] * sk_k[kp][d];
+                }
+                let s = dot * attn_scale;
+                if s > ms {
+                    ms = s;
+                }
+                scs.push((kp, s));
+            }
+            let mut ls = 0.0f64;
+            let mut acc = vec![0.0f64; d_v];
+            for &(kp, s) in &scs {
+                let p = (s - ms).exp();
+                ls += p;
+                for d in 0..d_v {
+                    acc[d] += p * sk_v[kp][d];
+                }
+            }
+            part_m[sp] = ms;
+            part_l[sp] = ls;
+            part_acc[sp] = acc;
+        }
+        let mut m_all = sk_sink;
+        for &ms in &part_m {
+            if ms > m_all {
+                m_all = ms;
+            }
+        }
+        let mut l_all = (sk_sink - m_all).exp();
+        let mut out = vec![0.0f64; d_v];
+        for sp in 0..want_splits {
+            if part_l[sp] > 0.0 {
+                let w = (part_m[sp] - m_all).exp();
+                l_all += part_l[sp] * w;
+                for d in 0..d_v {
+                    out[d] += part_acc[sp][d] * w;
+                }
+            }
+        }
+        for d in 0..d_v {
+            out[d] /= l_all;
+        }
+        out
+    };
+    let sp_out_a = run_fixed_splits(&split_kps);
+    let sp_out_b = run_fixed_splits(&split_kps);
+    let mut sp_ref_m = sk_sink;
+    let mut sp_logits = Vec::with_capacity(split_kps.len());
+    for &kp in &split_kps {
+        let mut dot = 0.0f64;
+        for d in 0..d_k {
+            dot += sk_q[d] * sk_k[kp][d];
+        }
+        let s = dot * attn_scale;
+        if s > sp_ref_m {
+            sp_ref_m = s;
+        }
+        sp_logits.push((kp, s));
+    }
+    let mut sp_ref_l = (sk_sink - sp_ref_m).exp();
+    let mut sp_ref = vec![0.0f64; d_v];
+    for &(kp, s) in &sp_logits {
+        let p = (s - sp_ref_m).exp();
+        sp_ref_l += p;
+        for d in 0..d_v {
+            sp_ref[d] += p * sk_v[kp][d];
+        }
+    }
+    for v in &mut sp_ref {
+        *v /= sp_ref_l;
+    }
+    let sp_err = (0..d_v)
+        .map(|d| (sp_out_a[d] - sp_ref[d]).abs())
+        .fold(0.0f64, f64::max);
+    let sp_bit_eq = sp_out_a
+        .iter()
+        .zip(sp_out_b.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        120,
+        sp_err < 1e-12 && sp_bit_eq && sp_out_a.iter().all(|v| v.is_finite()),
+        "fixed want_splits=8 sparse split-K merge matches single-pass pure-f64 oracle and is bit-exact deterministic",
+        || format!("err={sp_err:.3e} bit_eq={sp_bit_eq}"),
+    )?;
+    checks += 1;
+
+    let q8_n = 128usize;
+    let q8_k = 128usize;
+    let q8_bytes = q8_n * 4 + q8_n * q8_k;
+    let mut q8_scales = vec![0.0f32; q8_n];
+    let mut q8_qs = vec![0i8; q8_n * q8_k];
+    for r in 0..q8_n {
+        q8_scales[r] = ((rng.next_f64() * 0.04) + 0.002) as f32;
+        for c in 0..q8_k {
+            q8_qs[r * q8_k + c] = ((rng.next_u64() % 255) as i32 - 127) as i8;
+        }
+    }
+    let mut q8_raw = Vec::with_capacity(q8_bytes);
+    for &sc in &q8_scales {
+        q8_raw.extend_from_slice(&sc.to_le_bytes());
+    }
+    for &q in &q8_qs {
+        q8_raw.push(q as u8);
+    }
+    let x_q8: Vec<f64> = (0..q8_k).map(|_| (rng.next_f64() - 0.5) * 1.5).collect();
+    let mut q8_max_err = 0.0f64;
+    for r in 0..q8_n {
+        let sc = f32::from_le_bytes(q8_raw[r * 4..(r + 1) * 4].try_into().unwrap()) as f64;
+        let row_off = q8_n * 4 + r * q8_k;
+        let mut dot_raw = 0.0f64;
+        let mut dot_ref = 0.0f64;
+        for c in 0..q8_k {
+            let qi = (q8_raw[row_off + c] as i8) as f64;
+            dot_raw += qi * x_q8[c];
+            dot_ref += (q8_scales[r] as f64) * (q8_qs[r * q8_k + c] as f64) * x_q8[c];
+        }
+        let err = (dot_raw * sc - dot_ref).abs();
+        if err > q8_max_err {
+            q8_max_err = err;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        125,
+        q8_raw.len() == 16_896 && q8_max_err < 1e-12,
+        "Q8_ROW [scales: N*f32][qs: N*K*i8] 16,896-byte layout matches pure-f64 dequantized matvec",
+        || format!("len={} err={q8_max_err:.3e}", q8_raw.len()),
+    )?;
+    checks += 1;
+
+    let idx_dim = 128usize;
+    let rms_eps = 1.0e-5f64;
+    let theta = 1.0e6f64;
+    let ape: Vec<f64> = (0..4 * idx_dim)
+        .map(|_| (rng.next_f64() - 0.5) * 0.4)
+        .collect();
+    let knw: Vec<f64> = (0..idx_dim)
+        .map(|_| 0.8 + rng.next_f64() * 0.4)
+        .collect();
+    let n_phys_blocks = 64usize;
+    let mut free_blocks: Vec<usize> = (0..n_phys_blocks).collect();
+    for i in (1..n_phys_blocks).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        free_blocks.swap(i, j);
+    }
+    let mut phys_kpool = vec![vec![0.0f64; idx_dim]; n_phys_blocks * 4];
+    let mut ref_counts = vec![0usize; n_phys_blocks];
+
+    struct PagedIdxSeq {
+        block_table: Vec<usize>,
+        len: usize,
+        ivg_tail: [[f64; 256]; 4],
+        oracle_ivg: Vec<Vec<f64>>,
+    }
+
+    let make_ivg_row = |rng: &mut SimRng| -> Vec<f64> {
+        (0..2 * idx_dim)
+            .map(|_| (rng.next_f64() - 0.5) * 1.5)
+            .collect()
+    };
+
+    let alloc_block = |free: &mut Vec<usize>, rcs: &mut [usize]| -> usize {
+        let b = free.pop().expect("physical KV block available");
+        rcs[b] = 1;
+        b
+    };
+
+    let append_token = |seq: &mut PagedIdxSeq,
+                        row: Vec<f64>,
+                        free: &mut Vec<usize>,
+                        rcs: &mut [usize],
+                        kpool_mem: &mut [Vec<f64>]| {
+        let pos = seq.len;
+        let blk_idx = pos >> 4;
+        if blk_idx >= seq.block_table.len() {
+            let pb = alloc_block(free, rcs);
+            seq.block_table.push(pb);
+        } else if rcs[seq.block_table[blk_idx]] > 1 {
+            let old_pb = seq.block_table[blk_idx];
+            let new_pb = alloc_block(free, rcs);
+            for sg in 0..4 {
+                let copied = kpool_mem[old_pb * 4 + sg].clone();
+                kpool_mem[new_pb * 4 + sg] = copied;
+            }
+            rcs[old_pb] -= 1;
+            seq.block_table[blk_idx] = new_pb;
+        }
+        let slot = pos & 3;
+        seq.ivg_tail[slot].copy_from_slice(&row);
+        seq.oracle_ivg.push(row);
+        seq.len += 1;
+        if (seq.len & 3) == 0 {
+            let g = (seq.len >> 2) - 1;
+            let phys_grp = (seq.block_table[g >> 2] << 2) + (g & 3);
+            let rows_ref: [&[f64]; 4] = [
+                &seq.ivg_tail[0],
+                &seq.ivg_tail[1],
+                &seq.ivg_tail[2],
+                &seq.ivg_tail[3],
+            ];
+            kpool_mem[phys_grp] =
+                oracle_pool_group_f64(&rows_ref, &ape, &knw, g, idx_dim, rms_eps, theta);
+        }
+    };
+
+    let mut seq0 = PagedIdxSeq {
+        block_table: Vec::new(),
+        len: 0,
+        ivg_tail: [[0.0f64; 256]; 4],
+        oracle_ivg: Vec::new(),
+    };
+    let prefill_len = 23 + ((seed as usize) % 13);
+    for _ in 0..prefill_len {
+        let row = make_ivg_row(&mut rng);
+        append_token(&mut seq0, row, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+    }
+
+    let fork_seq = |src: &PagedIdxSeq,
+                    prefix_len: usize,
+                    free: &mut Vec<usize>,
+                    rcs: &mut [usize],
+                    kpool_mem: &mut [Vec<f64>]|
+     -> PagedIdxSeq {
+        let n_full_blocks = prefix_len >> 4;
+        let rem = prefix_len & 15;
+        let mut bt = Vec::with_capacity(n_full_blocks + usize::from(rem > 0));
+        for bi in 0..n_full_blocks {
+            let pb = src.block_table[bi];
+            rcs[pb] += 1;
+            bt.push(pb);
+        }
+        if rem > 0 {
+            let old_pb = src.block_table[n_full_blocks];
+            let new_pb = alloc_block(free, rcs);
+            let full_grps_in_blk = rem >> 2;
+            for sg in 0..full_grps_in_blk {
+                let copied = kpool_mem[old_pb * 4 + sg].clone();
+                kpool_mem[new_pb * 4 + sg] = copied;
+            }
+            bt.push(new_pb);
+        }
+        let mut tail = [[0.0f64; 256]; 4];
+        let base_tail = prefix_len & !3;
+        for j in 0..(prefix_len & 3) {
+            tail[j].copy_from_slice(&src.oracle_ivg[base_tail + j]);
+        }
+        PagedIdxSeq {
+            block_table: bt,
+            len: prefix_len,
+            ivg_tail: tail,
+            oracle_ivg: src.oracle_ivg[..prefix_len].to_vec(),
+        }
+    };
+
+    let mut seq1 = fork_seq(&seq0, 16, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+    let mut seq2 = fork_seq(&seq0, 19, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+
+    for _ in 0..17 {
+        let r0 = make_ivg_row(&mut rng);
+        let r1 = make_ivg_row(&mut rng);
+        let r2 = make_ivg_row(&mut rng);
+        append_token(&mut seq0, r0, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+        append_token(&mut seq1, r1, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+        append_token(&mut seq2, r2, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+    }
+
+    for round in 0..12usize {
+        let k_draft = 1 + ((rng.next_u64() as usize) % 5);
+        let accepted = (rng.next_u64() as usize) % (k_draft + 1);
+        let saved_len = seq2.len;
+        let saved_tail = seq2.ivg_tail;
+        let saved_oracle_len = seq2.oracle_ivg.len();
+        let saved_n_blocks = seq2.block_table.len();
+        let mut draft_rows = Vec::with_capacity(k_draft);
+        for _ in 0..k_draft {
+            let r = make_ivg_row(&mut rng);
+            draft_rows.push(r.clone());
+            append_token(&mut seq2, r, &mut free_blocks, &mut ref_counts, &mut phys_kpool);
+        }
+        let committed_len = saved_len + accepted;
+        let keep_blocks = (committed_len + 15) >> 4;
+        while seq2.block_table.len() > keep_blocks.max(saved_n_blocks) {
+            if let Some(pb) = seq2.block_table.pop() {
+                ref_counts[pb] -= 1;
+                if ref_counts[pb] == 0 {
+                    free_blocks.push(pb);
+                }
+            }
+        }
+        seq2.len = committed_len;
+        seq2.oracle_ivg.truncate(saved_oracle_len + accepted);
+        let commit_tail_base = committed_len & !3;
+        if commit_tail_base == (saved_len & !3) {
+            seq2.ivg_tail = saved_tail;
+            for p in saved_len..committed_len {
+                seq2.ivg_tail[p & 3].copy_from_slice(&draft_rows[p - saved_len]);
+            }
+        } else {
+            for p in commit_tail_base..committed_len {
+                seq2.ivg_tail[p & 3].copy_from_slice(&seq2.oracle_ivg[p]);
+            }
+        }
+        let bonus_row = make_ivg_row(&mut rng);
+        append_token(
+            &mut seq2,
+            bonus_row,
+            &mut free_blocks,
+            &mut ref_counts,
+            &mut phys_kpool,
+        );
+        fold_u64(&mut trace_hash, ((round as u64) << 16) | (seq2.len as u64));
+    }
+
+    let verify_seq = |seq: &PagedIdxSeq, kpool_mem: &[Vec<f64>]| -> (bool, bool) {
+        let n_grps = seq.len >> 2;
+        let mut pooled_ok = true;
+        for g in 0..n_grps {
+            let phys_grp = (seq.block_table[g >> 2] << 2) + (g & 3);
+            let rows_ref: [&[f64]; 4] = [
+                &seq.oracle_ivg[4 * g],
+                &seq.oracle_ivg[4 * g + 1],
+                &seq.oracle_ivg[4 * g + 2],
+                &seq.oracle_ivg[4 * g + 3],
+            ];
+            let exp = oracle_pool_group_f64(&rows_ref, &ape, &knw, g, idx_dim, rms_eps, theta);
+            let got = &kpool_mem[phys_grp];
+            if got.len() != exp.len()
+                || got
+                    .iter()
+                    .zip(exp.iter())
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                pooled_ok = false;
+                break;
+            }
+        }
+        let mut tail_ok = true;
+        let base_t = seq.len & !3;
+        for j in 0..(seq.len & 3) {
+            if seq.ivg_tail[j]
+                .iter()
+                .zip(seq.oracle_ivg[base_t + j].iter())
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                tail_ok = false;
+                break;
+            }
+        }
+        (pooled_ok, tail_ok)
+    };
+
+    let (p0_ok, t0_ok) = verify_seq(&seq0, &phys_kpool);
+    let (p1_ok, t1_ok) = verify_seq(&seq1, &phys_kpool);
+    let (p2_ok, t2_ok) = verify_seq(&seq2, &phys_kpool);
+    let shared_blk0_ok = seq0.block_table[0] == seq1.block_table[0]
+        && seq0.block_table[0] == seq2.block_table[0]
+        && ref_counts[seq0.block_table[0]] == 3;
+    let diverged_blk1_ok = seq0.block_table[1] != seq1.block_table[1]
+        && seq0.block_table[1] != seq2.block_table[1]
+        && seq1.block_table[1] != seq2.block_table[1];
+    fold_u64(
+        &mut trace_hash,
+        phys_kpool[seq2.block_table[0] << 2][0].to_bits(),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        140,
+        p0_ok && t0_ok && p1_ok && t1_ok && p2_ok && t2_ok && shared_blk0_ok && diverged_blk1_ok,
+        "KV_BLOCK_SIZE=16 -> 4 groups/block phys_grp mapping, radix prefix sharing (aligned & unaligned), and pos&3 d_idx_ivg_tail speculative rollback match unpaged oracle bit-exactly",
+        || {
+            format!(
+                "s0=({p0_ok},{t0_ok}) s1=({p1_ok},{t1_ok}) s2=({p2_ok},{t2_ok}) shared={shared_blk0_ok} div={diverged_blk1_ok}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
+fn run_hy4_w10a_dfly_and_vram_alias_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "hy4_w10a_dfly_slope2_graduated_j1_cold_guard_and_vram_alias_dst";
+    let mut rng = SimRng::new(seed ^ 0x474A_10A1);
+    let mut checks = 0u64;
+    let mut trace_hash = 0x5A10_474Au64 ^ seed;
+    let fold_u64 = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x1000_0000_01B3);
+    };
+
+    let ctrl_def = DflyLoopCtrl::default();
+    let out_def = DflyLoopOut::default();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        DFLY_TOPN_CANDS == 64
+            && DFLY_WAVE10_BASE_MAX_K == 3
+            && DFLY_LOOP_CTRL_BYTES == 48
+            && core::mem::size_of::<DflyLoopCtrl>() == 48
+            && DFLY_LOOP_OUT_BYTES == 3680
+            && core::mem::size_of::<DflyLoopOut>() == 3680
+            && DFLY_LOOP_OUT_GREEDY_BYTES == 64
+            && ctrl_def.u_draws.iter().all(|&u| u < 0.0)
+            && out_def.stop_flag == 0
+            && out_def.draft_n == 0
+            && (DFLY_HY4_VERIFY_PRIOR_RATIOS[2] - 1.38).abs() < 1e-6
+            && (DFLY_HY4_SHARE_SLOPE_CURVE[2] - 1.00).abs() < 1e-6
+            && (2..VERIFY_COST_MAX_M)
+                .all(|k| DFLY_HY4_SHARE_SLOPE_CURVE[k + 1] > DFLY_HY4_SHARE_SLOPE_CURVE[k]),
+        "Wave-10 DFly2 loop ABI (48 B ctrl / 3680 B out / 64 B greedy prefix) and empirical priors match contract",
+        || {
+            format!(
+                "topn={DFLY_TOPN_CANDS} ctrl={DFLY_LOOP_CTRL_BYTES} out={DFLY_LOOP_OUT_BYTES}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut ctrl_96 = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.30,
+        false,
+    );
+    let mut ctrl_128 = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.30,
+        false,
+    );
+    for _ in 0..3 {
+        ctrl_96.observe_single_verify_ms(1, 29.64);
+        ctrl_96.observe_single_verify_ms(2, 40.014);
+        ctrl_128.observe_single_verify_ms(1, 37.65);
+        ctrl_128.observe_single_verify_ms(2, 54.216);
+    }
+    let s2_96 = (ctrl_96.single_cost_tracker().ema_ms[2] / ctrl_96.single_cost_tracker().ema_ms[1]
+        - 1.0)
+        .clamp(0.22, 0.45);
+    let s2_128 = (ctrl_128.single_cost_tracker().ema_ms[2]
+        / ctrl_128.single_cost_tracker().ema_ms[1]
+        - 1.0)
+        .clamp(0.22, 0.45);
+    let mut slope_ok = (s2_96 - 0.35).abs() < 1e-4 && (s2_128 - 0.44).abs() < 1e-4;
+    for k in 3..=VERIFY_COST_MAX_M {
+        let exp96 = 1.0 + s2_96 * DFLY_HY4_SHARE_SLOPE_CURVE[k];
+        let exp128 = 1.0 + s2_128 * DFLY_HY4_SHARE_SLOPE_CURVE[k];
+        let got96 = ctrl_96.single_cost_tracker().prior_ratios[k];
+        let got128 = ctrl_128.single_cost_tracker().prior_ratios[k];
+        let ema96 = ctrl_96.single_cost_tracker().ema_ms[k];
+        let ema128 = ctrl_128.single_cost_tracker().ema_ms[k];
+        if (got96 - exp96).abs() > 1e-5
+            || (got128 - exp128).abs() > 1e-5
+            || (ema96 - ctrl_96.single_cost_tracker().ema_ms[1] * exp96).abs() > 1e-3
+            || (ema128 - ctrl_128.single_cost_tracker().ema_ms[1] * exp128).abs() > 1e-3
+            || got128 <= got96
+        {
+            slope_ok = false;
+        }
+        fold_u64(&mut trace_hash, got96.to_bits() as u64 ^ ((got128.to_bits() as u64) << 16));
+    }
+    let sq96_band_ok = (ctrl_96.single_cost_tracker().prior_ratios[6] - 2.55).abs() < 0.02
+        && (ctrl_128.single_cost_tracker().prior_ratios[6] - 2.94).abs() < 0.02;
+
+    for _ in 0..3 {
+        ctrl_96.observe_single_verify_ms(4, 58.0);
+    }
+    let p4_locked = ctrl_96.single_cost_tracker().prior_ratios[4];
+    let e4_before_nonstale = ctrl_96.single_cost_tracker().ema_ms[4];
+    ctrl_96.observe_single_verify_ms(2, 43.0);
+    let locked_preserved = (ctrl_96.single_cost_tracker().prior_ratios[4] - p4_locked).abs() < 1e-7
+        && (ctrl_96.single_cost_tracker().ema_ms[4] - e4_before_nonstale).abs() < 1e-5;
+
+    let mut ctrl_relax = DflyAdaptiveController::new(3, 5, 0.30, false);
+    for _ in 0..3 {
+        ctrl_relax.observe_single_verify_ms(1, 30.0);
+        ctrl_relax.observe_single_verify_ms(2, 40.5);
+        ctrl_relax.observe_single_verify_ms(3, 72.0);
+    }
+    let p3_relax_locked = ctrl_relax.single_cost_tracker().prior_ratios[3];
+    let e3_stale_before = ctrl_relax.single_cost_tracker().ema_ms[3];
+    for _ in 0..4 {
+        ctrl_relax.observe_single_verify_ms(1, 30.0);
+        ctrl_relax.observe_single_verify_ms(2, 40.5);
+    }
+    let e3_stale_after = ctrl_relax.single_cost_tracker().ema_ms[3];
+    let stale_relax_ok = e3_stale_after < e3_stale_before - 5.0
+        && (ctrl_relax.single_cost_tracker().prior_ratios[3] - p3_relax_locked).abs() < 1e-7;
+
+    let mut ctrl_lo = DflyAdaptiveController::new(3, 5, 0.30, false);
+    let mut ctrl_hi = DflyAdaptiveController::new(3, 5, 0.30, false);
+    for _ in 0..3 {
+        ctrl_lo.observe_single_verify_ms(1, 30.0);
+        ctrl_lo.observe_single_verify_ms(2, 31.0);
+        ctrl_hi.observe_single_verify_ms(1, 30.0);
+        ctrl_hi.observe_single_verify_ms(2, 60.0);
+    }
+    let clamp_ok = (ctrl_lo.single_cost_tracker().prior_ratios[3] - (1.0 + 0.22 * 1.94)).abs()
+        < 1e-4
+        && (ctrl_hi.single_cost_tracker().prior_ratios[3] - (1.0 + 0.45 * 1.94)).abs() < 1e-4;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        slope_ok && sq96_band_ok && locked_preserved && stale_relax_ok && clamp_ok,
+        "DflyAdaptiveController auto-scales unobserved prior_ratios[3..=8] from live slope_2 in [0.22, 0.45], locks observed prior_ratios, and relaxes stale cold ema_ms[k>2] > 1.12*target_k",
+        || {
+            format!(
+                "slope={slope_ok} band={sq96_band_ok} lock={locked_preserved} relax={stale_relax_ok}({e3_stale_before:.1}->{e3_stale_after:.1}) clamp={clamp_ok} s2=({s2_96:.3},{s2_128:.3}) p6=({:.3},{:.3})",
+                ctrl_96.single_cost_tracker().prior_ratios[6],
+                ctrl_128.single_cost_tracker().prior_ratios[6]
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut ctrl_grad = DflyAdaptiveController::new(
+        DFLY_DEFAULT_MAX_K,
+        DFLY_WAVE8_EXPAND_MAX_K,
+        0.40,
+        false,
+    );
+    let grad_ms = [0.0f32, 30.0, 40.5, 51.0, 60.3, 68.7, 76.2];
+    for _ in 0..8 {
+        for m in 1..=DFLY_SINGLE_MAX_VERIFY_M {
+            ctrl_grad.observe_single_verify_ms(m, grad_ms[m]);
+        }
+        ctrl_grad.cost_tracker.observe_draft_ms(1.6);
+    }
+    let pre_act = ctrl_grad.plan_pre_draft(0, &[1, 2, 3, 4], 5, DFLY_KMAX);
+    let pre_ok = matches!(
+        pre_act,
+        DflyPreDraftAction::RunDfly { k_req: 3, min_conf_j1 } if (min_conf_j1 - 0.32).abs() < 1e-6
+    );
+    let mut ctrl_probe = DflyAdaptiveController::new(3, 5, 0.40, false);
+    for _ in 0..8 {
+        ctrl_probe.entropy_gate.observe_entropy(0.70);
+        ctrl_probe.entropy_gate.observe_spec_outcome(4, 4);
+    }
+    let probe_act = ctrl_probe.plan_pre_draft(1, &[10, 20, 30, 40], 50, DFLY_KMAX);
+    let probe_ok = matches!(probe_act, DflyPreDraftAction::RunDfly { k_req: 5, .. });
+
+    let ab_raw = ctrl_grad.decide_after_j1(0.30, 5);
+    let ab_roi = ctrl_grad.decide_after_j1(0.35, 5);
+    let warm_unlock = ctrl_grad.decide_after_j1(0.68, 3);
+    let mut seen_rows = BTreeSet::new();
+    let mut prev_rows = 0usize;
+    let mut mono_rows = true;
+    for c_i in 40..=95usize {
+        let conf = (c_i as f32) / 100.0;
+        let dec = ctrl_grad.decide_after_j1(conf, 5);
+        if dec.abort_all || dec.lm_head_rows < prev_rows || dec.lm_head_rows > 5 {
+            mono_rows = false;
+        }
+        prev_rows = dec.lm_head_rows;
+        seen_rows.insert(dec.lm_head_rows);
+        fold_u64(&mut trace_hash, ((c_i as u64) << 8) | (dec.lm_head_rows as u64));
+    }
+    let all_five_populated = (1..=5usize).all(|k| seen_rows.contains(&k));
+    let k_boot = ctrl_grad.select_post_draft_k(&[0.78, 0.68, 0.65]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        pre_ok
+            && probe_ok
+            && ab_raw.abort_all
+            && ab_roi.abort_all
+            && !warm_unlock.abort_all
+            && warm_unlock.lm_head_rows >= 2
+            && mono_rows
+            && all_five_populated
+            && k_boot >= 2,
+        "Stage 10F plan_pre_draft keeps base k_req=3 with raw_floor=0.32, expands to 5 at H<0.85, enforces strict raw+ROI j1 abort, unlocks warm lm_head_rows>=2 at p1=0.68, graduates k=1..=5, and bootstraps cold tail",
+        || {
+            format!(
+                "pre={pre_ok} probe={probe_ok} ab=({},{}) warm=({},{}) mono={mono_rows} seen={seen_rows:?} boot={k_boot}",
+                ab_raw.abort_all, ab_roi.abort_all, warm_unlock.abort_all, warm_unlock.lm_head_rows
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut ctrl_cold = DflyAdaptiveController::new(3, 5, 0.30, false);
+    for step_i in 0..4usize {
+        ctrl_cold.observe_batched_spec_outcome(4, 6, 123.0, 1.5, 2, 1);
+        if step_i == 1 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                3,
+                ctrl_cold.needs_batched_baseline_probe(4),
+                "needs_batched_baseline_probe triggers after 2 batched spec outcomes without real M=4 baseline",
+                || {
+                    format!(
+                        "base_s={} spec_s={}",
+                        ctrl_cold.batched_cost_tracker().samples[4],
+                        ctrl_cold.batched_spec_samples[4]
+                    )
+                },
+            )?;
+        }
+    }
+    let cold_not_tripped = ctrl_cold.batched_cost_tracker().samples[4] == 0
+        && ctrl_cold.batched_dfly_cooldown[4] == 0
+        && ctrl_cold.allow_batched_dfly(4);
+
+    let mut ctrl_cat = DflyAdaptiveController::new(3, 5, 0.30, false);
+    for _ in 0..4 {
+        ctrl_cat.observe_batched_spec_outcome(4, 6, 150.0, 2.0, 2, 1);
+    }
+    let cat_cd = ctrl_cat.batched_dfly_cooldown[4];
+
+    for _ in 0..2 {
+        ctrl_cold.observe_batched_verify_ms(4, 92.0);
+    }
+    let probe_cleared = !ctrl_cold.needs_batched_baseline_probe(4);
+    ctrl_cold.observe_batched_spec_outcome(4, 6, 123.0, 1.5, 2, 1);
+    let tier1_cd = ctrl_cold.batched_dfly_cooldown[4];
+    let mut tier1_skips = 0usize;
+    for _ in 0..4 {
+        if !ctrl_cold.allow_batched_dfly(4) {
+            tier1_skips += 1;
+        }
+    }
+    let tier1_rec = ctrl_cold.allow_batched_dfly(4);
+
+    for _ in 0..6 {
+        ctrl_cold.observe_batched_spec_outcome(4, 8, 160.0, 2.0, 4, 1);
+    }
+    let tier2_cd = ctrl_cold.batched_dfly_cooldown[4];
+    ctrl_cold.observe_batched_conf(0.50, true);
+    let marg_conf = ctrl_cold.min_batched_k1_marginal_conf(4, 5);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        cold_not_tripped
+            && cat_cd == 4
+            && probe_cleared
+            && tier1_cd == 4
+            && tier1_skips == 4
+            && tier1_rec
+            && tier2_cd == 8
+            && marg_conf.is_finite()
+            && (0.42..=0.72).contains(&marg_conf),
+        "c4 cold-prior baseline guard prevents premature 1.03x trip until samples[4]>=2, enforces 1.18x catastrophic guard and 1.03x->4 / 1.12x->8 tiered cooldown",
+        || {
+            format!(
+                "cold={cold_not_tripped} cat_cd={cat_cd} clr={probe_cleared} t1=({tier1_cd},{tier1_skips},{tier1_rec}) t2={tier2_cd} mc={marg_conf:.3}"
+            )
+        },
+    )?;
+    checks += 2;
+
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+    let res_96_off = compute_hy4_runtime_reserve_bytes(false, 84 * GIB);
+    let res_96_dfly = compute_hy4_runtime_reserve_bytes(true, 84 * GIB);
+    let res_128_off = compute_hy4_runtime_reserve_bytes(false, 113 * GIB);
+    let res_128_dfly = compute_hy4_runtime_reserve_bytes(true, 113 * GIB);
+    let exp_128_extra = (113 - VRAM_PINNED_ARENA_BASE_GIB) * VRAM_PINNED_ARENA_PER_GIB_BYTES;
+    let mut res_mono = true;
+    let mut prev_r = 0usize;
+    for gib in (0..=160usize).step_by(8) {
+        let r = compute_hy4_runtime_reserve_bytes(false, gib * GIB);
+        if r < prev_r {
+            res_mono = false;
+        }
+        prev_r = r;
+    }
+    let plan_128_dfly = plan_hy4_vram_budget(&Hy4VramBudgetInput {
+        trunk_bytes: 7_002 * MIB,
+        dsa_kv_bytes: 768 * MIB,
+        swa_kv_bytes: 120 * MIB,
+        scratch_bytes: 302 * MIB,
+        dfly_bytes: 423 * MIB,
+        pcie_scratch_bytes: 12 * MIB,
+        cuda_runtime_reserve_bytes: res_128_dfly,
+        requested_experts_mib: 16_000,
+        peak_cap_bytes: VRAM_WATCHDOG_CAP_BYTES,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "plan_128_dfly", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        VRAM_SAFE_PEAK_TARGET_BYTES == 21_432 * MIB
+            && res_96_off == VRAM_RESERVE_OFF_BYTES + VRAM_RESERVE_OFF_EXTRA_BYTES
+            && res_96_dfly == VRAM_RESERVE_DFLY2_BYTES
+            && res_128_off == res_96_off + exp_128_extra
+            && res_128_dfly == res_96_dfly + exp_128_extra
+            && res_mono
+            && plan_128_dfly.projected_peak_bytes <= 21_432 * MIB
+            && plan_128_dfly.watchdog_headroom_bytes >= 72 * MIB,
+        "compute_hy4_runtime_reserve_bytes scales SQ-96/SQ-128 reserves monotonically and guarantees >= 72 MiB headroom below 21,504 MiB",
+        || {
+            format!(
+                "r96=({res_96_off},{res_96_dfly}) r128=({res_128_off},{res_128_dfly}) plan={plan_128_dfly:?}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let base_layout = Hy4ScratchAliasLayout::new(
+        MAX_PREFILL_CHUNK,
+        3072,
+        64,
+        9216,
+        131_072,
+        28_311_552,
+        6_070_272,
+        true,
+    );
+    let idx_max_g = 8192usize + (rng.next_usize(3) * 32);
+    let idx_layout = base_layout.with_indexer_scratch(MAX_PREFILL_CHUNK, 512, idx_max_g);
+    let idx_saved_delta = idx_layout.saved_bytes.saturating_sub(base_layout.saved_bytes);
+    let idx_aligned_ok = idx_layout.idx_top_g.offset == 0
+        && (idx_layout.idx_u_groups.offset & 255) == 0
+        && (idx_layout.idx_u_masks.offset & 255) == 0
+        && idx_layout.idx_u_masks.offset + idx_layout.idx_u_masks.bytes <= idx_layout.z_in_bytes;
+
+    let fallback_layout = base_layout.with_indexer_scratch(MAX_PREFILL_CHUNK, 1024, 32_768);
+    let mut overlap_bad = idx_layout;
+    overlap_bad.idx_u_groups.offset = overlap_bad.idx_top_g.offset + 256;
+    let mut oob_bad = idx_layout;
+    oob_bad.idx_u_masks.offset = oob_bad.z_in_bytes;
+    fold_u64(
+        &mut trace_hash,
+        (idx_saved_delta as u64) ^ ((idx_layout.idx_u_masks.offset as u64) << 24),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        idx_layout.idx_aliased_in_zin
+            && idx_layout.idx_top_g.pool == Hy4ScratchPoolId::ZIn
+            && idx_layout.idx_u_groups.pool == Hy4ScratchPoolId::ZIn
+            && idx_layout.idx_u_masks.pool == Hy4ScratchPoolId::ZIn
+            && idx_aligned_ok
+            && idx_saved_delta >= 8 * MIB
+            && idx_layout.aliased_total_bytes == base_layout.aliased_total_bytes
+            && idx_layout.aliased_total_bytes + idx_layout.saved_bytes
+                == idx_layout.unaliased_total_bytes
+            && idx_layout.verify_disjoint_lifetimes().is_ok()
+            && !fallback_layout.idx_aliased_in_zin
+            && fallback_layout.idx_top_g.pool == Hy4ScratchPoolId::Dedicated
+            && fallback_layout.verify_disjoint_lifetimes().is_ok()
+            && overlap_bad.verify_disjoint_lifetimes().is_err()
+            && oob_bad.verify_disjoint_lifetimes().is_err(),
+        "Hy4ScratchAliasLayout::with_indexer_scratch packs >= 8 MiB indexer scratch inside ZIn with disjoint PartA/PartB lifetimes, clean fallback, and overlap/OOB rejection",
+        || {
+            format!(
+                "aliased={} saved_delta={idx_saved_delta} align={idx_aligned_ok} vr={:?} fb={} ov={:?} oob={:?}",
+                idx_layout.idx_aliased_in_zin,
+                idx_layout.verify_disjoint_lifetimes(),
+                fallback_layout.idx_aliased_in_zin,
+                overlap_bad.verify_disjoint_lifetimes(),
+                oob_bad.verify_disjoint_lifetimes()
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
+fn run_hy4_w10a_fast_moe_r4_parity_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w10a_fast_moe_and_moe_pool_r4_vs_row_parity_diff";
+    let mut rng = SimRng::new(seed ^ 0x474A_4444);
+    let mut checks = 0u64;
+
+    let combos: &[(SkCode, SkCode)] = if exhaustive {
+        &[
+            (SkCode::S2K, SkCode::S3K),
+            (SkCode::S4K, SkCode::S5K),
+            (SkCode::S6K, SkCode::S8K),
+            (SkCode::S1_5, SkCode::S4K),
+        ]
+    } else {
+        &[(SkCode::S4K, SkCode::S6K)]
+    };
+    let cases: &[(usize, bool)] = if exhaustive {
+        &[
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, false),
+            (6, true),
+            (8, false),
+            (16, true),
+            (48, false),
+            (300, false),
+        ]
+    } else {
+        &[(1, true), (3, true), (5, false), (8, true), (300, false)]
+    };
+
+    let pool11 = FastMoePool::new(11);
+    let pool1 = FastMoePool::new(1);
+    let ref_pool = MoePool::new(4);
+
+    for (ci, &(gu, dn)) in combos.iter().enumerate() {
+        let pop = 32usize;
+        let a_row = Hy4ExpertArena::from_synthetic_limit_with_layout(
+            1,
+            pop,
+            gu,
+            dn,
+            seed ^ (0xA100 + ci as u64),
+            ExpertArenaLayout::RowMajor,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + ci as u64, "row arena", e))?;
+        let a_r4 = Hy4ExpertArena::from_synthetic_limit_with_layout(
+            1,
+            pop,
+            gu,
+            dn,
+            seed ^ (0xA100 + ci as u64),
+            ExpertArenaLayout::InterleavedR4,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + ci as u64, "r4 arena", e))?;
+
+        for &(m, hi) in cases {
+            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.05)).collect();
+            let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+            let mut eids = vec![-1i32; m * HY4_TOPK];
+            let mut ew = vec![0.0f32; m * HY4_TOPK];
+            if m > 256 {
+                for t in 0..m {
+                    eids[t * HY4_TOPK] = ((t + ci) % 4) as i32;
+                    ew[t * HY4_TOPK] = 0.40;
+                    if t < 64 {
+                        eids[t * HY4_TOPK + 1] = (4 + ((t + ci) % 10)) as i32;
+                        ew[t * HY4_TOPK + 1] = 0.35;
+                    }
+                    if t < 18 {
+                        eids[t * HY4_TOPK + 2] = (14 + ((t + ci) % 6)) as i32;
+                        ew[t * HY4_TOPK + 2] = 0.25;
+                    }
+                }
+            } else {
+                let slots_per_tok = if m >= 16 { 4 } else { HY4_TOPK };
+                for t in 0..m {
+                    for s in 0..slots_per_tok {
+                        eids[t * HY4_TOPK + s] = ((t * 5 + s * 3 + ci) % pop) as i32;
+                        ew[t * HY4_TOPK + s] = 0.05 + 0.015 * (s as f32);
+                    }
+                }
+            }
+            let mut f_row = vec![0.0f32; m * HY4_D];
+            let mut f_r4 = vec![0.0f32; m * HY4_D];
+            pool11.forward_layer_f32(&a_row, 0, m, &z, &eids, &ew, &mut f_row, hi, 2);
+            pool11.forward_layer_f32(&a_r4, 0, m, &z, &eids, &ew, &mut f_r4, hi, 2);
+
+            if m <= 256 {
+                let mut m_row = vec![0.0f32; m * HY4_D];
+                let mut m_r4 = vec![0.0f32; m * HY4_D];
+                ref_pool.forward_layer(&a_row, 0, m, &z, &eids, &ew, &mut m_row, hi, 2);
+                ref_pool.forward_layer(&a_r4, 0, m, &z, &eids, &ew, &mut m_r4, hi, 2);
+
+                let mut f16_row = vec![0u16; m * HY4_D];
+                let mut f16_r4 = vec![0u16; m * HY4_D];
+                pool11.forward_layer_f16_out_f16(
+                    &a_row,
+                    0,
+                    m,
+                    &z_f16,
+                    &eids,
+                    &ew,
+                    &mut f16_row,
+                    hi,
+                    2,
+                );
+                pool11.forward_layer_f16_out_f16(
+                    &a_r4,
+                    0,
+                    m,
+                    &z_f16,
+                    &eids,
+                    &ew,
+                    &mut f16_r4,
+                    hi,
+                    2,
+                );
+
+                let f_eq = f_row
+                    .iter()
+                    .zip(f_r4.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                let m_eq = m_row
+                    .iter()
+                    .zip(m_r4.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((ci << 10) | (m << 1) | usize::from(hi)) as u64,
+                    f_eq && m_eq && f16_row == f16_r4,
+                    "FastMoePool(11T) and MoePool InterleavedR4 match RowMajor 0-bit exact across m=1..48",
+                    || format!("gu={gu:?} dn={dn:?} m={m} hi={hi} f={f_eq} m={m_eq} f16={}", f16_row == f16_r4),
+                )?;
+            } else {
+                let rel11 = rel_l2_f32(&f_r4, &f_row);
+                let mut f1_row = vec![0.0f32; m * HY4_D];
+                let mut f1_r4 = vec![0.0f32; m * HY4_D];
+                pool1.forward_layer_f32(&a_row, 0, m, &z, &eids, &ew, &mut f1_row, hi, 2);
+                pool1.forward_layer_f32(&a_r4, 0, m, &z, &eids, &ew, &mut f1_r4, hi, 2);
+                let f1_eq = f1_row
+                    .iter()
+                    .zip(f1_r4.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    500 + ci as u64,
+                    f_r4.iter().all(|v| v.is_finite()) && rel11 < 1e-4 && f1_eq,
+                    "FastMoePool fused prefill m=300 InterleavedR4 matches RowMajor within rel_l2<1e-4 on 11T and 0-bit exact on 1T",
+                    || format!("gu={gu:?} dn={dn:?} rel11={rel11:.3e} f1_eq={f1_eq}"),
+                )?;
+            }
+            checks += 1;
+        }
+    }
+
+    Ok(checks)
+}
+
+fn run_hy4_w11_long_ctx_vram_alias_and_rope_f64_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "hy4_w11_long_ctx_vram_alias_and_rope_f64";
+    let mut rng = SimRng::new(seed ^ 0x5711_C0DE);
+    let mut checks = 0u64;
+
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+    const IDX_KPOOL_Q8_ROW_BYTES: usize = 136;
+    const MLA_ROW_Q8_BYTES: usize = 656;
+
+    let base_layout = Hy4ScratchAliasLayout::new(
+        MAX_PREFILL_CHUNK,
+        3072,
+        64,
+        9216,
+        131_072,
+        28_311_552,
+        6_070_272,
+        true,
+    );
+    for (step_i, &(max_kv_toks, idx_max_g)) in [
+        (262_144usize, 65_536usize),
+        (524_288usize, 131_072usize),
+        (1_048_576usize, 262_144usize),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let lay = base_layout.with_indexer_scratch(MAX_PREFILL_CHUNK, 512, idx_max_g);
+        let packed_end = lay.idx_u_masks.offset + lay.idx_u_masks.bytes;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step_i as u64,
+            lay.idx_u_stride == 16_384
+                && lay.idx_aliased_in_zin
+                && lay.idx_top_g.pool == Hy4ScratchPoolId::ZIn
+                && lay.idx_u_groups.pool == Hy4ScratchPoolId::ZIn
+                && lay.idx_u_masks.pool == Hy4ScratchPoolId::ZIn
+                && lay.aliased_total_bytes == base_layout.aliased_total_bytes
+                && packed_end <= lay.z_in_bytes
+                && lay.verify_disjoint_lifetimes().is_ok(),
+            "Hy4ScratchAliasLayout::with_indexer_scratch caps u_stride<=16384 with 0 B dedicated VRAM and disjoint lifetimes at 256K/512K/1M",
+            || {
+                format!(
+                    "ctx={max_kv_toks} g={idx_max_g} stride={} aliased={} end={packed_end}/{} vr={:?}",
+                    lay.idx_u_stride,
+                    lay.idx_aliased_in_zin,
+                    lay.z_in_bytes,
+                    lay.verify_disjoint_lifetimes()
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    let swa_kv_4slots = 30usize * 4 * 512 * MLA_ROW_Q8_BYTES;
+    for (m_i, &(trunk_mib, arena_bytes)) in [
+        (6_267usize, 77usize * GIB + 256 * MIB),
+        (7_002usize, 98usize * GIB + 512 * MIB),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut prev_vram_exp = usize::MAX;
+        for (c_i, &(max_kv_toks, min_reclaim_mib)) in [
+            (262_144usize, 1_900usize),
+            (524_288usize, 3_800usize),
+            (1_048_576usize, 7_700usize),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dsa_kv_q8 = 12usize * max_kv_toks * MLA_ROW_Q8_BYTES;
+            let kpool_q8 = 12usize * (max_kv_toks / 4) * IDX_KPOOL_Q8_ROW_BYTES;
+            let res_vram = compute_hy4_runtime_reserve_bytes(true, arena_bytes);
+            let res_host = compute_hy4_runtime_reserve_bytes(true, arena_bytes + dsa_kv_q8);
+            let plan_vram = plan_hy4_vram_budget(&Hy4VramBudgetInput {
+                trunk_bytes: trunk_mib * MIB,
+                dsa_kv_bytes: dsa_kv_q8 + kpool_q8,
+                swa_kv_bytes: swa_kv_4slots,
+                scratch_bytes: 302 * MIB,
+                dfly_bytes: 423 * MIB,
+                pcie_scratch_bytes: 12 * MIB,
+                cuda_runtime_reserve_bytes: res_vram,
+                requested_experts_mib: 16_000,
+                peak_cap_bytes: VRAM_WATCHDOG_CAP_BYTES,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + (m_i * 4 + c_i) as u64, "plan_vram", e))?;
+            let plan_host = plan_hy4_vram_budget(&Hy4VramBudgetInput {
+                trunk_bytes: trunk_mib * MIB,
+                dsa_kv_bytes: kpool_q8,
+                swa_kv_bytes: swa_kv_4slots,
+                scratch_bytes: 302 * MIB,
+                dfly_bytes: 423 * MIB,
+                pcie_scratch_bytes: 12 * MIB,
+                cuda_runtime_reserve_bytes: res_host,
+                requested_experts_mib: 16_000,
+                peak_cap_bytes: VRAM_WATCHDOG_CAP_BYTES,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + (m_i * 4 + c_i) as u64, "plan_host", e))?;
+            let reclaimed = plan_host
+                .expert_budget_bytes
+                .saturating_sub(plan_vram.expert_budget_bytes);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                10 + (m_i * 4 + c_i) as u64,
+                plan_vram.projected_peak_bytes <= VRAM_SAFE_PEAK_TARGET_BYTES
+                    && plan_host.projected_peak_bytes <= VRAM_SAFE_PEAK_TARGET_BYTES
+                    && plan_vram.watchdog_headroom_bytes >= 72 * MIB
+                    && plan_host.watchdog_headroom_bytes >= 72 * MIB
+                    && plan_vram.expert_budget_bytes < prev_vram_exp
+                    && res_host >= res_vram
+                    && reclaimed >= min_reclaim_mib * MIB,
+                "plan_hy4_vram_budget stays <=21,432 MiB at 256K/512K/1M and dsa_kv_host reclaims full DSA KV VRAM for vcache experts",
+                || {
+                    format!(
+                        "m={m_i} ctx={max_kv_toks} vram_exp={}MiB host_exp={}MiB reclaimed={}MiB min={min_reclaim_mib}MiB",
+                        plan_vram.expert_budget_bytes / MIB,
+                        plan_host.expert_budget_bytes / MIB,
+                        reclaimed / MIB
+                    )
+                },
+            )?;
+            prev_vram_exp = plan_vram.expert_budget_bytes;
+            checks += 1;
+        }
+    }
+
+    const TWO_PI: f64 = std::f64::consts::TAU;
+    const INV_TWO_PI: f64 = 1.0 / TWO_PI;
+    let rand_pos = 262_144usize + rng.next_usize(1_048_576 - 262_144);
+    let positions = [262_144usize, 524_288, 1_048_576, 10_485_760, rand_pos];
+    let mut max_w11_err = 0.0f64;
+    let mut max_legacy_f32_1m_err = 0.0f64;
+    let mut max_legacy_f32_sfu_1m_err = 0.0f64;
+    for &theta in &[10_000.0f64, 10_000_000.0f64] {
+        for &pos in &positions {
+            for pair in 0..32usize {
+                let exp = -(2.0 * (pair as f64)) / 64.0;
+                let freq_d = theta.powf(exp);
+                let ang_d = (pos as f64) * freq_d;
+                let ref_s = ang_d.sin();
+                let ref_c = ang_d.cos();
+                let ang_red = ang_d - TWO_PI * (ang_d * INV_TWO_PI).round();
+                let ang_red_f32 = ang_red as f32;
+                let w11_s = ang_red_f32.sin() as f64;
+                let w11_c = ang_red_f32.cos() as f64;
+                let err = (w11_s - ref_s).abs().max((w11_c - ref_c).abs());
+                if err > max_w11_err {
+                    max_w11_err = err;
+                }
+                if pos == 1_048_576 {
+                    let leg_ang = (pos as f32) * (freq_d as f32);
+                    let leg_e = ((leg_ang.sin() as f64) - ref_s)
+                        .abs()
+                        .max(((leg_ang.cos() as f64) - ref_c).abs());
+                    if leg_e > max_legacy_f32_1m_err {
+                        max_legacy_f32_1m_err = leg_e;
+                    }
+                    let sfu_red =
+                        leg_ang - (TWO_PI as f32) * (leg_ang * (INV_TWO_PI as f32)).round();
+                    let sfu_e = ((sfu_red.sin() as f64) - ref_s)
+                        .abs()
+                        .max(((sfu_red.cos() as f64) - ref_c).abs());
+                    if sfu_e > max_legacy_f32_sfu_1m_err {
+                        max_legacy_f32_sfu_1m_err = sfu_e;
+                    }
+                }
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        30,
+        max_w11_err < 1e-6
+            && max_legacy_f32_1m_err > 5e-3
+            && max_legacy_f32_sfu_1m_err > 0.02,
+        "Wave-11 FP64 RoPE 2*pi range reduction holds <1e-6 accuracy across 256K..10M while legacy f32 & f32-SFU drift severely at 1M",
+        || {
+            format!(
+                "max_w11_err={max_w11_err:.3e} legacy_f32_1m={max_legacy_f32_1m_err:.3e} legacy_sfu_1m={max_legacy_f32_sfu_1m_err:.3e}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vc_hash: Option<(u64, u64)> = None;
@@ -6269,6 +10971,10 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_tt_hash: Option<(u64, u64)> = None;
     let mut first_cc_hash: Option<(u64, u64)> = None;
     let mut first_w5_c7_hash: Option<(u64, u64)> = None;
+    let mut first_w8_vc_hash: Option<(u64, u64)> = None;
+    let mut first_w9a_vc_hash: Option<(u64, u64)> = None;
+    let mut first_w9_dsa_hash: Option<(u64, u64)> = None;
+    let mut first_w10a_dfly_hash: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
@@ -6311,12 +11017,41 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         if first_w5_c7_hash.is_none() {
             first_w5_c7_hash = Some((seed, w5_hash));
         }
+        let (w8_vc_checks, w8_vc_hash) = run_hy4_w8_vcache_policy_dst(seed, cfg.ticks)?;
+        checks += w8_vc_checks;
+        if first_w8_vc_hash.is_none() {
+            first_w8_vc_hash = Some((seed, w8_vc_hash));
+        }
+        checks += run_hy4_w8_vram_budget_and_scratch_alias_diff(seed)?;
+        checks += run_hy4_w8_dfly_adaptive_controller_dst(seed)?;
+        checks += run_hy4_w9a_dfly_isolation_and_roi_dst(seed)?;
+        let (w9a_vc_checks, w9a_vc_hash) = run_hy4_w9a_vcache_policy_dst(seed, cfg.ticks)?;
+        checks += w9a_vc_checks;
+        if first_w9a_vc_hash.is_none() {
+            first_w9a_vc_hash = Some((seed, w9a_vc_hash));
+        }
+        let (w9_dsa_checks, w9_dsa_hash) = run_hy4_w9_dsa_indexer_oracle_dst(seed)?;
+        checks += w9_dsa_checks;
+        if first_w9_dsa_hash.is_none() {
+            first_w9_dsa_hash = Some((seed, w9_dsa_hash));
+        }
+        let (w10a_dfly_checks, w10a_dfly_hash) = run_hy4_w10a_dfly_and_vram_alias_dst(seed)?;
+        checks += w10a_dfly_checks;
+        if first_w10a_dfly_hash.is_none() {
+            first_w10a_dfly_hash = Some((seed, w10a_dfly_hash));
+        }
+        checks += run_hy4_w11_long_ctx_vram_alias_and_rope_f64_dst(seed)?;
         checks += run_hy4_prefill_pcie_and_fp16_boundary_diff(seed)?;
         if is_heavy {
             checks += run_dyn_act_and_row_pool_diff(seed)?;
             checks += run_hy4_w4_row_dot_4r_diff(seed, idx == 0)?;
             checks += run_fast_moe_pool_diff(seed, idx == 0)?;
             checks += run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(seed, idx == 0)?;
+            checks += run_hy4_w8_odd_batch_12t_cpu_moe_diff(seed, idx == 0)?;
+            checks += run_hy4_attn_and_engram_layer_f64_diff(seed)?;
+            checks += run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(seed, idx == 0)?;
+            checks += run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(seed, idx == 0)?;
+            checks += run_hy4_w10a_fast_moe_r4_parity_diff(seed, idx == 0)?;
         }
         report.seeds_run += 1;
         report.ticks_total += 80
@@ -6327,7 +11062,10 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             + cfg.ticks.clamp(32, 64)
             + cfg.ticks.clamp(64, 140)
             + cfg.ticks.clamp(24, 48)
-            + 16;
+            + cfg.ticks.clamp(32, 80)
+            + 16
+            + 12
+            + 8;
         report.checks_passed += checks;
     }
 
@@ -6406,6 +11144,58 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             cfg.ticks.clamp(24, 48),
             replay_hash == exp_hash,
             "identical seed produces bit-identical Hy4 Wave-5 C7 knapsack, byte-weighted floor, and per-layer vcache seeding trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_w8_vc_hash {
+        let (_, replay_hash) = run_hy4_w8_vcache_policy_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "hy4_w8_vcache_policy_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(32, 80),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Hy4 Wave-8 AdaptiveVcache policy trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_w9a_vc_hash {
+        let (_, replay_hash) = run_hy4_w9a_vcache_policy_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "hy4_w9a_vcache_policy_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(32, 80),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Hy4 Wave-9A AdaptiveVcache batch-decay/budget trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_w9_dsa_hash {
+        let (_, replay_hash) = run_hy4_w9_dsa_indexer_oracle_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "hy4_w9_dsa_indexer_oracle_deterministic_replay",
+            seed,
+            12,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Hy4 Wave-9 DSA compressed_indexer block-union and paged-tail trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_w10a_dfly_hash {
+        let (_, replay_hash) = run_hy4_w10a_dfly_and_vram_alias_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "hy4_w10a_dfly_and_vram_alias_deterministic_replay",
+            seed,
+            8,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Hy4 Wave-10A DFly2 slope_2, graduated j1, cold-prior guard, and VRAM alias trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

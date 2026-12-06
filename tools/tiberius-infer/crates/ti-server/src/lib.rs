@@ -1,5 +1,6 @@
 pub mod dsv41_runner;
 pub mod http;
+pub mod qwen4_runner;
 pub mod telemetry;
 pub mod tokenizer;
 

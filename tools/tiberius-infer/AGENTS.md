@@ -1,7 +1,7 @@
 # AGENTS.md — tiberius-infer
 
 Operational contract for coding agents and swarms working in `tools/tiberius-infer/`.
-`tiberius-infer` is a zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`) and `DeepSeek-V4.1-Flash` (763B `IQ2_XXS` GGUF + `Engram-IQ4_NL`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 + 496 GiB Optane FSDAX).
+`tiberius-infer` is a zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`), `DeepSeek-V4.1-Flash` (763B GGUF `IQ2_XXS` / `IQ3_S` / `MXFP4` + `Engram-IQ4_NL`), and multi-model MoE/VRAM tracks (`Qwen4-35B-A3B`, `QFN`, `Inkling-2-Mini`, `GLM-5.3-Flash`, `GLM-5.3`, `Amazon Ergo`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 [Zone-A 127.65 GiB / Zone-B 32 GiB] + 490 GiB `/optane-pool` FSDAX).
 
 ## 1. Hard Hardware & Dependency Invariants
 
@@ -32,9 +32,10 @@ Enforced via [`tiger.layers.yaml`](tiger.layers.yaml) and [`scripts/tiger_check.
 | Layer | Crates | Rules |
 | --- | --- | --- |
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `SystemTime`, `Instant::now`, `thread::spawn` in `src/` (excl. `src/bin/`). |
-| `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-hy4`, `ti-dsv41`, `ti-roofline` | May depend on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
+| `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-roofline`, planned: `ti-moe` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX cache, and spec verifier core. May depend on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
+| `model_engines` | `ti-hy4`, `ti-dsv41`, planned: `ti-qwen4`, `ti-inkling2`, `ti-glm53`, `ti-ergo` | Concrete model crates. May depend ONLY on `deterministic_core` + `engine_runtime` (**ZERO cross-model dependencies**). Every present crate MUST be wired into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
 | `edge_server` | `ti-server` | HTTP/SSE/Anthropic/OpenAI boundary + runners. Zero `HashMap`/`HashSet`. |
-| `verification` | `ti-sim` | Sole owner of all automated tests (DST + Differential + Property tests). `#![forbid(unsafe_code)]`. |
+| `verification` | `ti-sim` | Sole owner of all automated tests (DST + Differential + Property tests). Enforced `#![forbid(unsafe_code)]`. |
 
 - **Explicit Bounds**: Every loop, queue, HTTP body/header, KV page pool, and tensor copy must enforce an explicit upper bound.
 - **Static / Pre-Allocated Hot Paths**: Pre-allocate decode/prefill scratchpads once at startup; avoid per-token heap allocation inside decode steps.
@@ -57,14 +58,17 @@ Single offline verification entrypoint:
 ```bash
 ./scripts/verify.sh --fast                  # static + self-tests + cargo check/test (TI_SIM_SEEDS=64)
 ./scripts/verify.sh --static-only           # eval-only host without cargo (e.g. macOS air)
-./scripts/verify.sh --full --seeds 128      # + Cascade Lake release build + objdump VBMI + nvcc sm_75 PTX audit
-./scripts/verify.sh --gpu                   # + live RTX 2080 Ti parity (ti-hy4-parity, ti-dsv41-parity)
+./scripts/verify.sh --full --seeds 128      # + Cascade Lake release build + objdump VBMI + auto-discovered sm_75 PTX & SMEM audit
+./scripts/verify.sh --gpu --model dsv41     # + live RTX 2080 Ti parity (all | hy4 | dsv41 | <model>)
+./scripts/verify.sh --remote-plan           # print canonical non-mutating air -> trajanus -> tiberius workflow
 ```
 
-Frontier & benchmarking commands:
+Frontier, fidelity & benchmarking commands:
 
 ```bash
-./scripts/frontier.py check                 # enforce schema, watchdog caps, and monotonic non-regression
+./scripts/frontier.py check                 # enforce schema, watchdog/thermal/fidelity caps, and monotonic non-regression
+./scripts/frontier.py tracks                # inspect multi-model track registry, quant tiers, and KLD/PPL/cosine gates
+./scripts/frontier.py pareto                # Intelligence x Speed & 2D Pareto frontier across models/quants
 ./scripts/frontier.py curve --html /tmp/frontier.html
 ./scripts/bench_hy4.py run --config configs/best-sq96-off.json --ledger ledger.jsonl
 ./scripts/bench_hy4.py ab --ledger ledger.jsonl --ctl-a <ctl-a> --cand <cand> --ctl-b <ctl-b> --metric c1_decode
@@ -72,7 +76,16 @@ Frontier & benchmarking commands:
 ./scripts/bench_dsv41.py ab --ledger dsv41_ledger.jsonl --ctl-a <ctl-a> --cand <cand> --ctl-b <ctl-b> --metric c1_decode
 ```
 
-Read [`GOAL.md`](GOAL.md) for rooflines, oracle tolerances, reward formulas, and open rungs. Follow [`LOOP.md`](LOOP.md) for every optimization cycle.
+### Multi-Model Offline Onboarding Contract (Stages 0–3)
+
+Every new model crate (`ti-qwen4`, `ti-inkling2`, `ti-glm53`, `ti-ergo`) MUST clear Stages 0–2 completely offline before touching `tiberius` GPU:
+
+- **Stage 0 (Static Layer & Hygiene Contract — `air`)**: Pre-registered in `tiger.layers.yaml` under `model_engines` (`allowed_deps: [deterministic_core, engine_runtime]`, zero cross-model imports, zero external Cargo deps, zero prose comments, zero inline tests). Put shared 3-tier VRAM/Zone-A `_R4`/Optane-DAX/spec code in `ti-moe` (`engine_runtime`).
+- **Stage 1 (Offline Synthetic GGUF + f64 Differential Oracle & Seeded DST — `trajanus`)**: Wire crate into `crates/ti-sim/Cargo.toml` (enforced statically by `tiger_check.py` `TS-L03`). Ship `diff_<model>.rs` (independent pure-`f64` quant & forward-pass reference over seeded tiny synthetic GGUFs, `rel_l2 <= 1e-4`, exact greedy top-1) and `<model>_dst.rs` (or `ti-moe` 3-tier DST covering VRAM cap, zero Zone-B spill, Optane cold-tail bypass, KV/radix rewind under spec rejection).
+- **Stage 2 (Cascade Lake ISA + `sm_75` PTX/SMEM Audit — `trajanus`)**: Pass `./scripts/verify.sh --full --seeds 128` (zero VBMI opcodes across all `target/release/ti-*`, zero `sm_80+` PTX opcodes, static CTA SMEM `<= 17,920 B` across all auto-discovered `crates/**/*.cu`).
+- **Stage 3 (Live GPU Parity + Quant Fidelity + Interleaved A/B — `tiberius`)**: Confirm idle GPU (`util < 5%`, `vram < 50 MiB`), pass `./scripts/verify.sh --gpu --model <model>`, capture quant fidelity (`kld_mean`, `ppl_wikitext2`/`ppl_ref`/`ppl_delta_pct`, `logit_cos`, `top1_agree_pct`, `quality_index`), run 6-gate HTTP + interleaved `A -> Cand -> B`, and record via `./scripts/frontier.py record --render`.
+
+Read [`GOAL.md`](GOAL.md) for rooflines, oracle tolerances, fidelity gates, reward formulas, and open rungs. Follow [`LOOP.md`](LOOP.md) for every optimization cycle.
 
 ## 5. Prompt Templates ("Say the Right Words")
 
@@ -88,6 +101,21 @@ interleaved A->B->A' benchmark (bench_hy4.py ab or bench_dsv41.py ab). Accept ON
 all 6 gates + watchdog caps pass, no metric regresses >3%, and FRONTIER.jsonl advances
 monotonically (./scripts/frontier.py record --render && ./scripts/frontier.py check).
 If the hypothesis fails, log status="rejected" in FRONTIER.jsonl and revert.
+```
+
+### Model Onboarding Prompt (Offline DST + Differential First)
+
+```text
+Read tools/tiberius-infer/AGENTS.md, GOAL.md, LOOP.md, and tiger.layers.yaml.
+Onboard <MODEL_CRATE> (e.g. ti-qwen4, ti-inkling2, ti-glm53, ti-ergo) under model_engines.
+Reuse shared 3-tier cache/quant/spec primitives via engine_runtime (ti-moe/ti-cpu/ti-cuda);
+NEVER import sibling model_engines crates. Enforce TS-L01..TS-L07 (zero external deps, zero
+prose comments, zero inline tests, zero HashMap/HashSet, zero sm_80+ PTX). Build an
+independent pure-f64 quant + tiny synthetic GGUF forward-pass oracle in crates/ti-sim
+(diff_<model>.rs + DST coverage) so Stage 0..2 pass 100% offline on trajanus via
+./scripts/verify.sh --full --seeds 128 before touching tiberius GPU. Then run Stage 3
+(--gpu --model <model>), measure kld_mean / ppl_delta_pct / logit_cos / quality_index, and
+record the fidelity-gated baseline via ./scripts/frontier.py record --render.
 ```
 
 ### Superpowered-FAR (Find -> Analyze -> Refactor / Fix -> Audit -> Reverify)

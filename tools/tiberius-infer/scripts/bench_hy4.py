@@ -700,9 +700,48 @@ def run_gates(
                 break
             prefix += 1
         ratio = round(prefix / max(len(a_txt), len(b_txt), 1), 4)
-        gates["greedy_repeat"] = {"exact": a_txt == b_txt and len(a_txt) > 0, "ratio": ratio, "chars": len(a_txt)}
+        greedy_exact = a_txt == b_txt and len(a_txt) > 0
+        gates["greedy_repeat"] = {"exact": greedy_exact, "ratio": ratio, "chars": len(a_txt)}
 
     return gates, flags
+
+
+def apply_final_health_checks(
+    res: dict[str, Any],
+    flags: list[str],
+    hw_end: dict[str, Any],
+    vram_cap_mib: float = VRAM_CAP_MIB,
+) -> bool:
+    gpu_end = hw_end.get("gpu")
+    hw_vram = gpu_end.get("vram_used_mib") if isinstance(gpu_end, dict) else None
+    cur_vram = res.get("peak_vram_mib")
+    vram_vals = [
+        float(v)
+        for v in (cur_vram, hw_vram)
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    if vram_vals:
+        peak_vram = round(max(vram_vals), 1)
+        res["peak_vram_mib"] = peak_vram
+        if peak_vram > vram_cap_mib:
+            flags.append("VRAM_CAP_EXCEEDED")
+    opt_c = hw_end.get("optane_max_media_c")
+    if isinstance(opt_c, (int, float)) and not isinstance(opt_c, bool) and float(opt_c) >= OPTANE_WARN_C:
+        flags.append(f"THERMAL_OPTANE_{opt_c}C")
+    if hw_end.get("optane_all_ok") is False:
+        flags.append("OPTANE_HEALTH_FAIL")
+    dimm_c = hw_end.get("ddr4_dimm_max_c")
+    if isinstance(dimm_c, (int, float)) and not isinstance(dimm_c, bool) and float(dimm_c) >= DIMM_WARN_C:
+        flags.append(f"THERMAL_DIMM_{dimm_c}C")
+    bad_flag = any(
+        f.startswith(("GATE_", "THERMAL_"))
+        or f in ("LOOP", "REQ_FAIL", "MEM_CAP", "VRAM_CAP_EXCEEDED", "OPTANE_HEALTH_FAIL")
+        for f in flags
+    )
+    ok = (res.get("error") is None) and (res.get("ok") is not False) and (not bad_flag)
+    res["ok"] = ok
+    res["flags"] = sorted(set(flags))
+    return ok
 
 
 def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
@@ -858,7 +897,6 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
 
         m1 = scrape_metrics(base_url)
         res["metrics"] = metrics_delta(m0, m1)
-        res["ok"] = not any(f.startswith("GATE_") or f in ("LOOP", "REQ_FAIL", "MEM_CAP") for f in flags)
     except Exception as exc:
         res.update(ok=False, error=repr(exc))
         flags.append("REQ_FAIL")
@@ -891,11 +929,7 @@ def _finalize(
     if log_fh:
         log_fh.close()
     res["hw_end"] = hw_end
-    if hw_end.get("optane_max_media_c", 0) >= OPTANE_WARN_C:
-        flags.append(f"THERMAL_OPTANE_{hw_end['optane_max_media_c']}C")
-    if hw_end.get("ddr4_dimm_max_c", 0) >= DIMM_WARN_C:
-        flags.append(f"THERMAL_DIMM_{hw_end['ddr4_dimm_max_c']}C")
-    res["flags"] = sorted(set(flags))
+    apply_final_health_checks(res, flags, hw_end)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(res) + "\n")
@@ -1035,6 +1069,120 @@ def _self_test() -> int:
             render_md=True,
         )
         assert entry["score"] > 20.0 and fp.is_file() and fp.with_suffix(".md").is_file()
+
+        # Final health/thermal/VRAM/greedy gate checks
+        clean_res: dict[str, Any] = {"name": "ok-run", "peak_vram_mib": 21100.0, "gates": {"greedy_repeat": {"exact": True, "ratio": 1.0}}}
+        assert apply_final_health_checks(
+            clean_res,
+            [],
+            {"gpu": {"vram_used_mib": 21320.0}, "optane_max_media_c": 65.0, "optane_all_ok": True, "ddr4_dimm_max_c": 64.0},
+        ) is True
+        assert clean_res["peak_vram_mib"] == 21320.0 and clean_res["ok"] is True and clean_res["flags"] == [], clean_res
+
+        vram_res: dict[str, Any] = {"name": "vram-spike", "peak_vram_mib": 21100.0}
+        assert apply_final_health_checks(
+            vram_res,
+            [],
+            {"gpu": {"vram_used_mib": 21580.0}, "optane_max_media_c": 62.0, "optane_all_ok": True, "ddr4_dimm_max_c": 60.0},
+        ) is False
+        assert vram_res["peak_vram_mib"] == 21580.0 and "VRAM_CAP_EXCEEDED" in vram_res["flags"], vram_res
+
+        opt_temp_res: dict[str, Any] = {"name": "opt-hot", "peak_vram_mib": 21000.0}
+        assert apply_final_health_checks(
+            opt_temp_res,
+            [],
+            {"optane_max_media_c": 78.0, "optane_all_ok": True, "ddr4_dimm_max_c": 60.0},
+        ) is False
+        assert any(f.startswith("THERMAL_OPTANE_") for f in opt_temp_res["flags"]), opt_temp_res
+
+        opt_bad_res: dict[str, Any] = {"name": "opt-bad", "peak_vram_mib": 21000.0}
+        assert apply_final_health_checks(
+            opt_bad_res,
+            [],
+            {"optane_max_media_c": 60.0, "optane_all_ok": False, "ddr4_dimm_max_c": 60.0},
+        ) is False
+        assert "OPTANE_HEALTH_FAIL" in opt_bad_res["flags"], opt_bad_res
+
+        dimm_hot_res: dict[str, Any] = {"name": "dimm-hot", "peak_vram_mib": 21000.0}
+        assert apply_final_health_checks(
+            dimm_hot_res,
+            [],
+            {"optane_max_media_c": 60.0, "optane_all_ok": True, "ddr4_dimm_max_c": 80.0},
+        ) is False
+        assert any(f.startswith("THERMAL_DIMM_") for f in dimm_hot_res["flags"]), dimm_hot_res
+
+        err_res: dict[str, Any] = {"name": "early-err", "ok": False, "error": "startup failed"}
+        assert apply_final_health_checks(err_res, [], {"gpu": {"vram_used_mib": 100.0}}) is False
+
+        class _MockGateClient:
+            def __init__(self, greedy_drift: bool) -> None:
+                self.greedy_drift = greedy_drift
+                self.greedy_calls = 0
+
+            def healthy(self) -> tuple[bool, list[str]]:
+                return True, ["hy4-flash"]
+
+            def anthropic_stream(self, prompt: str, max_tokens: int = 32) -> dict[str, Any]:
+                return {"ok": True, "events": ["message_start", "message_stop"], "text": "OK."}
+
+            def chat_stream(
+                self,
+                messages: list[dict[str, Any]],
+                max_tokens: int,
+                temperature: float = 0.6,
+                seed: int | None = 42,
+                tools: list[dict[str, Any]] | None = None,
+                extra: dict[str, Any] | None = None,
+                timeout: float = 3600.0,
+            ) -> dict[str, Any]:
+                base = {
+                    "ttft": 0.1,
+                    "decode_tps": 30.0,
+                    "completion_tokens": 16,
+                    "prompt_tokens": 32,
+                    "cached_tokens": 0,
+                    "sse_chunks": 16,
+                    "wall": 0.5,
+                    "t0": 0.0,
+                    "t_end": 0.5,
+                    "finish_reason": "stop",
+                    "content": "",
+                    "reasoning": "",
+                    "text": "",
+                    "tool_calls": [],
+                }
+                last = str(messages[-1].get("content") or "")
+                if "PONG" in last:
+                    base.update(content="PONG", text="PONG")
+                elif "17 * 24" in last:
+                    base.update(reasoning="17*24=408", content="408", text="17*24=408408")
+                elif tools is not None and len(messages) == 1:
+                    base.update(
+                        finish_reason="tool_calls",
+                        tool_calls=[{"id": "call_0", "type": "function", "function": {"name": "lookup_secret", "arguments": '{"key":"alpha"}'}}],
+                    )
+                elif tools is not None:
+                    base.update(content="TIBERIUS-7741", text="TIBERIUS-7741")
+                elif "Summarize in 1 sentence." in last:
+                    base.update(cached_tokens=128, content="Summary.", text="Summary.")
+                elif last == PROMPTS[0]:
+                    self.greedy_calls += 1
+                    txt = "class LRUCache: pass" if (not self.greedy_drift or self.greedy_calls == 1) else "class LRUCache: drift"
+                    base.update(content=txt, text=txt)
+                else:
+                    base.update(content="ok", text="ok")
+                return base
+
+        g_ok, f_ok = run_gates(_MockGateClient(greedy_drift=False), needle_contexts=[], run_anthropic=True, skip_greedy=False)
+        assert g_ok["greedy_repeat"]["exact"] is True and f_ok == [], (g_ok, f_ok)
+        ok_gate_res: dict[str, Any] = {"name": "gate-ok", "gates": g_ok, "peak_vram_mib": 21000.0}
+        assert apply_final_health_checks(ok_gate_res, list(f_ok), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is True
+
+        g_dr, f_dr = run_gates(_MockGateClient(greedy_drift=True), needle_contexts=[], run_anthropic=True, skip_greedy=False)
+        assert g_dr["greedy_repeat"]["exact"] is False and f_dr == [], (g_dr, f_dr)
+        dr_gate_res: dict[str, Any] = {"name": "gate-drift", "gates": g_dr, "peak_vram_mib": 21000.0}
+        assert apply_final_health_checks(dr_gate_res, list(f_dr), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is True
+        assert dr_gate_res["flags"] == [], dr_gate_res
     print("bench_hy4 self-test PASSED")
     return 0
 

@@ -4,10 +4,12 @@
 Zero external dependencies (Python 3.9+ stdlib only).
 
 Commands:
-  check   Validate FRONTIER.jsonl schema, caps, and monotonic non-regression.
+  check   Validate FRONTIER.jsonl schema, caps, fidelity gates, and monotonic non-regression.
   record  Append a verified run (or negative/rejected trial) to FRONTIER.jsonl.
   render  Deterministically regenerate FRONTIER.md from FRONTIER.jsonl.
   curve   Render ASCII frontier curves in terminal and/or interactive SVG/HTML.
+  pareto  Compute Intelligence x Speed & quant-fidelity 2D Pareto frontier across tracks.
+  tracks  Inspect the multi-model track registry (optionally as JSON).
   --self-test  Run isolated self-tests in a temporary directory.
 """
 from __future__ import annotations
@@ -30,61 +32,509 @@ DEFAULT_MARKDOWN = Path(__file__).resolve().parent.parent / "FRONTIER.md"
 VRAM_CAP_MIB = 21504.0
 SYS_RAM_CAP_GIB = 145.0
 OPTANE_TEMP_CAP_C = 78.0
+DDR4_DIMM_TEMP_CAP_C = 80.0
 SCORE_EPSILON = 0.05
+PPL_DELTA_EPSILON = 0.15
 
 VALID_STATUSES = ("baseline", "accepted", "rejected")
 
 TRACKS: Dict[str, Dict[str, Any]] = {
     "hy4-sq128-off": {
         "model": "hy4-flash",
+        "crate": "ti-hy4",
         "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "SQ-128",
+        "require_engram": True,
         "ceiling_score": 42.785,
         "ceiling_desc": "c1=36.3, c4/c8=45.5, prefill=1100 tok/s (RTX 2080 Ti + 5-ch DDR4)",
         "label": "Hy4-Flash SQ-128 (draft=off)",
+        "logit_cos_min": 0.97,
     },
     "hy4-sq128-dfly2": {
         "model": "hy4-flash",
+        "crate": "ti-hy4",
         "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "SQ-128",
+        "require_engram": True,
         "ceiling_score": 42.785,
         "ceiling_desc": "c1=36.3, c4/c8=45.5, prefill=1100 tok/s (base ceiling; spec lifts c1)",
         "label": "Hy4-Flash SQ-128 (dfly2 spec)",
+        "logit_cos_min": 0.97,
     },
     "hy4-sq96-off": {
         "model": "hy4-flash",
+        "crate": "ti-hy4",
         "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "SQ-96",
+        "require_engram": True,
         "ceiling_score": 54.585,
         "ceiling_desc": "c1=47.1, c4/c8=59.1, prefill=1300 tok/s (RTX 2080 Ti + 5-ch DDR4)",
         "label": "Hy4-Flash SQ-96 (draft=off)",
+        "logit_cos_min": 0.97,
     },
     "hy4-sq96-dfly2": {
         "model": "hy4-flash",
+        "crate": "ti-hy4",
         "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "SQ-96",
+        "require_engram": True,
         "ceiling_score": 54.585,
         "ceiling_desc": "c1=47.1, c4/c8=59.1, prefill=1300 tok/s (base ceiling; spec lifts c1)",
         "label": "Hy4-Flash SQ-96 (dfly2 spec)",
+        "logit_cos_min": 0.97,
     },
     "dsv41-iq2xxs": {
         "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
         "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "IQ2_XXS",
+        "require_engram": True,
         "ceiling_score": 54.500,
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS (763B)",
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
     },
     "dsv41-http-off": {
         "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
         "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "IQ2_XXS",
+        "require_engram": True,
         "ceiling_score": 54.500,
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP off-ms4)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (off-ms4)",
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
     },
     "dsv41-http-hybrid": {
         "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
         "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "IQ2_XXS",
+        "require_engram": True,
         "ceiling_score": 33.500,
         "ceiling_desc": "c1=35.0, prefill=1600 tok/s (live HTTP base ceiling; DSpark spec lifts c1, c4=n/a)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid)",
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
+    },
+    "dsv41-http-hybrid-ms4": {
+        "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-engram",
+        "quant_tier": "IQ2_XXS",
+        "require_engram": True,
+        "ceiling_score": 54.500,
+        "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP DSpark hybrid-ms4)",
+        "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid-ms4)",
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
+    },
+    "dsv41-iq3s-off": {
+        "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "IQ3_S",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: RTX 2080 Ti + ~100-115 GiB Zone-A _R4 + Optane DAX cold tail",
+        "label": "DeepSeek-V4.1-Flash IQ3_S Optane DAX (off-ms4)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "dsv41-iq3s-hybrid": {
+        "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "IQ3_S",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: IQ3_S Optane DAX + Zone-A _R4 + DSpark hybrid",
+        "label": "DeepSeek-V4.1-Flash IQ3_S Optane DAX (DSpark hybrid)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "dsv41-mxfp4-off": {
+        "model": "deepseek-v4.1-flash",
+        "crate": "ti-dsv41",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "MXFP4",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: native MXFP4/IQ4_XS Optane DAX + Zone-A _R4",
+        "label": "DeepSeek-V4.1-Flash MXFP4/IQ4_XS Optane DAX (off)",
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "qwen4-35b-iq3xxs": {
+        "model": "qwen4-35b-a3b",
+        "crate": "ti-qwen4",
+        "formula": "hy4",
+        "memory_tier": "pure-vram+optane-ngram",
+        "quant_tier": "IQ3_XXS",
+        "require_engram": True,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 100% VRAM MoE (13.07 GiB weights + Optane ngram-BF16, GDN+QSA)",
+        "label": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (Pure VRAM)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "qwen4-35b-iq3s": {
+        "model": "qwen4-35b-a3b",
+        "crate": "ti-qwen4",
+        "formula": "hy4",
+        "memory_tier": "pure-vram+optane-ngram",
+        "quant_tier": "IQ3_S",
+        "require_engram": True,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 100% VRAM MoE (14.07 GiB weights + Optane ngram-BF16, GDN+QSA)",
+        "label": "Qwen4-35B-A3B GSQ-RCO IQ3_S (Pure VRAM)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "qwen4-35b-iq3s-mtp": {
+        "model": "qwen4-35b-a3b",
+        "crate": "ti-qwen4",
+        "formula": "hy4",
+        "memory_tier": "pure-vram+optane-ngram",
+        "quant_tier": "IQ3_S",
+        "require_engram": True,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 100% VRAM MoE + Optane ngram-BF16 + native MTP spec",
+        "label": "Qwen4-35B-A3B GSQ-RCO IQ3_S (MTP spec)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "qfn-q6k": {
+        "model": "qwen3.8-flash-next",
+        "crate": "ti-qwen4",
+        "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-ple",
+        "quant_tier": "Q6_K",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 125B MoE Q6_K (92.3 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
+        "label": "Qwen3.8-Flash-Next (QFN) Q6_K",
+        "kld_max": 0.02,
+        "ppl_delta_max_pct": 1.0,
+        "logit_cos_min": 0.99,
+        "top1_agree_min": 90.0,
+        "require_fidelity_metrics": True,
+    },
+    "qfn-iq4xs": {
+        "model": "qwen3.8-flash-next",
+        "crate": "ti-qwen4",
+        "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-ple",
+        "quant_tier": "IQ4_XS",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 125B MoE IQ4_XS (59.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
+        "label": "Qwen3.8-Flash-Next (QFN) IQ4_XS",
+        "kld_max": 0.04,
+        "ppl_delta_max_pct": 2.0,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "qfn-iq3s": {
+        "model": "qwen3.8-flash-next",
+        "crate": "ti-qwen4",
+        "formula": "hy4",
+        "memory_tier": "vram+zone-a+optane-ple",
+        "quant_tier": "IQ3_S",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 125B MoE IQ3_S (46.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
+        "label": "Qwen3.8-Flash-Next (QFN) IQ3_S",
+        "kld_max": 0.06,
+        "ppl_delta_max_pct": 3.0,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "inkling2-mini-iq3s": {
+        "model": "inkling-2-mini",
+        "crate": "ti-inkling2",
+        "formula": "hy4",
+        "memory_tier": "pure-vram",
+        "quant_tier": "IQ3_S",
+        "require_engram": False,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 26.4B looped MoE (L6-17 x3, 10.64 GiB IQ3_S) 100% VRAM resident",
+        "label": "Inkling-2-Mini GSQ-RCO IQ3_S (Pure VRAM)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "inkling2-mini-iq3s-dspark": {
+        "model": "inkling-2-mini",
+        "crate": "ti-inkling2",
+        "formula": "hy4",
+        "memory_tier": "pure-vram",
+        "quant_tier": "IQ3_S",
+        "require_engram": False,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 26.4B looped MoE IQ3_S + bundled 0.32B DSpark spec (Pure VRAM)",
+        "label": "Inkling-2-Mini GSQ-RCO IQ3_S (DSpark spec)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "glm53-flash-iq3s": {
+        "model": "glm-5.3-flash",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a",
+        "quant_tier": "IQ3_S",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 4.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 320B/18B active (KDA+LSA+mHC+MTP) GSQ-RCO 3.5b/IQ3_S (~0-1.5% Optane)",
+        "label": "GLM-5.3-Flash GSQ-RCO/IQ3_S (Zone-A)",
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "glm53-flash-iq4xs": {
+        "model": "glm-5.3-flash",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "IQ4_XS",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 6.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 320B/18B active (KDA+LSA+mHC+MTP) IQ4_XS (~3.5% Optane cold tail)",
+        "label": "GLM-5.3-Flash IQ4_XS (3-Tier Optane)",
+        "kld_max": 0.04,
+        "ppl_delta_max_pct": 2.0,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "glm53-iq2xxs": {
+        "model": "glm-5.3",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "IQ2_XXS",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.5,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 744B/40.6B active (Q4_K/Q5_K trunk + Zone-A _R4 + Optane DAX + MTP)",
+        "label": "GLM-5.3 IQ2_XXS (3-Tier Optane)",
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
+        "top1_agree_min": 70.0,
+        "require_fidelity_metrics": True,
+    },
+    "ergo-iq2xxs-dspark": {
+        "model": "amazon-ergo",
+        "crate": "ti-ergo",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "IQ2_XXS",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 12.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 1.1T/54.9B ReLU^2 col-major W_down + Q4_K trunk + Ergo-dspark 5L (72C throttle)",
+        "label": "Amazon Ergo IQ2_XXS + ReLU^2 + Ergo-dspark",
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 6.0,
+        "logit_cos_min": 0.95,
+        "top1_agree_min": 70.0,
+        "require_fidelity_metrics": True,
     },
 }
+
+
+def _opt_float(metrics: Dict[str, Any], key: str) -> Optional[float]:
+    val = metrics.get(key)
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    return fval
+
+
+def effective_ppl_delta_pct(metrics: Dict[str, Any]) -> Optional[float]:
+    delta = _opt_float(metrics, "ppl_delta_pct")
+    if delta is not None:
+        return delta
+    ppl = _opt_float(metrics, "ppl_wikitext2")
+    ref = _opt_float(metrics, "ppl_ref")
+    if ppl is not None and ref is not None and ref > 0.0:
+        return round(100.0 * (ppl - ref) / ref, 3)
+    return None
+
+
+def compute_fidelity_factor(metrics: Dict[str, Any]) -> Tuple[float, bool]:
+    """Return (fidelity_factor in [0.0, 1.0], measured_flag).
+
+    Formula:
+      f_kld = exp(-2.0 * kld_mean)                      if kld_mean present else 1.0
+      f_ppl = max(0.5, 1.0 - max(0.0, ppl_delta) / 20)  if ppl_delta present else 1.0
+      fidelity_factor = min(1.0, f_kld * f_ppl)
+    """
+    kld = _opt_float(metrics, "kld_mean")
+    ppl_delta = effective_ppl_delta_pct(metrics)
+    measured = False
+    f_kld = 1.0
+    f_ppl = 1.0
+    if kld is not None and kld >= 0.0:
+        f_kld = math.exp(-2.0 * kld)
+        measured = True
+    if ppl_delta is not None:
+        f_ppl = max(0.5, 1.0 - max(0.0, ppl_delta) / 20.0)
+        measured = True
+    return round(max(0.0, min(1.0, f_kld * f_ppl)), 4), measured
+
+
+def compute_iq_speed(track: str, score: float, metrics: Dict[str, Any]) -> Dict[str, Any]:
+    spec = TRACKS.get(track, {})
+    ff, ff_measured = compute_fidelity_factor(metrics)
+    q_idx = _opt_float(metrics, "quality_index")
+    if q_idx is None:
+        q_idx = _opt_float(spec, "ref_quality_index")
+    c1 = _fnum(metrics, "c1_decode")
+    eff_q = round(q_idx * ff, 2) if q_idx is not None else None
+    iq_c1 = round((eff_q / 100.0) * c1, 3) if eff_q is not None else None
+    iq_score = round((eff_q / 100.0) * float(score), 3) if eff_q is not None else None
+    return {
+        "fidelity_factor": ff,
+        "fidelity_measured": ff_measured,
+        "quality_index": q_idx,
+        "eff_quality": eff_q,
+        "iq_c1": iq_c1,
+        "iq_score": iq_score,
+    }
+
+
+def compute_pareto(summary: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Compute Intelligence x Speed and 2D Pareto dominance over (c1_decode, eff_quality)."""
+    items: List[Dict[str, Any]] = []
+    for track, info in summary.items():
+        best = info["best"]
+        m = best.get("metrics", {})
+        spec = TRACKS.get(track, {})
+        iq = compute_iq_speed(track, float(best["score"]), m)
+        items.append(
+            {
+                "track": track,
+                "model": best.get("model", spec.get("model", "unknown")),
+                "crate": spec.get("crate", "-"),
+                "quant_tier": m.get("quant_tier") or spec.get("quant_tier") or "-",
+                "quant_bpw": _opt_float(m, "quant_bpw"),
+                "memory_tier": spec.get("memory_tier", "-"),
+                "run": best["run"],
+                "commit": best["commit"],
+                "score": float(best["score"]),
+                "c1_decode": _fnum(m, "c1_decode"),
+                "kld_mean": _opt_float(m, "kld_mean"),
+                "ppl_delta_pct": effective_ppl_delta_pct(m),
+                "logit_cos": _opt_float(m, "logit_cos"),
+                "top1_agree_pct": _opt_float(m, "top1_agree_pct"),
+                **iq,
+                "pareto_optimal": None,
+                "dominated_by": [],
+            }
+        )
+
+    scored = [it for it in items if it["c1_decode"] > 0.0 and it["eff_quality"] is not None]
+    for it in scored:
+        doms: List[str] = []
+        for other in scored:
+            if other["track"] == it["track"]:
+                continue
+            if (
+                other["c1_decode"] >= it["c1_decode"]
+                and other["eff_quality"] >= it["eff_quality"]
+                and (other["c1_decode"] > it["c1_decode"] or other["eff_quality"] > it["eff_quality"])
+            ):
+                doms.append(other["track"])
+        it["dominated_by"] = sorted(doms)
+        it["pareto_optimal"] = len(doms) == 0
+
+    items.sort(
+        key=lambda x: (
+            0 if x["pareto_optimal"] is True else (1 if x["pareto_optimal"] is False else 2),
+            -(x["iq_c1"] if x["iq_c1"] is not None else -1.0),
+            -x["score"],
+            x["track"],
+        )
+    )
+    return items
 
 
 def _fnum(metrics: Dict[str, Any], key: str) -> float:
@@ -139,9 +589,104 @@ def load_entries(path: Path) -> List[Tuple[int, Dict[str, Any]]]:
     return out
 
 
+def _validate_fidelity_metrics(
+    prefix: str,
+    run: str,
+    status: Any,
+    spec: Dict[str, Any],
+    metrics: Dict[str, Any],
+    require_fidelity: bool,
+) -> List[str]:
+    errs: List[str] = []
+
+    def _check_num(key: str, lo: Optional[float] = None, hi: Optional[float] = None, strict_lo: bool = False) -> Optional[float]:
+        if key not in metrics or metrics[key] is None:
+            return None
+        v = metrics[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            errs.append(f"{prefix}: metric '{key}' must be a finite number")
+            return None
+        fv = float(v)
+        if lo is not None and ((strict_lo and fv <= lo) or (not strict_lo and fv < lo)):
+            cmp_op = ">" if strict_lo else ">="
+            errs.append(f"{prefix}: metric '{key}' must be {cmp_op} {lo} (got {fv})")
+        if hi is not None and fv > hi:
+            errs.append(f"{prefix}: metric '{key}' must be <= {hi} (got {fv})")
+        return fv
+
+    kld_mean = _check_num("kld_mean", lo=0.0)
+    _check_num("kld_p99", lo=0.0)
+    ppl = _check_num("ppl_wikitext2", lo=0.0, strict_lo=True)
+    ppl_ref = _check_num("ppl_ref", lo=0.0, strict_lo=True)
+    ppl_delta = _check_num("ppl_delta_pct")
+    logit_cos = _check_num("logit_cos", lo=-1.0, hi=1.0)
+    top1_agree = _check_num("top1_agree_pct", lo=0.0, hi=100.0)
+    _check_num("quality_index", lo=0.0, hi=100.0)
+    _check_num("quant_bpw", lo=0.0, strict_lo=True)
+    _check_num("zone_b_spill_gib", lo=0.0)
+    _check_num("gguf_evicted_gib", lo=0.0)
+    _check_num("r4_hit_pct", lo=0.0, hi=100.0)
+    _check_num("optane_read_gb_s", lo=0.0)
+
+    if "quant_tier" in metrics and metrics["quant_tier"] is not None:
+        if not isinstance(metrics["quant_tier"], str) or not metrics["quant_tier"].strip():
+            errs.append(f"{prefix}: metric 'quant_tier' must be a non-empty string")
+
+    if ppl is not None and ppl_ref is not None and ppl_delta is not None:
+        expected_delta = 100.0 * (ppl - ppl_ref) / ppl_ref
+        if abs(ppl_delta - expected_delta) > PPL_DELTA_EPSILON:
+            errs.append(
+                f"{prefix}: ppl_delta_pct {ppl_delta:.3f}% != computed {expected_delta:.3f}% "
+                f"from ppl_wikitext2={ppl} and ppl_ref={ppl_ref}"
+            )
+
+    if status != "accepted":
+        return errs
+
+    eff_ppl_delta = ppl_delta
+    if eff_ppl_delta is None and ppl is not None and ppl_ref is not None:
+        eff_ppl_delta = 100.0 * (ppl - ppl_ref) / ppl_ref
+
+    kld_max = spec.get("kld_max")
+    if kld_mean is not None and kld_max is not None and kld_mean > float(kld_max):
+        errs.append(
+            f"{prefix}: accepted run {run!r} breaches quant-fidelity KLD cap ({kld_mean:.4f} > {float(kld_max):.4f})"
+        )
+
+    ppl_max = spec.get("ppl_delta_max_pct")
+    if eff_ppl_delta is not None and ppl_max is not None and eff_ppl_delta > float(ppl_max):
+        errs.append(
+            f"{prefix}: accepted run {run!r} breaches quant-fidelity PPL delta cap "
+            f"({eff_ppl_delta:.2f}% > {float(ppl_max):.2f}%)"
+        )
+
+    cos_min = spec.get("logit_cos_min")
+    if logit_cos is not None and cos_min is not None and logit_cos < float(cos_min):
+        errs.append(
+            f"{prefix}: accepted run {run!r} breaches logit cosine floor ({logit_cos:.4f} < {float(cos_min):.4f})"
+        )
+
+    top1_min = spec.get("top1_agree_min")
+    if top1_agree is not None and top1_min is not None and top1_agree < float(top1_min):
+        errs.append(
+            f"{prefix}: accepted run {run!r} breaches top-1 agreement floor ({top1_agree:.1f}% < {float(top1_min):.1f}%)"
+        )
+
+    if require_fidelity or bool(spec.get("require_fidelity_metrics", False)):
+        has_fid = (kld_mean is not None) or (eff_ppl_delta is not None) or (logit_cos is not None)
+        if not has_fid:
+            errs.append(
+                f"{prefix}: accepted run {run!r} requires at least one quant-fidelity metric "
+                "(kld_mean, ppl_delta_pct or ppl_wikitext2+ppl_ref, or logit_cos)"
+            )
+
+    return errs
+
+
 def validate_entries(
     rows: List[Tuple[int, Dict[str, Any]]],
     tolerance: float = 0.0,
+    require_fidelity: bool = False,
 ) -> Tuple[List[str], Dict[str, Dict[str, Any]]]:
     errors: List[str] = []
     seen_keys: set = set()
@@ -194,6 +739,12 @@ def validate_entries(
                     f"{prefix}: score {score_f:.3f} != formula score {expected:.3f} for track {track!r}"
                 )
 
+        spec = TRACKS.get(track, {})
+        if isinstance(metrics, dict):
+            errors.extend(
+                _validate_fidelity_metrics(prefix, run, status, spec, metrics, require_fidelity)
+            )
+
         if status == "accepted":
             if gates_ok is not True:
                 errors.append(f"{prefix}: accepted run {run!r} has gates_ok={gates_ok!r}")
@@ -211,6 +762,42 @@ def validate_entries(
             if isinstance(opt_c, (int, float)) and not isinstance(opt_c, bool) and float(opt_c) >= OPTANE_TEMP_CAP_C:
                 errors.append(
                     f"{prefix}: accepted run {run!r} breaches Optane temp cap ({opt_c} >= {OPTANE_TEMP_CAP_C} C)"
+                )
+            dimm_c = metrics.get("ddr4_dimm_max_c")
+            if isinstance(dimm_c, (int, float)) and not isinstance(dimm_c, bool) and float(dimm_c) >= DDR4_DIMM_TEMP_CAP_C:
+                errors.append(
+                    f"{prefix}: accepted run {run!r} breaches DDR4 DIMM temp cap ({dimm_c} >= {DDR4_DIMM_TEMP_CAP_C} C)"
+                )
+            if "optane_all_ok" in metrics and metrics["optane_all_ok"] is not True:
+                errors.append(
+                    f"{prefix}: accepted run {run!r} failed Optane DIMM health gate (optane_all_ok={metrics['optane_all_ok']!r})"
+                )
+            if bool(spec.get("require_engram", False)) and metrics.get("engram_enabled") is False:
+                errors.append(
+                    f"{prefix}: accepted run {run!r} disabled mandatory Engram/PLE/N-gram table (engram_enabled=false)"
+                )
+            zb_cap = spec.get("zone_b_spill_max_gib")
+            zb_val = metrics.get("zone_b_spill_gib")
+            if (
+                zb_cap is not None
+                and isinstance(zb_val, (int, float))
+                and not isinstance(zb_val, bool)
+                and float(zb_val) > float(zb_cap)
+            ):
+                errors.append(
+                    f"{prefix}: accepted run {run!r} breaches Zone-B spill cap ({zb_val} > {zb_cap} GiB)"
+                )
+            opt_bw_cap = spec.get("optane_read_max_gb_s")
+            opt_bw_val = metrics.get("optane_read_gb_s")
+            if (
+                opt_bw_cap is not None
+                and isinstance(opt_bw_val, (int, float))
+                and not isinstance(opt_bw_val, bool)
+                and float(opt_bw_val) > float(opt_bw_cap)
+            ):
+                errors.append(
+                    f"{prefix}: accepted run {run!r} breaches sustained Optane thermal BW cap "
+                    f"({opt_bw_val} > {opt_bw_cap} GB/s)"
                 )
 
         if track:
@@ -273,12 +860,39 @@ def ledger_row_to_metrics(row: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         opt_c = hw_end.get("optane_max_media_c")
         if isinstance(opt_c, (int, float)) and not isinstance(opt_c, bool):
             metrics["optane_max_media_c"] = round(float(opt_c), 1)
+        dimm_c = hw_end.get("ddr4_dimm_max_c")
+        if isinstance(dimm_c, (int, float)) and not isinstance(dimm_c, bool):
+            metrics["ddr4_dimm_max_c"] = round(float(dimm_c), 1)
+        if isinstance(hw_end.get("optane_all_ok"), bool):
+            metrics["optane_all_ok"] = hw_end["optane_all_ok"]
     srv_metrics = row.get("metrics")
     if isinstance(srv_metrics, dict):
-        for k in ("vram_hit_pct", "spec_accept_rate_pct"):
+        for k in ("vram_hit_pct", "spec_accept_rate_pct", "r4_hit_pct", "optane_read_gb_s", "zone_b_spill_gib", "gguf_evicted_gib"):
             v = srv_metrics.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 metrics[k] = round(float(v), 2)
+    fidelity_src = row.get("fidelity") if isinstance(row.get("fidelity"), dict) else row
+    for fk, digits in (
+        ("kld_mean", 5),
+        ("kld_p99", 5),
+        ("ppl_wikitext2", 4),
+        ("ppl_ref", 4),
+        ("ppl_delta_pct", 3),
+        ("logit_cos", 5),
+        ("top1_agree_pct", 2),
+        ("quality_index", 2),
+        ("quant_bpw", 3),
+    ):
+        fv = fidelity_src.get(fk)
+        if fv is None and fidelity_src is not row:
+            fv = row.get(fk)
+        if isinstance(fv, (int, float)) and not isinstance(fv, bool):
+            metrics[fk] = round(float(fv), digits)
+    qt = fidelity_src.get("quant_tier") or row.get("quant_tier")
+    if isinstance(qt, str) and qt.strip():
+        metrics["quant_tier"] = qt.strip()
+    if isinstance(row.get("engram_enabled"), bool):
+        metrics["engram_enabled"] = row["engram_enabled"]
     gates_ok = bool(row.get("ok", False))
     return metrics, gates_ok
 
@@ -363,9 +977,10 @@ def render_markdown(rows: List[Tuple[int, Dict[str, Any]]]) -> str:
         "",
         "## Reward Functions",
         "",
-        "- **Hy4-Flash (`hy4-*`)**: `score = 0.45*c1 + 0.25*c4 + 0.15*c8 + 0.15*(0.5*(p4k/20) + 0.5*(p32k/20))`",
-        "- **DeepSeek-V4.1-Flash (`dsv41-*`)**: `score = 0.50*c1 + 0.30*c4 + 0.20*(0.5*(p4k/20) + 0.5*(p32k/20))`",
-        f"- **Hard Watchdog Caps** (`accepted` runs): `peak_vram_mib <= {VRAM_CAP_MIB:.0f} MiB`, `peak_sys_ram_gib <= {SYS_RAM_CAP_GIB:.1f} GiB`, `optane_max_media_c < {OPTANE_TEMP_CAP_C:.0f} C`, `gates_ok == true`.",
+        "- **Hy4-Flash / Pure-VRAM & Zone-A MoE (`hy4` formula)**: `score = 0.45*c1 + 0.25*c4 + 0.15*c8 + 0.15*(0.5*(p4k/20) + 0.5*(p32k/20))`",
+        "- **DeepSeek-V4.1-Flash / 3-Tier Optane MoE (`dsv41` formula)**: `score = 0.50*c1 + 0.30*c4 + 0.20*(0.5*(p4k/20) + 0.5*(p32k/20))`",
+        "- **Intelligence x Speed**: `fidelity_factor = min(1, exp(-2*kld_mean) * max(0.5, 1 - max(0, ppl_delta_pct)/20))`, `eff_quality = quality_index * fidelity_factor`, `iq_c1 = (eff_quality / 100) * c1`.",
+        f"- **Hard Watchdog Caps** (`accepted` runs): `peak_vram_mib <= {VRAM_CAP_MIB:.0f} MiB`, `peak_sys_ram_gib <= {SYS_RAM_CAP_GIB:.1f} GiB`, `optane_max_media_c < {OPTANE_TEMP_CAP_C:.0f} C`, `ddr4_dimm_max_c < {DDR4_DIMM_TEMP_CAP_C:.0f} C`, `gates_ok == true`, plus per-track KLD/PPL/cosine/Zone-B/Engram gates.",
         "",
         "## Current Frontier Summary",
         "",
@@ -386,6 +1001,32 @@ def render_markdown(rows: List[Tuple[int, Dict[str, Any]]]) -> str:
             f"{_fmt(m.get('prefill_4096'), digits=1)} | {_fmt(m.get('prefill_32000'), digits=1)} | "
             f"{_fmt(m.get('peak_vram_mib'), digits=0)} | {_fmt(m.get('peak_sys_ram_gib'))} |"
         )
+
+    pareto_rows = compute_pareto(summary)
+    has_fidelity = any(
+        (r["kld_mean"] is not None)
+        or (r["ppl_delta_pct"] is not None)
+        or (r["quality_index"] is not None)
+        for r in pareto_rows
+    )
+    if has_fidelity:
+        lines.extend(
+            [
+                "",
+                "## Quant-Fidelity & Intelligence x Speed Pareto",
+                "",
+                "| Track | Quant | c=1 | KLD | PPL Delta | Cos | Quality | Eff Quality | IQ x c=1 | Pareto |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for pr in pareto_rows:
+            p_lbl = "FRONTIER" if pr["pareto_optimal"] is True else ("dominated" if pr["pareto_optimal"] is False else "-")
+            lines.append(
+                f"| `{pr['track']}` | `{pr['quant_tier']}` | {_fmt(pr['c1_decode'])} | "
+                f"{_fmt(pr['kld_mean'], digits=4)} | {_fmt(pr['ppl_delta_pct'], '%', digits=2)} | "
+                f"{_fmt(pr['logit_cos'], digits=4)} | {_fmt(pr['quality_index'], digits=1)} | "
+                f"{_fmt(pr['eff_quality'], digits=1)} | {_fmt(pr['iq_c1'], digits=2)} | {p_lbl} |"
+            )
 
     lines.extend(["", "## Track History", ""])
     for track in ordered_tracks:
@@ -520,6 +1161,21 @@ def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Opt
         bm = best.get("metrics", {})
         pct = f"{100.0 * float(best['score']) / float(ceiling):.1f}%" if ceiling else "n/a"
 
+        iq = compute_iq_speed(track, float(best["score"]), bm)
+        fid_bits: List[str] = []
+        if bm.get("kld_mean") is not None:
+            fid_bits.append(f"KLD={_fmt(bm.get('kld_mean'), digits=4)}")
+        ppl_d = effective_ppl_delta_pct(bm)
+        if ppl_d is not None:
+            fid_bits.append(f"dPPL={_fmt(ppl_d, '%', digits=2)}")
+        if iq["iq_c1"] is not None:
+            fid_bits.append(f"IQxC1={iq['iq_c1']:.2f}")
+        fid_html = (
+            f'<div class="card-metrics">{" | ".join(fid_bits)}</div>'
+            if fid_bits
+            else ""
+        )
+
         cards_html.append(
             f'<div class="card" data-track="{html.escape(track)}">'
             f'<div class="card-track" style="color:{color}">{html.escape(track)}</div>'
@@ -527,6 +1183,7 @@ def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Opt
             f'<div class="card-meta">{html.escape(best["run"])} @ {html.escape(best["commit"])}</div>'
             f'<div class="card-metrics">c1={_fmt(bm.get("c1_decode"))} | c4={_fmt(bm.get("c4_aggregate"))} | '
             f'4K={_fmt(bm.get("prefill_4096"), digits=0)} | 32K={_fmt(bm.get("prefill_32000"), digits=0)}</div>'
+            f'{fid_html}'
             f'</div>'
         )
 
@@ -592,6 +1249,13 @@ def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Opt
                 f"c1={_fmt(m.get('c1_decode'))} c4={_fmt(m.get('c4_aggregate'))} c8={_fmt(m.get('c8_aggregate'))} "
                 f"4K={_fmt(m.get('prefill_4096'), digits=1)} 32K={_fmt(m.get('prefill_32000'), digits=1)}"
             )
+            if m.get("kld_mean") is not None:
+                tip += f" | kld={_fmt(m.get('kld_mean'), digits=4)}"
+            ppl_d_pt = effective_ppl_delta_pct(m)
+            if ppl_d_pt is not None:
+                tip += f" | dPPL={_fmt(ppl_d_pt, '%', digits=2)}"
+            if m.get("quality_index") is not None:
+                tip += f" | Q={_fmt(m.get('quality_index'), digits=1)}"
             if e.get("notes"):
                 tip += f" | {e['notes']}"
             if e["status"] == "rejected":
@@ -743,6 +1407,9 @@ def run_self_test() -> int:
         s_http_hyb = compute_score("dsv41-http-hybrid", {"c1_decode": 20.14, "prefill_4096": 790.0, "prefill_32000": 834.9})
         assert s_http_hyb == 18.195, f"unexpected dsv41-http-hybrid score: {s_http_hyb}"
 
+        ff_high_kld, ff_m = compute_fidelity_factor({"kld_mean": 0.5})
+        assert ff_m is True and ff_high_kld < 0.5 and abs(ff_high_kld - round(math.exp(-1.0), 4)) < 1e-4, ff_high_kld
+
         record_entry(
             fp,
             track="hy4-sq128-off",
@@ -835,7 +1502,178 @@ def run_self_test() -> int:
         except ValueError as exc:
             assert "formula score" in str(exc), str(exc)
 
-        # Ledger import helper
+        # DDR4 DIMM temp cap, Optane health, mandatory Engram, Zone-B spill, and quant-fidelity gates
+        for bad_name, bad_track, bad_metrics, needle in (
+            (
+                "bad-dimm",
+                "hy4-sq128-off",
+                {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, "ddr4_dimm_max_c": 80.0},
+                "DDR4 DIMM temp cap",
+            ),
+            (
+                "bad-optane-health",
+                "hy4-sq128-off",
+                {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, "optane_all_ok": False},
+                "Optane DIMM health",
+            ),
+            (
+                "bad-no-engram",
+                "dsv41-http-off",
+                {"c1_decode": 28.0, "c4_aggregate": 35.0, "prefill_4096": 800.0, "prefill_32000": 840.0, "engram_enabled": False},
+                "Engram/PLE/N-gram",
+            ),
+            (
+                "bad-missing-fid",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0},
+                "quant-fidelity metric",
+            ),
+            (
+                "bad-kld",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.09},
+                "KLD cap",
+            ),
+            (
+                "bad-ppl",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0},
+                "PPL delta cap",
+            ),
+            (
+                "bad-ppl-tamper",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0, "ppl_delta_pct": 0.5},
+                "ppl_delta_pct",
+            ),
+            (
+                "bad-cos",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "logit_cos": 0.91},
+                "logit cosine floor",
+            ),
+            (
+                "bad-top1",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "top1_agree_pct": 65.0},
+                "top-1 agreement floor",
+            ),
+            (
+                "bad-zone-b",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "zone_b_spill_gib": 1.2},
+                "Zone-B spill cap",
+            ),
+            (
+                "bad-optane-bw",
+                "glm53-iq2xxs",
+                {"c1_decode": 9.0, "c4_aggregate": 16.0, "prefill_4096": 400.0, "prefill_32000": 350.0, "kld_mean": 0.08, "optane_read_gb_s": 14.2},
+                "Optane thermal BW cap",
+            ),
+            (
+                "bad-dsv41-optane-bw",
+                "dsv41-iq3s-off",
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "optane_read_gb_s": 12.5},
+                "Optane thermal BW cap",
+            ),
+        ):
+            try:
+                record_entry(
+                    fp,
+                    track=bad_track,
+                    run=bad_name,
+                    commit="dead999",
+                    status="accepted",
+                    metrics=bad_metrics,
+                    gates_ok=True,
+                )
+                raise AssertionError(f"expected failure for {bad_name}")
+            except ValueError as exc:
+                assert needle in str(exc), f"{bad_name}: expected {needle!r} in {exc}"
+
+        # Multi-model fidelity-gated accepted entries + 2D Pareto dominance check
+        record_entry(
+            fp,
+            track="dsv41-iq3s-off",
+            run="iq3s-dax-1",
+            commit="aabb001",
+            status="accepted",
+            metrics={
+                "c1_decode": 23.0,
+                "c4_aggregate": 31.0,
+                "prefill_4096": 790.0,
+                "prefill_32000": 830.0,
+                "peak_vram_mib": 20800.0,
+                "peak_sys_ram_gib": 122.0,
+                "optane_max_media_c": 71.0,
+                "ddr4_dimm_max_c": 69.0,
+                "optane_all_ok": True,
+                "engram_enabled": True,
+                "zone_b_spill_gib": 0.0,
+                "kld_mean": 0.018,
+                "ppl_wikitext2": 5.06,
+                "ppl_ref": 5.00,
+                "ppl_delta_pct": 1.2,
+                "logit_cos": 0.985,
+                "top1_agree_pct": 89.5,
+                "quality_index": 76.0,
+                "quant_bpw": 3.45,
+                "quant_tier": "IQ3_S",
+            },
+            gates_ok=True,
+            notes="Optane DAX + 110 GiB Zone-A _R4",
+        )
+        record_entry(
+            fp,
+            track="qwen4-35b-iq3s",
+            run="qwen4-vram-1",
+            commit="aabb002",
+            status="accepted",
+            metrics={
+                "c1_decode": 110.0,
+                "c4_aggregate": 240.0,
+                "c8_aggregate": 320.0,
+                "prefill_4096": 2400.0,
+                "prefill_32000": 1800.0,
+                "peak_vram_mib": 19200.0,
+                "peak_sys_ram_gib": 12.0,
+                "optane_max_media_c": 60.0,
+                "kld_mean": 0.022,
+                "ppl_delta_pct": 1.4,
+                "logit_cos": 0.982,
+                "top1_agree_pct": 87.0,
+                "quality_index": 64.0,
+                "quant_bpw": 3.55,
+            },
+            gates_ok=True,
+            notes="Pure VRAM Qwen4-35B-A3B",
+        )
+        record_entry(
+            fp,
+            track="glm53-flash-iq4xs",
+            run="glm53f-dom-1",
+            commit="aabb003",
+            status="accepted",
+            metrics={
+                "c1_decode": 20.0,
+                "c4_aggregate": 28.0,
+                "prefill_4096": 700.0,
+                "prefill_32000": 680.0,
+                "peak_vram_mib": 20500.0,
+                "peak_sys_ram_gib": 115.0,
+                "optane_max_media_c": 70.0,
+                "zone_b_spill_gib": 0.0,
+                "kld_mean": 0.030,
+                "ppl_delta_pct": 1.8,
+                "logit_cos": 0.981,
+                "top1_agree_pct": 86.0,
+                "quality_index": 62.0,
+            },
+            gates_ok=True,
+            notes="Dominated by both dsv41-iq3s-off and qwen4-35b-iq3s",
+        )
+
+        # Ledger import helper (including fidelity & thermal fields)
         ledger_p.write_text(
             json.dumps({
                 "name": "dsv-run-1",
@@ -846,12 +1684,14 @@ def run_self_test() -> int:
                 "prefill_32000": 440.0,
                 "peak_vram_mib": 20800.0,
                 "peak_sys_ram_gib": 105.0,
-                "hw_end": {"optane_max_media_c": 66.0},
+                "hw_end": {"optane_max_media_c": 66.0, "ddr4_dimm_max_c": 64.0, "optane_all_ok": True},
+                "fidelity": {"kld_mean": 0.04, "ppl_delta_pct": 2.1, "quality_index": 70.0},
             }) + "\n",
             encoding="utf-8",
         )
         lrow = json.loads(ledger_p.read_text(encoding="utf-8").strip())
         m, g_ok = ledger_row_to_metrics(lrow)
+        assert m["ddr4_dimm_max_c"] == 64.0 and m["kld_mean"] == 0.04 and m["quality_index"] == 70.0, m
         record_entry(fp, track="dsv41-iq2xxs", run="dsv-run-1", commit="1234abc", status="baseline", metrics=m, gates_ok=g_ok)
         record_entry(
             fp,
@@ -877,11 +1717,24 @@ def run_self_test() -> int:
         assert not errs, f"unexpected errors: {errs}"
         assert "hy4-sq128-off" in summary and "dsv41-iq2xxs" in summary
         assert "dsv41-http-off" in summary and "dsv41-http-hybrid" in summary
+        assert "dsv41-iq3s-off" in summary and "qwen4-35b-iq3s" in summary
+
+        # --require-fidelity catches legacy accepted entries lacking fidelity metrics
+        fid_errs, _ = validate_entries(rows, require_fidelity=True)
+        assert any("quant-fidelity metric" in e for e in fid_errs), fid_errs
+
+        # Verify 2D Pareto dominance on (c1_decode, eff_quality)
+        pareto = {p["track"]: p for p in compute_pareto(summary)}
+        assert pareto["dsv41-iq3s-off"]["pareto_optimal"] is True, pareto
+        assert pareto["qwen4-35b-iq3s"]["pareto_optimal"] is True, pareto
+        assert pareto["glm53-flash-iq4xs"]["pareto_optimal"] is False, pareto
+        assert "dsv41-iq3s-off" in pareto["glm53-flash-iq4xs"]["dominated_by"], pareto
 
         md_text = render_markdown(rows)
         md.write_text(md_text, encoding="utf-8")
         assert "acc-2" in md_text and "rej-3" in md_text and "dsv-run-1" in md_text
         assert "http-off-base" in md_text and "http-hyb-base" in md_text
+        assert "Quant-Fidelity & Intelligence x Speed Pareto" in md_text and "FRONTIER" in md_text
 
         ascii_out = render_ascii_curve(rows)
         assert "hy4-sq128-off" in ascii_out and "dsv41-iq2xxs" in ascii_out
@@ -890,8 +1743,9 @@ def run_self_test() -> int:
         html_text = render_html_viewer(rows)
         html_out.write_text(html_text, encoding="utf-8")
         assert "<svg" in html_text and "<script src=" not in html_text and "<link href=" not in html_text
+        assert "IQxC1=" in html_text
 
-    print("frontier self-test PASSED (schema, monotonicity, caps, ledger-import, render, ASCII+HTML curve)")
+    print("frontier self-test PASSED (schema, monotonicity, caps, fidelity/Pareto, multi-model tracks, render, ASCII+HTML curve)")
     return 0
 
 
@@ -902,7 +1756,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    errors, summary = validate_entries(rows, tolerance=args.tolerance)
+    errors, summary = validate_entries(
+        rows,
+        tolerance=args.tolerance,
+        require_fidelity=getattr(args, "require_fidelity", False),
+    )
     if errors:
         print(f"FRONTIER CHECK FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:
@@ -914,8 +1772,58 @@ def cmd_check(args: argparse.Namespace) -> int:
         c = info["counts"]
         pct = f" ({info['ceiling_pct']:.1f}% ceiling)" if info["ceiling_pct"] is not None else ""
         print(
-            f"  {track:18s} best={b['score']:6.3f}{pct:16s} run={b['run']} "
+            f"  {track:22s} best={b['score']:6.3f}{pct:16s} run={b['run']} "
             f"[base={c.get('baseline',0)} acc={c.get('accepted',0)} rej={c.get('rejected',0)}]"
+        )
+    return 0
+
+
+def cmd_pareto(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    try:
+        rows = load_entries(path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    errors, summary = validate_entries(rows)
+    if errors:
+        print("ERROR: invalid frontier:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    pareto_rows = compute_pareto(summary)
+    if args.json:
+        print(json.dumps(pareto_rows, indent=2))
+        return 0
+    print(f"{'track':24s} {'quant':10s} {'c1':>7s} {'score':>7s} {'kld':>7s} {'dPPL%':>7s} {'effQ':>6s} {'IQxC1':>7s} {'pareto':10s}")
+    for pr in pareto_rows:
+        p_lbl = "FRONTIER" if pr["pareto_optimal"] is True else ("dominated" if pr["pareto_optimal"] is False else "unscored")
+        print(
+            f"{pr['track']:24s} {str(pr['quant_tier']):10s} {_fmt(pr['c1_decode']):>7s} {pr['score']:7.3f} "
+            f"{_fmt(pr['kld_mean'], digits=4):>7s} {_fmt(pr['ppl_delta_pct'], digits=2):>7s} "
+            f"{_fmt(pr['eff_quality'], digits=1):>6s} {_fmt(pr['iq_c1'], digits=2):>7s} {p_lbl:10s}"
+        )
+    return 0
+
+
+def cmd_tracks(args: argparse.Namespace) -> int:
+    filtered: Dict[str, Dict[str, Any]] = {}
+    for name, spec in TRACKS.items():
+        if args.crate and spec.get("crate") != args.crate:
+            continue
+        if args.tier and spec.get("memory_tier") != args.tier:
+            continue
+        filtered[name] = spec
+    if args.json:
+        print(json.dumps(filtered, indent=2))
+        return 0
+    print(f"{'track':24s} {'crate':12s} {'quant':11s} {'formula':7s} {'kld_max':>7s} {'dPPL':>6s} {'tier'}")
+    for name, spec in filtered.items():
+        kmax = _fmt(spec.get("kld_max"), digits=3)
+        pmax = _fmt(spec.get("ppl_delta_max_pct"), "%", digits=1)
+        print(
+            f"{name:24s} {str(spec.get('crate', '-')):12s} {str(spec.get('quant_tier', '-')):11s} "
+            f"{str(spec.get('formula', '-')):7s} {kmax:>7s} {pmax:>6s} {spec.get('memory_tier', '-')}"
         )
     return 0
 
@@ -1011,9 +1919,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-tests")
     sub = parser.add_subparsers(dest="cmd")
 
-    p_chk = sub.add_parser("check", help="Validate FRONTIER.jsonl schema and monotonicity")
+    p_chk = sub.add_parser("check", help="Validate FRONTIER.jsonl schema, caps, fidelity, and monotonicity")
     p_chk.add_argument("--file", default=str(DEFAULT_FRONTIER))
     p_chk.add_argument("--tolerance", type=float, default=0.0)
+    p_chk.add_argument(
+        "--require-fidelity",
+        action="store_true",
+        help="Require quant-fidelity metrics (kld_mean, ppl_delta_pct, or logit_cos) on all accepted runs",
+    )
 
     p_rec = sub.add_parser("record", help="Append a verified run to FRONTIER.jsonl")
     p_rec.add_argument("--file", default=str(DEFAULT_FRONTIER))
@@ -1045,6 +1958,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cur.add_argument("--height", type=int, default=10)
     p_cur.add_argument("--html", default=None, help="Output path for self-contained SVG/HTML viewer")
 
+    p_par = sub.add_parser("pareto", help="Compute Intelligence x Speed & quant-fidelity 2D Pareto frontier")
+    p_par.add_argument("--file", default=str(DEFAULT_FRONTIER))
+    p_par.add_argument("--json", action="store_true")
+
+    p_trk = sub.add_parser("tracks", help="List registered multi-model frontier tracks and fidelity gates")
+    p_trk.add_argument("--crate", default=None)
+    p_trk.add_argument("--tier", default=None)
+    p_trk.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
@@ -1056,6 +1978,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_render(args)
     if args.cmd == "curve":
         return cmd_curve(args)
+    if args.cmd == "pareto":
+        return cmd_pareto(args)
+    if args.cmd == "tracks":
+        return cmd_tracks(args)
     parser.print_help()
     return 2
 

@@ -36,6 +36,7 @@ REQUIRED_SWARM_FILES = (
 
 FORBIDDEN_PTX_RE = re.compile(r"(?:\bm16n8k16\b|cp\.async|\.bf16\b)")
 SAFETY_COMMENT_RE = re.compile(r"^SAFETY:\s+\S")
+FORBID_UNSAFE_RE = re.compile(r"#!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
 ATTR_TEST_RE = re.compile(
     r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:(?:core|std)\s*::\s*prelude\s*::\s*v\d+\s*::\s*)?test)\s*\]"
 )
@@ -343,10 +344,13 @@ def parse_layers_yaml(path: Path) -> dict[str, dict[str, Any]]:
             cur_layer = stripped[:-1].strip()
             layers[cur_layer] = {
                 "crates": [],
+                "planned_crates": [],
                 "allowed_deps": [],
                 "banned_tokens_lib": [],
                 "banned_tokens_src": [],
                 "allow_unit_tests": False,
+                "require_sim_dep": False,
+                "forbid_unsafe": False,
             }
             cur_list_key = None
         elif indent == 4 and cur_layer is not None:
@@ -357,6 +361,9 @@ def parse_layers_yaml(path: Path) -> dict[str, dict[str, Any]]:
                 if not v:
                     cur_list_key = k
                     layers[cur_layer].setdefault(k, [])
+                elif v == "[]":
+                    cur_list_key = None
+                    layers[cur_layer][k] = []
                 else:
                     cur_list_key = None
                     if v.lower() in ("true", "false"):
@@ -493,17 +500,23 @@ def check_workspace(
     layers_path = root / "tiger.layers.yaml"
     layers: dict[str, dict[str, Any]] = {}
     crate_to_layer: dict[str, str] = {}
+    active_declared: dict[str, str] = {}
     if layers_path.is_file():
         layers = parse_layers_yaml(layers_path)
         for lname, lcfg in layers.items():
             for cname in lcfg.get("crates", []):
                 crate_to_layer[cname] = lname
+                active_declared[cname] = lname
+            for cname in lcfg.get("planned_crates", []):
+                crate_to_layer.setdefault(cname, lname)
 
     # Layer dependency direction check (part of TS-L04)
     crates_dir = root / "crates"
+    present_crates: dict[str, list[str]] = {}
     if crates_dir.is_dir() and layers:
         for manifest in sorted(crates_dir.glob("*/Cargo.toml")):
             cname, deps = parse_crate_manifest(manifest)
+            present_crates[cname] = deps
             rel_m = manifest.relative_to(root).as_posix()
             if cname not in crate_to_layer:
                 findings.append(
@@ -524,6 +537,88 @@ def check_workspace(
                                 f"layer violation: '{cname}' ({src_layer}) cannot depend on '{dep}' ({dep_layer})",
                             )
                         )
+
+        for declared_crate, lname in sorted(active_declared.items()):
+            if declared_crate not in present_crates:
+                findings.append(
+                    Finding(
+                        "TS-L04",
+                        "tiger.layers.yaml",
+                        0,
+                        f"active crate '{declared_crate}' in layer '{lname}' does not exist under crates/ (move to planned_crates if not yet created)",
+                    )
+                )
+
+        # Automated offline DST/differential onboarding gate (part of TS-L03):
+        # Every present crate in a layer with require_sim_dep: true must be wired into crates/ti-sim.
+        sim_crates = [
+            cname
+            for cname in sorted(present_crates)
+            if cname not in excluded
+            and cname in crate_to_layer
+            and bool(layers[crate_to_layer[cname]].get("require_sim_dep", False))
+        ]
+        if sim_crates:
+            sim_manifest = crates_dir / "ti-sim" / "Cargo.toml"
+            sim_deps = set(present_crates.get("ti-sim", []))
+            sim_code_chunks: list[str] = []
+            sim_dir = crates_dir / "ti-sim"
+            if sim_dir.is_dir():
+                for sim_rs in sorted(sim_dir.rglob("*.rs")):
+                    sim_text = sim_rs.read_text(encoding="utf-8", errors="replace")
+                    sim_code_chunks.append(lex_source(sim_text, is_rust=True).code_only)
+            sim_code = "\n".join(sim_code_chunks)
+            for mc in sim_crates:
+                if not sim_manifest.is_file() or mc not in sim_deps:
+                    findings.append(
+                        Finding(
+                            "TS-L03",
+                            "crates/ti-sim/Cargo.toml",
+                            0,
+                            f"model crate '{mc}' must be a dependency of ti-sim for offline DST/differential verification",
+                        )
+                    )
+                rust_ident = mc.replace("-", "_")
+                if not re.search(r"\b" + re.escape(rust_ident) + r"\b", sim_code):
+                    findings.append(
+                        Finding(
+                            "TS-L03",
+                            "crates/ti-sim/src/lib.rs",
+                            0,
+                            f"model crate '{mc}' (`{rust_ident}`) has no offline DST/differential coverage in crates/ti-sim",
+                        )
+                    )
+
+        # Verification crates with forbid_unsafe: true must declare #![forbid(unsafe_code)] on entrypoints.
+        for cname in sorted(present_crates):
+            if cname in excluded or cname not in crate_to_layer:
+                continue
+            if not bool(layers[crate_to_layer[cname]].get("forbid_unsafe", False)):
+                continue
+            cdir = crates_dir / cname
+            entrypoints: list[Path] = []
+            if (cdir / "src" / "lib.rs").is_file():
+                entrypoints.append(cdir / "src" / "lib.rs")
+            if (cdir / "src" / "main.rs").is_file():
+                entrypoints.append(cdir / "src" / "main.rs")
+            bin_dir = cdir / "src" / "bin"
+            if bin_dir.is_dir():
+                entrypoints.extend(sorted(bin_dir.glob("*.rs")))
+            tests_dir = cdir / "tests"
+            if tests_dir.is_dir():
+                entrypoints.extend(sorted(tests_dir.glob("*.rs")))
+            for ep in entrypoints:
+                ep_text = ep.read_text(encoding="utf-8", errors="replace")
+                ep_code = lex_source(ep_text, is_rust=True).code_only
+                if not FORBID_UNSAFE_RE.search(ep_code):
+                    findings.append(
+                        Finding(
+                            "TS-L03",
+                            ep.relative_to(root).as_posix(),
+                            1,
+                            f"verification crate '{cname}' entrypoint must declare #![forbid(unsafe_code)]",
+                        )
+                    )
 
     # Scan crates/**/*.{rs,cu}
     if crates_dir.is_dir():
@@ -626,12 +721,19 @@ def check_workspace(
                             )
                         )
 
-    # TS-L05 in configs/ and Cargo.toml files
+    # TS-L05 & TS-L07 in configs/
     configs_dir = root / "configs"
     if configs_dir.is_dir():
         for cfg_file in sorted(configs_dir.rglob("*.json")):
             rel = cfg_file.relative_to(root).as_posix()
-            for lno, ln in enumerate(cfg_file.read_text(encoding="utf-8").splitlines(), 1):
+            raw_cfg = cfg_file.read_text(encoding="utf-8")
+            try:
+                json.loads(raw_cfg)
+            except json.JSONDecodeError as exc:
+                findings.append(
+                    Finding("TS-L07", rel, exc.lineno, f"invalid JSON in config: {exc.msg}")
+                )
+            for lno, ln in enumerate(raw_cfg.splitlines(), 1):
                 if "/nix/store/" in ln:
                     findings.append(
                         Finding("TS-L05", rel, lno, "hardcoded /nix/store/ path forbidden in config")
@@ -668,20 +770,36 @@ layers:
   engine_runtime:
     crates:
       - ti-cuda
+    planned_crates:
+      - ti-moe
     allowed_deps:
       - deterministic_core
       - engine_runtime
     banned_tokens_src:
       - HashMap
       - HashSet
+  model_engines:
+    crates: []
+    planned_crates:
+      - ti-qwen4
+      - ti-ergo
+    allowed_deps:
+      - deterministic_core
+      - engine_runtime
+    banned_tokens_src:
+      - HashMap
+      - HashSet
+    require_sim_dep: true
   verification:
     crates:
       - ti-sim
     allowed_deps:
       - deterministic_core
       - engine_runtime
+      - model_engines
       - verification
     allow_unit_tests: true
+    forbid_unsafe: true
 """,
                 encoding="utf-8",
             )
@@ -734,7 +852,7 @@ layers:
         encoding="utf-8",
     )
     (base / "crates" / "ti-sim" / "tests" / "dst.rs").write_text(
-        "#[test]\nfn sim_ok() { assert_eq!(1, 1); }\n",
+        "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { assert_eq!(1, 1); }\n",
         encoding="utf-8",
     )
     (base / "configs" / "ok.json").write_text(
@@ -827,18 +945,79 @@ def run_self_test() -> int:
         assert check_workspace(root, exclude_crates={"ti-kv"}) == [], "--exclude-crate failed to skip ti-kv"
         kv_lib.write_text(orig_kv, encoding="utf-8")
 
-        # 9. TS-L07: stale narrative doc detection & missing swarm file detection
+        # 9. TS-L07: stale narrative doc detection, invalid config JSON, & missing swarm file
         stale_p = root / "PLAN.md"
         stale_p.write_text("stale\n", encoding="utf-8")
         rules = {f.rule for f in check_workspace(root)}
         assert "TS-L07" in rules, f"TS-L07 missed stale PLAN.md: {rules}"
         stale_p.unlink()
 
+        cfg_p.write_text("{broken json\n", encoding="utf-8")
+        rules = {f.rule for f in check_workspace(root)}
+        assert "TS-L07" in rules, f"TS-L07 missed invalid config JSON: {rules}"
+        cfg_p.write_text(orig_cfg, encoding="utf-8")
+
+        # 10. Multi-model planned_crates activation, cross-model isolation, & require_sim_dep gate
+        qwen_dir = root / "crates" / "ti-qwen4" / "src"
+        qwen_dir.mkdir(parents=True, exist_ok=True)
+        (qwen_dir / "lib.rs").write_text("pub fn ok() -> u32 { 1 }\n", encoding="utf-8")
+        (root / "crates" / "ti-qwen4" / "Cargo.toml").write_text(
+            '[package]\nname = "ti-qwen4"\nversion = "0.1.0"\n[dependencies]\nti-cuda = { path = "../ti-cuda" }\n',
+            encoding="utf-8",
+        )
+        # Missing ti-sim wiring must fail TS-L03
+        qwen_findings = check_workspace(root)
+        assert any(f.rule == "TS-L03" and "ti-qwen4" in f.message for f in qwen_findings), qwen_findings
+        # Cross-model dep (ti-qwen4 -> ti-ergo) must fail TS-L04
+        (root / "crates" / "ti-qwen4" / "Cargo.toml").write_text(
+            '[package]\nname = "ti-qwen4"\nversion = "0.1.0"\n[dependencies]\nti-ergo = { path = "../ti-ergo" }\n',
+            encoding="utf-8",
+        )
+        assert any(f.rule == "TS-L04" and "layer violation" in f.message for f in check_workspace(root))
+        # Wiring into ti-sim and depending only on engine_runtime must pass cleanly
+        (root / "crates" / "ti-qwen4" / "Cargo.toml").write_text(
+            '[package]\nname = "ti-qwen4"\nversion = "0.1.0"\n[dependencies]\nti-cuda = { path = "../ti-cuda" }\n',
+            encoding="utf-8",
+        )
+        sim_toml = root / "crates" / "ti-sim" / "Cargo.toml"
+        orig_sim_toml = sim_toml.read_text(encoding="utf-8")
+        sim_toml.write_text(orig_sim_toml + 'ti-qwen4 = { path = "../ti-qwen4" }\n', encoding="utf-8")
+        sim_dst = root / "crates" / "ti-sim" / "tests" / "dst.rs"
+        orig_sim_dst = sim_dst.read_text(encoding="utf-8")
+        sim_dst.write_text(
+            "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = ti_qwen4::ok(); }\n",
+            encoding="utf-8",
+        )
+        assert check_workspace(root) == [], f"expected clean multi-model crate, got: {check_workspace(root)}"
+        # Dropping #![forbid(unsafe_code)] in ti-sim tests or src/bin must fail TS-L03
+        sim_dst.write_text("#[test]\nfn sim_ok() { let _ = ti_qwen4::ok(); }\n", encoding="utf-8")
+        assert any(f.rule == "TS-L03" and "forbid(unsafe_code)" in f.message for f in check_workspace(root))
+        sim_dst.write_text(
+            "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = ti_qwen4::ok(); }\n",
+            encoding="utf-8",
+        )
+        sim_bin_dir = root / "crates" / "ti-sim" / "src" / "bin"
+        sim_bin_dir.mkdir(parents=True, exist_ok=True)
+        sim_bin = sim_bin_dir / "ti_sim.rs"
+        sim_bin.write_text("fn main() {}\n", encoding="utf-8")
+        assert any(f.rule == "TS-L03" and "ti_sim.rs" in f.path for f in check_workspace(root))
+        sim_bin.write_text("#![forbid(unsafe_code)]\nfn main() {}\n", encoding="utf-8")
+        assert check_workspace(root) == [], f"expected clean ti-sim bin, got: {check_workspace(root)}"
+        sim_bin.unlink()
+        sim_bin_dir.rmdir()
+        (root / "crates" / "ti-sim" / "src").rmdir()
+        sim_dst.write_text(orig_sim_dst, encoding="utf-8")
+        sim_toml.write_text(orig_sim_toml, encoding="utf-8")
+        (qwen_dir / "lib.rs").unlink()
+        (root / "crates" / "ti-qwen4" / "Cargo.toml").unlink()
+        qwen_dir.rmdir()
+        (root / "crates" / "ti-qwen4").rmdir()
+
         (root / "GOAL.md").unlink()
         rules = {f.rule for f in check_workspace(root)}
         assert "TS-L07" in rules, f"TS-L07 missed missing GOAL.md: {rules}"
 
-    print("tiger_check self-test PASSED (TS-L01..TS-L07 + Rust/CUDA lexer + --exclude-crate)")
+    print("tiger_check self-test PASSED (TS-L01..TS-L07 + Rust/CUDA lexer + multi-model DAG/sim gates)")
     return 0
 
 

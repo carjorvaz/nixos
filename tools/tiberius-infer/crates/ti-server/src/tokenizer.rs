@@ -16,6 +16,19 @@ pub const HY4_THINK_CLOSE_ID: i32 = 120_030;
 pub const DSV41_BOS_ID: i32 = 0;
 pub const DSV41_EOS_ID: i32 = 1;
 
+pub const QWEN_ENDOFTEXT_ID: i32 = 248_044;
+pub const QWEN_IM_START_ID: i32 = 248_045;
+pub const QWEN_IM_END_ID: i32 = 248_046;
+pub const QWEN_IMAGE_PAD_ID: i32 = 248_056;
+pub const QWEN_VIDEO_PAD_ID: i32 = 248_057;
+pub const QWEN_TOOL_CALL_OPEN_ID: i32 = 248_058;
+pub const QWEN_TOOL_CALL_CLOSE_ID: i32 = 248_059;
+pub const QWEN_TOOL_RESP_OPEN_ID: i32 = 248_066;
+pub const QWEN_TOOL_RESP_CLOSE_ID: i32 = 248_067;
+pub const QWEN_THINK_OPEN_ID: i32 = 248_068;
+pub const QWEN_THINK_CLOSE_ID: i32 = 248_069;
+pub const QWEN_VOCAB_SIZE: usize = 248_320;
+
 pub const TOK_BOS: &str = "<｜hy_start:opensource｜>";
 pub const TOK_MID: &str = "<｜hy_middle:opensource｜>";
 pub const TOK_EOS: &str = "<｜hy_end:opensource｜>";
@@ -47,10 +60,34 @@ pub const DSV41_DSML_INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
 pub const DSV41_DSML_PARAM_PREFIX: &str = "<｜DSML｜ parameter";
 pub const DSV41_DSML_PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
 
+pub const QWEN_ENDOFTEXT: &str = "<|endoftext|>";
+pub const QWEN_IM_START: &str = "<|im_start|>";
+pub const QWEN_IM_END: &str = "<|im_end|>";
+pub const QWEN_THINK_OPEN: &str = "<think>";
+pub const QWEN_THINK_CLOSE: &str = "</think>";
+pub const QWEN_TOOL_CALL_OPEN: &str = "<tool_call>";
+pub const QWEN_TOOL_CALL_CLOSE: &str = "</tool_call>";
+pub const QWEN_TOOL_RESP_OPEN: &str = "<tool_response>";
+pub const QWEN_TOOL_RESP_CLOSE: &str = "</tool_response>";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatDialect {
     Hy4,
     DeepSeekV41,
+    Qwen35,
+    Qwen4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreTokenizerKind {
+    Hy4OrDeepSeek,
+    Qwen35,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4Segment {
+    pub text: String,
+    pub allow_special: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +114,8 @@ pub struct ToolSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningEffort {
+    Low,
+    Medium,
     High,
     Max,
     NoThink,
@@ -85,6 +124,8 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     pub fn as_str(self) -> &'static str {
         match self {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
             ReasoningEffort::Max => "max",
             ReasoningEffort::NoThink => "no_think",
@@ -109,11 +150,15 @@ pub struct Hy4Tokenizer {
     byte_to_char: [char; 256],
     char_to_byte: BTreeMap<char, u8>,
     bpe_cache: RwLock<BTreeMap<String, Vec<i32>>>,
+    pre_tokenizer: PreTokenizerKind,
+    ignore_merges: bool,
     pub dialect: ChatDialect,
     pub bos_id: Option<i32>,
     pub eos_id: i32,
     pub think_open_id: Option<i32>,
     pub think_close_id: Option<i32>,
+    pub tool_call_open_id: Option<i32>,
+    pub tool_call_close_id: Option<i32>,
     pub think_open_str: &'static str,
     pub think_close_str: &'static str,
     pub stop_tokens: Vec<i32>,
@@ -266,6 +311,8 @@ impl Hy4Tokenizer {
             stop_tokens.push(HY4_EOS_ID);
         }
 
+        let tool_call_open_id = piece_to_id.get(TOK_TOOL_CALL_OPEN).copied();
+        let tool_call_close_id = piece_to_id.get(TOK_TOOL_CALL_CLOSE).copied();
         Ok(Self {
             id_to_piece,
             is_special,
@@ -276,11 +323,15 @@ impl Hy4Tokenizer {
             byte_to_char,
             char_to_byte,
             bpe_cache: RwLock::new(BTreeMap::new()),
+            pre_tokenizer: PreTokenizerKind::Hy4OrDeepSeek,
+            ignore_merges: true,
             dialect: ChatDialect::Hy4,
             bos_id: Some(HY4_BOS_ID),
             eos_id: HY4_EOS_ID,
             think_open_id: Some(HY4_THINK_OPEN_ID),
             think_close_id: Some(HY4_THINK_CLOSE_ID),
+            tool_call_open_id,
+            tool_call_close_id,
             think_open_str: TOK_THINK_OPEN,
             think_close_str: TOK_THINK_CLOSE,
             stop_tokens,
@@ -296,6 +347,28 @@ impl Hy4Tokenizer {
         if n_vocab == 0 {
             return Err("GGUF tokenizer.ggml.tokens is empty".to_string());
         }
+
+        let arch = model
+            .meta("general.architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let pre = model
+            .meta("tokenizer.ggml.pre")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let (dialect, pre_tokenizer, ignore_merges) = if pre == "qwen4" {
+            (ChatDialect::Qwen4, PreTokenizerKind::Qwen35, true)
+        } else if matches!(pre, "qwen35" | "qwen2")
+            || matches!(
+                arch,
+                "qwen4exp" | "qwen35" | "qwen35moe" | "qwen2" | "qwen3" | "qwen3moe"
+            )
+        {
+            (ChatDialect::Qwen35, PreTokenizerKind::Qwen35, false)
+        } else {
+            (ChatDialect::DeepSeekV41, PreTokenizerKind::Hy4OrDeepSeek, true)
+        };
+        let is_qwen = matches!(dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4);
 
         let token_types: Vec<i32> = match model.meta("tokenizer.ggml.token_type") {
             Some(GgufValue::Array(GgufArray::I32(v))) => v.clone(),
@@ -314,9 +387,21 @@ impl Hy4Tokenizer {
             let id = idx as i32;
             let ty = token_types.get(idx).copied().unwrap_or(1);
             id_to_piece.push(piece.clone());
-            piece_to_id.insert(piece.clone(), id);
-            if (ty == 3 || ty == 4) && !piece.is_empty() {
-                let special = ty == 3;
+            if ty != 5 {
+                piece_to_id.entry(piece.clone()).or_insert(id);
+            }
+            let is_qwen_markup = is_qwen
+                && matches!(
+                    piece.as_str(),
+                    QWEN_THINK_OPEN
+                        | QWEN_THINK_CLOSE
+                        | QWEN_TOOL_CALL_OPEN
+                        | QWEN_TOOL_CALL_CLOSE
+                        | QWEN_TOOL_RESP_OPEN
+                        | QWEN_TOOL_RESP_CLOSE
+                );
+            if (ty == 3 || ty == 4 || is_qwen_markup) && !piece.is_empty() {
+                let special = ty == 3 && !is_qwen_markup;
                 is_special[idx] = special;
                 is_added[idx] = true;
                 if let Some(&b0) = piece.as_bytes().first() {
@@ -350,19 +435,59 @@ impl Hy4Tokenizer {
         }
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
-        let bos_id = model
-            .meta("tokenizer.ggml.bos_token_id")
-            .and_then(|v| v.as_i32())
-            .or(Some(DSV41_BOS_ID));
+        let add_bos = model.meta("tokenizer.ggml.add_bos_token").and_then(|v| match v {
+            GgufValue::Bool(b) => Some(*b),
+            _ => None,
+        });
+        let bos_id = if add_bos == Some(false) || (is_qwen && add_bos != Some(true)) {
+            None
+        } else {
+            model
+                .meta("tokenizer.ggml.bos_token_id")
+                .and_then(|v| v.as_i32())
+                .or(Some(DSV41_BOS_ID))
+        };
         let eos_id = model
             .meta("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_i32())
-            .unwrap_or(DSV41_EOS_ID);
-        let think_open_id = piece_to_id.get(DSV41_THINK_OPEN).copied();
-        let think_close_id = piece_to_id.get(DSV41_THINK_CLOSE).copied();
+            .unwrap_or(if is_qwen {
+                QWEN_IM_END_ID
+            } else {
+                DSV41_EOS_ID
+            });
+        let think_open_str = if is_qwen {
+            QWEN_THINK_OPEN
+        } else {
+            DSV41_THINK_OPEN
+        };
+        let think_close_str = if is_qwen {
+            QWEN_THINK_CLOSE
+        } else {
+            DSV41_THINK_CLOSE
+        };
+        let think_open_id = piece_to_id.get(think_open_str).copied();
+        let think_close_id = piece_to_id.get(think_close_str).copied();
+        let tool_call_open_id = if is_qwen {
+            piece_to_id.get(QWEN_TOOL_CALL_OPEN).copied()
+        } else {
+            None
+        };
+        let tool_call_close_id = if is_qwen {
+            piece_to_id.get(QWEN_TOOL_CALL_CLOSE).copied()
+        } else {
+            None
+        };
 
         let mut stop_tokens = vec![eos_id];
-        if let Some(&eot) = piece_to_id.get("<|EOT|>") {
+        if is_qwen {
+            for tok_str in [QWEN_IM_END, QWEN_ENDOFTEXT] {
+                if let Some(&sid) = piece_to_id.get(tok_str) {
+                    if !stop_tokens.contains(&sid) {
+                        stop_tokens.push(sid);
+                    }
+                }
+            }
+        } else if let Some(&eot) = piece_to_id.get("<|EOT|>") {
             if !stop_tokens.contains(&eot) {
                 stop_tokens.push(eot);
             }
@@ -378,13 +503,17 @@ impl Hy4Tokenizer {
             byte_to_char,
             char_to_byte,
             bpe_cache: RwLock::new(BTreeMap::new()),
-            dialect: ChatDialect::DeepSeekV41,
+            pre_tokenizer,
+            ignore_merges,
+            dialect,
             bos_id,
             eos_id,
             think_open_id,
             think_close_id,
-            think_open_str: DSV41_THINK_OPEN,
-            think_close_str: DSV41_THINK_CLOSE,
+            tool_call_open_id,
+            tool_call_close_id,
+            think_open_str,
+            think_close_str,
             stop_tokens,
         })
     }
@@ -446,19 +575,108 @@ impl Hy4Tokenizer {
             byte_to_char,
             char_to_byte,
             bpe_cache: RwLock::new(BTreeMap::new()),
+            pre_tokenizer: PreTokenizerKind::Hy4OrDeepSeek,
+            ignore_merges: true,
             dialect: ChatDialect::Hy4,
             bos_id: Some(HY4_BOS_ID),
             eos_id: HY4_EOS_ID,
             think_open_id: Some(HY4_THINK_OPEN_ID),
             think_close_id: Some(HY4_THINK_CLOSE_ID),
+            tool_call_open_id: Some(120_033),
+            tool_call_close_id: Some(120_034),
             think_open_str: TOK_THINK_OPEN,
             think_close_str: TOK_THINK_CLOSE,
             stop_tokens: vec![HY4_EOS_ID, HY4_EOT_ID],
         }
     }
 
+    pub fn mock_qwen_tokenizer(dialect: ChatDialect) -> Self {
+        let resolved = match dialect {
+            ChatDialect::Qwen4 => ChatDialect::Qwen4,
+            _ => ChatDialect::Qwen35,
+        };
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let n_vocab = QWEN_VOCAB_SIZE;
+        let mut id_to_piece = vec![String::new(); n_vocab];
+        let mut is_special = vec![false; n_vocab];
+        let mut is_added = vec![false; n_vocab];
+        let mut piece_to_id = BTreeMap::new();
+        for b in 0u8..=255 {
+            let s: String = core::iter::once(byte_to_char[b as usize]).collect();
+            id_to_piece[b as usize] = s.clone();
+            piece_to_id.insert(s, b as i32);
+        }
+        let specials = [
+            (QWEN_ENDOFTEXT_ID, QWEN_ENDOFTEXT, true),
+            (QWEN_IM_START_ID, QWEN_IM_START, true),
+            (QWEN_IM_END_ID, QWEN_IM_END, true),
+            (QWEN_IMAGE_PAD_ID, "<|image_pad|>", true),
+            (QWEN_VIDEO_PAD_ID, "<|video_pad|>", true),
+            (QWEN_TOOL_CALL_OPEN_ID, QWEN_TOOL_CALL_OPEN, false),
+            (QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, false),
+            (QWEN_TOOL_RESP_OPEN_ID, QWEN_TOOL_RESP_OPEN, false),
+            (QWEN_TOOL_RESP_CLOSE_ID, QWEN_TOOL_RESP_CLOSE, false),
+            (QWEN_THINK_OPEN_ID, QWEN_THINK_OPEN, false),
+            (QWEN_THINK_CLOSE_ID, QWEN_THINK_CLOSE, false),
+        ];
+        let mut added_by_first_byte: [Vec<AddedToken>; 256] =
+            core::array::from_fn(|_| Vec::new());
+        for (id, txt, sp) in specials {
+            id_to_piece[id as usize] = txt.to_string();
+            is_special[id as usize] = sp;
+            is_added[id as usize] = true;
+            piece_to_id.insert(txt.to_string(), id);
+            let b0 = txt.as_bytes()[0] as usize;
+            added_by_first_byte[b0].push(AddedToken {
+                content: txt.to_string(),
+                id,
+                special: sp,
+            });
+        }
+        for b in &mut added_by_first_byte {
+            b.sort_by(|x, y| {
+                y.content
+                    .len()
+                    .cmp(&x.content.len())
+                    .then_with(|| x.content.cmp(&y.content))
+                    .then_with(|| x.id.cmp(&y.id))
+            });
+        }
+        Self {
+            id_to_piece,
+            is_special,
+            is_added,
+            piece_to_id,
+            merges: BTreeMap::new(),
+            added_by_first_byte,
+            byte_to_char,
+            char_to_byte,
+            bpe_cache: RwLock::new(BTreeMap::new()),
+            pre_tokenizer: PreTokenizerKind::Qwen35,
+            ignore_merges: resolved == ChatDialect::Qwen4,
+            dialect: resolved,
+            bos_id: None,
+            eos_id: QWEN_IM_END_ID,
+            think_open_id: Some(QWEN_THINK_OPEN_ID),
+            think_close_id: Some(QWEN_THINK_CLOSE_ID),
+            tool_call_open_id: Some(QWEN_TOOL_CALL_OPEN_ID),
+            tool_call_close_id: Some(QWEN_TOOL_CALL_CLOSE_ID),
+            think_open_str: QWEN_THINK_OPEN,
+            think_close_str: QWEN_THINK_CLOSE,
+            stop_tokens: vec![QWEN_IM_END_ID, QWEN_ENDOFTEXT_ID],
+        }
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.id_to_piece.len()
+    }
+
+    pub fn pre_tokenizer(&self) -> PreTokenizerKind {
+        self.pre_tokenizer
+    }
+
+    pub fn ignore_merges(&self) -> bool {
+        self.ignore_merges
     }
 
     pub fn format_prompt(
@@ -473,14 +691,190 @@ impl Hy4Tokenizer {
             ChatDialect::DeepSeekV41 => {
                 format_dsv41_prompt(messages, tools, effort, add_generation_prompt)
             }
+            ChatDialect::Qwen35 => {
+                format_qwen35_prompt(messages, tools, effort, add_generation_prompt)
+            }
+            ChatDialect::Qwen4 => {
+                format_qwen4_prompt(messages, tools, effort, add_generation_prompt)
+            }
+        }
+    }
+
+    pub fn encode_chat_prompt(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> Vec<i32> {
+        match self.dialect {
+            ChatDialect::Qwen35 => {
+                let segs = build_qwen35_segments(messages, tools, effort, add_generation_prompt);
+                let mut out = Vec::new();
+                for seg in segs {
+                    if seg.allow_special {
+                        out.extend_from_slice(&self.encode(&seg.text, false));
+                    } else {
+                        self.encode_plain(&seg.text, &mut out);
+                    }
+                }
+                out
+            }
+            ChatDialect::Qwen4 => {
+                let segs = build_qwen4_segments(messages, tools, effort, add_generation_prompt);
+                let mut out = Vec::new();
+                for seg in segs {
+                    if seg.allow_special {
+                        out.extend_from_slice(&self.encode(&seg.text, false));
+                    } else {
+                        self.encode_plain(&seg.text, &mut out);
+                    }
+                }
+                out
+            }
+            ChatDialect::Hy4 | ChatDialect::DeepSeekV41 => {
+                let prompt = self.format_prompt(messages, tools, effort, add_generation_prompt);
+                self.encode(&prompt, false)
+            }
+        }
+    }
+
+    pub fn encode_segment(&self, text: &str, allow_special: bool) -> Vec<i32> {
+        if allow_special {
+            self.encode(text, false)
+        } else {
+            let mut out = Vec::new();
+            self.encode_plain(text, &mut out);
+            out
         }
     }
 
     pub fn parse_completion(&self, raw: &str, started_in_think: bool) -> ParsedCompletion {
+        self.parse_completion_with_tools(raw, started_in_think, &[])
+    }
+
+    pub fn parse_completion_with_tools(
+        &self,
+        raw: &str,
+        started_in_think: bool,
+        tools: &[ToolSpec],
+    ) -> ParsedCompletion {
         match self.dialect {
             ChatDialect::Hy4 => parse_assistant_completion(raw, started_in_think),
             ChatDialect::DeepSeekV41 => parse_dsv41_completion(raw, started_in_think),
+            ChatDialect::Qwen35 | ChatDialect::Qwen4 => {
+                parse_qwen_completion_with_tools(raw, started_in_think, tools)
+            }
         }
+    }
+
+    pub fn uses_token_id_tool_markup(&self) -> bool {
+        matches!(self.dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4)
+            && self.tool_call_open_id.is_some()
+            && self.tool_call_close_id.is_some()
+    }
+
+    pub fn parse_completion_tokens_with_tools(
+        &self,
+        token_ids: &[i32],
+        started_in_think: bool,
+        tools: &[ToolSpec],
+    ) -> ParsedCompletion {
+        if !self.uses_token_id_tool_markup() {
+            let mut dec = StreamUtf8Decoder::default();
+            let mut raw = String::new();
+            for &tid in token_ids {
+                if self.stop_tokens.contains(&tid) {
+                    continue;
+                }
+                if self.think_open_id == Some(tid) {
+                    raw.push_str(&dec.flush());
+                    raw.push_str(self.think_open_str);
+                } else if self.think_close_id == Some(tid) {
+                    raw.push_str(&dec.flush());
+                    raw.push_str(self.think_close_str);
+                } else {
+                    raw.push_str(&dec.push_token(self, tid, true));
+                }
+            }
+            raw.push_str(&dec.flush());
+            return self.parse_completion_with_tools(&raw, started_in_think, tools);
+        }
+        let open_tool = self.tool_call_open_id.unwrap();
+        let close_tool = self.tool_call_close_id.unwrap();
+        let mut in_think = started_in_think;
+        let mut seen_think_close = false;
+        let mut in_tool = false;
+        let mut think_ids: Vec<i32> = Vec::new();
+        let mut content_ids: Vec<i32> = Vec::new();
+        let mut cur_tool_ids: Vec<i32> = Vec::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut call_seq = 0usize;
+
+        for &tid in token_ids {
+            if self.stop_tokens.contains(&tid) {
+                continue;
+            }
+            if in_tool {
+                if tid == close_tool {
+                    let block = self.decode(&cur_tool_ids, true);
+                    call_seq += 1;
+                    tool_calls.push(parse_qwen_tool_call_block_with_tools(&block, call_seq, tools));
+                    cur_tool_ids.clear();
+                    in_tool = false;
+                } else if tid == open_tool {
+                    content_ids.push(open_tool);
+                    content_ids.extend_from_slice(&cur_tool_ids);
+                    cur_tool_ids.clear();
+                } else {
+                    cur_tool_ids.push(tid);
+                }
+            } else if in_think {
+                if self.think_close_id == Some(tid) {
+                    in_think = false;
+                    seen_think_close = true;
+                } else if self.think_open_id == Some(tid) && think_ids.is_empty() {
+                    continue;
+                } else {
+                    think_ids.push(tid);
+                }
+            } else if self.think_open_id == Some(tid)
+                && !seen_think_close
+                && content_ids.is_empty()
+                && tool_calls.is_empty()
+            {
+                in_think = true;
+            } else if self.think_close_id == Some(tid)
+                && content_ids.is_empty()
+                && tool_calls.is_empty()
+            {
+                seen_think_close = true;
+            } else if tid == open_tool {
+                in_tool = true;
+                cur_tool_ids.clear();
+            } else {
+                content_ids.push(tid);
+            }
+        }
+
+        if in_tool {
+            content_ids.push(open_tool);
+            content_ids.extend_from_slice(&cur_tool_ids);
+        }
+
+        ParsedCompletion {
+            reasoning_content: self.decode(&think_ids, true).trim_matches('\n').to_string(),
+            content: self.decode(&content_ids, true).trim().to_string(),
+            tool_calls,
+        }
+    }
+
+    pub fn is_special_or_added_control(&self, id: i32) -> bool {
+        if id < 0 || (id as usize) >= self.id_to_piece.len() {
+            return true;
+        }
+        let idx = id as usize;
+        self.is_special[idx] || self.is_added[idx]
     }
 
     pub fn is_tool_call_marker(&self, piece: &str, raw_full: &str) -> bool {
@@ -488,6 +882,9 @@ impl Hy4Tokenizer {
             ChatDialect::Hy4 => piece.contains(TOK_TOOL_CALL_OPEN),
             ChatDialect::DeepSeekV41 => {
                 piece.contains(DSV41_DSML_CALLS_OPEN) || raw_full.contains(DSV41_DSML_CALLS_OPEN)
+            }
+            ChatDialect::Qwen35 | ChatDialect::Qwen4 => {
+                piece.contains(QWEN_TOOL_CALL_OPEN) || raw_full.contains(QWEN_TOOL_CALL_OPEN)
             }
         }
     }
@@ -501,6 +898,14 @@ impl Hy4Tokenizer {
                 }
             }
         }
+        let (ids, _) = self.encode_marked(text);
+        out.extend_from_slice(&ids);
+        out
+    }
+
+    pub fn encode_marked(&self, text: &str) -> (Vec<i32>, Vec<(usize, usize)>) {
+        let mut out = Vec::new();
+        let mut resume_points = Vec::new();
         let b = text.as_bytes();
         let mut i = 0usize;
         let mut plain_start = 0usize;
@@ -518,7 +923,14 @@ impl Hy4Tokenizer {
                     self.encode_plain(&text[plain_start..i], &mut out);
                 }
                 out.push(at.id);
+                let has_longer_ext = bucket.iter().any(|cand| {
+                    cand.content.len() > at.content.len()
+                        && cand.content.as_bytes().starts_with(at.content.as_bytes())
+                });
                 i += at.content.len();
+                if !has_longer_ext {
+                    resume_points.push((i, out.len()));
+                }
                 plain_start = i;
             } else {
                 let ch_len = utf8_char_len(b[i]);
@@ -528,47 +940,64 @@ impl Hy4Tokenizer {
         if plain_start < text.len() {
             self.encode_plain(&text[plain_start..], &mut out);
         }
-        out
+        (out, resume_points)
     }
 
     fn encode_plain(&self, s: &str, out: &mut Vec<i32>) {
-        for seg1 in split_numbers_1_to_3(s) {
-            for seg2 in split_cjk_kana(seg1) {
-                for piece in split_step3_regex(seg2) {
-                    if piece.is_empty() {
-                        continue;
-                    }
-                    let mut byte_level = String::with_capacity(piece.len() * 2);
-                    for &byte in piece.as_bytes() {
-                        byte_level.push(self.byte_to_char[byte as usize]);
-                    }
-                    let cached = match self.bpe_cache.read() {
-                        Ok(g) => g.get(&byte_level).cloned(),
-                        Err(p) => p.into_inner().get(&byte_level).cloned(),
-                    };
-                    if let Some(cached) = cached {
-                        out.extend_from_slice(&cached);
-                        continue;
-                    }
-                    let ids = self.bpe_encode_word(&byte_level);
-                    if byte_level.len() <= 128 {
-                        let mut g = match self.bpe_cache.write() {
-                            Ok(guard) => guard,
-                            Err(p) => p.into_inner(),
-                        };
-                        if g.len() < 65_536 {
-                            g.insert(byte_level, ids.clone());
+        match self.pre_tokenizer {
+            PreTokenizerKind::Hy4OrDeepSeek => {
+                for seg1 in split_numbers_1_to_3(s) {
+                    for seg2 in split_cjk_kana(seg1) {
+                        for piece in split_step3_regex(seg2) {
+                            self.encode_plain_piece(piece, out);
                         }
                     }
-                    out.extend_from_slice(&ids);
+                }
+            }
+            PreTokenizerKind::Qwen35 => {
+                for piece in split_qwen35_regex(s) {
+                    self.encode_plain_piece(piece, out);
                 }
             }
         }
     }
 
+    fn encode_plain_piece(&self, piece: &str, out: &mut Vec<i32>) {
+        if piece.is_empty() {
+            return;
+        }
+        let mut byte_level = String::with_capacity(piece.len() * 2);
+        for &byte in piece.as_bytes() {
+            byte_level.push(self.byte_to_char[byte as usize]);
+        }
+        let cached = match self.bpe_cache.read() {
+            Ok(g) => g.get(&byte_level).cloned(),
+            Err(p) => p.into_inner().get(&byte_level).cloned(),
+        };
+        if let Some(cached) = cached {
+            out.extend_from_slice(&cached);
+            return;
+        }
+        let ids = self.bpe_encode_word(&byte_level);
+        if byte_level.len() <= 128 {
+            let mut g = match self.bpe_cache.write() {
+                Ok(guard) => guard,
+                Err(p) => p.into_inner(),
+            };
+            if g.len() < 65_536 {
+                g.insert(byte_level, ids.clone());
+            }
+        }
+        out.extend_from_slice(&ids);
+    }
+
     fn bpe_encode_word(&self, word: &str) -> Vec<i32> {
-        if let Some(&id) = self.piece_to_id.get(word) {
-            return vec![id];
+        if self.ignore_merges {
+            if let Some(&id) = self.piece_to_id.get(word) {
+                if !self.is_added[id as usize] {
+                    return vec![id];
+                }
+            }
         }
         let mut parts: Vec<String> = word.chars().map(|c| c.to_string()).collect();
         if parts.is_empty() {
@@ -607,11 +1036,15 @@ impl Hy4Tokenizer {
         let mut out = Vec::with_capacity(parts.len());
         for p in parts {
             if let Some(&id) = self.piece_to_id.get(&p) {
-                out.push(id);
-            } else {
-                for ch in p.chars() {
-                    let single = ch.to_string();
-                    if let Some(&id) = self.piece_to_id.get(&single) {
+                if !self.is_added[id as usize] {
+                    out.push(id);
+                    continue;
+                }
+            }
+            for ch in p.chars() {
+                let single = ch.to_string();
+                if let Some(&id) = self.piece_to_id.get(&single) {
+                    if !self.is_added[id as usize] {
                         out.push(id);
                     }
                 }
@@ -816,11 +1249,52 @@ fn is_ascii_punct_branch1(c: char) -> bool {
 
 #[inline]
 fn is_combining_mark(c: char) -> bool {
-    ('\u{0300}'..='\u{036f}').contains(&c)
-        || ('\u{1ab0}'..='\u{1aff}').contains(&c)
-        || ('\u{1dc0}'..='\u{1dff}').contains(&c)
-        || ('\u{20d0}'..='\u{20ff}').contains(&c)
-        || ('\u{fe20}'..='\u{fe2f}').contains(&c)
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}'
+            | '\u{05bf}'
+            | '\u{05c1}'..='\u{05c2}'
+            | '\u{05c4}'..='\u{05c5}'
+            | '\u{05c7}'
+            | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}'
+            | '\u{0670}'
+            | '\u{06d6}'..='\u{06dc}'
+            | '\u{06df}'..='\u{06e4}'
+            | '\u{06e7}'..='\u{06e8}'
+            | '\u{06ea}'..='\u{06ed}'
+            | '\u{0900}'..='\u{0903}'
+            | '\u{093a}'..='\u{094f}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0e31}'
+            | '\u{0e34}'..='\u{0e3a}'
+            | '\u{0e47}'..='\u{0e4e}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{fe20}'..='\u{fe2f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+#[inline]
+fn is_unicode_letter(c: char) -> bool {
+    c.is_alphabetic() && !c.is_numeric()
+}
+
+#[inline]
+fn is_qwen_letter_or_mark(c: char) -> bool {
+    is_unicode_letter(c) || is_combining_mark(c)
+}
+
+#[inline]
+fn is_qwen_non_ws_non_alnum_mark(c: char) -> bool {
+    !c.is_whitespace() && !is_unicode_letter(c) && !is_combining_mark(c) && !c.is_numeric()
 }
 
 #[inline]
@@ -958,6 +1432,239 @@ pub fn split_step3_regex(s: &str) -> Vec<&str> {
     out
 }
 
+pub fn split_qwen35_regex(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        let rem = &s[i..];
+        let mut chars = rem.char_indices();
+        let Some((_, c0)) = chars.next() else {
+            break;
+        };
+        let c1_opt = chars.next().map(|(off, c)| (i + off, c));
+        let mut matched_end: Option<usize> = None;
+
+        if c0 == '\'' && i + 1 < bytes.len() {
+            match bytes[i + 1].to_ascii_lowercase() {
+                b's' | b't' | b'm' | b'd' => matched_end = Some(i + 2),
+                b'r' if i + 2 < bytes.len() && bytes[i + 2].eq_ignore_ascii_case(&b'e') => {
+                    matched_end = Some(i + 3);
+                }
+                b'v' if i + 2 < bytes.len() && bytes[i + 2].eq_ignore_ascii_case(&b'e') => {
+                    matched_end = Some(i + 3);
+                }
+                b'l' if i + 2 < bytes.len() && bytes[i + 2].eq_ignore_ascii_case(&b'l') => {
+                    matched_end = Some(i + 3);
+                }
+                _ => {}
+            }
+        }
+
+        if matched_end.is_none() {
+            if is_qwen_letter_or_mark(c0) {
+                let mut e = i + c0.len_utf8();
+                for (off, ch) in s[e..].char_indices() {
+                    if !is_qwen_letter_or_mark(ch) {
+                        e += off;
+                        break;
+                    }
+                    if e + off + ch.len_utf8() == s.len() {
+                        e = s.len();
+                    }
+                }
+                matched_end = Some(e);
+            } else if c0 != '\r' && c0 != '\n' && !is_unicode_letter(c0) && !c0.is_numeric() {
+                if let Some((p1, c1)) = c1_opt {
+                    if is_qwen_letter_or_mark(c1) {
+                        let mut e = p1 + c1.len_utf8();
+                        for (off, ch) in s[e..].char_indices() {
+                            if !is_qwen_letter_or_mark(ch) {
+                                e += off;
+                                break;
+                            }
+                            if e + off + ch.len_utf8() == s.len() {
+                                e = s.len();
+                            }
+                        }
+                        matched_end = Some(e);
+                    }
+                }
+            }
+        }
+
+        if matched_end.is_none() && c0.is_numeric() {
+            matched_end = Some(i + c0.len_utf8());
+        }
+
+        if matched_end.is_none() {
+            let p_start = if c0 == ' ' {
+                c1_opt
+                    .filter(|(_, c1)| is_qwen_non_ws_non_alnum_mark(*c1))
+                    .map(|(p1, _)| p1)
+            } else if is_qwen_non_ws_non_alnum_mark(c0) {
+                Some(i)
+            } else {
+                None
+            };
+            if let Some(ps) = p_start {
+                let mut e = s.len();
+                for (off, ch) in s[ps..].char_indices() {
+                    if !is_qwen_non_ws_non_alnum_mark(ch) {
+                        e = ps + off;
+                        break;
+                    }
+                }
+                while e < bytes.len() && (bytes[e] == b'\r' || bytes[e] == b'\n') {
+                    e += 1;
+                }
+                matched_end = Some(e);
+            }
+        }
+
+        if matched_end.is_none() && c0.is_whitespace() {
+            let mut ws_end = s.len();
+            let mut last_nl_end: Option<usize> = None;
+            let mut last_ws_start = i;
+            for (off, ch) in rem.char_indices() {
+                if !ch.is_whitespace() {
+                    ws_end = i + off;
+                    break;
+                }
+                last_ws_start = i + off;
+                if ch == '\r' || ch == '\n' {
+                    last_nl_end = Some(i + off + ch.len_utf8());
+                }
+            }
+            if let Some(nle) = last_nl_end {
+                matched_end = Some(nle);
+            } else if ws_end == s.len() {
+                matched_end = Some(ws_end);
+            } else if last_ws_start > i {
+                matched_end = Some(last_ws_start);
+            } else {
+                matched_end = Some(ws_end);
+            }
+        }
+
+        let end = matched_end.unwrap_or(i + c0.len_utf8());
+        out.push(&s[i..end]);
+        i = end;
+    }
+    out
+}
+
+fn skip_ws_bytes(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string_end(b: &[u8], start: usize) -> Option<usize> {
+    if start >= b.len() || b[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_value_end(b: &[u8], start: usize) -> Option<usize> {
+    if start >= b.len() {
+        return None;
+    }
+    match b[start] {
+        b'"' => scan_json_string_end(b, start),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        i = scan_json_string_end(b, i)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            if i > start {
+                Some(i)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn parse_json_object_ordered_raw(raw: &str) -> Option<Vec<(String, String)>> {
+    let b = raw.as_bytes();
+    let mut i = skip_ws_bytes(b, 0);
+    if i >= b.len() || b[i] != b'{' {
+        return None;
+    }
+    i = skip_ws_bytes(b, i + 1);
+    let mut out = Vec::new();
+    if i < b.len() && b[i] == b'}' {
+        i = skip_ws_bytes(b, i + 1);
+        return if i == b.len() { Some(out) } else { None };
+    }
+    loop {
+        i = skip_ws_bytes(b, i);
+        let k_end = scan_json_string_end(b, i)?;
+        let JVal::Str(key) = parse_json(&b[i..k_end], true).ok()? else {
+            return None;
+        };
+        i = skip_ws_bytes(b, k_end);
+        if i >= b.len() || b[i] != b':' {
+            return None;
+        }
+        i = skip_ws_bytes(b, i + 1);
+        let v_end = scan_json_value_end(b, i)?;
+        let val_raw = raw[i..v_end].trim().to_string();
+        out.push((key, val_raw));
+        i = skip_ws_bytes(b, v_end);
+        if i >= b.len() {
+            return None;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            i = skip_ws_bytes(b, i + 1);
+            return if i == b.len() { Some(out) } else { None };
+        }
+        return None;
+    }
+}
+
 pub fn format_hy4_prompt(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
@@ -986,14 +1693,19 @@ pub fn format_hy4_prompt(
                 if t.parameters_json.is_empty() { "{}" } else { &t.parameters_json },
             ));
         }
-        sys_body.push_str("</tools>\n\nFor each function call, return a json object or XML tag with function name and arguments within <tool_call:opensource>...</tool_call:opensource> tags:\n<tool_call:opensource>fn_name<arg_key:opensource>arg</arg_key:opensource><arg_value:opensource>val</arg_value:opensource></tool_call:opensource>");
+        sys_body.push_str("</tools>\n\nFor function call returns, you should first print <tool_calls:opensource>\nFor each function call, you should return object like:\n<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>\nAt the end of function call returns, you should print </tool_calls:opensource>");
     }
     if !sys_body.is_empty() {
         sys_body.push('\n');
     }
     sys_body.push_str(TOK_REASON_MODE);
     sys_body.push_str("reasoning_effort:");
-    sys_body.push_str(effort.as_str());
+    let hy4_effort = match effort {
+        ReasoningEffort::Max => "max",
+        ReasoningEffort::NoThink => "no_think",
+        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => "high",
+    };
+    sys_body.push_str(hy4_effort);
 
     out.push_str(TOK_BOS);
     out.push_str("system");
@@ -1002,6 +1714,7 @@ pub fn format_hy4_prompt(
     out.push_str(TOK_EOS);
 
     let last_user_idx = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let keep_prev_thinking = !tools.is_empty();
     while idx < messages.len() {
         let m = &messages[idx];
         match m.role.as_str() {
@@ -1017,7 +1730,7 @@ pub fn format_hy4_prompt(
                 out.push_str("assistant");
                 out.push_str(TOK_MID);
                 out.push_str(TOK_THINK_OPEN);
-                if idx > last_user_idx {
+                if keep_prev_thinking || idx > last_user_idx {
                     if let Some(rc) = &m.reasoning_content {
                         out.push_str(rc);
                     }
@@ -1025,13 +1738,29 @@ pub fn format_hy4_prompt(
                 out.push_str(TOK_THINK_CLOSE);
                 out.push_str(&m.content);
                 if !m.tool_calls.is_empty() {
-                    if m.tool_calls.len() > 1 {
-                        out.push_str(TOK_TOOL_CALLS_OPEN);
-                    }
+                    out.push_str(TOK_TOOL_CALLS_OPEN);
                     for tc in &m.tool_calls {
                         out.push_str(TOK_TOOL_CALL_OPEN);
                         out.push_str(&tc.name);
-                        if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true)
+                        if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+                            for (k, raw_v) in ordered {
+                                out.push_str(TOK_ARG_KEY_OPEN);
+                                out.push_str(&k);
+                                out.push_str(TOK_ARG_KEY_CLOSE);
+                                out.push_str(TOK_ARG_VAL_OPEN);
+                                if raw_v.starts_with('"') {
+                                    if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                                        out.push_str(&s);
+                                    } else {
+                                        out.push_str(&raw_v);
+                                    }
+                                } else {
+                                    out.push_str(&raw_v);
+                                }
+                                out.push_str(TOK_ARG_VAL_CLOSE);
+                            }
+                        } else if let Ok(JVal::Obj(args)) =
+                            parse_json(tc.arguments_json.as_bytes(), true)
                         {
                             for (k, v) in args {
                                 out.push_str(TOK_ARG_KEY_OPEN);
@@ -1044,7 +1773,7 @@ pub fn format_hy4_prompt(
                                     JVal::Float(f) => out.push_str(&f.to_string()),
                                     JVal::Bool(b) => out.push_str(if b { "true" } else { "false" }),
                                     JVal::Null => out.push_str("null"),
-                                    _ => out.push_str(&tc.arguments_json),
+                                    other => out.push_str(&jval_to_json(&other)),
                                 }
                                 out.push_str(TOK_ARG_VAL_CLOSE);
                             }
@@ -1053,9 +1782,7 @@ pub fn format_hy4_prompt(
                         }
                         out.push_str(TOK_TOOL_CALL_CLOSE);
                     }
-                    if m.tool_calls.len() > 1 {
-                        out.push_str(TOK_TOOL_CALLS_CLOSE);
-                    }
+                    out.push_str(TOK_TOOL_CALLS_CLOSE);
                 }
                 out.push_str(TOK_EOS);
             }
@@ -1101,6 +1828,8 @@ pub fn format_dsv41_prompt(
     let budget = match effort {
         ReasoningEffort::Max => 100,
         ReasoningEffort::High => 75,
+        ReasoningEffort::Medium => 50,
+        ReasoningEffort::Low => 25,
         ReasoningEffort::NoThink => 0,
     };
 
@@ -1188,7 +1917,28 @@ pub fn format_dsv41_prompt(
                         out.push_str("<｜DSML｜ invoke name=\"");
                         out.push_str(&tc.name);
                         out.push_str("\">\n");
-                        if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true)
+                        if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+                            for (k, raw_v) in ordered {
+                                let (is_str, val_s) = if raw_v.starts_with('"') {
+                                    if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                                        (true, s)
+                                    } else {
+                                        (false, raw_v)
+                                    }
+                                } else {
+                                    (false, raw_v)
+                                };
+                                out.push_str("<｜DSML｜ parameter name=\"");
+                                out.push_str(&k);
+                                out.push_str("\" string=\"");
+                                out.push_str(if is_str { "true" } else { "false" });
+                                out.push_str("\">");
+                                out.push_str(&val_s);
+                                out.push_str(DSV41_DSML_PARAM_CLOSE);
+                                out.push('\n');
+                            }
+                        } else if let Ok(JVal::Obj(args)) =
+                            parse_json(tc.arguments_json.as_bytes(), true)
                         {
                             for (k, v) in args {
                                 let (is_str, val_s) = match v {
@@ -1234,6 +1984,1012 @@ pub fn format_dsv41_prompt(
             out.push_str(DSV41_THINK_CLOSE);
         }
     }
+    out
+}
+
+fn push_qwen_tool_call_body(out: &mut String, tc: &ToolCall) {
+    out.push_str("<function=");
+    out.push_str(&tc.name);
+    out.push_str(">\n");
+    if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+        for (k, raw_v) in ordered {
+            out.push_str("<parameter=");
+            out.push_str(&k);
+            out.push_str(">\n");
+            if raw_v.starts_with('"') {
+                if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                    out.push_str(&s);
+                } else {
+                    out.push_str(&raw_v);
+                }
+            } else {
+                out.push_str(&raw_v);
+            }
+            out.push_str("\n</parameter>\n");
+        }
+    } else if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true) {
+        for (k, v) in args {
+            out.push_str("<parameter=");
+            out.push_str(&k);
+            out.push_str(">\n");
+            match v {
+                JVal::Str(s) => out.push_str(&s),
+                JVal::Int(n) => out.push_str(&n.to_string()),
+                JVal::Float(f) => out.push_str(&f.to_string()),
+                JVal::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                JVal::Null => out.push_str("null"),
+                other => out.push_str(&jval_to_json(&other)),
+            }
+            out.push_str("\n</parameter>\n");
+        }
+    }
+    out.push_str("</function>\n");
+}
+
+pub const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
+const PROMPT_ENCODER_CAP: usize = 8;
+const TOOL_ORDER_CAP: usize = 64;
+
+pub fn pin_billing_stamp(system: &str) -> String {
+    if !system.starts_with(BILLING_HEADER_PREFIX) {
+        return system.to_string();
+    }
+    let mut bytes = system.as_bytes().to_vec();
+    let mut scan_end = system.len().min(160);
+    while scan_end > 0 && !system.is_char_boundary(scan_end) {
+        scan_end -= 1;
+    }
+    let head = &system[..scan_end];
+    if let Some(rel) = head[BILLING_HEADER_PREFIX.len()..].find("cch=") {
+        let v_start = BILLING_HEADER_PREFIX.len() + rel + 4;
+        let end_rel = system[v_start..]
+            .find(|c: char| matches!(c, ';' | '\n' | '\r' | ' '))
+            .unwrap_or(system.len() - v_start);
+        let v_end = v_start + end_rel;
+        if v_end > v_start && v_end - v_start <= 16 && system[v_start..v_end].is_ascii() {
+            for b in &mut bytes[v_start..v_end] {
+                *b = b'f';
+            }
+        }
+    }
+    if let Some(cv) = head.find("cc_version=") {
+        let v_start = cv + "cc_version=".len();
+        let end_rel = system[v_start..]
+            .find(|c: char| matches!(c, ';' | '\n' | '\r' | ' '))
+            .unwrap_or(system.len() - v_start);
+        let v_end = v_start + end_rel;
+        if v_end > v_start && v_end - v_start <= 64 && system[v_start..v_end].is_ascii() {
+            let ver = &system[v_start..v_end];
+            let mut dots = 0usize;
+            let mut fourth_off = None;
+            for (off, ch) in ver.char_indices() {
+                if ch == '.' {
+                    dots += 1;
+                    if dots == 3 {
+                        fourth_off = Some(off + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(off) = fourth_off {
+                let tail_start = v_start + off;
+                if tail_start < v_end {
+                    for b in &mut bytes[tail_start..v_end] {
+                        *b = b'f';
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| system.to_string())
+}
+
+#[derive(Default)]
+pub struct ToolOrderStabilizer {
+    orders: BTreeMap<Vec<String>, (Vec<String>, u64)>,
+    tick: u64,
+}
+
+impl ToolOrderStabilizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stabilize(&mut self, tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+        if tools.len() < 2 {
+            return tools;
+        }
+        let mut sorted: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        sorted.sort();
+        for w in sorted.windows(2) {
+            if w[0] == w[1] {
+                return tools;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some((canonical, last_tick)) = self.orders.get_mut(&sorted) {
+            *last_tick = tick;
+            let mut by_name: BTreeMap<String, ToolSpec> = BTreeMap::new();
+            for t in tools {
+                by_name.insert(t.name.clone(), t);
+            }
+            let mut out = Vec::with_capacity(canonical.len());
+            for name in canonical.iter() {
+                if let Some(spec) = by_name.remove(name) {
+                    out.push(spec);
+                }
+            }
+            return out;
+        }
+        if self.orders.len() >= TOOL_ORDER_CAP {
+            if let Some(evict_key) = self
+                .orders
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.orders.remove(&evict_key);
+            }
+        }
+        let first_order: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        self.orders.insert(sorted, (first_order, tick));
+        tools
+    }
+}
+
+struct CachedFlatPrompt {
+    text: String,
+    ids: Vec<i32>,
+    resume_points: Vec<(usize, usize)>,
+    last_tick: u64,
+}
+
+struct CachedSegPrompt {
+    segs: Vec<Qwen4Segment>,
+    seg_tok_ends: Vec<usize>,
+    ids: Vec<i32>,
+    last_tick: u64,
+}
+
+#[derive(Default)]
+pub struct PromptEncoder {
+    flat_cache: Vec<CachedFlatPrompt>,
+    seg_cache: Vec<CachedSegPrompt>,
+    tick: u64,
+}
+
+impl PromptEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn common_byte_prefix(a: &[u8], b: &[u8]) -> usize {
+        let n = a.len().min(b.len());
+        let mut i = 0usize;
+        while i < n && a[i] == b[i] {
+            i += 1;
+        }
+        i
+    }
+
+    fn encode_segments_cached(&mut self, tok: &Hy4Tokenizer, segs: Vec<Qwen4Segment>) -> Vec<i32> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let mut best_idx: Option<usize> = None;
+        let mut best_shared_segs = 0usize;
+        let mut best_shared_toks = 0usize;
+        for (idx, entry) in self.seg_cache.iter().enumerate() {
+            let max_n = entry.segs.len().min(segs.len());
+            let mut shared = 0usize;
+            while shared < max_n
+                && entry.segs[shared].allow_special == segs[shared].allow_special
+                && entry.segs[shared].text == segs[shared].text
+            {
+                shared += 1;
+            }
+            if shared > 0 {
+                let toks = entry.seg_tok_ends[shared - 1];
+                if toks > best_shared_toks
+                    || (toks == best_shared_toks && shared > best_shared_segs)
+                {
+                    best_idx = Some(idx);
+                    best_shared_segs = shared;
+                    best_shared_toks = toks;
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            if best_shared_segs == segs.len() && best_shared_segs == self.seg_cache[idx].segs.len()
+            {
+                self.seg_cache[idx].last_tick = tick;
+                return self.seg_cache[idx].ids.clone();
+            }
+        }
+
+        let mut ids = Vec::with_capacity(best_shared_toks + 256);
+        let mut seg_tok_ends = Vec::with_capacity(segs.len());
+        if let Some(idx) = best_idx {
+            let entry = &self.seg_cache[idx];
+            ids.extend_from_slice(&entry.ids[..best_shared_toks]);
+            seg_tok_ends.extend_from_slice(&entry.seg_tok_ends[..best_shared_segs]);
+        }
+        for seg in &segs[best_shared_segs..] {
+            if seg.allow_special {
+                ids.extend_from_slice(&tok.encode(&seg.text, false));
+            } else {
+                tok.encode_plain(&seg.text, &mut ids);
+            }
+            seg_tok_ends.push(ids.len());
+        }
+
+        let result = ids.clone();
+        if self.seg_cache.len() >= PROMPT_ENCODER_CAP {
+            if let Some((evict_i, _)) = self
+                .seg_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_tick)
+            {
+                self.seg_cache.remove(evict_i);
+            }
+        }
+        self.seg_cache.push(CachedSegPrompt {
+            segs,
+            seg_tok_ends,
+            ids,
+            last_tick: tick,
+        });
+        result
+    }
+
+    fn encode_flat_cached(&mut self, tok: &Hy4Tokenizer, prompt: String) -> Vec<i32> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let p_bytes = prompt.as_bytes();
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (idx, entry) in self.flat_cache.iter().enumerate() {
+            if entry.text == prompt {
+                self.flat_cache[idx].last_tick = tick;
+                return self.flat_cache[idx].ids.clone();
+            }
+            let lcp = Self::common_byte_prefix(entry.text.as_bytes(), p_bytes);
+            if lcp == 0 {
+                continue;
+            }
+            let pos = entry.resume_points.partition_point(|&(bo, _)| bo <= lcp);
+            if pos > 0 {
+                let (byte_off, tok_off) = entry.resume_points[pos - 1];
+                if best.is_none_or(|(_, _, bt)| tok_off > bt) {
+                    best = Some((idx, byte_off, tok_off));
+                }
+            }
+        }
+
+        let (ids, resume_points) = if let Some((idx, byte_off, tok_off)) = best {
+            let entry = &self.flat_cache[idx];
+            let mut ids = Vec::with_capacity(tok_off + 256);
+            ids.extend_from_slice(&entry.ids[..tok_off]);
+            let mut rps: Vec<(usize, usize)> = entry
+                .resume_points
+                .iter()
+                .copied()
+                .take_while(|&(bo, _)| bo <= byte_off)
+                .collect();
+            let (tail_ids, tail_rps) = tok.encode_marked(&prompt[byte_off..]);
+            ids.extend_from_slice(&tail_ids);
+            for (bo, to) in tail_rps {
+                rps.push((byte_off + bo, tok_off + to));
+            }
+            (ids, rps)
+        } else {
+            tok.encode_marked(&prompt)
+        };
+
+        let result = ids.clone();
+        if self.flat_cache.len() >= PROMPT_ENCODER_CAP {
+            if let Some((evict_i, _)) = self
+                .flat_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_tick)
+            {
+                self.flat_cache.remove(evict_i);
+            }
+        }
+        self.flat_cache.push(CachedFlatPrompt {
+            text: prompt,
+            ids,
+            resume_points,
+            last_tick: tick,
+        });
+        result
+    }
+
+    pub fn encode_chat_prompt(
+        &mut self,
+        tok: &Hy4Tokenizer,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+    ) -> Vec<i32> {
+        match tok.dialect {
+            ChatDialect::Qwen35 => {
+                let segs = build_qwen35_segments(messages, tools, effort, add_generation_prompt);
+                self.encode_segments_cached(tok, segs)
+            }
+            ChatDialect::Qwen4 => {
+                let segs = build_qwen4_segments(messages, tools, effort, add_generation_prompt);
+                self.encode_segments_cached(tok, segs)
+            }
+            ChatDialect::Hy4 | ChatDialect::DeepSeekV41 => {
+                let prompt = tok.format_prompt(messages, tools, effort, add_generation_prompt);
+                self.encode_flat_cached(tok, prompt)
+            }
+        }
+    }
+}
+
+fn push_qwen_seg_coalesced(
+    segs: &mut Vec<Qwen4Segment>,
+    text: impl Into<String>,
+    allow_special: bool,
+) {
+    let text = text.into();
+    if text.is_empty() {
+        return;
+    }
+    if allow_special {
+        if let Some(last) = segs.last_mut() {
+            if last.allow_special {
+                last.text.push_str(&text);
+                return;
+            }
+        }
+    }
+    segs.push(Qwen4Segment {
+        text,
+        allow_special,
+    });
+}
+
+pub fn build_qwen35_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let mut segs = Vec::new();
+    let mut num_sys = 0usize;
+    let mut merged_system = String::new();
+    for m in messages {
+        if m.role == "system" || m.role == "developer" {
+            let trimmed = m.content.trim();
+            if !trimmed.is_empty() {
+                if !merged_system.is_empty() {
+                    merged_system.push('\n');
+                }
+                merged_system.push_str(trimmed);
+            }
+            num_sys += 1;
+        } else {
+            break;
+        }
+    }
+
+    let reasoning_instructions = match effort {
+        ReasoningEffort::High | ReasoningEffort::Max => {
+            "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+        }
+        ReasoningEffort::Low => {
+            "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+        }
+        ReasoningEffort::Medium | ReasoningEffort::NoThink => "",
+    };
+
+    if !tools.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+        if !reasoning_instructions.is_empty() {
+            push_qwen_seg_coalesced(&mut segs, reasoning_instructions, true);
+            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+        }
+        push_qwen_seg_coalesced(
+            &mut segs,
+            "# Tools\n\nYou have access to the following functions:\n\n<tools>",
+            true,
+        );
+        for t in tools {
+            push_qwen_seg_coalesced(&mut segs, "\n", true);
+            let schema = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() {
+                    "{}"
+                } else {
+                    &t.parameters_json
+                },
+            );
+            push_qwen_seg_coalesced(&mut segs, schema, false);
+        }
+        push_qwen_seg_coalesced(
+            &mut segs,
+            "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+            true,
+        );
+        if !merged_system.is_empty() {
+            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+            push_qwen_seg_coalesced(&mut segs, merged_system, false);
+        }
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+    } else if !merged_system.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+        if !reasoning_instructions.is_empty() {
+            push_qwen_seg_coalesced(&mut segs, reasoning_instructions, true);
+            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+        }
+        push_qwen_seg_coalesced(&mut segs, merged_system, false);
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+    } else if !reasoning_instructions.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+        push_qwen_seg_coalesced(&mut segs, reasoning_instructions, true);
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+    }
+
+    let body = &messages[num_sys..];
+    for (i, m) in body.iter().enumerate() {
+        let content = m.content.trim();
+        match m.role.as_str() {
+            "user" => {
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}user\n"), true);
+                push_qwen_seg_coalesced(&mut segs, content, false);
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "assistant" => {
+                let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}assistant\n"), true);
+                if rc.is_empty() {
+                    push_qwen_seg_coalesced(
+                        &mut segs,
+                        format!("{QWEN_THINK_OPEN}\n\n{QWEN_THINK_CLOSE}\n\n"),
+                        true,
+                    );
+                } else {
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_THINK_OPEN}\n"), true);
+                    push_qwen_seg_coalesced(&mut segs, rc, false);
+                    push_qwen_seg_coalesced(&mut segs, format!("\n{QWEN_THINK_CLOSE}\n\n"), true);
+                }
+                push_qwen_seg_coalesced(&mut segs, content, false);
+                for (tc_i, tc) in m.tool_calls.iter().enumerate() {
+                    if tc_i == 0 {
+                        if !content.is_empty() {
+                            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+                        }
+                    } else {
+                        push_qwen_seg_coalesced(&mut segs, "\n", true);
+                    }
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_TOOL_CALL_OPEN}\n"), true);
+                    let mut tc_body = String::new();
+                    push_qwen_tool_call_body(&mut tc_body, tc);
+                    push_qwen_seg_coalesced(&mut segs, tc_body, false);
+                    push_qwen_seg_coalesced(&mut segs, QWEN_TOOL_CALL_CLOSE, true);
+                }
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "tool" => {
+                let prev_is_tool = i > 0 && body[i - 1].role == "tool";
+                let next_is_tool = i + 1 < body.len() && body[i + 1].role == "tool";
+                if !prev_is_tool {
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}user"), true);
+                }
+                if content.is_empty() {
+                    push_qwen_seg_coalesced(
+                        &mut segs,
+                        format!("\n{QWEN_TOOL_RESP_OPEN}\n\n{QWEN_TOOL_RESP_CLOSE}"),
+                        true,
+                    );
+                } else {
+                    push_qwen_seg_coalesced(&mut segs, format!("\n{QWEN_TOOL_RESP_OPEN}\n"), true);
+                    push_qwen_seg_coalesced(&mut segs, content, false);
+                    push_qwen_seg_coalesced(&mut segs, format!("\n{QWEN_TOOL_RESP_CLOSE}"), true);
+                }
+                if !next_is_tool {
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+                }
+            }
+            other => {
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}{other}\n"), true);
+                push_qwen_seg_coalesced(&mut segs, content, false);
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        if effort == ReasoningEffort::NoThink {
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!("{QWEN_IM_START}assistant\n{QWEN_THINK_OPEN}\n\n{QWEN_THINK_CLOSE}\n\n"),
+                true,
+            );
+        } else {
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!("{QWEN_IM_START}assistant\n{QWEN_THINK_OPEN}\n"),
+                true,
+            );
+        }
+    }
+    segs
+}
+
+pub fn format_qwen35_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let segs = build_qwen35_segments(messages, tools, effort, add_generation_prompt);
+    let total_len: usize = segs.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
+    out
+}
+
+fn push_qwen4_seg(segs: &mut Vec<Qwen4Segment>, text: impl Into<String>, allow_special: bool) {
+    let text = text.into();
+    if !text.is_empty() {
+        segs.push(Qwen4Segment {
+            text,
+            allow_special,
+        });
+    }
+}
+
+pub fn build_qwen4_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let mut segs = Vec::new();
+    let effort_str = match effort {
+        ReasoningEffort::Max => "xhigh",
+        ReasoningEffort::High | ReasoningEffort::Medium => "high",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::NoThink => "off",
+    };
+    let effort_msg = format!("Reasoning effort is set to {effort_str}.");
+    push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+    push_qwen4_seg(&mut segs, effort_msg, false);
+    if !tools.is_empty() {
+        push_qwen4_seg(&mut segs, "\n\n", true);
+        push_qwen4_seg(
+            &mut segs,
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            true,
+        );
+        for t in tools {
+            let schema = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() {
+                    "{}"
+                } else {
+                    &t.parameters_json
+                },
+            );
+            push_qwen4_seg(&mut segs, schema, false);
+            push_qwen4_seg(&mut segs, "\n", true);
+        }
+        push_qwen4_seg(
+            &mut segs,
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+            true,
+        );
+        push_qwen4_seg(&mut segs, format!("{QWEN_TOOL_CALL_OPEN}\n"), true);
+        push_qwen4_seg(
+            &mut segs,
+            "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+            false,
+        );
+        push_qwen4_seg(&mut segs, QWEN_TOOL_CALL_CLOSE, true);
+    }
+    push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+
+    for m in messages {
+        match m.role.as_str() {
+            "system" | "developer" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "user" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}user\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "tool" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}tool\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("\n{QWEN_IM_END}\n"), true);
+            }
+            "assistant" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}assistant\n"), true);
+                let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
+                push_qwen4_seg(&mut segs, QWEN_THINK_OPEN, true);
+                push_qwen4_seg(&mut segs, rc, false);
+                push_qwen4_seg(&mut segs, QWEN_THINK_CLOSE, true);
+                let content = m.content.trim();
+                push_qwen4_seg(&mut segs, content, false);
+                for tc in &m.tool_calls {
+                    push_qwen4_seg(&mut segs, format!("{QWEN_TOOL_CALL_OPEN}\n"), true);
+                    let mut body = String::new();
+                    push_qwen_tool_call_body(&mut body, tc);
+                    push_qwen4_seg(&mut segs, body, false);
+                    push_qwen4_seg(&mut segs, QWEN_TOOL_CALL_CLOSE, true);
+                }
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            other => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}{other}\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}assistant\n"), true);
+        push_qwen4_seg(&mut segs, QWEN_THINK_OPEN, true);
+        if effort == ReasoningEffort::NoThink {
+            push_qwen4_seg(&mut segs, QWEN_THINK_CLOSE, true);
+        }
+    }
+    segs
+}
+
+pub fn format_qwen4_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let segs = build_qwen4_segments(messages, tools, effort, add_generation_prompt);
+    let total_len: usize = segs.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
+    out
+}
+
+fn strip_single_leading_eol(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("\r\n") {
+        rest
+    } else if let Some(rest) = s.strip_prefix('\n') {
+        rest
+    } else {
+        s
+    }
+}
+
+fn strip_single_trailing_eol(s: &str) -> &str {
+    if let Some(rest) = s.strip_suffix("\r\n") {
+        rest
+    } else if let Some(rest) = s.strip_suffix('\n') {
+        rest
+    } else {
+        s
+    }
+}
+
+const SCHEMA_TYPE_STRING: u8 = 1 << 0;
+const SCHEMA_TYPE_INTEGER: u8 = 1 << 1;
+const SCHEMA_TYPE_NUMBER: u8 = 1 << 2;
+const SCHEMA_TYPE_BOOLEAN: u8 = 1 << 3;
+const SCHEMA_TYPE_ARRAY: u8 = 1 << 4;
+const SCHEMA_TYPE_OBJECT: u8 = 1 << 5;
+const SCHEMA_TYPE_NULL: u8 = 1 << 6;
+
+fn schema_type_bit(name: &str) -> u8 {
+    match name {
+        "string" => SCHEMA_TYPE_STRING,
+        "integer" => SCHEMA_TYPE_INTEGER,
+        "number" => SCHEMA_TYPE_NUMBER,
+        "boolean" => SCHEMA_TYPE_BOOLEAN,
+        "array" => SCHEMA_TYPE_ARRAY,
+        "object" => SCHEMA_TYPE_OBJECT,
+        "null" => SCHEMA_TYPE_NULL,
+        _ => 0,
+    }
+}
+
+fn declared_schema_type_mask(prop: &JVal, depth: usize) -> u8 {
+    if depth >= 4 {
+        return 0;
+    }
+    let mut mask = 0u8;
+    if let Some(ty) = prop.get("type") {
+        match ty {
+            JVal::Str(s) => mask |= schema_type_bit(s),
+            JVal::Arr(arr) => {
+                for item in arr {
+                    if let Ok(s) = item.as_str() {
+                        mask |= schema_type_bit(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(JVal::Arr(variants)) = prop.get(key) {
+            for v in variants {
+                mask |= declared_schema_type_mask(v, depth + 1);
+            }
+        }
+    }
+    mask
+}
+
+fn tool_declared_properties(tools: &[ToolSpec], name: &str) -> BTreeMap<String, u8> {
+    let mut out = BTreeMap::new();
+    let Some(spec) = tools.iter().find(|t| t.name == name) else {
+        return out;
+    };
+    let Ok(root) = parse_json(spec.parameters_json.as_bytes(), true) else {
+        return out;
+    };
+    let Some(JVal::Obj(props)) = root.get("properties") else {
+        return out;
+    };
+    for (k, v) in props {
+        out.insert(k.clone(), declared_schema_type_mask(v, 0));
+    }
+    out
+}
+
+fn coerce_xml_param_value(val_raw: &str, type_mask: u8) -> String {
+    if type_mask == 0 {
+        let is_valid_json_non_str = !val_raw.is_empty()
+            && !val_raw.starts_with('"')
+            && (val_raw.starts_with('{')
+                || val_raw.starts_with('[')
+                || val_raw == "true"
+                || val_raw == "false"
+                || val_raw == "null"
+                || val_raw.parse::<f64>().is_ok())
+            && parse_json(val_raw.as_bytes(), true).is_ok();
+        return if is_valid_json_non_str {
+            val_raw.to_string()
+        } else {
+            json_escape(val_raw)
+        };
+    }
+    let trimmed = val_raw.trim();
+    if (type_mask & SCHEMA_TYPE_NULL) != 0 && trimmed.eq_ignore_ascii_case("null") {
+        return "null".to_string();
+    }
+    if (type_mask & SCHEMA_TYPE_BOOLEAN) != 0 {
+        let pure_bool =
+            (type_mask & (SCHEMA_TYPE_INTEGER | SCHEMA_TYPE_NUMBER | SCHEMA_TYPE_STRING)) == 0;
+        if trimmed.eq_ignore_ascii_case("true") || (pure_bool && trimmed == "1") {
+            return "true".to_string();
+        }
+        if trimmed.eq_ignore_ascii_case("false") || (pure_bool && trimmed == "0") {
+            return "false".to_string();
+        }
+    }
+    if (type_mask & SCHEMA_TYPE_INTEGER) != 0 {
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return n.to_string();
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64)
+            {
+                return (f as i64).to_string();
+            }
+        }
+    }
+    if (type_mask & SCHEMA_TYPE_NUMBER) != 0 {
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                if parse_json(trimmed.as_bytes(), true).is_ok() {
+                    return trimmed.to_string();
+                }
+                return format!("{f}");
+            }
+        }
+    }
+    if (type_mask & (SCHEMA_TYPE_ARRAY | SCHEMA_TYPE_OBJECT)) != 0 {
+        if let Ok(parsed) = parse_json(trimmed.as_bytes(), true) {
+            let matches_arr =
+                (type_mask & SCHEMA_TYPE_ARRAY) != 0 && matches!(parsed, JVal::Arr(_));
+            let matches_obj =
+                (type_mask & SCHEMA_TYPE_OBJECT) != 0 && matches!(parsed, JVal::Obj(_));
+            if matches_arr || matches_obj {
+                return trimmed.to_string();
+            }
+        }
+    }
+    json_escape(val_raw)
+}
+
+fn parse_qwen_tool_call_block_with_tools(block: &str, seq: usize, tools: &[ToolSpec]) -> ToolCall {
+    let trimmed = block.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(JVal::Obj(obj)) = parse_json(trimmed.as_bytes(), true) {
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("unknown")
+                .to_string();
+            let args_json = match obj.get("arguments") {
+                Some(JVal::Str(s)) => s.clone(),
+                Some(v) => jval_to_json(v),
+                None => "{}".to_string(),
+            };
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name,
+                arguments_json: args_json,
+            };
+        }
+    }
+    let Some(fn_rel) = block.find("<function=") else {
+        return ToolCall {
+            id: format!("call_{seq}"),
+            name: "unknown".to_string(),
+            arguments_json: "{}".to_string(),
+        };
+    };
+    let fn_name_start = fn_rel + "<function=".len();
+    let Some(fn_gt_rel) = block[fn_name_start..].find('>') else {
+        return ToolCall {
+            id: format!("call_{seq}"),
+            name: "unknown".to_string(),
+            arguments_json: "{}".to_string(),
+        };
+    };
+    let name = block[fn_name_start..fn_name_start + fn_gt_rel]
+        .trim()
+        .to_string();
+    let body_start = fn_name_start + fn_gt_rel + 1;
+    let body_end = block[body_start..]
+        .find("</function>")
+        .map(|rel| body_start + rel)
+        .unwrap_or(block.len());
+    let fn_body = &block[body_start..body_end];
+    let declared_props = tool_declared_properties(tools, &name);
+
+    let body_trimmed = fn_body.trim();
+    if !fn_body.contains("<parameter=") && body_trimmed.starts_with('{') {
+        if let Ok(JVal::Obj(_)) = parse_json(body_trimmed.as_bytes(), true) {
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name: if name.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    name
+                },
+                arguments_json: body_trimmed.to_string(),
+            };
+        }
+    }
+
+    let mut parsed_pairs: Vec<(String, String)> = Vec::new();
+    let mut cur = 0usize;
+    while let Some(p_rel) = fn_body[cur..].find("<parameter=") {
+        let k_start = cur + p_rel + "<parameter=".len();
+        let Some(k_gt_rel) = fn_body[k_start..].find('>') else {
+            break;
+        };
+        let key = fn_body[k_start..k_start + k_gt_rel].trim();
+        let v_start = k_start + k_gt_rel + 1;
+        let (raw_inner, next_cur) = if let Some(v_end_rel) = fn_body[v_start..].find("</parameter>")
+        {
+            (
+                &fn_body[v_start..v_start + v_end_rel],
+                v_start + v_end_rel + "</parameter>".len(),
+            )
+        } else if let Some(next_p) = fn_body[v_start..].find("<parameter=") {
+            (&fn_body[v_start..v_start + next_p], v_start + next_p)
+        } else {
+            (&fn_body[v_start..], fn_body.len())
+        };
+        let val_raw = strip_single_trailing_eol(strip_single_leading_eol(raw_inner));
+        let type_mask = declared_props.get(key).copied().unwrap_or(0);
+        let val_json = coerce_xml_param_value(val_raw, type_mask);
+        parsed_pairs.push((key.to_string(), val_json));
+        cur = next_cur;
+    }
+
+    if parsed_pairs.len() == 1
+        && parsed_pairs[0].0 == "arguments"
+        && !declared_props.contains_key("arguments")
+    {
+        let inner = parsed_pairs[0].1.trim();
+        if inner.starts_with('{') {
+            if let Ok(JVal::Obj(_)) = parse_json(inner.as_bytes(), true) {
+                return ToolCall {
+                    id: format!("call_{seq}"),
+                    name: if name.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        name
+                    },
+                    arguments_json: inner.to_string(),
+                };
+            }
+        }
+    }
+
+    let args: Vec<String> = parsed_pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}:{v}", json_escape(&k)))
+        .collect();
+
+    ToolCall {
+        id: format!("call_{seq}"),
+        name: if name.is_empty() {
+            "unknown".to_string()
+        } else {
+            name
+        },
+        arguments_json: format!("{{{}}}", args.join(",")),
+    }
+}
+
+pub fn parse_qwen_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    parse_qwen_completion_with_tools(raw, started_in_think, &[])
+}
+
+pub fn parse_qwen_completion_with_tools(
+    raw: &str,
+    started_in_think: bool,
+    tools: &[ToolSpec],
+) -> ParsedCompletion {
+    let mut out = ParsedCompletion::default();
+    let work = raw.strip_prefix(QWEN_THINK_OPEN).unwrap_or(raw);
+    let after_think = if started_in_think || raw.contains(QWEN_THINK_OPEN) {
+        if let Some((think, rest)) = work.split_once(QWEN_THINK_CLOSE) {
+            out.reasoning_content = think.trim_matches('\n').to_string();
+            rest
+        } else {
+            out.reasoning_content = work.trim_matches('\n').to_string();
+            ""
+        }
+    } else {
+        work.strip_prefix(QWEN_THINK_CLOSE).unwrap_or(work)
+    };
+
+    let mut pos = 0usize;
+    let mut text_buf = String::new();
+    let mut call_seq = 0usize;
+    while let Some(rel) = after_think[pos..].find(QWEN_TOOL_CALL_OPEN) {
+        text_buf.push_str(&after_think[pos..pos + rel]);
+        let call_start = pos + rel + QWEN_TOOL_CALL_OPEN.len();
+        if let Some(end_rel) = after_think[call_start..].find(QWEN_TOOL_CALL_CLOSE) {
+            let block = &after_think[call_start..call_start + end_rel];
+            call_seq += 1;
+            out.tool_calls
+                .push(parse_qwen_tool_call_block_with_tools(block, call_seq, tools));
+            pos = call_start + end_rel + QWEN_TOOL_CALL_CLOSE.len();
+        } else {
+            text_buf.push_str(&after_think[pos + rel..]);
+            pos = after_think.len();
+            break;
+        }
+    }
+    text_buf.push_str(&after_think[pos..]);
+    out.content = text_buf.trim().to_string();
     out
 }
 
@@ -1503,6 +3259,159 @@ pub fn jval_to_json(v: &JVal) -> String {
                 .map(|(k, val)| format!("{}:{}", json_escape(k), jval_to_json(val)))
                 .collect();
             format!("{{{}}}", items.join(","))
+        }
+    }
+}
+
+pub fn meet_held_prefix(tok: &Hy4Tokenizer, prompt: &[i32], held: &[i32]) -> (usize, usize) {
+    let max_p = prompt.len().saturating_sub(1);
+    let max_h = held.len();
+    let mut pi = 0usize;
+    let mut hi = 0usize;
+    while pi < max_p && hi < max_h && prompt[pi] == held[hi] {
+        pi += 1;
+        hi += 1;
+    }
+    let mut best_p = pi;
+    let mut best_h = hi;
+    if pi >= max_p || hi >= max_h {
+        return (best_p, best_h);
+    }
+
+    let mut p_buf: Vec<u8> = Vec::new();
+    let mut h_buf: Vec<u8> = Vec::new();
+    let mut p_off = 0usize;
+    let mut h_off = 0usize;
+    let mut p_loaded = false;
+    let mut h_loaded = false;
+
+    while pi < max_p && hi < max_h {
+        if !p_loaded && !h_loaded {
+            if prompt[pi] == held[hi] {
+                pi += 1;
+                hi += 1;
+                best_p = pi;
+                best_h = hi;
+                continue;
+            }
+            if tok.is_special_or_added_control(prompt[pi])
+                || tok.is_special_or_added_control(held[hi])
+            {
+                break;
+            }
+        }
+        if !p_loaded {
+            if tok.is_special_or_added_control(prompt[pi]) {
+                break;
+            }
+            p_buf = tok.token_bytes(prompt[pi], false);
+            p_off = 0;
+            if p_buf.is_empty() {
+                break;
+            }
+            p_loaded = true;
+        }
+        if !h_loaded {
+            if tok.is_special_or_added_control(held[hi]) {
+                break;
+            }
+            h_buf = tok.token_bytes(held[hi], false);
+            h_off = 0;
+            if h_buf.is_empty() {
+                break;
+            }
+            h_loaded = true;
+        }
+        let step = (p_buf.len() - p_off).min(h_buf.len() - h_off);
+        if p_buf[p_off..p_off + step] != h_buf[h_off..h_off + step] {
+            break;
+        }
+        p_off += step;
+        h_off += step;
+        if p_off == p_buf.len() {
+            pi += 1;
+            p_loaded = false;
+        }
+        if h_off == h_buf.len() {
+            hi += 1;
+            h_loaded = false;
+        }
+        if !p_loaded && !h_loaded {
+            best_p = pi;
+            best_h = hi;
+        }
+    }
+    (best_p, best_h)
+}
+
+pub fn splice_held_prefix(tok: &Hy4Tokenizer, prompt: &[i32], held: &[i32]) -> Option<Vec<i32>> {
+    if prompt.len() <= 1 || held.is_empty() {
+        return None;
+    }
+    let max_p = prompt.len() - 1;
+    let mut exact_lcp = 0usize;
+    while exact_lcp < max_p && exact_lcp < held.len() && prompt[exact_lcp] == held[exact_lcp] {
+        exact_lcp += 1;
+    }
+    let (best_p, best_h) = meet_held_prefix(tok, prompt, held);
+    if best_h <= exact_lcp || best_p >= prompt.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(best_h + (prompt.len() - best_p));
+    out.extend_from_slice(&held[..best_h]);
+    out.extend_from_slice(&prompt[best_p..]);
+    Some(out)
+}
+
+pub fn reorder_tool_messages(messages: &mut Vec<ChatMessage>, tool_call_ids: &[Option<String>]) {
+    if messages.len() != tool_call_ids.len() || messages.len() < 3 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role == "assistant" && messages[i].tool_calls.len() >= 2 {
+            let run_start = i + 1;
+            let mut run_end = run_start;
+            while run_end < messages.len() && messages[run_end].role == "tool" {
+                run_end += 1;
+            }
+            let run_len = run_end - run_start;
+            if run_len >= 2 {
+                let mut order: Vec<usize> = Vec::with_capacity(run_len);
+                let mut used = vec![false; run_len];
+                for tc in &messages[i].tool_calls {
+                    if tc.id.is_empty() {
+                        continue;
+                    }
+                    for rel in 0..run_len {
+                        if !used[rel]
+                            && tool_call_ids[run_start + rel].as_deref() == Some(tc.id.as_str())
+                        {
+                            order.push(rel);
+                            used[rel] = true;
+                            break;
+                        }
+                    }
+                }
+                let matched_any = !order.is_empty();
+                if matched_any {
+                    for (rel, &u) in used.iter().enumerate() {
+                        if !u {
+                            order.push(rel);
+                        }
+                    }
+                    let already_sorted = order.iter().enumerate().all(|(idx, &rel)| idx == rel);
+                    if !already_sorted {
+                        let orig: Vec<ChatMessage> = messages[run_start..run_end].to_vec();
+                        for (dst_rel, &src_rel) in order.iter().enumerate() {
+                            messages[run_start + dst_rel] = orig[src_rel].clone();
+                        }
+                    }
+                }
+            }
+            i = run_end;
+        } else {
+            i += 1;
         }
     }
 }
