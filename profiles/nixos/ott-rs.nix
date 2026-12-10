@@ -174,7 +174,13 @@ in
   system.activationScripts.ott-rs-serving-parity = {
     deps = [ "etc" ];
     text = ''
-      ${config.systemd.package}/bin/systemd-run --on-active=30 --unit=ott-rs-serving-parity --collect ${servingParityScript}
+      # Only schedule serving-parity checks on live switch-to-configuration
+      # runs; invoking systemd-run inside systemd stage-1 initrd re-pulls
+      # initrd sysinit.target / systemd-sysctl and resets
+      # /proc/sys/kernel/modprobe back to /sbin/modprobe before switch-root.
+      if [ "''${IN_NIXOS_SYSTEMD_STAGE1:-}" != true ] && [ ! -e /etc/initrd-release ] && [ -e /run/booted-system ]; then
+        ${config.systemd.package}/bin/systemd-run --on-active=30 --unit=ott-rs-serving-parity --collect ${servingParityScript}
+      fi
     '';
   };
 

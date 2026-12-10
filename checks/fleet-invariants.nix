@@ -776,6 +776,18 @@ let
         (c.virtualisation.docker.enable or false)
         && !(lib.hasPrefix "/persist/" (c.virtualisation.docker.daemon.settings.data-root or ""))
       ) "${name}: docker data-root must reside under /persist"
+      ++ lib.optionals (c.boot.initrd.systemd.enable or false) (
+        lib.concatLists (
+          lib.mapAttrsToList (
+            scriptName: scriptVal:
+            let
+              text = if builtins.isAttrs scriptVal then scriptVal.text or "" else toString scriptVal;
+            in
+            lib.optional (lib.hasInfix "systemd-run" text && !(lib.hasInfix "IN_NIXOS_SYSTEMD_STAGE1" text))
+              "${name}: activationScripts.${scriptName} invokes systemd-run without guarding against IN_NIXOS_SYSTEMD_STAGE1 (resets kernel.modprobe in initrd)"
+          ) (c.system.activationScripts or { })
+        )
+      )
       ++ lib.optionals oomdSystemSlice (
         lib.concatMap
           (
