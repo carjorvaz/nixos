@@ -102,7 +102,7 @@ let
         ];
       };
       inferUnit = tiberiusCfg.config.systemd.units."tiberius-infer.service".text or "";
-      inferLeaseUnit = tiberiusCfg.config.systemd.units."tiberius-infer-lease.service".text or "";
+      inferHasLeaseUnit = tiberiusCfg.config.systemd.units ? "tiberius-infer-lease.service";
       strataSvc = strataEnabledEval.config.systemd.services.tiberius-strata;
       strataConflicts = strataSvc.conflicts or [ ];
       strataAfter = strataSvc.after or [ ];
@@ -112,10 +112,11 @@ let
 
       inferUnitSec = sectionOf "Unit" inferUnit;
       inferSvcSec = sectionOf "Service" inferUnit;
-      inferLeaseUnitSec = sectionOf "Unit" inferLeaseUnit;
-      inferLeaseSvcSec = sectionOf "Service" inferLeaseUnit;
       qwenUnitSec = sectionOf "Unit" qwenUnit;
       qwenUncensoredUnitSec = sectionOf "Unit" qwenUncensoredUnit;
+
+      dsv41LeaseInferSvc = dsv41LeaseCfg.config.systemd.services.tiberius-infer;
+      dsv41LeaseProxySvc = dsv41LeaseCfg.config.systemd.services.tiberius-infer-lease;
 
       tiberiusInferCfg = tiberiusCfg.config.services.tiberius-infer;
       tiberiusInferExec =
@@ -418,12 +419,11 @@ let
             || tiberiusInferCfg.kvGrow != true
             || tiberiusInferCfg.hcQ8 != true
             || tiberiusInferCfg.thinkWrapFrac != 0.80
-            || tiberiusInferCfg.host != "127.0.0.1"
-            || tiberiusInferCfg.port != 8081
-            || !(tiberiusInferCfg.leaseProxy.enable or false)
-            || tiberiusInferCfg.leaseProxy.port != 8080
+            || tiberiusInferCfg.host != "0.0.0.0"
+            || tiberiusInferCfg.port != 8080
+            || (tiberiusInferCfg.leaseProxy.enable or false)
           )
-          "hosts/tiberius.nix must enable services.tiberius-infer (qfn, dflash2 k=7, 4 slots, 512K elastic int8 KV + hcQ8, loopback :8081 behind lease proxy :8080)"
+          "hosts/tiberius.nix must enable services.tiberius-infer (qfn, dflash2 k=7, 4 slots, 512K elastic int8 KV + hcQ8, direct 0.0.0.0:8080 without leaseProxy)"
         ++
           lib.optional
             (
@@ -436,27 +436,29 @@ let
               || !(lib.hasInfix "--kv-grow" tiberiusInferExec)
               || !(lib.hasInfix "--hc-q8" tiberiusInferExec)
               || !(lib.hasInfix "--prefill-chunk 16384" tiberiusInferExec)
-              || !(lib.hasInfix "--host 127.0.0.1" tiberiusInferExec)
-              || !(lib.hasInfix "--port 8081" tiberiusInferExec)
+              || !(lib.hasInfix "--host 0.0.0.0" tiberiusInferExec)
+              || !(lib.hasInfix "--port 8080" tiberiusInferExec)
               || (tiberiusInferEnv.TI_QWEN4_SPEC_MODE or "") != "dflash2"
             )
-            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 4-slot 512K qfn dflash2 k=7 with --hc-q8 and 16K prefill chunk on 127.0.0.1:8081"
+            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 4-slot 512K qfn dflash2 k=7 with --hc-q8 and 16K prefill chunk directly on 0.0.0.0:8080"
+        ++ lib.optional inferHasLeaseUnit "hosts/tiberius.nix must not instantiate tiberius-infer-lease.service when leaseProxy.enable = false"
+        ++ lib.optional (lib.hasInfix "tiberius-infer-lease.service" inferSvcSec) "hosts/tiberius.nix tiberius-infer.service must not start tiberius-infer-lease.service when leaseProxy.enable = false"
         ++
           lib.optional
             (
-              !(lib.hasInfix "BindsTo=tiberius-infer.service" inferLeaseUnitSec)
-              || !(lib.hasInfix "PartOf=tiberius-infer.service" inferLeaseUnitSec)
-              || !(lib.hasInfix "DynamicUser=true" inferLeaseSvcSec)
-              || !(lib.hasInfix "--front 0.0.0.0:8080" inferLeaseSvcSec)
-              || !(lib.hasInfix "--upstream 127.0.0.1:8081" inferLeaseSvcSec)
-              || !(lib.hasInfix "--background-host pius" inferLeaseSvcSec)
-              || !(lib.hasInfix "--block-web-ui" inferLeaseSvcSec)
+              !(builtins.elem "tiberius-infer.service" (dsv41LeaseProxySvc.bindsTo or [ ]))
+              || !(builtins.elem "tiberius-infer.service" (dsv41LeaseProxySvc.partOf or [ ]))
+              || !(dsv41LeaseProxySvc.serviceConfig.DynamicUser or false)
+              || !(lib.hasInfix "--front 0.0.0.0:8080" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
+              || !(lib.hasInfix "--upstream 127.0.0.1:8081" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
+              || !(lib.hasInfix "--background-host pius" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
+              || !(lib.hasInfix "--block-web-ui" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
+              || (dsv41LeaseProxySvc.wantedBy or [ ]) != [ ]
+              || !(builtins.any (lib.hasInfix "systemctl start --no-block tiberius-infer-lease.service") (
+                dsv41LeaseInferSvc.serviceConfig.ExecStartPost or [ ]
+              ))
             )
-            "tiberius-infer-lease.service must bind to tiberius-infer, run DynamicUser, and front :8080 -> 127.0.0.1:8081 with --background-host pius"
-        ++ lib.optional (lib.hasInfix "WantedBy=" inferLeaseUnit) "tiberius-infer-lease.service must not set WantedBy= (avoids Wants/BindsTo restart-storm loop on ExecStartPre failure)"
-        ++
-          lib.optional (!(lib.hasInfix "systemctl start --no-block tiberius-infer-lease.service" inferSvcSec))
-            "tiberius-infer.service [Service] ExecStartPost= must start tiberius-infer-lease.service after ExecStartPre passes"
+            "leaseProxy.enable = true must wire DynamicUser tiberius-infer-lease.service bound to tiberius-infer with empty wantedBy and ExecStartPost trigger"
         ++
           lib.optional
             (

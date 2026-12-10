@@ -325,13 +325,19 @@ let
       pius.services.terreno.bindAddress != "127.0.0.1"
     ) "pius: services.terreno must bind 127.0.0.1"
     ++ lib.optional (
-      !(lib.hasInfix "--host 127.0.0.1" (
+      !(lib.hasInfix "--host 0.0.0.0" (
         tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
       ))
-    ) "tiberius: tiberius-infer must bind 127.0.0.1"
+      || !(lib.hasInfix "--port 8080" (
+        tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
+      ))
+      || tiberius.services.tiberius-infer.host != "0.0.0.0"
+      || tiberius.services.tiberius-infer.port != 8080
+    ) "tiberius: tiberius-infer must serve 0.0.0.0:8080 directly"
     ++ lib.optional (
-      tiberius.services.tiberius-infer.host != "127.0.0.1"
-    ) "tiberius: services.tiberius-infer must bind 127.0.0.1"
+      builtins.elem 8080 (tiberius.networking.firewall.allowedTCPPorts or [ ])
+      || !(builtins.elem "tailscale0" (tiberius.networking.firewall.trustedInterfaces or [ ]))
+    ) "tiberius: port 8080 must stay tailnet-only via tailscale0 (never in firewall.allowedTCPPorts)"
     ++ lib.optional (
       !(lib.hasPrefix "127.0.0.1:" (trajanus.services.syncthing.guiAddress or ""))
     ) "trajanus: services.syncthing.guiAddress must bind 127.0.0.1"
@@ -393,13 +399,16 @@ let
     ++ lib.optional (
       piusMsmtp.host != hadrianus.mailserver.fqdn || !(hadrianus.mailserver.accounts ? ${piusMsmtp.user})
     ) "pius msmtp relay host/user must match hadrianus mailserver"
-    # pius hindsight <-> tiberius infer (qfn behind lease proxy)
+    # pius hindsight <-> tiberius infer (direct 4-slot qfn on :8080)
     ++ lib.optional (
       pius.services.hindsight.llmModel != "qwen3.8-flash-next"
+      || tiberius.services.tiberius-infer.leaseProxy.enable
+      || tiberius.services.tiberius-infer.host != "0.0.0.0"
+      || tiberius.services.tiberius-infer.port != 8080
       ||
         pius.services.hindsight.llmBaseUrl
-        != "http://tiberius:${toString tiberius.services.tiberius-infer.leaseProxy.port}/v1"
-    ) "pius hindsight llmModel/llmBaseUrl must match tiberius-infer qfn lease proxy"
+        != "http://tiberius:${toString tiberius.services.tiberius-infer.port}/v1"
+    ) "pius hindsight llmModel/llmBaseUrl must match direct 4-slot tiberius-infer qfn on :8080"
     # ZFS backup sources (hadrianus, trajanus) <-> pius target
     ++ lib.optional (
       !(pius.services.zfsBackup.target.enable or false)
@@ -566,7 +575,6 @@ let
     "tiberius-qwen38-uncensored.service" = tiberius.systemd.services.tiberius-qwen38-uncensored;
   };
   gpuCliqueNames = builtins.attrNames gpuCliqueServices;
-  inferLeaseSvc = tiberius.systemd.services.tiberius-infer-lease;
   strataLeaseSvc = evalTiberiusStrata.config.systemd.services.tiberius-strata-lease;
   xidWatchText = tiberius.systemd.services.tiberius-gpu-xid-watch.serviceConfig.ExecStart.text or "";
   fanQuietText = tiberius.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart.text or "";
@@ -595,16 +603,8 @@ let
       ) peers
     ) gpuCliqueNames
     ++
-      lib.optional
-        (
-          !(builtins.elem "tiberius-infer.service" (inferLeaseSvc.bindsTo or [ ]))
-          || !(builtins.elem "tiberius-infer.service" (inferLeaseSvc.partOf or [ ]))
-          || !(builtins.elem "tiberius-strata.service" (inferLeaseSvc.conflicts or [ ]))
-          || !(builtins.elem "tiberius-strata-lease.service" (inferLeaseSvc.conflicts or [ ]))
-          || !(builtins.elem "tiberius-qwen38.service" (inferLeaseSvc.conflicts or [ ]))
-          || !(builtins.elem "tiberius-qwen38-uncensored.service" (inferLeaseSvc.conflicts or [ ]))
-        )
-        "tiberius: tiberius-infer-lease must bind to tiberius-infer and conflict with competing :8080 GPU engines"
+      lib.optional (tiberius.systemd.services ? tiberius-infer-lease)
+        "tiberius: multi-slot tiberius-infer must serve :8080 directly without tiberius-infer-lease.service"
     ++
       lib.optional
         (

@@ -41,9 +41,9 @@ in
       inherit port;
       stateDir = "/var/lib/hindsight";
       inherit databaseUrl;
-      # tiberius-infer Qwen3.8-Flash-Next behind tiberius-infer-lease on :8080
-      # (OpenAI-compatible over the tailnet). Thinking is disabled, concurrency
-      # stays 1 for background Hindsight jobs, and timeouts cover cold prefills.
+      # Direct 4-slot tiberius-infer Qwen3.8-Flash-Next on :8080 (OpenAI-compatible
+      # over the tailnet). Thinking is disabled, concurrency stays 1 so background
+      # Hindsight jobs use at most 1 of the 4 slots, and timeouts cover cold prefills.
       llmProvider = "openai";
       llmModel = tiberiusModel;
       llmBaseUrl = "http://tiberius:8080/v1";
@@ -53,8 +53,8 @@ in
       environment = {
         HINDSIGHT_API_WORKER_ID = "pius-hindsight";
         HINDSIGHT_API_LLM_TRACE_ENABLED = "false";
-        # DB-backed recall does not require inference. Do not hold API startup
-        # on a generation probe that the interactive lease can postpone.
+        # DB-backed recall does not require inference. Do not block API startup
+        # if tiberius is rebooting or temporarily offline.
         HINDSIGHT_API_SKIP_LLM_VERIFICATION = "true";
         # Required for update_mode='append' on session-scoped documents;
         # disabling causes follow-up retains to fail asynchronously.
@@ -79,8 +79,8 @@ in
         # other jobs; 1800 s leaves the 600 s per-call LLM timeout operative.
         HINDSIGHT_API_REFLECT_WALL_TIMEOUT = "1800";
         # Cap worker slots at 4 (2 consolidation + 2 shared pool) so queued
-        # refreshes do not hit the absolute 1800 s wall timeout on the
-        # single-slot tiberius engine.
+        # refreshes do not hit the absolute 1800 s wall timeout while sharing
+        # tiberius' 4-slot engine at LLM concurrency 1.
         HINDSIGHT_API_WORKER_MAX_SLOTS = "4";
       };
       user = "hindsight";

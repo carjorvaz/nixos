@@ -665,9 +665,11 @@ in
       };
 
       # Qwen3.8-Flash-Next (122B IQ3_S + lossless DFlash2 k=7) is the boot engine
-      # on this host: 4-slot 512K elastic int8 KV + hc-q8 on 127.0.0.1:8081 behind
-      # tiberius-infer-lease on :8080 so background Hindsight traffic on pius
-      # yields to interactive turns.
+      # on this host: 4-slot 512K elastic int8 KV + hc-q8 served directly on
+      # 0.0.0.0:8080 (tailnet-only via tailscale0). With 4 real concurrent VMM
+      # slots and prefix-preserving LRU slot allocation, background Hindsight
+      # jobs on pius run concurrently without evicting interactive turns or
+      # needing the single-slot lease proxy.
       services = {
         lvm.enable = true;
 
@@ -698,13 +700,9 @@ in
           kvGrow = true;
           hcQ8 = true;
           thinkWrapFrac = 0.80;
-          host = "127.0.0.1";
-          port = 8081;
-          leaseProxy = {
-            enable = true;
-            port = 8080;
-            backgroundHosts = [ "pius" ];
-          };
+          host = "0.0.0.0";
+          port = 8080;
+          leaseProxy.enable = false;
         };
 
         tiberius-strata = {
