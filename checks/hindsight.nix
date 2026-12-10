@@ -351,7 +351,7 @@ let
   ];
 
   # The fixture configs above cannot see profile-side regressions, so assert the
-  # rendered pius deploy configuration directly (checks/strata.nix follows the
+  # rendered pius deploy configuration directly (checks/tiberius-infer.nix follows the
   # same precedent for tiberius). These bindings stay lazy until the
   # hindsight-deploy-config derivation below is built.
   piusHindsightDomain = "hindsight.vaz.ovh";

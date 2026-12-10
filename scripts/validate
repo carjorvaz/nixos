@@ -14,7 +14,7 @@ Options:
                     python3 is missing from PATH instead of skipping.
   --dry-run-checks  Also run nix build --dry-run --no-link for every
                     checks.x86_64-linux attribute.
-  --verify-infer    Also run tools/tiberius-infer/scripts/verify.sh --fast
+  --verify-infer    Also verify the standalone tiberius-infer repo if checked out at ../tiberius-infer
                     (for hosts with the Rust/Python toolchain).
   --host HOST       Limit NixOS toplevel evaluation to the given host. May be
                     repeated. Defaults to all NixOS hosts in this repo.
@@ -485,11 +485,11 @@ nix build --no-link \
   ".#checks.${current_system}.tiberius-infer-swarm-harness"
 
 if [[ "$run_verify_infer" -eq 1 ]]; then
-  if [[ ! -x tools/tiberius-infer/scripts/verify.sh ]]; then
-    echo "error: tools/tiberius-infer/scripts/verify.sh not found or not executable" >&2
-    exit 1
+  if [[ -x ../tiberius-infer/scripts/verify.sh ]]; then
+    run ../tiberius-infer/scripts/verify.sh --fast
+  else
+    step "tiberius-infer-swarm-harness already verified against pinned flake input"
   fi
-  run ./tools/tiberius-infer/scripts/verify.sh --fast
 fi
 
 if [[ "$run_dry_checks" -eq 1 ]]; then

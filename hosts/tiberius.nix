@@ -373,11 +373,8 @@ in
     # STATE: sudo tailscale up (first auth is manual)
     "${self}/profiles/nixos/tailscale.nix"
     "${self}/profiles/nixos/dns/blocky-doq.nix"
-    # Strata on Optane PMEM + parked Qwen3.8-27B vLLM fallback.
-    "${self}/profiles/nixos/strata.nix"
-    "${self}/profiles/nixos/strata-telemetry.nix"
+    # Native multi-slot inference engine (github:carjorvaz/tiberius-infer).
     "${self}/profiles/nixos/tiberius-infer.nix"
-    "${self}/profiles/nixos/tiberius-qwen38.nix"
     # Volatile TU102 full-rate tensor-core unlock at boot; see pkgs/turing-unlock.
     "${self}/profiles/nixos/turing-unlock.nix"
   ];
@@ -521,7 +518,7 @@ in
                   prev=$now
                   if [ "$delta" -gt 100 ]; then
                     ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm: +$delta lines; stopping inference engines"
-                    ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-infer.service tiberius-qwen38.service tiberius-qwen38-uncensored.service 2>/dev/null || true
+                    ${config.systemd.package}/bin/systemctl stop tiberius-infer.service 2>/dev/null || true
                     sleep 60
                     after=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
                     if [ "$after" -gt "$((now + 100))" ]; then
@@ -651,8 +648,8 @@ in
         noCheck = true;
       };
 
-      # Keep standalone pmem0 (/optane) mounted when strata.nix is disabled.
-      fileSystems."/optane" = lib.mkIf (!config.services.tiberius-strata.enable) {
+      # Standalone Optane PMEM (/optane) mounted with FSDAX.
+      fileSystems."/optane" = {
         device = "/dev/pmem0";
         fsType = "xfs";
         options = [
@@ -685,8 +682,6 @@ in
           '';
         };
 
-        tiberius-qwen38.enable = true;
-
         tiberius-infer = {
           enable = true;
           model = "qfn";
@@ -702,22 +697,7 @@ in
           thinkWrapFrac = 0.80;
           host = "0.0.0.0";
           port = 8080;
-          leaseProxy.enable = false;
         };
-
-        tiberius-strata = {
-          enable = false;
-          package = pkgs.strata-sm75;
-          lane = "gsq-rco-iq3_s";
-          context = 262144;
-          formatOptane = false;
-          kv = "int8";
-          mmapExperts = false;
-          conversationCacheMib = 16384;
-          parallel = 1;
-        };
-
-        tiberius-strata-telemetry.enable = false;
       };
 
       # 1-click stock-kernel fallback boot entry (stock 6.18.54 + fsdax kernel,
@@ -836,18 +816,9 @@ in
           # cannot migrate the NVIDIA GPU IRQ off CPU 0.
           irqbalance.environment.IRQBALANCE_BANNED_CPULIST = "1-23";
 
-          # Prefer 4-channel Zone-A (node 0) for inference services while letting
+          # Prefer 4-channel Zone-A (node 0) for tiberius-infer while letting
           # page cache overflow cleanly to node 1; ti-dsv41 additionally pins its
           # bounded _R4/DSpark arenas to node 0 with MPOL_BIND.
-          tiberius-strata = lib.mkIf config.services.tiberius-strata.enable {
-            wants = [ "tiberius-infer-tune.service" ];
-            after = [ "tiberius-infer-tune.service" ];
-            serviceConfig = {
-              NUMAPolicy = "preferred";
-              NUMAMask = "0";
-            };
-          };
-
           tiberius-infer = lib.mkIf config.services.tiberius-infer.enable {
             wants = [ "tiberius-infer-tune.service" ];
             after = [ "tiberius-infer-tune.service" ];

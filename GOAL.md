@@ -1,7 +1,7 @@
 # GOAL.md — nixos Monorepo Eval, Hygiene & Closure Frontier
 
 Machine-checkable targets, operational ceilings, non-negotiable gates, composite reward formulas, and hillclimbing rungs for `/Users/cjv/Documents/nixos`.
-Modeled directly on [`tools/tiberius-infer/GOAL.md`](tools/tiberius-infer/GOAL.md) and enforced by [`scripts/bench_repo.py`](scripts/bench_repo.py) against [`FRONTIER.jsonl`](FRONTIER.jsonl).
+Modeled directly on `tiberius-infer`'s `GOAL.md` (`github:carjorvaz/tiberius-infer`) and enforced by [`scripts/bench_repo.py`](scripts/bench_repo.py) against [`FRONTIER.jsonl`](FRONTIER.jsonl).
 
 ## 1. Operational Ceilings & Hardware Budgets
 

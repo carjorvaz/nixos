@@ -6,9 +6,7 @@
 }:
 
 # tiberius-infer (Hy4-Flash, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, and Qwen4-35B-A3B)
-# systemd service module. Disabled by default; intended for explicit operator
-# switchover on tiberius (conflicts bidirectionally with tiberius-strata and
-# fallback engines so only one holds GPU VRAM).
+# systemd service module serving multi-slot OpenAI/Anthropic endpoints directly.
 let
   cfg = config.services.tiberius-infer;
   absPathPattern = "^/[^[:space:]]+$";
@@ -136,8 +134,6 @@ let
       };
     };
   };
-
-  leaseProxy = ../../pkgs/strata-lease-proxy.py;
 
   isDsv41 = cfg.model == "dsv41";
   isQfn = cfg.model == "qfn";
@@ -342,28 +338,6 @@ in
       description = "Maximum KV cache context length in tokens.";
     };
 
-    leaseProxy = {
-      enable = lib.mkEnableOption "two-door lease proxy fronting tiberius-infer on the tailnet port";
-
-      port = lib.mkOption {
-        type = lib.types.port;
-        default = 8080;
-        description = "Tailnet-facing front port for tiberius-infer-lease.";
-      };
-
-      backgroundHosts = lib.mkOption {
-        type = lib.types.listOf (lib.types.strMatching "^[A-Za-z0-9._-]+$");
-        default = [ "pius" ];
-        description = "Hostnames classified as background traffic on the front door.";
-      };
-
-      blockWebUi = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Block non-API web UI routes on the lease proxy.";
-      };
-    };
-
     engramPath = lib.mkOption {
       type = lib.types.strMatching "^/[^[:space:]]+$";
       default = "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata";
@@ -435,10 +409,6 @@ in
         assertion = (!isDsv41 && !isQwen4) || cfg.maxSlots <= 8;
         message = "services.tiberius-infer.maxSlots must be <= 8 when model = \"${cfg.model}\".";
       }
-      {
-        assertion = !cfg.leaseProxy.enable || (cfg.host == "127.0.0.1" && cfg.port != cfg.leaseProxy.port);
-        message = "services.tiberius-infer.leaseProxy requires services.tiberius-infer.host = \"127.0.0.1\" and port != leaseProxy.port.";
-      }
     ];
 
     systemd.services = {
@@ -449,18 +419,6 @@ in
         after = [
           "network-online.target"
           "nvidia-persistenced.service"
-          "tiberius-strata.service"
-          "tiberius-strata-lease.service"
-          "tiberius-qwen38.service"
-          "tiberius-qwen38-uncensored.service"
-          "tiberius-ninfer.service"
-        ];
-        conflicts = [
-          "tiberius-strata.service"
-          "tiberius-strata-lease.service"
-          "tiberius-qwen38.service"
-          "tiberius-qwen38-uncensored.service"
-          "tiberius-ninfer.service"
         ];
         unitConfig = {
           WantsMountsFor =
@@ -646,67 +604,6 @@ in
             ]
             ++ cfg.extraArgs
           );
-          # Start the bound lease proxy only after ExecStartPre succeeds and
-          # ti-server has exec'd; WantedBy=tiberius-infer.service + BindsTo=
-          # forms a cycle that bypasses RestartSec on ExecStartPre failure.
-          ExecStartPost = lib.optional cfg.leaseProxy.enable "+${pkgs.systemd}/bin/systemctl start --no-block tiberius-infer-lease.service";
-        };
-      };
-
-      tiberius-infer-lease = lib.mkIf cfg.leaseProxy.enable {
-        description = "Lease front end for tiberius-infer (:${toString cfg.leaseProxy.port})";
-        wantedBy = [ ];
-        bindsTo = [ "tiberius-infer.service" ];
-        partOf = [ "tiberius-infer.service" ];
-        after = [
-          "tiberius-infer.service"
-          "nss-lookup.target"
-          "tiberius-strata.service"
-          "tiberius-strata-lease.service"
-          "tiberius-qwen38.service"
-          "tiberius-qwen38-uncensored.service"
-        ];
-        conflicts = [
-          "tiberius-strata.service"
-          "tiberius-strata-lease.service"
-          "tiberius-qwen38.service"
-          "tiberius-qwen38-uncensored.service"
-        ];
-        serviceConfig = {
-          Type = "exec";
-          Restart = "on-failure";
-          RestartSec = "5s";
-          ExecStart = lib.escapeShellArgs (
-            [
-              "${pkgs.python312}/bin/python3"
-              "${leaseProxy}"
-              "--front"
-              "0.0.0.0:${toString cfg.leaseProxy.port}"
-              "--upstream"
-              "127.0.0.1:${toString cfg.port}"
-            ]
-            ++ lib.concatMap (host: [
-              "--background-host"
-              host
-            ]) cfg.leaseProxy.backgroundHosts
-            ++ lib.optional cfg.leaseProxy.blockWebUi "--block-web-ui"
-          );
-          DynamicUser = true;
-          NoNewPrivileges = true;
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          PrivateTmp = true;
-          PrivateDevices = true;
-          ProtectKernelTunables = true;
-          ProtectKernelModules = true;
-          ProtectControlGroups = true;
-          RestrictSUIDSGID = true;
-          LockPersonality = true;
-          RestrictAddressFamilies = [
-            "AF_INET"
-            "AF_INET6"
-            "AF_UNIX"
-          ];
         };
       };
     };

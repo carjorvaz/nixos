@@ -1,7 +1,7 @@
 # AGENTS.md — nixos
 
 Operational contract for coding agents and swarms working in this public NixOS, nix-darwin, and Home Manager flake monorepo.
-For `tools/tiberius-infer/`, also read [`tools/tiberius-infer/AGENTS.md`](tools/tiberius-infer/AGENTS.md) (`TS-L01..TS-L07`).
+For the standalone inference engine flake input (`github:carjorvaz/tiberius-infer`), read its `AGENTS.md` (`TS-L01..TS-L07`).
 For quantitative eval, hygiene, and closure targets, read [`GOAL.md`](GOAL.md) and [`FRONTIER.jsonl`](FRONTIER.jsonl).
 
 ## 1. Architecture & Layer DAG
@@ -58,7 +58,7 @@ hosts -> profiles -> modules / packages -> nixpkgs inputs
 
 - **`REPO-L01` Zero Distraction Dirs & Dangling Refs**: Keep operational guidance in `AGENTS.md`, `GOAL.md`, and `repo.layers.yaml`. `docs/`, `docs/exec-plans/`, `.skills/`, `.claude/skills/`, and dangling local `docs/...` references are **FORBIDDEN**.
 - **`REPO-L02` Comment, Dead-Code & Reachability Hygiene**: Zero `>=3`-line commented-out Nix code blocks, zero leftover chat prose, zero private `~/agents/` path references, zero unreferenced `modules/nixos/*.nix` files, and zero unreachable `profiles/**/*.nix` files outside `parked_profiles` in `repo.layers.yaml`. Keep comments concise and load-bearing only (hardware quirks, nixpkgs/macOS TCC workarounds, security rationale).
-- **`REPO-L03` Ban Agent-Written Unit Tests**: Never add mocked/synthetic unit tests or unwired `pkgs/**/tests/` directories. Verify Nix changes with deterministic `lib.evalModules` / `extendModules` positive+negative assertion checks (`checks/*.nix`, `checks/fleet-invariants.nix`), offline `pkgs.testers.runNixOSTest` VM simulations (`checks/vm-*.nix`, `checks/firecrawl.nix`, `checks/hindsight.nix`), `dix`/`nvd` closure diffs, or seeded DST (`tools/tiberius-infer/crates/ti-sim`).
+- **`REPO-L03` Ban Agent-Written Unit Tests**: Never add mocked/synthetic unit tests or unwired `pkgs/**/tests/` directories. Verify Nix changes with deterministic `lib.evalModules` / `extendModules` positive+negative assertion checks (`checks/*.nix`, `checks/fleet-invariants.nix`), offline `pkgs.testers.runNixOSTest` VM simulations (`checks/vm-*.nix`, `checks/firecrawl.nix`, `checks/hindsight.nix`), `dix`/`nvd` closure diffs, or seeded DST in the standalone `tiberius-infer` repo (`crates/ti-sim`).
 - **`REPO-L04` Generic Module Isolation**: All `modules/nixos/*.nix` files must stay free of `vaz.ovh`, `tailscaleAuth`, `/persist`, `agenix`, and host names (in both code and comments).
 - **`REPO-L05`..`REPO-L07`**: Enforced static scans for public-boundary secrets, store paths, and plaintext URL credentials; Python `ast.parse`, expanded `shellcheck`, and `ruff check` outside `tools/tiberius-infer/`; `.jj/` gitignore, `GOAL.md`/`FRONTIER.jsonl`, executable harness scripts (`validate`, `repo_check.py`, `bench_repo.py`, `fleet_inbox.py`), `justfile` frontier/inbox recipes, `devShells` tools including `dix`, `open-webui` loopback guard, and `searx` health monitor.
 - **Never Relax Verification**: Never delete assertions, loosen option types, or disable checks to make validation pass.
@@ -72,7 +72,7 @@ Single public-safe, non-mutating verification entrypoint (run via `nix develop -
 ./scripts/validate --strict                           # fail if deadnix, nixfmt, statix, shellcheck, ruff, or python3 is missing
 ./scripts/validate --host tiberius                    # limit NixOS toplevel eval to specific host(s)
 ./scripts/validate --dry-run-checks                   # also dry-run every checks.x86_64-linux.* attribute
-./scripts/validate --verify-infer                     # also run tools/tiberius-infer/scripts/verify.sh --fast
+./scripts/validate --verify-infer                     # also run ../tiberius-infer/scripts/verify.sh --fast if checked out alongside nixos
 ./scripts/repo_check.py --self-test && ./scripts/repo_check.py --strict
 ./scripts/bench_repo.py check                         # validate FRONTIER.jsonl monotonic non-regression & gates
 ./scripts/bench_repo.py bench --static-only           # instant read-only repo metrics snapshot

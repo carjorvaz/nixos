@@ -1383,7 +1383,12 @@ def cmd_curve(args: argparse.Namespace) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    infer_path = Path(args.infer_file) if args.infer_file else Path(args.root) / "tools" / "tiberius-infer" / "FRONTIER.jsonl"
+    if args.infer_file:
+        infer_path = Path(args.infer_file)
+    else:
+        sibling_infer = Path(args.root).resolve().parent / "tiberius-infer" / "FRONTIER.jsonl"
+        legacy_infer = Path(args.root) / "tools" / "tiberius-infer" / "FRONTIER.jsonl"
+        infer_path = sibling_infer if sibling_infer.is_file() else legacy_infer
     infer_rows: list[tuple[int, dict[str, Any]]] = []
     if infer_path.is_file():
         infer_rows = load_entries(infer_path)

@@ -80,60 +80,6 @@ let
       cfg.environment.persistence."/persist".directories or [ ]
     );
 
-  # Lightweight isolated evaluation of tiberius-strata so the symmetric GPU-lane
-  # conflict clique is verified without re-evaluating full tiberius.
-  evalTiberiusStrata = lib.evalModules {
-    specialArgs = { inherit pkgs; };
-    modules = [
-      ../profiles/nixos/strata.nix
-      (
-        { lib, ... }:
-        {
-          options = {
-            assertions = lib.mkOption {
-              type = lib.types.listOf lib.types.anything;
-              default = [ ];
-            };
-            warnings = lib.mkOption {
-              type = lib.types.listOf lib.types.str;
-              default = [ ];
-            };
-            hardware.nvidia.package = lib.mkOption {
-              type = lib.types.anything;
-              default = pkgs.emptyDirectory;
-            };
-            environment.systemPackages = lib.mkOption {
-              type = lib.types.listOf lib.types.anything;
-              default = [ ];
-            };
-            fileSystems = lib.mkOption {
-              type = lib.types.attrsOf lib.types.anything;
-              default = { };
-            };
-            systemd.services = lib.mkOption {
-              type = lib.types.attrsOf lib.types.anything;
-              default = { };
-            };
-            services.xserver.videoDrivers = lib.mkOption {
-              type = lib.types.listOf lib.types.str;
-              default = [ "nvidia" ];
-            };
-            services.logrotate = lib.mkOption {
-              type = lib.types.anything;
-              default = { };
-            };
-          };
-          config.services.tiberius-strata = {
-            enable = true;
-            package = pkgs.emptyDirectory;
-            mountOptane = false;
-            formatOptane = false;
-          };
-        }
-      )
-    ];
-  };
-
   hadrianus = hosts.hadrianus.config;
   pius = hosts.pius.config;
   bridge = hosts."pius-unlock-bridge".config;
@@ -402,7 +348,6 @@ let
     # pius hindsight <-> tiberius infer (direct 4-slot qfn on :8080)
     ++ lib.optional (
       pius.services.hindsight.llmModel != "qwen3.8-flash-next"
-      || tiberius.services.tiberius-infer.leaseProxy.enable
       || tiberius.services.tiberius-infer.host != "0.0.0.0"
       || tiberius.services.tiberius-infer.port != 8080
       ||
@@ -567,15 +512,7 @@ let
     )
   ) expectedNixosHosts;
 
-  # 5. Symmetric tiberius GPU-Lane Conflict Clique
-  gpuCliqueServices = {
-    "tiberius-strata.service" = evalTiberiusStrata.config.systemd.services.tiberius-strata;
-    "tiberius-infer.service" = tiberius.systemd.services.tiberius-infer;
-    "tiberius-qwen38.service" = tiberius.systemd.services.tiberius-qwen38;
-    "tiberius-qwen38-uncensored.service" = tiberius.systemd.services.tiberius-qwen38-uncensored;
-  };
-  gpuCliqueNames = builtins.attrNames gpuCliqueServices;
-  strataLeaseSvc = evalTiberiusStrata.config.systemd.services.tiberius-strata-lease;
+  # 5. tiberius Native Inference & GPU Safety Invariants
   xidWatchText = tiberius.systemd.services.tiberius-gpu-xid-watch.serviceConfig.ExecStart.text or "";
   fanQuietText = tiberius.systemd.services.tiberius-fan-quiet.serviceConfig.ExecStart.text or "";
   tiberiusKernelPatches = map (p: p.name) (tiberius.boot.kernelPatches or [ ]);
@@ -586,59 +523,17 @@ let
   tiberiusFallbackParams = tiberiusStockFallback.boot.kernelParams or [ ];
 
   gpuLaneFailures =
-    lib.concatMap (
-      unitName:
-      let
-        svc = gpuCliqueServices.${unitName};
-        peers = builtins.filter (p: p != unitName) gpuCliqueNames;
-      in
-      lib.concatMap (
-        peer:
-        lib.optional (
-          !(builtins.elem peer (svc.conflicts or [ ]))
-        ) "tiberius GPU clique: ${unitName} missing Conflicts=${peer}"
-        ++ lib.optional (
-          !(builtins.elem peer (svc.after or [ ]))
-        ) "tiberius GPU clique: ${unitName} missing After=${peer}"
-      ) peers
-    ) gpuCliqueNames
-    ++
-      lib.optional (tiberius.systemd.services ? tiberius-infer-lease)
-        "tiberius: multi-slot tiberius-infer must serve :8080 directly without tiberius-infer-lease.service"
-    ++
-      lib.optional
-        (
-          !(builtins.elem "tiberius-strata.service" (strataLeaseSvc.bindsTo or [ ]))
-          || !(builtins.elem "tiberius-strata.service" (strataLeaseSvc.partOf or [ ]))
-          || !(builtins.elem "tiberius-infer.service" (strataLeaseSvc.conflicts or [ ]))
-          || !(builtins.elem "tiberius-infer-lease.service" (strataLeaseSvc.conflicts or [ ]))
-          || !(builtins.elem "tiberius-qwen38.service" (strataLeaseSvc.conflicts or [ ]))
-          || !(builtins.elem "tiberius-qwen38-uncensored.service" (strataLeaseSvc.conflicts or [ ]))
-        )
-        "tiberius: tiberius-strata-lease must bind to tiberius-strata and conflict with competing :8080 GPU engines"
-    ++
-      lib.optional
-        (
-          !(builtins.elem "tiberius-strata-lease.service" (
-            tiberius.systemd.services.tiberius-qwen38.conflicts or [ ]
-          ))
-          || !(builtins.elem "tiberius-infer-lease.service" (
-            tiberius.systemd.services.tiberius-qwen38.conflicts or [ ]
-          ))
-          || !(builtins.elem "tiberius-strata-lease.service" (
-            tiberius.systemd.services.tiberius-qwen38-uncensored.conflicts or [ ]
-          ))
-          || !(builtins.elem "tiberius-infer-lease.service" (
-            tiberius.systemd.services.tiberius-qwen38-uncensored.conflicts or [ ]
-          ))
-        )
-        "tiberius: tiberius-qwen38 units must conflict with tiberius-strata-lease.service and tiberius-infer-lease.service"
-    ++ lib.concatMap (
-      unitName:
-      lib.optional (
-        !(lib.hasInfix unitName xidWatchText)
-      ) "tiberius: tiberius-gpu-xid-watch must stop ${unitName} on Xid storm"
-    ) gpuCliqueNames
+    lib.optional
+      (
+        tiberius.systemd.services ? tiberius-infer-lease
+        || tiberius.systemd.services ? tiberius-strata
+        || tiberius.systemd.services ? tiberius-strata-lease
+        || tiberius.systemd.services ? tiberius-qwen38
+      )
+      "tiberius: native multi-slot tiberius-infer must be the sole GPU engine on :8080 without retired strata/qwen38/lease units"
+    ++ lib.optional (
+      !(lib.hasInfix "tiberius-infer.service" xidWatchText)
+    ) "tiberius: tiberius-gpu-xid-watch must stop tiberius-infer.service on Xid storm"
     ++ lib.optional (
       tiberius.hardware.nvidia.open != false || tiberius.hardware.nvidia.gsp.enable != false
     ) "tiberius: hardware.nvidia.open and hardware.nvidia.gsp.enable must stay false"
@@ -659,8 +554,8 @@ let
         )
         "tiberius: tiberius-fan-quiet must bound nvidia-smi with timeout and fail safe to BMC auto on read error"
     ++ lib.optional (
-      tiberius.services.tiberius-strata.formatOptane != false
-    ) "tiberius: services.tiberius-strata.formatOptane must stay false"
+      !(tiberius.fileSystems ? "/optane") || (tiberius.fileSystems."/optane".device or "") != "/dev/pmem0"
+    ) "tiberius: fileSystems.\"/optane\" must remain mounted unconditionally on /dev/pmem0"
     ++ lib.optional (
       (tiberius.services.tiberius-infer.kvQuant or "") != "int8"
       || (tiberius.services.tiberius-infer.hcQ8 or false) != true

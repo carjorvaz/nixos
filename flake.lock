@@ -515,6 +515,7 @@
         "simple-nixos-mailserver": "simple-nixos-mailserver",
         "strava-trophy-rs": "strava-trophy-rs",
         "telegram-mirror-rs": "telegram-mirror-rs",
+        "tiberius-infer": "tiberius-infer",
         "tuxedo-nixos": "tuxedo-nixos"
       }
     },
@@ -645,6 +646,26 @@
       "original": {
         "type": "git",
         "url": "ssh://git@github.com/carjorvaz/telegram-mirror-rs.git"
+      }
+    },
+    "tiberius-infer": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796897030,
+        "narHash": "sha256-CuONiQ/hTeDOaZTMyVdpvb5z+WG1FJ7SdasHR+MBUJ0=",
+        "owner": "carjorvaz",
+        "repo": "tiberius-infer",
+        "rev": "36576c7bf96540cc3d5d0eb3e04defa1791c7afd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "carjorvaz",
+        "repo": "tiberius-infer",
+        "type": "github"
       }
     },
     "tuxedo-nixos": {

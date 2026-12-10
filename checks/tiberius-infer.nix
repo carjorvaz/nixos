@@ -2,10 +2,11 @@
   pkgs,
   lib,
   tiberius ? null,
+  tiberiusInferSrc,
 }:
 
 let
-  inferRoot = ../tools/tiberius-infer;
+  inferRoot = tiberiusInferSrc;
   justfilePath = ../justfile;
 
   # The rendered unit file separates sections with a blank line, so the body of a
@@ -56,67 +57,11 @@ let
   mkModuleCheck =
     tiberiusCfg:
     let
-      strataEnabledEval = lib.evalModules {
-        specialArgs = { inherit pkgs; };
-        modules = [
-          ../profiles/nixos/strata.nix
-          {
-            options = {
-              assertions = lib.mkOption {
-                type = lib.types.listOf lib.types.anything;
-                default = [ ];
-              };
-              warnings = lib.mkOption {
-                type = lib.types.listOf lib.types.str;
-                default = [ ];
-              };
-              hardware.nvidia.package = lib.mkOption {
-                type = lib.types.anything;
-                default = "/stub/nvidia";
-              };
-              environment.systemPackages = lib.mkOption {
-                type = lib.types.listOf lib.types.anything;
-                default = [ ];
-              };
-              fileSystems = lib.mkOption {
-                type = lib.types.attrsOf lib.types.anything;
-                default = { };
-              };
-              systemd.services = lib.mkOption {
-                type = lib.types.attrsOf lib.types.anything;
-                default = { };
-              };
-              services.logrotate.settings = lib.mkOption {
-                type = lib.types.attrsOf lib.types.anything;
-                default = { };
-              };
-            };
-            config.services.tiberius-strata = {
-              enable = true;
-              package = pkgs.emptyDirectory;
-              mmapExperts = false;
-              mountOptane = false;
-              formatOptane = false;
-            };
-          }
-        ];
-      };
       inferUnit = tiberiusCfg.config.systemd.units."tiberius-infer.service".text or "";
       inferHasLeaseUnit = tiberiusCfg.config.systemd.units ? "tiberius-infer-lease.service";
-      strataSvc = strataEnabledEval.config.systemd.services.tiberius-strata;
-      strataConflicts = strataSvc.conflicts or [ ];
-      strataAfter = strataSvc.after or [ ];
-      qwenUnit = tiberiusCfg.config.systemd.units."tiberius-qwen38.service".text or "";
-      qwenUncensoredUnit =
-        tiberiusCfg.config.systemd.units."tiberius-qwen38-uncensored.service".text or "";
 
       inferUnitSec = sectionOf "Unit" inferUnit;
       inferSvcSec = sectionOf "Service" inferUnit;
-      qwenUnitSec = sectionOf "Unit" qwenUnit;
-      qwenUncensoredUnitSec = sectionOf "Unit" qwenUncensoredUnit;
-
-      dsv41LeaseInferSvc = dsv41LeaseCfg.config.systemd.services.tiberius-infer;
-      dsv41LeaseProxySvc = dsv41LeaseCfg.config.systemd.services.tiberius-infer-lease;
 
       tiberiusInferCfg = tiberiusCfg.config.services.tiberius-infer;
       tiberiusInferExec =
@@ -201,16 +146,6 @@ let
         draftMode = "hybrid";
         dsparkGgufPath = "/data/models/dsv41-dspark-1017/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf";
       };
-      dsv41LeaseCfg = evalInfer {
-        model = "dsv41";
-        draftMode = "suffix";
-        specRegime = "b";
-        maxSlots = 1;
-        maxKvTokens = 524288;
-        host = "127.0.0.1";
-        port = 8081;
-        leaseProxy.enable = true;
-      };
 
       badDsv41Dfly2 = evalInfer {
         model = "dsv41";
@@ -232,21 +167,6 @@ let
       badDsv41TooManySlots = evalInfer {
         model = "dsv41";
         maxSlots = 9;
-      };
-      badLeaseNonLoopback = evalInfer {
-        model = "dsv41";
-        host = "0.0.0.0";
-        port = 8081;
-        leaseProxy.enable = true;
-      };
-      badLeasePortCollision = evalInfer {
-        model = "dsv41";
-        host = "127.0.0.1";
-        port = 8080;
-        leaseProxy = {
-          enable = true;
-          port = 8080;
-        };
       };
 
       qfnDefaultCfg = evalInfer {
@@ -365,7 +285,6 @@ let
       sq128UnitCfg = sq128Svc.unitConfig or { };
       sq128SvcCfg = sq128Svc.serviceConfig or { };
       sq128After = sq128Svc.after or [ ];
-      sq128Conflicts = sq128Svc.conflicts or [ ];
       sq128WantsMounts = lib.toList (sq128UnitCfg.WantsMountsFor or [ ]);
       sq128Exec = sq128SvcCfg.ExecStart or "";
       sq128Env = sq128Svc.environment or { };
@@ -421,9 +340,8 @@ let
             || tiberiusInferCfg.thinkWrapFrac != 0.80
             || tiberiusInferCfg.host != "0.0.0.0"
             || tiberiusInferCfg.port != 8080
-            || (tiberiusInferCfg.leaseProxy.enable or false)
           )
-          "hosts/tiberius.nix must enable services.tiberius-infer (qfn, dflash2 k=7, 4 slots, 512K elastic int8 KV + hcQ8, direct 0.0.0.0:8080 without leaseProxy)"
+          "hosts/tiberius.nix must enable services.tiberius-infer (qfn, dflash2 k=7, 4 slots, 512K elastic int8 KV + hcQ8, direct 0.0.0.0:8080)"
         ++
           lib.optional
             (
@@ -441,24 +359,8 @@ let
               || (tiberiusInferEnv.TI_QWEN4_SPEC_MODE or "") != "dflash2"
             )
             "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 4-slot 512K qfn dflash2 k=7 with --hc-q8 and 16K prefill chunk directly on 0.0.0.0:8080"
-        ++ lib.optional inferHasLeaseUnit "hosts/tiberius.nix must not instantiate tiberius-infer-lease.service when leaseProxy.enable = false"
-        ++ lib.optional (lib.hasInfix "tiberius-infer-lease.service" inferSvcSec) "hosts/tiberius.nix tiberius-infer.service must not start tiberius-infer-lease.service when leaseProxy.enable = false"
-        ++
-          lib.optional
-            (
-              !(builtins.elem "tiberius-infer.service" (dsv41LeaseProxySvc.bindsTo or [ ]))
-              || !(builtins.elem "tiberius-infer.service" (dsv41LeaseProxySvc.partOf or [ ]))
-              || !(dsv41LeaseProxySvc.serviceConfig.DynamicUser or false)
-              || !(lib.hasInfix "--front 0.0.0.0:8080" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
-              || !(lib.hasInfix "--upstream 127.0.0.1:8081" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
-              || !(lib.hasInfix "--background-host pius" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
-              || !(lib.hasInfix "--block-web-ui" (dsv41LeaseProxySvc.serviceConfig.ExecStart or ""))
-              || (dsv41LeaseProxySvc.wantedBy or [ ]) != [ ]
-              || !(builtins.any (lib.hasInfix "systemctl start --no-block tiberius-infer-lease.service") (
-                dsv41LeaseInferSvc.serviceConfig.ExecStartPost or [ ]
-              ))
-            )
-            "leaseProxy.enable = true must wire DynamicUser tiberius-infer-lease.service bound to tiberius-infer with empty wantedBy and ExecStartPost trigger"
+        ++ lib.optional inferHasLeaseUnit "hosts/tiberius.nix must not instantiate tiberius-infer-lease.service"
+        ++ lib.optional (lib.hasInfix "tiberius-infer-lease.service" inferSvcSec) "hosts/tiberius.nix tiberius-infer.service must not reference tiberius-infer-lease.service"
         ++
           lib.optional
             (
@@ -467,55 +369,10 @@ let
             )
             "hosts/tiberius.nix tiberius-infer.service must order Wants=/After= tiberius-infer-tune.service when inferTuned is enabled"
         ++ lib.optional (
-          !(lib.hasInfix "tiberius-strata-lease.service" (lineWith "Conflicts=" inferUnitSec))
-        ) "tiberius-infer.service [Unit] Conflicts= must include tiberius-strata-lease.service"
-        ++ lib.optional (
           !(builtins.any (
             p: (p.pname or "") == "tiberius-infer"
           ) tiberiusCfg.config.environment.systemPackages)
         ) "hosts/tiberius.nix must include pkgs.tiberius-infer in environment.systemPackages"
-        ++
-          lib.optional
-            (
-              !(builtins.elem "tiberius-infer.service" strataConflicts)
-              || !(builtins.elem "tiberius-infer-lease.service" strataConflicts)
-            )
-            "tiberius-strata.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
-        ++
-          lib.optional
-            (
-              !(builtins.elem "tiberius-infer.service" strataAfter)
-              || !(builtins.elem "tiberius-infer-lease.service" strataAfter)
-            )
-            "tiberius-strata.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
-        ++
-          lib.optional
-            (
-              !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" qwenUnitSec))
-              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "Conflicts=" qwenUnitSec))
-            )
-            "tiberius-qwen38.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
-        ++
-          lib.optional
-            (
-              !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" qwenUnitSec))
-              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "After=" qwenUnitSec))
-            )
-            "tiberius-qwen38.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
-        ++
-          lib.optional
-            (
-              !(lib.hasInfix "tiberius-infer.service" (lineWith "Conflicts=" qwenUncensoredUnitSec))
-              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "Conflicts=" qwenUncensoredUnitSec))
-            )
-            "tiberius-qwen38-uncensored.service [Unit] Conflicts= must include tiberius-infer.service and tiberius-infer-lease.service"
-        ++
-          lib.optional
-            (
-              !(lib.hasInfix "tiberius-infer.service" (lineWith "After=" qwenUncensoredUnitSec))
-              || !(lib.hasInfix "tiberius-infer-lease.service" (lineWith "After=" qwenUncensoredUnitSec))
-            )
-            "tiberius-qwen38-uncensored.service [Unit] After= must include tiberius-infer.service and tiberius-infer-lease.service"
         ++ lib.optional (
           !(lib.hasInfix "tiberius-infer.service" xidWatchText)
         ) "tiberius-gpu-xid-watch must stop tiberius-infer.service during an Xid storm"
@@ -526,20 +383,8 @@ let
           sq128Cfg.config.services.tiberius-infer.draftMode != "dfly2"
         ) "sq128 preset must default draftMode to dfly2"
         ++ lib.optional (
-          !(builtins.elem "tiberius-strata.service" sq128Conflicts)
-          || !(builtins.elem "tiberius-qwen38.service" sq128Conflicts)
-          || !(builtins.elem "tiberius-qwen38-uncensored.service" sq128Conflicts)
-          || !(builtins.elem "tiberius-ninfer.service" sq128Conflicts)
-        ) "tiberius-infer.service [Unit] Conflicts= must cover all competing GPU engines"
-        ++
-          lib.optional
-            (
-              !(builtins.elem "nvidia-persistenced.service" sq128After)
-              || !(builtins.elem "tiberius-strata.service" sq128After)
-              || !(builtins.elem "tiberius-qwen38.service" sq128After)
-              || !(builtins.elem "tiberius-qwen38-uncensored.service" sq128After)
-            )
-            "tiberius-infer.service [Unit] After= must order after nvidia-persistenced and competing GPU engines"
+          !(builtins.elem "nvidia-persistenced.service" sq128After)
+        ) "tiberius-infer.service [Unit] After= must order after nvidia-persistenced.service"
         ++ lib.optional (
           !(builtins.elem "/optane-pool" sq128WantsMounts)
         ) "tiberius-infer.service [Unit] must declare WantsMountsFor=/optane-pool for sq128"
@@ -693,17 +538,8 @@ let
           !(hasFailedAssertion "dsparkGgufPath" badSq128DsparkPath)
         ) "sq128 with non-null dsparkGgufPath must fail NixOS assertions"
         ++ lib.optional (
-          !(allAssertionsPass dsv41LeaseCfg)
-        ) "dsv41 512K suffix regime b with leaseProxy must pass all NixOS assertions"
-        ++ lib.optional (
           !(hasFailedAssertion "maxSlots" badDsv41TooManySlots)
         ) "dsv41 with maxSlots > 8 must fail NixOS assertions"
-        ++ lib.optional (
-          !(hasFailedAssertion "leaseProxy" badLeaseNonLoopback)
-        ) "leaseProxy with non-loopback host must fail NixOS assertions"
-        ++ lib.optional (
-          !(hasFailedAssertion "leaseProxy" badLeasePortCollision)
-        ) "leaseProxy with port == leaseProxy.port must fail NixOS assertions"
         ++ lib.optional (
           !(allAssertionsPass qfnDefaultCfg)
         ) "qfn default preset must pass all NixOS assertions"
@@ -912,7 +748,7 @@ in
       crates/ti-sim/Cargo.toml
     do
       if [ ! -e "$path" ]; then
-        echo "missing required tiberius-infer swarm operational file: tools/tiberius-infer/$path" >&2
+        echo "missing required tiberius-infer swarm operational file: $path" >&2
         missing=1
       fi
     done
@@ -922,9 +758,14 @@ in
     fi
 
     if [ ! -x scripts/verify.sh ]; then
-      echo "tools/tiberius-infer/scripts/verify.sh must be executable" >&2
+      echo "tiberius-infer scripts/verify.sh must be executable" >&2
       exit 1
     fi
+
+    ${pkgs.python3}/bin/python3 scripts/tiger_check.py --self-test
+    ${pkgs.python3}/bin/python3 scripts/tiger_check.py
+    ${pkgs.python3}/bin/python3 scripts/frontier.py --self-test
+    ${pkgs.python3}/bin/python3 scripts/frontier.py check
 
     if ! grep -Fq "verify-infer" ${justfilePath}; then
       echo "justfile must expose verify-infer recipe" >&2

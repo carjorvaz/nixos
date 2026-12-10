@@ -1,7 +1,0 @@
-[package]
-name = "ti-kv"
-version = "0.1.0"
-edition = "2021"
-description = "Paged DSA MLA + SWA ring KV pool and RadixPrefixTree for Hy4-Flash"
-
-[dependencies]

@@ -44,9 +44,9 @@ frontier-curve *args:
 fleet-inbox *args:
     ./scripts/fleet_inbox.py {{args}}
 
-# Run the tiberius-infer local verification harness (pass --fast, --full, --gpu, --seeds N, etc.)
-verify-infer *args:
-    ./tools/tiberius-infer/scripts/verify.sh {{args}}
+# Verify the pinned standalone tiberius-infer flake input (swarm harness)
+verify-infer:
+    nix build --no-link ".#checks.$(nix eval --raw --impure --expr 'builtins.currentSystem').tiberius-infer-swarm-harness"
 
 # Show flake outputs without writing the lock file
 show:

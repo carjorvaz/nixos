@@ -100,6 +100,9 @@
     rustab.url = "github:carjorvaz/rustab";
     rustab.inputs.nixpkgs.follows = "nixpkgs-unstable";
 
+    tiberius-infer.url = "github:carjorvaz/tiberius-infer";
+    tiberius-infer.inputs.nixpkgs.follows = "nixpkgs";
+
     telegram-mirror-rs = {
       url = "git+ssh://git@github.com/carjorvaz/telegram-mirror-rs.git";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -478,6 +481,7 @@
             // (import ./checks/tiberius-infer.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
+              tiberiusInferSrc = inputs.tiberius-infer;
             });
         in
         inputs.nixpkgs.lib.genAttrs [
@@ -512,15 +516,11 @@
               lib = inputs.nixpkgs.lib;
               hosts = self.nixosConfigurations;
             })
-            // (import ./checks/strata.nix {
-              inherit pkgs;
-              lib = inputs.nixpkgs.lib;
-              tiberius = self.nixosConfigurations.tiberius;
-            })
             // (import ./checks/tiberius-infer.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
               tiberius = self.nixosConfigurations.tiberius;
+              tiberiusInferSrc = inputs.tiberius-infer;
             })
             // (import ./checks/vm-hadrianus-edge.nix {
               inherit pkgs;
