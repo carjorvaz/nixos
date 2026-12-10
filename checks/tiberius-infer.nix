@@ -309,7 +309,10 @@ let
       expectedBinaries = [
         "ti-server"
         "ti-hy4-parity"
-        "ti_qwen4_parity"
+        "ti-qwen4-parity"
+        "ti-ergo-parity"
+        "ti-inkling2-parity"
+        "ti-glm53-parity"
         "ti-inspect"
         "ti-roofline"
         "ti-dsv41-bench"
@@ -357,8 +360,11 @@ let
               || !(lib.hasInfix "--host 0.0.0.0" tiberiusInferExec)
               || !(lib.hasInfix "--port 8080" tiberiusInferExec)
               || (tiberiusInferEnv.TI_QWEN4_SPEC_MODE or "") != "dflash2"
+              || (tiberiusInferEnv.TI_QWEN4_PREFILL_SPARSE_CPU or "") != "1"
+              || (tiberiusInferEnv.TI_QWEN4_DFLASH2_ASYNC_INGEST or "") != "1"
+              || (tiberiusInferEnv.TI_QWEN4_PREFILL_ASYNC_PROMOTE or "") != "1"
             )
-            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 4-slot 512K qfn dflash2 k=7 with --hc-q8 and 16K prefill chunk directly on 0.0.0.0:8080"
+            "hosts/tiberius.nix tiberius-infer ExecStart/env must wire 4-slot 512K qfn dflash2 k=7 with --hc-q8, 16K prefill chunk, and Wave-7 H2 env directly on 0.0.0.0:8080"
         ++ lib.optional inferHasLeaseUnit "hosts/tiberius.nix must not instantiate tiberius-infer-lease.service"
         ++ lib.optional (lib.hasInfix "tiberius-infer-lease.service" inferSvcSec) "hosts/tiberius.nix tiberius-infer.service must not reference tiberius-infer-lease.service"
         ++
@@ -567,9 +573,13 @@ let
               || (qfnEnv.TI_QWEN4_R4_EAGER or "") != "1"
               || (qfnEnv.TI_QWEN4_CPU_WARM or "") != "1"
               || (qfnEnv.TI_QWEN4_OPT_GPU_SOA or "") != "1"
+              || (qfnEnv.TI_QWEN4_PREFILL_SPARSE_CPU or "") != "1"
+              || (qfnEnv.TI_QWEN4_DFLASH2_ASYNC_INGEST or "") != "1"
+              || (qfnEnv.TI_QWEN4_PREFILL_ASYNC_PROMOTE or "") != "1"
               || (qfnEnv ? TI_QWEN4_VCACHE_MAX_SWAPS)
+              || (qfnEnv ? TI_QWEN4_EXPERT_PROFILE_RO)
             )
-            "qfn default preset must export TI_QWEN4_{SPEC_MODE=auto,CPU_R4=1,R4_EAGER=1,CPU_WARM=1,OPT_GPU_SOA=1} and avoid hardcoding TI_QWEN4_VCACHE_MAX_SWAPS"
+            "qfn default preset must export TI_QWEN4_{SPEC_MODE=auto,CPU_R4=1,R4_EAGER=1,CPU_WARM=1,OPT_GPU_SOA=1,PREFILL_SPARSE_CPU=1,DFLASH2_ASYNC_INGEST=1,PREFILL_ASYNC_PROMOTE=1} and avoid hardcoding TI_QWEN4_VCACHE_MAX_SWAPS or TI_QWEN4_EXPERT_PROFILE_RO"
         ++
           lib.optional
             (
@@ -696,27 +706,31 @@ let
               !(lib.hasInfix "-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" (
                 pkg.buildPhase or ""
               ))
-              || !(lib.hasInfix "crates/ti-qwen4/kernels/qwen4_sm75.cu" (pkg.buildPhase or ""))
-              || !(lib.hasInfix "ptx_out/qwen4_sm75.ptx" (pkg.buildPhase or ""))
+              || !(lib.hasInfix "find crates -type f -name '*.cu'" (pkg.buildPhase or ""))
+              || !(lib.hasInfix "-arch=sm_75" (pkg.buildPhase or ""))
+              || !(lib.hasInfix ''ptx="ptx_out/$base.ptx"'' (pkg.buildPhase or ""))
             )
-            "pkgs.tiberius-infer buildPhase must pin cascadelake without avx512vbmi/avx512vbmi2 and compile qwen4_sm75.cu -> ptx_out/qwen4_sm75.ptx"
+            "pkgs.tiberius-infer buildPhase must pin cascadelake without avx512vbmi/avx512vbmi2 and compile all sm_75 *.cu kernels into ptx_out/*.ptx"
         ++
           lib.optional
             (
               !(lib.hasInfix "cargo test --release --workspace --offline --locked" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "target/release/ti_qwen4_parity" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "target/release/ti-qwen4-parity" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "target/release/ti-ergo-parity" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "target/release/ti-inkling2-parity" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "target/release/ti-glm53-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-roofline" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-sim" (pkg.checkPhase or ""))
               || !(lib.hasInfix "vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb" (
                 pkg.checkPhase or ""
               ))
               || !(lib.hasInfix "ptx_out/qwen4_sm75.ptx" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "m16n8k16|cp\\.async|\\.bf16" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "m16n8k16|m16n8k32|cp\\.async|\\.bf16|\\.tf32|wgmma\\." (pkg.checkPhase or ""))
             )
-            "pkgs.tiberius-infer checkPhase must run workspace tests, full VBMI objdump audit (incl. ti_qwen4_parity, ti-roofline, ti-sim, vpcompressb|vpexpandb), and sm_75 PTX audit incl. qwen4_sm75.ptx"
+            "pkgs.tiberius-infer checkPhase must run workspace tests, full VBMI objdump audit (incl. ti-qwen4-parity, ti-ergo-parity, ti-inkling2-parity, ti-glm53-parity, ti-roofline, ti-sim, vpcompressb|vpexpandb), and sm_75 PTX audit incl. qwen4_sm75.ptx"
         ++
           lib.optional (!(builtins.all (b: builtins.elem b pkgBinaries) expectedBinaries))
-            "pkgs.tiberius-infer passthru.binaries must include all 14 workspace binaries including ti_qwen4_parity and ti-sim";
+            "pkgs.tiberius-infer passthru.binaries must include all 17 workspace binaries including ti-qwen4-parity and ti-sim";
     in
     if failures == [ ] then
       pkgs.runCommand "tiberius-infer-module-eval" { } ''

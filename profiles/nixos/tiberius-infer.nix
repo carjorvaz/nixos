@@ -122,6 +122,9 @@ let
         TI_QWEN4_R4_EAGER = "1";
         TI_QWEN4_CPU_WARM = "1";
         TI_QWEN4_OPT_GPU_SOA = "1";
+        TI_QWEN4_PREFILL_SPARSE_CPU = "1";
+        TI_QWEN4_DFLASH2_ASYNC_INGEST = "1";
+        TI_QWEN4_PREFILL_ASYNC_PROMOTE = "1";
       };
     };
     qwen4-35b = {
