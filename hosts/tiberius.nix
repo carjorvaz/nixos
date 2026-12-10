@@ -521,7 +521,7 @@ in
                   prev=$now
                   if [ "$delta" -gt 100 ]; then
                     ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm: +$delta lines; stopping inference engines"
-                    ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-infer.service tiberius-qwen38.service tiberius-qwen38-uncensored.service tiberius-ninfer.service 2>/dev/null || true
+                    ${config.systemd.package}/bin/systemctl stop tiberius-strata.service tiberius-infer.service tiberius-qwen38.service tiberius-qwen38-uncensored.service 2>/dev/null || true
                     sleep 60
                     after=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
                     if [ "$after" -gt "$((now + 100))" ]; then

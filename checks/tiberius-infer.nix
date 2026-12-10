@@ -867,7 +867,7 @@ let
         ++
           lib.optional
             (
-              !(lib.hasInfix "cargo test --workspace --offline --locked" (pkg.checkPhase or ""))
+              !(lib.hasInfix "cargo test --release --workspace --offline --locked" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti_qwen4_parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-roofline" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-sim" (pkg.checkPhase or ""))

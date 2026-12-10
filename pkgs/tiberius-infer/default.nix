@@ -106,7 +106,7 @@ stdenv.mkDerivation {
 
     export CARGO_HOME="$TMPDIR/cargo-home"
     export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
-    cargo test --workspace --offline --locked
+    cargo test --release --workspace --offline --locked
 
     if objdump -d \
       ${lib.concatMapStringsSep " \\\n      " (bin: "target/release/${bin}") binaries} \
