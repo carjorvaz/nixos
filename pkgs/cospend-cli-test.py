@@ -223,17 +223,137 @@ class CospendCliTests(unittest.TestCase):
         )
 
     def test_redirects_are_rejected_before_credentials_can_be_forwarded(self):
-        handler = MODULE.RejectRedirects()
-        self.assertIsNone(
-            handler.redirect_request(
-                mock.sentinel.request,
-                mock.sentinel.file_pointer,
-                302,
-                "Found",
-                {},
-                "https://attacker.invalid/",
-            )
+        client = MODULE.CospendClient(
+            "https://example.invalid", "user", "pass", sleep=lambda _: None
         )
+        fake_response = mock.Mock(status=302, will_close=False)
+        fake_response.read.return_value = b""
+        fake_conn = mock.Mock()
+        fake_conn.getresponse.return_value = fake_response
+        with (
+            mock.patch.object(client, "_new_connection", return_value=fake_conn),
+            self.assertRaisesRegex(MODULE.CospendError, "redirects rejected"),
+        ):
+            client.request("GET", "/projects")
+        self.assertEqual(fake_conn.request.call_count, 1)
+
+    def test_keep_alive_reuses_single_https_connection(self):
+        client = MODULE.CospendClient(
+            "https://example.invalid", "user", "pass", sleep=lambda _: None
+        )
+        body = json.dumps({"ocs": {"meta": {"statuscode": 200}, "data": []}}).encode()
+        resp1 = mock.Mock(status=200, will_close=False)
+        resp1.read.return_value = body
+        resp2 = mock.Mock(status=200, will_close=False)
+        resp2.read.return_value = body
+        fake_conn = mock.Mock()
+        fake_conn.getresponse.side_effect = [resp1, resp2]
+        with mock.patch.object(
+            client, "_new_connection", return_value=fake_conn
+        ) as new_conn:
+            self.assertEqual(client.request("GET", "/projects"), [])
+            self.assertEqual(client.request("GET", "/projects"), [])
+        self.assertEqual(new_conn.call_count, 1)
+        self.assertEqual(fake_conn.request.call_count, 2)
+        self.assertEqual(
+            fake_conn.request.call_args.kwargs["headers"]["Connection"], "keep-alive"
+        )
+
+    def test_get_retries_on_timeout_then_succeeds(self):
+        sleeps = []
+        client = MODULE.CospendClient(
+            "https://example.invalid",
+            "user",
+            "pass",
+            timeout=15.0,
+            get_retries=2,
+            sleep=sleeps.append,
+        )
+        body = json.dumps({"ocs": {"meta": {"statuscode": 200}, "data": [{"id": "ok"}]}}).encode()
+        conn1 = mock.Mock()
+        conn1.getresponse.side_effect = TimeoutError("The read operation timed out")
+        resp2 = mock.Mock(status=200, will_close=False)
+        resp2.read.return_value = body
+        conn2 = mock.Mock()
+        conn2.getresponse.return_value = resp2
+        with mock.patch.object(client, "_new_connection", side_effect=[conn1, conn2]):
+            result = client.request("GET", "/projects")
+        self.assertEqual(result, [{"id": "ok"}])
+        self.assertEqual(sleeps, [1.0])
+        conn1.close.assert_called_once()
+
+    def test_get_timeout_exhausted_raises_cospend_error(self):
+        sleeps = []
+        client = MODULE.CospendClient(
+            "https://example.invalid",
+            "user",
+            "pass",
+            timeout=12.0,
+            get_retries=2,
+            sleep=sleeps.append,
+        )
+        conn = mock.Mock()
+        conn.getresponse.side_effect = TimeoutError("The read operation timed out")
+        with (
+            mock.patch.object(client, "_new_connection", return_value=conn),
+            self.assertRaisesRegex(
+                MODULE.CospendError, r"timed out after 12s \(GET /projects\)"
+            ),
+        ):
+            client.request("GET", "/projects")
+        self.assertEqual(sleeps, [1.0, 2.0])
+        self.assertEqual(conn.request.call_count, 3)
+
+    def test_get_retries_on_transient_502_503_504(self):
+        sleeps = []
+        client = MODULE.CospendClient(
+            "https://example.invalid", "user", "pass", get_retries=2, sleep=sleeps.append
+        )
+        bad = mock.Mock(status=502, will_close=False)
+        bad.read.return_value = b"Bad Gateway"
+        ok = mock.Mock(status=200, will_close=False)
+        ok.read.return_value = json.dumps(
+            {"ocs": {"meta": {"statuscode": 200}, "data": {"ok": True}}}
+        ).encode()
+        conn = mock.Mock()
+        conn.getresponse.side_effect = [bad, ok]
+        with mock.patch.object(client, "_new_connection", return_value=conn):
+            self.assertEqual(client.request("GET", "/projects"), {"ok": True})
+        self.assertEqual(sleeps, [1.0])
+
+    def test_post_never_retries_on_timeout_or_503(self):
+        sleeps = []
+        client = MODULE.CospendClient(
+            "https://example.invalid", "user", "pass", get_retries=2, sleep=sleeps.append
+        )
+        conn_timeout = mock.Mock()
+        conn_timeout.getresponse.side_effect = TimeoutError("read timed out")
+        with (
+            mock.patch.object(client, "_new_connection", return_value=conn_timeout),
+            self.assertRaisesRegex(MODULE.CospendError, "timed out"),
+        ):
+            client.request("POST", "/projects/nyc-2026/bills", {"amount": 10.0})
+        self.assertEqual(conn_timeout.request.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+        resp_503 = mock.Mock(status=503, will_close=False)
+        resp_503.read.return_value = b"Service Unavailable"
+        conn_503 = mock.Mock()
+        conn_503.getresponse.return_value = resp_503
+        with (
+            mock.patch.object(client, "_new_connection", return_value=conn_503),
+            self.assertRaisesRegex(MODULE.CospendError, "Cospend HTTP 503"),
+        ):
+            client.request("POST", "/projects/nyc-2026/bills", {"amount": 10.0})
+        self.assertEqual(conn_503.request.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_non_https_base_url_and_bad_timeout_are_rejected(self):
+        with self.assertRaises(MODULE.CospendError):
+            MODULE.CospendClient("http://example.invalid", "user", "pass")
+        for bad in ("0", "-5", "nan", "inf", "abc"):
+            with self.assertRaises(MODULE.CospendError):
+                MODULE.parse_timeout(bad)
 
     def test_ambiguous_project_and_member_names_fail_closed(self):
         projects = [{"id": "a", "name": "Same"}, {"id": "b", "name": "Same"}]

@@ -12,18 +12,24 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
+import ssl
 import subprocess
 import sys
-import urllib.error
+import time
 import urllib.parse
-import urllib.request
+from collections.abc import Callable
 from decimal import ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 DEFAULT_BASE_URL = "https://cloud.vaz.one"
+DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_GET_RETRIES = 2
+RETRYABLE_HTTP_STATUSES = frozenset({502, 503, 504})
 KEYCHAIN_ACCOUNT = "cospend-bot@cloud.vaz.one"
 KEYCHAIN_SERVICE = "omp-cospend-api"
 IDEMPOTENCY_PREFIX = "cospendctl:"
@@ -305,28 +311,95 @@ def keychain_password(account: str, service: str) -> str:
     return result.stdout.rstrip("\n")
 
 
-class RejectRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
-        return None
+def parse_timeout(raw: str) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise CospendError(f"Invalid timeout: {raw}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise CospendError("Timeout must be a positive finite number")
+    return value
 
 
 class CospendClient:
-    def __init__(self, base_url: str, username: str, password: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        get_retries: int = DEFAULT_GET_RETRIES,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise CospendError("Cospend base URL must use https:// with a host")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise CospendError("Cospend base URL must not contain credentials or query")
         self.base_url = base_url.rstrip("/")
+        self.host = parsed.hostname
+        self.port = parsed.port or 443
+        self.base_path = parsed.path.rstrip("/")
+        self.timeout = parse_timeout(str(timeout))
+        self.get_retries = max(0, int(get_retries))
+        self._sleep = sleep
+        self._ssl_context = ssl.create_default_context()
+        self._connection: http.client.HTTPSConnection | None = None
         credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
         self.headers = {
             "Authorization": f"Basic {credentials}",
             "OCS-APIRequest": "true",
             "Accept": "application/json",
+            "Connection": "keep-alive",
         }
-        self.opener = urllib.request.build_opener(RejectRedirects())
+
+    def close(self) -> None:
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            finally:
+                self._connection = None
+
+    def _new_connection(self) -> http.client.HTTPSConnection:
+        return http.client.HTTPSConnection(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            context=self._ssl_context,
+        )
+
+    def _get_connection(self) -> http.client.HTTPSConnection:
+        if self._connection is None:
+            self._connection = self._new_connection()
+        return self._connection
+
+    def _send_once(
+        self,
+        method: str,
+        request_path: str,
+        body: bytes | None,
+        headers: dict[str, str],
+    ) -> tuple[int, bytes]:
+        conn = self._get_connection()
+        try:
+            conn.request(method, request_path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = int(response.status)
+            if response.will_close:
+                self.close()
+            return status, raw
+        except Exception:
+            self.close()
+            raise
 
     def request(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any:
         separator = "&" if "?" in path else "?"
-        url = (
-            f"{self.base_url}/ocs/v2.php/apps/cospend/api/v1{path}"
+        request_path = (
+            f"{self.base_path}/ocs/v2.php/apps/cospend/api/v1{path}"
             f"{separator}format=json"
         )
         body = None
@@ -334,14 +407,38 @@ class CospendClient:
         if payload is not None:
             body = json.dumps(payload, separators=(",", ":")).encode()
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=body, headers=headers, method=method)
-        try:
-            with self.opener.open(request, timeout=20) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            raise CospendError(f"Cospend HTTP {exc.code}") from exc
-        except urllib.error.URLError as exc:
-            raise CospendError("Cospend network error") from exc
+            headers["Content-Length"] = str(len(body))
+
+        max_attempts = 1 + self.get_retries if method == "GET" else 1
+        status = 0
+        raw = b""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                status, raw = self._send_once(method, request_path, body, headers)
+            except TimeoutError as exc:
+                if attempt < max_attempts:
+                    self._sleep(float(attempt))
+                    continue
+                raise CospendError(
+                    f"Cospend request timed out after {self.timeout:g}s ({method} {path})"
+                ) from exc
+            except (http.client.HTTPException, OSError) as exc:
+                if attempt < max_attempts:
+                    self._sleep(float(attempt))
+                    continue
+                raise CospendError(
+                    f"Cospend network error ({method} {path}): {exc}"
+                ) from exc
+
+            if 300 <= status < 400:
+                raise CospendError(f"Cospend HTTP {status} (redirects rejected)")
+            if status in RETRYABLE_HTTP_STATUSES and attempt < max_attempts:
+                self._sleep(float(attempt))
+                continue
+            if status >= 400:
+                raise CospendError(f"Cospend HTTP {status}")
+            break
+
         try:
             decoded = json.loads(raw)
             ocs = decoded["ocs"]
@@ -594,13 +691,26 @@ def check_bot_contract(project: dict[str, Any]) -> list[dict[str, Any]]:
     return active_members
 
 
+def close_client(client: Any) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
+        close()
+
+
 def connect(
     args: argparse.Namespace,
 ) -> tuple[CospendClient, list[dict[str, Any]], dict[str, Any]]:
     password = keychain_password(KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE)
-    client = CospendClient(DEFAULT_BASE_URL, "cospend-bot", password)
-    projects = client.projects()
-    return client, projects, choose_project(projects, args.project)
+    timeout = parse_timeout(str(getattr(args, "timeout", DEFAULT_TIMEOUT_SECONDS)))
+    client = CospendClient(
+        DEFAULT_BASE_URL, "cospend-bot", password, timeout=timeout
+    )
+    try:
+        projects = client.projects()
+        return client, projects, choose_project(projects, args.project)
+    except Exception:
+        close_client(client)
+        raise
 
 
 def record_view(
@@ -647,10 +757,13 @@ def app_balance_text(value: float) -> str:
 
 def run_balance(args: argparse.Namespace) -> int:
     client, _, project = connect(args)
-    check_bot_contract(project)
-    members_by_id = {int(member["id"]): member for member in project.get("members", [])}
-    bills = client.recent_bills(project["id"])
-    info = client.project_info(project["id"])
+    try:
+        check_bot_contract(project)
+        members_by_id = {int(member["id"]): member for member in project.get("members", [])}
+        bills = client.recent_bills(project["id"])
+        info = client.project_info(project["id"])
+    finally:
+        close_client(client)
     raw_balance = info.get("balance") if isinstance(info, dict) else None
     if isinstance(raw_balance, dict) and raw_balance:
         balances_text: dict[int, str] = {}
@@ -774,6 +887,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--project")
     parser.add_argument(
+        "--timeout",
+        default=str(DEFAULT_TIMEOUT_SECONDS),
+        help=(
+            "Per-request HTTPS timeout in seconds "
+            f"(default: {DEFAULT_TIMEOUT_SECONDS:g})"
+        ),
+    )
+    parser.add_argument(
         "--commit",
         metavar="PREVIEW_TOKEN",
         help=(
@@ -805,6 +926,20 @@ def run_add(args: argparse.Namespace) -> int:
         raise CospendError("Description must not be empty")
 
     client, _, project = connect(args)
+    try:
+        return _run_add_connected(args, client, project, amount, date, description)
+    finally:
+        close_client(client)
+
+
+def _run_add_connected(
+    args: argparse.Namespace,
+    client: CospendClient,
+    project: dict[str, Any],
+    amount: Decimal,
+    date: str,
+    description: str,
+) -> int:
     active_members = check_bot_contract(project)
     payer = resolve_named(active_members, args.payer, "payer")
     selected: list[dict[str, Any]] = []
@@ -925,6 +1060,15 @@ def run_edit(args: argparse.Namespace) -> int:
         raise CospendError("Edit mode requires at least one change flag")
 
     client, _, project = connect(args)
+    try:
+        return _run_edit_connected(args, client, project)
+    finally:
+        close_client(client)
+
+
+def _run_edit_connected(
+    args: argparse.Namespace, client: CospendClient, project: dict[str, Any]
+) -> int:
     active_members = check_bot_contract(project)
     members_by_id = {
         int(member["id"]): member for member in project.get("members", [])
@@ -1050,6 +1194,18 @@ def run_edit(args: argparse.Namespace) -> int:
 
 def run_categories(args: argparse.Namespace) -> int:
     client, projects, project = connect(args)
+    try:
+        return _run_categories_connected(args, client, projects, project)
+    finally:
+        close_client(client)
+
+
+def _run_categories_connected(
+    args: argparse.Namespace,
+    client: CospendClient,
+    projects: list[dict[str, Any]],
+    project: dict[str, Any],
+) -> int:
     ensure_categories_readable(project)
     target_categories = project_categories(project)
 
