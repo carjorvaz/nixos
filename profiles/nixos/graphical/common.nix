@@ -9,6 +9,7 @@
 
 {
   imports = [
+    ../impermanence/cache.nix
     ./performance.nix
     ./quiet-boot.nix
   ];
@@ -246,9 +247,9 @@
             jdinhlife.gruvbox
             jnoortheen.nix-ide
             julialang.language-julia
+            ltex-plus.vscode-ltex-plus
             mkhl.direnv
             tecosaur.latex-utilities
-            valentjn.vscode-ltex
           ];
 
           userSettings = {
@@ -316,7 +317,6 @@
       (aspellWithDicts (
         ds: with ds; [
           en
-          en-computers
           pt_PT
         ]
       ))
@@ -336,7 +336,16 @@
       ib-tws
       libreoffice-stable
       mattermost-desktop
-      metadata-cleaner
+      # nixpkgs-unstable exiftool reports Orientation on JXL, tripping mat2 0.15.0's test suite.
+      (metadata-cleaner.override {
+        python3 = python3.override {
+          packageOverrides = _final: prev: {
+            mat2 = prev.mat2.overridePythonAttrs (_: {
+              doCheck = false;
+            });
+          };
+        };
+      })
       monero-gui
 
       mullvad-browser
@@ -377,9 +386,9 @@
       yt-dlp
       zathura
     ];
-
-    persistence."/persist".directories = [ "/var/lib/flatpak" ];
   };
+
+  cjv.impermanence.cache.directories = [ "/var/lib/flatpak" ];
 }
 // lib.optionalAttrs (sharedPkgs == null) {
   nixpkgs.overlays = [

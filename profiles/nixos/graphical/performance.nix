@@ -29,10 +29,13 @@
   };
 
   services = {
-    scx = {
+    scx-loader = {
       enable = true;
-      scheduler = "scx_lavd";
-      extraArgs = [ "--autopower" ]; # Use hardware EPP signal for dynamic power mode
+      config = {
+        default_sched = "scx_lavd";
+        default_mode = "Auto";
+        scheds.scx_lavd.auto_mode = [ "--autopower" ]; # Use hardware EPP signal for dynamic power mode
+      };
     };
 
     # Automatic process priority management for desktop responsiveness.

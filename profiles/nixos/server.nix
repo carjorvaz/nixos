@@ -5,19 +5,11 @@
 }:
 
 {
-  boot = {
-    # Use the upstream default kernel and its matching ZFS module on servers.
-    # The CachyOS server-lto kernel is never substituted and needs multi-hour
-    # LTO builds plus the third-party lantian cache; desktops keep CachyOS via
-    # graphical/performance.nix.
-    kernelPackages = lib.mkDefault pkgs.linuxPackages;
-
-    zfs = {
-      # Preserve the historical root-pool import behavior explicitly. NixOS warns
-      # that the default will flip to false in 26.11 to reduce data-loss risk.
-      forceImportRoot = true;
-    };
-  };
+  # Use the upstream default kernel and its matching ZFS module on servers.
+  # The CachyOS server-lto kernel is never substituted and needs multi-hour
+  # LTO builds plus the third-party lantian cache; desktops keep CachyOS via
+  # graphical/performance.nix.
+  boot.kernelPackages = lib.mkDefault pkgs.linuxPackages;
 
   networking = {
     # Servers use static IPs, no NetworkManager or WiFi.

@@ -11,7 +11,8 @@
     domain = "vaz.one";
     extraDomainNames = [ "*.vaz.one" ];
     dnsProvider = "ovh";
-    dnsPropagationCheck = true;
+    dnsAuthoritativePropagationCheck = true;
+    dnsRecursivePropagationCheck = true;
     environmentFile = config.age.secrets.ovh.path;
   };
 

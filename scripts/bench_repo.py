@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+UTC = getattr(dt, "UTC", None) or dt.timezone(dt.timedelta(0))
 DEFAULT_FRONTIER = DEFAULT_ROOT / "FRONTIER.jsonl"
 DEFAULT_INFER_FRONTIER = DEFAULT_ROOT / "tools" / "tiberius-infer" / "FRONTIER.jsonl"
 
@@ -509,7 +510,7 @@ def record_entry(
             raise ValueError(f"unknown track {track!r}: explicit --score is required")
         score = computed
     if ts is None:
-        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts = dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     entry: dict[str, Any] = {
         "ts": ts,
@@ -1303,7 +1304,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     score = compute_score("air-eval-hygiene", metrics) if "validate_s" in metrics else None
     payload = {
-        "ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ts": dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platform": sys.platform,
         "root": str(root),
         "metrics": metrics,

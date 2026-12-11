@@ -66,6 +66,10 @@
         "local/nix" = {
           type = "zfs_fs";
           mountpoint = "/nix";
+          options = {
+            atime = "off";
+            compression = "lz4";
+          };
         };
         "local/reserved" = {
           type = "zfs_fs";
@@ -77,6 +81,7 @@
         "safe/persist" = {
           type = "zfs_fs";
           mountpoint = "/persist";
+          options.atime = "off";
         };
       };
     };

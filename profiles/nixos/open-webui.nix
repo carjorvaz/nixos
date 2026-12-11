@@ -54,6 +54,12 @@ in
         # - add deepseek api
         # https://api-docs.deepseek.com/
         # base url: https://api.deepseek.com
+      }
+      // lib.optionalAttrs (config.services.firecrawl.enable or false) {
+        # Use local Firecrawl on loopback for web-page loading when co-hosted.
+        WEB_LOADER_ENGINE = "firecrawl";
+        FIRECRAWL_API_BASE_URL = "http://127.0.0.1:${toString config.services.firecrawl.port}";
+        FIRECRAWL_TIMEOUT = "60";
       };
     };
 

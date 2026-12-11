@@ -14,7 +14,7 @@ let
   databaseUrl = "postgresql://${postgresqlUser}@/${postgresqlDatabase}?host=/run/postgresql";
   postgresqlUnit = "postgresql.service";
   postgresqlSetupUnit = "postgresql-setup.service";
-  tiberiusModel = "qwen3.8-flash-next";
+  tiberiusModel = "nemochonk-nano-95b";
   vectorInitScript = pkgs.writeShellScript "hindsight-vector-init" ''
     set -euo pipefail
 
@@ -25,6 +25,7 @@ let
 in
 {
   imports = [
+    ./impermanence/cache.nix
     "${self}/modules/nixos/hindsight.nix"
   ];
   age.secrets = {
@@ -41,7 +42,7 @@ in
       inherit port;
       stateDir = "/var/lib/hindsight";
       inherit databaseUrl;
-      # Direct 4-slot tiberius-infer Qwen3.8-Flash-Next on :8080 (OpenAI-compatible
+      # Direct 4-slot tiberius-infer NemoChonk-Nano-95B on :8080 (OpenAI-compatible
       # over the tailnet). Thinking is disabled, concurrency stays 1 so background
       # Hindsight jobs use at most 1 of the 4 slots, and timeouts cover cold prefills.
       llmProvider = "openai";
@@ -184,6 +185,9 @@ in
       group = "hindsight";
       mode = "0700";
     }
+  ];
+
+  cjv.impermanence.cache.directories = [
     {
       directory = "/var/cache/hindsight";
       user = "hindsight";

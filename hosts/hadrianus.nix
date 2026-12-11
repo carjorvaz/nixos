@@ -3,6 +3,7 @@
   config,
   lib,
   modulesPath,
+  pkgs,
   ...
 }:
 
@@ -49,8 +50,12 @@ in
 
     # This VM has 2 GB of RAM. The default ARC cap (~60% of RAM) plus the mail,
     # DNS and web stack left no headroom, so the nightly nix-gc store walk
-    # pushed the kernel into global OOM kills. Cap ARC at 384 MiB.
-    kernelParams = [ "zfs.zfs_arc_max=402653184" ];
+    # pushed the kernel into global OOM kills. Cap ARC at 384 MiB and dirty
+    # TXG data at 64 MiB.
+    kernelParams = [
+      "zfs.zfs_arc_max=402653184"
+      "zfs.zfs_dirty_data_max=67108864"
+    ];
 
     # The Redis NixOS module (pulled in for rspamd) sets this to 1, which makes
     # the kernel never refuse an allocation and turns memory pressure into
@@ -187,7 +192,25 @@ in
     };
   };
 
+  cjv.zfs.datasetProperties = {
+    "zroot/safe/persist" = {
+      atime = "off";
+    };
+    "zroot/local/nix" = {
+      atime = "off";
+    };
+  };
+
   services = {
+    # Pin PG 17 for Umami (PG 14 reached EOL in Nov 2026).
+    postgresql = {
+      package = pkgs.postgresql_17;
+      settings = {
+        wal_init_zero = false;
+        wal_recycle = false;
+      };
+    };
+
     tailscale.useRoutingFeatures = "both";
     qemuGuest.enable = true;
 
@@ -201,12 +224,15 @@ in
       enable = true;
       sshKey = config.age.secrets.syncoidSshKey.path;
       targetHosts.pius = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKAJul712iSthWHXLAgBh38x4lpjXgsTd2KzlP5Jnf55";
+      snapshotMode = "existing";
+      noStream = false;
+      noResume = false;
+      interval = "*-*-* *:10:00";
+      compress = "none";
       datasets."zroot/safe" = {
-        target = "syncoid@pius:zsafe/backups/hadrianus";
+        target = "syncoid-hadrianus@pius:zsafe/backups/raw/hadrianus/safe";
         recursive = true;
-        # Decrypt on source, encrypt in transit via SSH.
-        # Stored unencrypted unless target dataset has encryption enabled.
-        sendOptions = "";
+        sendOptions = "w";
       };
     };
   };

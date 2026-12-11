@@ -250,8 +250,8 @@ in
 
     udev.extraRules = ''
       ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/scheduler}="none"
-      ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
-      ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+      ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ENV{ID_FS_TYPE}!="zfs_member", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
+      ACTION=="add|change", KERNEL=="sd[a-z]*", ENV{ID_FS_TYPE}!="zfs_member", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
     '';
 
     udev.packages = [
@@ -377,14 +377,18 @@ in
   # switching. dix reads the Nix database directly; nvd would pull a Python
   # closure, while dix is a cached 2.2 MB binary (glibc/gcc-lib refs only).
   # Adapted from numtide/srvos (shared/common/update-diff.nix).
-  system.preSwitchChecks.update-diff = ''
-    incoming="''${1-}"
-    if [[ -e /run/current-system && -n "$incoming" ]]; then
-      echo "--- diff to current-system"
-      ${lib.getExe pkgs.dix} --force-correctness /run/current-system "$incoming" || true
-      echo "---"
-    fi
-  '';
+  system.preSwitchChecks.update-diff =
+    let
+      dixArgs = if lib.versionAtLeast pkgs.dix.version "3" then "diff" else "--force-correctness";
+    in
+    ''
+      incoming="''${1-}"
+      if [[ -e /run/current-system && -n "$incoming" ]]; then
+        echo "--- diff to current-system"
+        ${lib.getExe pkgs.dix} ${dixArgs} /run/current-system "$incoming" || true
+        echo "---"
+      fi
+    '';
 
   # Following section copied from: https://github.com/numtide/srvos/
   systemd = {

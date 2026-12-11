@@ -1,5 +1,6 @@
 {
   config,
+  lib,
   pkgs,
   ...
 }:
@@ -11,75 +12,27 @@
 let
   domain = "cloud.vaz.one";
   nextcloudOccHelpers = with pkgs; [
+    ffmpeg
     procps
     which
   ];
-
-  # PHP 8.4.26 is affected by CVE-2026-109618 / CVE-2026-109619 (critical
-  # unauthenticated RCE in FPM). The nixpkgs bump to 8.4.27 is still an open
-  # PR (NixOS/nixpkgs#576853, #576865), so pin the fixed source here and drop
-  # this override once the flake input carries 8.4.27.
-  #
-  # The source is patched, rather than only overriding `version`/`hash`,
-  # because PHP extensions inherit `php.unwrapped.src`; patching the source
-  # makes the test fixes reach every extension build.
-  phpSecuritySource = pkgs.applyPatches {
-    src = pkgs.fetchurl {
-      url = "https://www.php.net/distributions/php-8.4.27.tar.bz2";
-      hash = "sha256-slMKh3xyL0sIyeF0owywi6wrfhkD7m6eMV8KqfX4LCQ=";
-    };
-    postPatch = ''
-      # Same fix as the nixpkgs bump: the new OOM tests invoke `php -n` and
-      # must load the shared extension explicitly.
-      substituteInPlace \
-        ext/filter/tests/oom_filter_input.phpt \
-        ext/filter/tests/oom_filter_input_array.phpt \
-        ext/filter/tests/oom_filter_default_encoded.phpt \
-        --replace-fail "'-n'," "'-n', '-d', 'extension=' . __DIR__ . '/../modules/filter.so',"
-
-      # bug68996 asserts warning formatting, not fileinfo behaviour, and is a
-      # known open failure on local builders (NixOS/nixpkgs#438882, also
-      # reproduced on php 8.3.25). Keep it skipped instead of failing the
-      # security build.
-      cat > ext/fileinfo/tests/bug68996.phpt <<'EOF'
-      --TEST--
-      Bug #68996 (Invalid free of CG(interned_empty_string))
-      --SKIPIF--
-      <?php die("skip known Nix sandbox failure; see NixOS/nixpkgs#438882"); ?>
-      --FILE--
-      <?php
-      ?>
-      --EXPECT--
-      EOF
-    '';
-  };
-
-  phpSecurityPatched = pkgs.php84.overrideAttrs (_: {
-    version = "8.4.27";
-    src = phpSecuritySource;
-  });
 in
 {
   # STATE: still requires running after deploying
   # # chown -R nextcloud: /var/lib/nextcloud
   # # chown -R nextcloud: /persist/var/lib/nextcloud
-  age.secrets.nextcloud-admin-pass = {
-    file = ../../secrets/nextcloud-admin-pass.age;
-    owner = "nextcloud";
-    group = "nextcloud";
-  };
-
   services = {
     nextcloud = {
       enable = true;
-      package = pkgs.nextcloud34; # Major upgrades require an app compatibility review.
-      phpPackage = phpSecurityPatched;
+      package = pkgs.nextcloud35; # Major upgrades require an app compatibility review.
       hostName = domain;
       database.createLocally = true;
       configureRedis = true;
 
       maxUploadSize = "16G";
       https = true;
+      appstoreEnable = false;
+      fastcgiTimeout = 300;
 
       extraAppsEnable = true;
       extraApps =
@@ -88,17 +41,21 @@ in
           cameraRawPreviewsApp =
             (pkgs.fetchNextcloudApp {
               appName = "camerarawpreviews";
-              appVersion = "1.1.3";
-              url = "https://github.com/ariselseng/camerarawpreviews/releases/download/v1.1.3/camerarawpreviews_nextcloud.tar.gz";
-              hash = "sha256-d3SxLG99pQvU+IsCvAV0DkRIo4pP1fmP610IqtX7E+w=";
+              appVersion = "1.3.0";
+              url = "https://github.com/ariselseng/camerarawpreviews/releases/download/v1.3.0/camerarawpreviews_nextcloud.tar.gz";
+              hash = "sha256-SQ7bu80hoZimfxMjx/7h6fgSIF9NpZ9I0GdzqrXtZCU=";
               license = "agpl3Only";
               description = "Preview and show camera RAW files in Nextcloud";
               homepage = "https://github.com/ariselseng/camerarawpreviews";
             }).overrideAttrs
               (old: {
-                # The bundled RAW fallback needs the NixOS loader and C++ runtime.
+                # The bundled x86_64 RAW fallback needs the NixOS loader and C++
+                # runtime; drop the foreign-arch binary before autoPatchelfHook.
                 nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.autoPatchelfHook ];
                 buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.stdenv.cc.cc.lib ];
+                postPatch = (old.postPatch or "") + ''
+                  rm -f bin/rs-fallback-linux-aarch64
+                '';
                 phases = old.phases ++ [ "fixupPhase" ];
               });
         in
@@ -125,18 +82,55 @@ in
         trusted_proxies = [ "100.103.78.39" ];
         mail_smtpmode = "sendmail";
         mail_sendmailmode = "pipe";
+        maintenance_window_start = 2;
+
+        # App-registered providers (e.g. camerarawpreviews) register separately;
+        # declare the core providers including HEIC and video thumbnails, and cap
+        # generated preview dimensions to keep preview cache size bounded.
+        enabledPreviewProviders = [
+          "OC\\Preview\\BMP"
+          "OC\\Preview\\GIF"
+          "OC\\Preview\\HEIC"
+          "OC\\Preview\\JPEG"
+          "OC\\Preview\\Krita"
+          "OC\\Preview\\MarkDown"
+          "OC\\Preview\\Movie"
+          "OC\\Preview\\OpenDocument"
+          "OC\\Preview\\PNG"
+          "OC\\Preview\\TXT"
+          "OC\\Preview\\WebP"
+          "OC\\Preview\\XBitmap"
+        ];
+        preview_max_x = 2048;
+        preview_max_y = 2048;
+
+        # Memories binary paths (exiftool, ffmpeg, ffprobe, go-vod) are hardcoded
+        # by nixpkgs's memories-paths.diff; keep runtime and Intel VAAPI flags
+        # declarative here.
+        "memories.db.triggers.fcu" = true;
+        "memories.gis_type" = 2;
+        "memories.vod.disable" = false;
+        "memories.vod.vaapi" = true;
+        "memories.vod.vaapi.low_power" = true;
       };
 
       config = {
         dbtype = "pgsql";
-        adminuser = "admin";
-        adminpassFile = config.age.secrets.nextcloud-admin-pass.path;
       };
 
       phpOptions = {
-        "opcache.interned_strings_buffer" = "16";
+        # NixOS sets memory_limit = maxUploadSize (16G), which allows a single
+        # runaway PHP worker to pressure this oomd-monitored shared host. Keep
+        # 16G upload_max_filesize/post_max_size while bounding worker RAM.
+        memory_limit = lib.mkForce "2G";
+        # Nextcloud 35 + enabled apps ships >20k PHP files (nixpkgs default is 10000).
+        "opcache.interned_strings_buffer" = "64";
+        "opcache.max_accelerated_files" = "32531";
+        "opcache.memory_consumption" = "256";
       };
     };
+
+    phpfpm.pools.nextcloud.phpEnv.LIBVA_DRIVER_NAME = "iHD";
 
     # Restrict the cleartext :80 Nextcloud vhost to the hadrianus bastion over
     # Tailscale (and loopback) so LAN peers cannot bypass TLS termination.
@@ -157,13 +151,18 @@ in
     ];
   };
 
-  # Memories app dependencies.
+  # Preview and media CLI tools needed on PATH (php-fpm env[PATH] uses
+  # /run/current-system/sw/bin for OC\Preview\Movie; Memories binaries are
+  # pinned directly inside nixpkgs's memories package).
   environment.systemPackages = with pkgs; [
     exiftool
     ffmpeg
     imagemagick
-    nodejs
-    perl
+  ];
+
+  users.users.nextcloud.extraGroups = [
+    "render"
+    "video"
   ];
 
   environment.persistence."/persist".directories = [
@@ -175,9 +174,9 @@ in
     "/var/lib/postgresql"
   ];
 
-  # Some apps shell out during `occ` maintenance/activation steps. The
-  # generated Nextcloud units have a deliberately small PATH, so add the
-  # helpers that enabled apps such as Memories expect.
+  # Some apps shell out during `occ` maintenance/activation steps, and
+  # previewgenerator runs `OC\Preview\Movie` under nextcloud-cron. Expose only
+  # the Intel VAAPI render node to phpfpm-nextcloud for Memories go-vod.
   systemd.services = {
     nextcloud-cron.path = nextcloudOccHelpers;
     nextcloud-setup = {
@@ -187,5 +186,10 @@ in
       '';
     };
     nextcloud-update-db.path = nextcloudOccHelpers;
+    phpfpm-nextcloud.serviceConfig = {
+      PrivateDevices = lib.mkForce false;
+      DevicePolicy = "closed";
+      DeviceAllow = [ "/dev/dri/renderD128 rw" ];
+    };
   };
 }

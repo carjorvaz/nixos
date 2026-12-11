@@ -10,7 +10,11 @@
 
 let
   webHost = "terreno.vaz.one";
-  terrenoPkg = inputs.strava-trophy-rs.packages.${pkgs.system}.default;
+  terrenoPkg =
+    inputs.strava-trophy-rs.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs
+      (old: {
+        buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.sqlite ];
+      });
 in
 {
   age.secrets = {

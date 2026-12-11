@@ -12,7 +12,7 @@
 let
   # mkLocalPackages hands every local package that declares `inputs` the
   # flake's input set. hindsight 0.10.2's dependency floors need the pinned
-  # nixpkgs-unstable python312 packages instead of the system (nixos-26.05)
+  # nixpkgs-unstable python312 packages instead of the system (nixos-26.11)
   # ones; the local overrides live in python-env.nix.
   unstablePkgs = import inputs.nixpkgs-unstable.outPath {
     system = pkgs.stdenv.hostPlatform.system;
@@ -358,14 +358,13 @@ ps.buildPythonApplication rec {
   # the smoke instead of adding a phase.
   doCheck = true;
 
-  strictDeps = true;
-
   # `hindsight_api.main` loads the config at import time, and the config
   # requires an external database URL; the import check below imports main and
   # worker.main, so give it a placeholder. The installCheck smoke clears all
   # HINDSIGHT_API_* variables first, so it is unaffected, and the NixOS module
-  # sets the real value at run time.
-  HINDSIGHT_API_DATABASE_URL = "postgresql://hindsight@127.0.0.1:5432/hindsight";
+  # sets the real value at run time. Put it in `env` so __structuredAttrs
+  # exports it to child processes during pythonImportsCheck and installCheck.
+  env.HINDSIGHT_API_DATABASE_URL = "postgresql://hindsight@127.0.0.1:5432/hindsight";
 
   pythonImportsCheck = [
     "hindsight_api"

@@ -114,8 +114,11 @@ in
       avahi = {
         enable = true;
 
-        publish.enable = true;
-        publish.userServices = true;
+        settings.publish = {
+          disable-publishing = false;
+          disable-user-service-publishing = false;
+          publish-addresses = true;
+        };
         nssmdns4 = true;
 
         # https://wiki.nixos.org/wiki/Samba#Apple_Time_Machine
@@ -160,10 +163,12 @@ in
       options = [ "zfsutil" ];
     };
 
-    # Enforce a 2TB quota on the Time Machine dataset. macOS ignores the Samba
-    # fruit:time machine max size setting and uses the actual volume size.
+    # Enforce a 2TB quota and sparsebundle-friendly properties on the Time
+    # Machine dataset. macOS ignores the Samba fruit:time machine max size
+    # setting and uses the actual volume size; encrypted sparsebundles are
+    # incompressible sequential writes that should not evict hot ARC data.
     systemd.services.zfs-timemachine-quota = {
-      description = "Enforce ZFS quota on Time Machine dataset";
+      description = "Enforce ZFS quota and dataset tuning on Time Machine dataset";
       wantedBy = [ "multi-user.target" ];
       after = [ "zfs.target" ];
       serviceConfig = {
@@ -171,7 +176,10 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        ${pkgs.zfs}/bin/zfs set quota=2T ${lib.escapeShellArg tmDataset}
+        set -euo pipefail
+        ZFS=/run/booted-system/sw/bin/zfs
+        [ -x "$ZFS" ] || ZFS=${pkgs.zfs}/bin/zfs
+        "$ZFS" set recordsize=1M compression=off atime=off primarycache=metadata quota=2T ${lib.escapeShellArg tmDataset}
       '';
     };
 

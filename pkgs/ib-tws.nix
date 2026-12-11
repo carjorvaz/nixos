@@ -51,7 +51,7 @@ let
 
   src = fetchurl {
     url = "https://download2.interactivebrokers.com/installers/tws/stable-standalone/tws-stable-standalone-linux-x64.sh";
-    hash = "sha256-/jBs3ElVjDwveqYQneO1IsaWWwr3mxVPprhPE35tztU=";
+    hash = "sha256-T15eBTdOWEcRmaWFVCSBZW7RkZSUYUsUbVLZ4XH+Ft4=";
   };
 
   installerFhs = buildFHSEnv {

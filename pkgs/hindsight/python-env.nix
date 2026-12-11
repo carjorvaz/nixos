@@ -116,26 +116,6 @@ in
       doCheck = false;
     });
 
-    # regex: 2026.7.11 -> 2026.9.29 (Hindsight requires >=2026.9.3, a SIGSEGV
-    # fix in dateparser's locale-cache path; C extension). Built from the PyPI
-    # sdist like nixpkgs' own build; the GitHub tag export tripped the patch
-    # phase on the builder.
-    regex = python-prev.regex.overridePythonAttrs (old: {
-      version = "2026.9.29";
-      src = fetchPypi {
-        pname = "regex";
-        version = "2026.9.29";
-        hash = "sha256-i1/MR3FzIZGyt9HdaNjwNT9H+NkLYVD23OWL8REkQss=";
-      };
-      # nixpkgs ships pyprojectVersionPatchHook because upstream's GitHub tag
-      # tarball does not carry the released version in pyproject.toml. The
-      # PyPI sdist does, and the hook hard-fails ("already matches ... Remove
-      # pyprojectVersionPatchHook") when there is nothing to patch, so drop it.
-      nativeBuildInputs = builtins.filter (
-        hook: (hook.name or "") != "pyproject-version-patch-hook.sh"
-      ) old.nativeBuildInputs;
-    });
-
     # greenlet: 3.5.3 -> 3.3.2 (Hindsight caps `>=3.2.4,<3.4.0`; the C
     # extension's 3.5 line is out of range). 3.3.2 is the latest 3.3.x.
     greenlet = python-prev.greenlet.overridePythonAttrs (_: {
@@ -185,6 +165,12 @@ in
     # ("assert '+++++ 9' not in ..."), so drop that one test.
     watchdog = python-prev.watchdog.overridePythonAttrs (old: {
       disabledTests = (old.disabledTests or [ ]) ++ [ "test_kill_auto_restart" ];
+    });
+
+    # httpcore2's 10 ms HTTP/2 cancellation test races under parallel load on
+    # this builder ("assert conn.is_idle()"), so drop that one test.
+    httpcore2 = python-prev.httpcore2.overridePythonAttrs (old: {
+      disabledTests = (old.disabledTests or [ ]) ++ [ "test_h2_timeout_during_request" ];
     });
 
     # uvloop is a declared direct runtime dependency of hindsight (wheel
@@ -275,6 +261,11 @@ in
     pydantic-monty = python-prev.pydantic-monty.overridePythonAttrs (_: {
       doCheck = false;
     });
+
+    # nixpkgs promoted `mcp` to 2.x, which marks `fastmcp-slim` broken; keep
+    # Hindsight's private Python set coherently on `mcp_1` (1.29.x) so both
+    # `fastmcp` and `claude-agent-sdk` share a single compatible `mcp` package.
+    mcp = python-prev.mcp_1;
 
     # fastmcp's suite has one flaky test on this builder (an unraisable
     # exception); drop that test rather than the whole suite.

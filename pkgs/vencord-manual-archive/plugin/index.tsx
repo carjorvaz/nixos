@@ -1,7 +1,7 @@
 import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, type PluginNative } from "@utils/types";
-import { ChannelStore, GuildStore, Menu, MessageStore, showToast, Toasts } from "@webpack/common";
+import { ChannelStore, GuildStore, Menu, MessageStore, showToast } from "@webpack/common";
 
 import type { CaptureAccumulator } from "./archive";
 import {
@@ -229,13 +229,10 @@ function ensureSession(channel: EnrolledChannel): Promise<ChannelArchiveSession 
         } catch (error: unknown) {
             initializationBackoffUntil.set(channel.channelId, Date.now() + INITIALIZATION_BACKOFF_MS);
             const detail = error instanceof Error ? error.message : String(error);
-            showToast(
-                `Could not initialize #${channel.channelName ?? channel.channelId} archive: ${detail}`,
-                Toasts.Type.FAILURE,
-                {
-                    duration: 10_000,
-                },
-            );
+            showToast({
+                text: `Could not initialize #${channel.channelName ?? channel.channelId} archive: ${detail}`,
+                variant: "critical",
+            });
             return null;
         }
     })();
@@ -253,7 +250,7 @@ async function flushSession(
     if (session.saving) return false;
     if (!sessionHasUnsavedChanges(session)) {
         if (trigger === "archive-now")
-            showToast(`#${session.channelName ?? session.channelId} archive is already up to date.`);
+            showToast({ text: `#${session.channelName ?? session.channelId} archive is already up to date.` });
         return true;
     }
 
@@ -311,22 +308,20 @@ async function flushSession(
         }
 
         if (!result.coverageUpdated) {
-            showToast(
-                `Saved #${session.channelName ?? session.channelId}, but its loaded message batches contain a continuity break.`,
-                Toasts.Type.FAILURE,
-                { duration: 10_000 },
-            );
+            showToast({
+                text: `Saved #${session.channelName ?? session.channelId}, but its loaded message batches contain a continuity break.`,
+                variant: "critical",
+            });
         } else if (trigger === "archive-now" || !session.announcedFirstSave) {
             session.announcedFirstSave = true;
             const gapStatus =
                 result.unresolvedGapCount === 0
                     ? "known coverage is gap-free"
                     : `${result.unresolvedGapCount} known gap(s) remain`;
-            showToast(
-                `Continuously archived ${messages.length} loaded messages from #${session.channelName ?? session.channelId}; ${gapStatus}.`,
-                Toasts.Type.SUCCESS,
-                { duration: 10_000 },
-            );
+            showToast({
+                text: `Continuously archived ${messages.length} loaded messages from #${session.channelName ?? session.channelId}; ${gapStatus}.`,
+                variant: "success",
+            });
         }
         return true;
     } catch (error: unknown) {
@@ -334,13 +329,10 @@ async function flushSession(
         if (trigger !== "automatic" || now - session.lastErrorToastAt >= INITIALIZATION_BACKOFF_MS) {
             session.lastErrorToastAt = now;
             const detail = error instanceof Error ? error.message : String(error);
-            showToast(
-                `Archive save failed for #${session.channelName ?? session.channelId}: ${detail}`,
-                Toasts.Type.FAILURE,
-                {
-                    duration: 10_000,
-                },
-            );
+            showToast({
+                text: `Archive save failed for #${session.channelName ?? session.channelId}: ${detail}`,
+                variant: "critical",
+            });
         }
         return false;
     } finally {
@@ -416,11 +408,10 @@ const patchChannelContextMenu: NavContextMenuPatchCallback = (children, rawProps
                           allowed.add(channel.channelId);
                           persistAllowedChannelIds(allowed);
                           void ensureSession(channel);
-                          showToast(
-                              `Continuous local text archive enabled for #${channel.channelName ?? channel.channelId}. Already-loaded messages will save automatically.`,
-                              Toasts.Type.SUCCESS,
-                              { duration: 8_000 },
-                          );
+                          showToast({
+                              text: `Continuous local text archive enabled for #${channel.channelName ?? channel.channelId}. Already-loaded messages will save automatically.`,
+                              variant: "success",
+                          });
                       }
             }
         >
@@ -454,9 +445,9 @@ const patchChannelContextMenu: NavContextMenuPatchCallback = (children, rawProps
                                 allowed.delete(channel.channelId);
                                 persistAllowedChannelIds(allowed);
                                 sessions.delete(channel.channelId);
-                                showToast(
-                                    `Continuous text archive disabled for #${channel.channelName ?? channel.channelId}.`,
-                                );
+                                showToast({
+                                    text: `Continuous text archive disabled for #${channel.channelName ?? channel.channelId}.`,
+                                });
                             })();
                         }}
                     />

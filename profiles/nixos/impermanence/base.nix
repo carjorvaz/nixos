@@ -1,4 +1,8 @@
 _: {
+  imports = [
+    ./cache.nix
+  ];
+
   # Impermanence bind mounts must be available before stage 2.
   fileSystems."/persist".neededForBoot = true;
 
@@ -8,11 +12,14 @@ _: {
       "/etc/machine-id"
     ];
     directories = [
-      "/var/db/sudo/lectured"
       "/var/lib/nixos"
-      "/var/log/journal"
     ];
   };
+
+  cjv.impermanence.cache.directories = [
+    "/var/db/sudo/lectured"
+    "/var/log/journal"
+  ];
 
   # Impermanence creates parent directories with 0755, but DynamicUser
   # services with StateDirectory require /var/lib/private to be 0700.

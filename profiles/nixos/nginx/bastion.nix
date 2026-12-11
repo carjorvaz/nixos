@@ -65,7 +65,21 @@ in
       "cloud.vaz.one" = {
         forceSSL = true;
         useACMEHost = "vaz.one";
-        locations."/".proxyPass = "http://${piusTailscaleIPv4}:80";
+        extraConfig = ''
+          # Match pius Nextcloud maxUploadSize (16G) and stream directly over
+          # Tailscale instead of buffering multi-GB uploads onto this 2 GiB VPS.
+          client_max_body_size 16G;
+        '';
+        locations."/" = {
+          proxyPass = "http://${piusTailscaleIPv4}:80";
+          extraConfig = ''
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_max_temp_file_size 0;
+            proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
+          '';
+        };
       };
 
       "jellyfin.vaz.one" = {

@@ -13,7 +13,6 @@
 let
   inherit (lib) types;
   cfg = config.cjv.zfsRemoteUnlock;
-  useSystemdInitrd = config.boot.initrd.systemd.enable;
   missingStaticFields = lib.filter (name: cfg.static.${name} == "") [
     "address"
     "gateway"
@@ -116,12 +115,7 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion =
-          !(
-            useSystemdInitrd
-            && cfg.testHoldSeconds == 0
-            && config.boot.zfs.requestEncryptionCredentials == false
-          );
+        assertion = !(cfg.testHoldSeconds == 0 && config.boot.zfs.requestEncryptionCredentials == false);
         message = ''
           cjv.zfsRemoteUnlock with systemd initrd expects boot.zfs.requestEncryptionCredentials
           to stay enabled so the initrd SSH session can answer the pending ZFS password prompt.
@@ -161,50 +155,40 @@ in
             inherit (cfg) port authorizedKeys;
             hostKeys = lib.optional (cfg.hostKeyFile != null) "${cfg.hostKeyFile}";
           };
-
-          postCommands = lib.mkIf (!useSystemdInitrd) ''
-            # Import all pools
-            zpool import -a
-
-            # Add the load-key command to the .profile
-            echo "zfs load-key -a; killall zfs" >> /root/.profile
-          '';
         };
 
-        systemd = lib.mkIf useSystemdInitrd (
-          lib.mkMerge [
-            {
-              extraBin.initrd-zfs-remote-unlock = systemdInitrdShell;
-              users.root.shell = "/bin/initrd-zfs-remote-unlock";
-            }
-            (lib.mkIf (cfg.testHoldSeconds > 0) {
-              services.remote-unlock-test-hold = {
-                description = "Hold initrd for remote unlock reachability testing";
-                requiredBy = [ "sysroot.mount" ];
-                after = [
-                  "network.target"
-                  "sshd.service"
-                ];
-                before = [
-                  "sysroot.mount"
-                  "shutdown.target"
-                ];
-                conflicts = [ "shutdown.target" ];
-                unitConfig.DefaultDependencies = false;
-                script = ''
-                  echo "Holding initrd for ${toString cfg.testHoldSeconds} seconds to test remote unlock reachability..."
-                  sleep ${toString cfg.testHoldSeconds}
-                '';
-                # Keep the completed requirement active until switch-root so
-                # sysroot.mount cannot start the timed hold a second time.
-                serviceConfig = {
-                  Type = "oneshot";
-                  RemainAfterExit = true;
-                };
+        systemd = lib.mkMerge [
+          {
+            extraBin.initrd-zfs-remote-unlock = systemdInitrdShell;
+            users.root.shell = "/bin/initrd-zfs-remote-unlock";
+          }
+          (lib.mkIf (cfg.testHoldSeconds > 0) {
+            services.remote-unlock-test-hold = {
+              description = "Hold initrd for remote unlock reachability testing";
+              requiredBy = [ "sysroot.mount" ];
+              after = [
+                "network.target"
+                "sshd.service"
+              ];
+              before = [
+                "sysroot.mount"
+                "shutdown.target"
+              ];
+              conflicts = [ "shutdown.target" ];
+              unitConfig.DefaultDependencies = false;
+              script = ''
+                echo "Holding initrd for ${toString cfg.testHoldSeconds} seconds to test remote unlock reachability..."
+                sleep ${toString cfg.testHoldSeconds}
+              '';
+              # Keep the completed requirement active until switch-root so
+              # sysroot.mount cannot start the timed hold a second time.
+              serviceConfig = {
+                Type = "oneshot";
+                RemainAfterExit = true;
               };
-            })
-          ]
-        );
+            };
+          })
+        ];
       };
     };
   };

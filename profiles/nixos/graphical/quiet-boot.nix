@@ -3,10 +3,8 @@
 {
   boot = {
     plymouth.enable = lib.mkDefault true;
-    initrd.systemd.enable = lib.mkDefault true;
 
     consoleLogLevel = 0;
-    initrd.verbose = false;
     kernelParams = [
       "quiet"
       "splash"

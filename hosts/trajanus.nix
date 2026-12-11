@@ -198,8 +198,6 @@ in
     # more RAM headroom, boot one of the lower-GTT specialisations below.
     kernelParams = gtt28KernelParams ++ commonKernelParams;
 
-    zfs.extraPools = [ "zdata" ];
-
     # Carry the Realtek out-of-tree r8152 module so the RTL8159 USB 10G NIC
     # binds as Ethernet instead of cdc_ncm, including in initrd for remote
     # unlock.
@@ -286,27 +284,49 @@ in
   # host-scoped private namespace for local Bluetooth/BLE devices and apartment
   # LAN integrations such as Valetudo.
   hardware.bluetooth.powerOnBoot = lib.mkForce true;
-  cjv.homeAssistant = {
-    domain = "home-assistant.trajanus.vaz.ovh";
-    homerSubtitle = "Apartment smart home";
-    extraComponents = [
-      "bluetooth"
-      "mqtt"
-      "xiaomi_ble"
-    ];
-    extraConfig.bluetooth = { };
-  };
+  cjv = {
+    homeAssistant = {
+      domain = "home-assistant.trajanus.vaz.ovh";
+      homerSubtitle = "Apartment smart home";
+      extraComponents = [
+        "bluetooth"
+        "mqtt"
+        "xiaomi_ble"
+      ];
+      extraConfig.bluetooth = { };
+    };
 
-  # Initrd SSH remote unlock for the encrypted zroot pool. trajanus now uses
-  # the plugged-in RTL8159 USB 10G NIC for early boot because wpa_supplicant
-  # can associate to the home Wi-Fi in initrd but fails PTK installation with
-  # mt7921e/nl80211 before SSH becomes reachable.
-  cjv.zfsRemoteUnlock = {
-    enable = true;
-    port = 2222;
-    authorizedKeys = config.users.users.root.openssh.authorizedKeys.keys;
-    hostKeyFile = "/etc/initrd-hostkey";
-    driver = "r8152";
+    # Initrd SSH remote unlock for the encrypted zroot pool. trajanus now uses
+    # the plugged-in RTL8159 USB 10G NIC for early boot because wpa_supplicant
+    # can associate to the home Wi-Fi in initrd but fails PTK installation with
+    # mt7921e/nl80211 before SSH becomes reachable.
+    zfsRemoteUnlock = {
+      enable = true;
+      port = 2222;
+      authorizedKeys = config.users.users.root.openssh.authorizedKeys.keys;
+      hostKeyFile = "/etc/initrd-hostkey";
+      driver = "r8152";
+    };
+
+    zfs.datasetProperties = {
+      "zdata/models" = {
+        recordsize = "1M";
+        compression = "off";
+        atime = "off";
+        primarycache = "metadata";
+        logbias = "throughput";
+      };
+      "zdata/nix" = {
+        atime = "off";
+        compression = "lz4";
+      };
+      "zroot/safe/persist" = {
+        atime = "off";
+      };
+      "zroot/safe/home" = {
+        atime = "off";
+      };
+    };
   };
 
   # Keep the wired unlock NIC on the same static private address after the real
@@ -404,32 +424,6 @@ in
       "d /models/hf-cache 0775 cjv users -"
       "d /models/run-artifacts 0775 cjv users -"
     ];
-
-    services.zfs-models-tuning = {
-      description = "Tune ZFS properties for the local model dataset";
-      wantedBy = [ "multi-user.target" ];
-      after = [
-        "zfs-import-zdata.service"
-        "zfs.target"
-      ];
-      wants = [ "zfs-import-zdata.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-      };
-      script = ''
-        if ${pkgs.zfs}/bin/zfs list -H -o name zdata/models >/dev/null 2>&1; then
-          ${pkgs.zfs}/bin/zfs set \
-            recordsize=1M \
-            compression=off \
-            primarycache=all \
-            logbias=throughput \
-            zdata/models
-        else
-          echo "zdata/models is not available; skipping model dataset tuning"
-        fi
-      '';
-    };
 
     # Idempotent; triggered by acpid on lid events (below) and by the timer
     # as a safety net for missed events.
@@ -541,28 +535,29 @@ in
       };
     };
 
+    # 15-minute local undo on /home and /persist; _frequently snapshots stay
+    # local via excludeSnapshots below.
+    sanoid = {
+      interval = "*:0/15";
+      templates.default.frequently = lib.mkForce 4;
+    };
+
     # ZFS backup source configuration
     zfsBackup.source = {
       enable = true;
       sshKey = config.age.secrets.syncoidSshKey.path;
       targetHosts.pius = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKAJul712iSthWHXLAgBh38x4lpjXgsTd2KzlP5Jnf55";
-      # Reuse sanoid snapshots so pius can retain a real backup history.
-      # Bookmarks keep incrementals viable even if this roaming laptop misses runs
-      # and older source snapshots get pruned before the next sync.
       snapshotMode = "existing";
-      createBookmark = true;
-      # Skip short-lived 15-minute snapshots on the backup target. Hourly and
-      # longer-lived autosnap snapshots still accumulate there.
+      noStream = false;
+      createBookmark = false;
+      noResume = false;
+      interval = "*-*-* *:05:00";
+      compress = "none";
       excludeSnapshots = [ "^autosnap_.*_frequently$" ];
-      # Update pius to the newest eligible snapshot each run instead of sending
-      # every intermediate snapshot name. Better suited to roaming links.
-      noStream = true;
       datasets."zroot/safe" = {
-        target = "syncoid@pius:zsafe/backups/trajanus";
+        target = "syncoid-trajanus@pius:zsafe/backups/raw/trajanus/safe";
         recursive = true;
-        # Decrypt on source, encrypt in transit via SSH.
-        # Stored unencrypted unless target dataset has encryption enabled.
-        sendOptions = "";
+        sendOptions = "w";
       };
     };
   };

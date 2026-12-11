@@ -12,3 +12,27 @@ diff --git a/src/services/queue-worker.ts b/src/services/queue-worker.ts
  const workerPort = config.WORKER_PORT || config.PORT;
 -app.listen(workerPort, () => {
 +app.listen(workerPort, config.HOST, () => {
+diff --git a/src/services/worker/nuq-worker.ts b/src/services/worker/nuq-worker.ts
+--- a/src/services/worker/nuq-worker.ts
++++ b/src/services/worker/nuq-worker.ts
+@@ -44,3 +44,3 @@
+ 
+-  const server = app.listen(config.NUQ_WORKER_PORT, () => {
++  const server = app.listen(config.NUQ_WORKER_PORT, config.HOST, () => {
+     _logger.info("NuQ worker metrics server started");
+diff --git a/src/services/worker/nuq-prefetch-worker.ts b/src/services/worker/nuq-prefetch-worker.ts
+--- a/src/services/worker/nuq-prefetch-worker.ts
++++ b/src/services/worker/nuq-prefetch-worker.ts
+@@ -30,3 +30,3 @@
+ 
+-  const server = app.listen(config.NUQ_PREFETCH_WORKER_PORT, () => {
++  const server = app.listen(config.NUQ_PREFETCH_WORKER_PORT, config.HOST, () => {
+     logger.info("NuQ prefetch worker metrics server started");
+diff --git a/src/services/worker/nuq-reconciler-worker.ts b/src/services/worker/nuq-reconciler-worker.ts
+--- a/src/services/worker/nuq-reconciler-worker.ts
++++ b/src/services/worker/nuq-reconciler-worker.ts
+@@ -46,3 +46,3 @@
+ 
+-  const server = app.listen(config.NUQ_RECONCILER_WORKER_PORT, () => {
++  const server = app.listen(config.NUQ_RECONCILER_WORKER_PORT, config.HOST, () => {
+     _logger.info("NuQ reconciler worker started", {

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+UTC = getattr(dt, "UTC", None) or dt.timezone(dt.timedelta(0))
 
 HOST_METADATA: dict[str, dict[str, Any]] = {
     "trajanus": {
@@ -39,18 +40,19 @@ HOST_METADATA: dict[str, dict[str, Any]] = {
     },
     "pius": {
         "platform": "x86_64-linux",
-        "channel": "nixos-26.05",
+        "channel": "nixos-26.11",
         "role": "Core home server (hindsight, firecrawl, open-webui, searx, homer, Docker) & builder",
         "build_host": "root@pius",
         "bootloader": "lanzaboote/systemd-boot",
         "invariants": [
             'Clear LoaderEntryDefault (`bootctl set-default ""`)',
             "open-webui loopback guard (127.0.0.1) + searx-health timer",
+            "Firecrawl loopback + kernel egress isolation + epmd loopback (127.0.0.1:4369)",
         ],
     },
     "tiberius": {
         "platform": "x86_64-linux",
-        "channel": "nixos-26.05",
+        "channel": "nixos-26.11",
         "role": "Local LLM host (RTX 2080 Ti 22 GiB, Xeon 6246, 156 GiB RAM, Optane FSDAX)",
         "build_host": "root@trajanus",
         "bootloader": "systemd-boot",
@@ -62,7 +64,7 @@ HOST_METADATA: dict[str, dict[str, Any]] = {
     },
     "hadrianus": {
         "platform": "x86_64-linux",
-        "channel": "nixos-26.05",
+        "channel": "nixos-26.11",
         "role": "2 GiB Netcup VPS (mail / bastion); remote ZFS initrd unlock",
         "build_host": "root@trajanus",
         "bootloader": "systemd-boot",
@@ -74,7 +76,7 @@ HOST_METADATA: dict[str, dict[str, Any]] = {
     },
     "julius": {
         "platform": "x86_64-linux",
-        "channel": "nixos-26.05",
+        "channel": "nixos-26.11",
         "role": "Secondary NixOS host with shutdown ZFS rollback",
         "build_host": "root@trajanus",
         "bootloader": "systemd-boot",
@@ -85,7 +87,7 @@ HOST_METADATA: dict[str, dict[str, Any]] = {
     },
     "pius-unlock-bridge": {
         "platform": "armv6l-linux (cross on x86_64-linux)",
-        "channel": "nixos-26.05",
+        "channel": "nixos-26.11",
         "role": "Raspberry Pi 1 unlock bridge; cross-built on trajanus",
         "build_host": "root@trajanus",
         "bootloader": "raspberry-pi",
@@ -373,7 +375,7 @@ def _build_host_commands(name: str, kind: str, meta: dict[str, Any]) -> dict[str
             "eval": f"nix eval --no-write-lock-file --raw .#darwinConfigurations.{name}.system",
             "switch": f"sudo darwin-rebuild switch --flake .#{name}",
             "boot": f"darwin-rebuild build --flake .#{name}",
-            "diff": f"dix /run/current-system ./result  # after darwin-rebuild build --flake .#{name}",
+            "diff": f"dix diff /run/current-system ./result  # after darwin-rebuild build --flake .#{name}",
         }
     build_host = meta.get("build_host", "root@trajanus")
     target = f"root@{name}"
@@ -391,7 +393,7 @@ def _build_host_commands(name: str, kind: str, meta: dict[str, Any]) -> dict[str
         "diff": (
             f"ssh {build_host} 'nix build --no-link --print-out-paths "
             f".#nixosConfigurations.{name}.config.system.build.toplevel' && "
-            f"ssh {target} 'dix /run/current-system <new-system-path>'"
+            f"ssh {target} 'dix diff /run/current-system <new-system-path>'"
         ),
     }
 
@@ -506,7 +508,7 @@ def build_inbox_report(
         )
 
     return {
-        "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": dt.datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "root": str(root),
         "non_mutating": True,
         "flake_lock": lock_info,

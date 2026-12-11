@@ -161,7 +161,6 @@ stdenv.mkDerivation (finalAttrs: {
       ! -name 'index.js' \
       ! -name 'index.d.ts' \
       ! -name '*.node' \
-      ! -name 'wasi-worker-browser.mjs' \
       -exec rm -rf {} +
 
     makeWrapper ${lib.getExe nodejs_22} $out/bin/firecrawl-api \
@@ -176,12 +175,30 @@ stdenv.mkDerivation (finalAttrs: {
       --run "cd $appDir" \
       --add-flags dist/src/services/extract-worker.js
 
+    makeWrapper ${lib.getExe nodejs_22} $out/bin/firecrawl-nuq-worker \
+      --run "cd $appDir" \
+      --add-flags dist/src/services/worker/nuq-worker.js
+
+    makeWrapper ${lib.getExe nodejs_22} $out/bin/firecrawl-nuq-prefetch-worker \
+      --run "cd $appDir" \
+      --add-flags dist/src/services/worker/nuq-prefetch-worker.js
+
+    makeWrapper ${lib.getExe nodejs_22} $out/bin/firecrawl-nuq-reconciler \
+      --run "cd $appDir" \
+      --add-flags dist/src/services/worker/nuq-reconciler-worker.js
+
     runHook postInstall
   '';
 
   postInstall = ''
+    rm -f "$out/share/firecrawl/apps/api/native/wasi-worker-browser.mjs"
+
+    foundKoffi=0
     for koffiDir in "$out"/share/firecrawl/apps/api/node_modules/.pnpm/koffi@*/node_modules/koffi; do
-      [ -d "$koffiDir" ] || continue
+      if [ ! -d "$koffiDir" ]; then
+        continue
+      fi
+      foundKoffi=1
 
       # Koffi's root index.js searches one directory above the package root for
       # build/koffi/<platform>/koffi.node. The pnpm layout keeps those prebuilt
@@ -196,10 +213,22 @@ stdenv.mkDerivation (finalAttrs: {
           exit 1
         fi
 
+        # Prune prebuilt native binaries for other platforms and bundled C++
+        # sources so the closure keeps only the host-platform addon.
+        find "$koffiDir/build/koffi" -mindepth 1 -maxdepth 1 \
+          ! -name "${koffiTriplet}" \
+          -exec rm -rf {} +
+        rm -rf "$koffiDir/src"
+
         scanelf -X -e "$native"
         patchelf --set-rpath "${koffiRpath}" "$native"
       ''}
     done
+
+    if [ "$foundKoffi" -eq 0 ]; then
+      echo "Expected Koffi package directory missing under $out/share/firecrawl/apps/api/node_modules/.pnpm" >&2
+      exit 1
+    fi
   '';
 
   doInstallCheck = true;
@@ -212,6 +241,9 @@ stdenv.mkDerivation (finalAttrs: {
     ${lib.getExe nodejs_22} --check dist/src/index.js
     ${lib.getExe nodejs_22} --check dist/src/services/queue-worker.js
     ${lib.getExe nodejs_22} --check dist/src/services/extract-worker.js
+    ${lib.getExe nodejs_22} --check dist/src/services/worker/nuq-worker.js
+    ${lib.getExe nodejs_22} --check dist/src/services/worker/nuq-prefetch-worker.js
+    ${lib.getExe nodejs_22} --check dist/src/services/worker/nuq-reconciler-worker.js
 
     runHook postInstallCheck
   '';
@@ -223,6 +255,9 @@ stdenv.mkDerivation (finalAttrs: {
     mainProgram = "firecrawl-api";
     # Native N-API build has only been validated on the deployment target class.
     platforms = [ "x86_64-linux" ];
-    sourceProvenance = with lib.sourceTypes; [ fromSource ];
+    sourceProvenance = with lib.sourceTypes; [
+      fromSource
+      binaryNativeCode
+    ];
   };
 })

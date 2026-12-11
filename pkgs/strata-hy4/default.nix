@@ -48,7 +48,7 @@ let
       c.cuda_cudart
       (lib.getDev c.cuda_cudart)
       (lib.getLib c.cuda_cudart)
-      c.cuda_cccl
+      c.cccl
       c.libcublas
       (lib.getDev c.libcublas)
       (lib.getOutput "include" c.libcublas)
@@ -94,7 +94,7 @@ stdenv.mkDerivation {
   buildInputs = [
     c.cuda_cudart
     c.libcublas
-    c.cuda_cccl
+    c.cccl
     zstd
   ];
 

@@ -97,8 +97,10 @@ in
         in
         {
           enable = true;
-          cycle = true;
-          terminal = "${pkgs.${term}}/bin/${term}";
+          settings = {
+            cycle = true;
+            terminal = "${pkgs.${term}}/bin/${term}";
+          };
           plugins = [
             pkgs.rofi-calc
           ];

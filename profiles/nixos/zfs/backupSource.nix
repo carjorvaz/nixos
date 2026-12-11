@@ -7,6 +7,7 @@
 }:
 let
   cfg = config.services.zfsBackup.source;
+  failureNotify = config.cjv.zfs.failureNotifyUnit or null;
   useNetworkManagerMeteredCheck = cfg.skipOnMetered && config.networking.networkmanager.enable;
 
   # Only evaluated when networking.networkmanager.enable is true, so networkd
@@ -34,13 +35,13 @@ in
         "ephemeral"
         "existing"
       ];
-      default = "ephemeral";
+      default = "existing";
       description = ''
         How syncoid chooses snapshots to replicate.
 
-        - `ephemeral`: create semi-ephemeral `syncoid_*` snapshots during each run.
         - `existing`: replicate snapshots that already exist on the source
           (for example, sanoid `autosnap_*` snapshots).
+        - `ephemeral`: create semi-ephemeral `syncoid_*` snapshots during each run.
       '';
     };
 
@@ -51,7 +52,7 @@ in
             target = lib.mkOption {
               type = lib.types.strMatching "^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$";
               description = "Target in the format user@host:pool/dataset/hostname";
-              example = "syncoid@pius:zsafe/backups/trajanus";
+              example = "syncoid-trajanus@pius:zsafe/backups/raw/trajanus/safe";
             };
 
             recursive = lib.mkOption {
@@ -68,8 +69,8 @@ in
 
             recvOptions = lib.mkOption {
               type = lib.types.strMatching "^[a-zA-Z0-9 =._/-]*$";
-              default = "-o canmount=noauto";
-              description = "ZFS receive options (default sets canmount=noauto to avoid mount permission issues)";
+              default = "o canmount=noauto";
+              description = "ZFS receive options in dashless syncoid syntax (default sets canmount=noauto)";
             };
           };
         }
@@ -78,7 +79,7 @@ in
       description = "Datasets to snapshot and replicate";
       example = {
         "zroot/safe" = {
-          target = "syncoid@pius:zsafe/backups/trajanus";
+          target = "syncoid-trajanus@pius:zsafe/backups/raw/trajanus/safe";
           recursive = true;
         };
       };
@@ -95,8 +96,25 @@ in
 
     interval = lib.mkOption {
       type = lib.types.nonEmptyStr;
-      default = "hourly";
-      description = "How often to run syncoid replication";
+      default = "*-*-* *:05:00";
+      description = "How often to run syncoid replication (staggered after sanoid by default)";
+    };
+
+    compress = lib.mkOption {
+      type = lib.types.enum [
+        "none"
+        "lzo"
+        "lz4"
+        "zstd-fast"
+        "zstd-slow"
+        "gzip"
+        "pigz-fast"
+      ];
+      default = "none";
+      description = ''
+        Transfer stream compression passed to `syncoid --compress`.
+        Defaults to `"none"` because raw encrypted (`-w`) ZFS streams are incompressible.
+      '';
     };
 
     includeSnapshots = lib.mkOption {
@@ -125,14 +143,23 @@ in
       example = "config.age.secrets.syncoidSshKey.path";
     };
 
+    sshOptions = lib.mkOption {
+      type = lib.types.listOf lib.types.nonEmptyStr;
+      default = [
+        "BatchMode=yes"
+        "ConnectTimeout=15"
+        "ServerAliveInterval=30"
+        "ServerAliveCountMax=3"
+      ];
+      description = "OpenSSH client options passed to syncoid via repeated `--sshoption=<opt>` flags.";
+    };
+
     noResume = lib.mkOption {
       type = lib.types.bool;
-      default = true;
+      default = false;
       description = ''
-        Disable resumable send/receive. Recommended for roaming devices.
-        When enabled, interrupted syncs restart from the last common snapshot
-        instead of trying to resume, avoiding stale resume token errors.
-        See: https://github.com/jimsalterjrs/sanoid/issues/304
+        Disable resumable send/receive (`--no-resume`).
+        Defaults to `false` so interrupted transfers resume cleanly via ZFS receive tokens.
       '';
     };
 
@@ -144,10 +171,21 @@ in
         matching source snapshot without sending intermediate snapshots as part
         of the same replication run.
 
-        This is often a good fit for roaming devices with unreliable links, but
-        it can skip snapshot names between runs. If you need the target to see
-        every source snapshot, leave this disabled.
+        Leave disabled so intermediate hourly/daily/weekly/monthly/yearly snapshots
+        all reach the backup target.
       '';
+    };
+
+    noRollback = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Pass `--no-rollback` to syncoid to prevent rolling back target datasets.";
+    };
+
+    useHold = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Pass `--use-hold` to syncoid to place temporary ZFS holds on the newest replicated snapshot.";
     };
 
     createBookmark = lib.mkOption {
@@ -197,9 +235,9 @@ in
       }
     ];
 
-    services.sanoid.datasets = lib.mapAttrs (_dataset: _opts: {
+    services.sanoid.datasets = lib.mapAttrs (_dataset: opts: {
       use_template = [ "default" ];
-      recursive = true;
+      recursive = if opts.recursive then "zfs" else false;
     }) cfg.datasets;
 
     programs.ssh.knownHosts = lib.mapAttrs (_host: publicKey: {
@@ -209,14 +247,29 @@ in
     services.syncoid = {
       enable = true;
       inherit (cfg) interval sshKey;
-      commonArgs =
-        lib.optionals (cfg.snapshotMode == "existing") [ "--no-sync-snap" ]
-        ++ lib.optionals cfg.createBookmark [ "--create-bookmark" ]
-        ++ lib.optionals cfg.keepSyncSnapshots [ "--keep-sync-snap" ]
-        ++ lib.optionals cfg.noResume [ "--no-resume" ]
-        ++ lib.optionals cfg.noStream [ "--no-stream" ]
-        ++ builtins.concatMap (pattern: [ "--include-snaps=${pattern}" ]) cfg.includeSnapshots
-        ++ builtins.concatMap (pattern: [ "--exclude-snaps=${pattern}" ]) cfg.excludeSnapshots;
+      commonArgs = [
+        "--compress=${cfg.compress}"
+      ]
+      ++ lib.optionals (cfg.snapshotMode == "existing") [ "--no-sync-snap" ]
+      ++ lib.optionals cfg.createBookmark [ "--create-bookmark" ]
+      ++ lib.optionals cfg.keepSyncSnapshots [ "--keep-sync-snap" ]
+      ++ lib.optionals cfg.noResume [ "--no-resume" ]
+      ++ lib.optionals cfg.noStream [ "--no-stream" ]
+      ++ lib.optionals cfg.noRollback [ "--no-rollback" ]
+      ++ lib.optionals cfg.useHold [ "--use-hold" ]
+      ++ builtins.concatMap (opt: [ "--sshoption=${opt}" ]) cfg.sshOptions
+      ++ builtins.concatMap (pattern: [ "--include-snaps=${pattern}" ]) cfg.includeSnapshots
+      ++ builtins.concatMap (pattern: [ "--exclude-snaps=${pattern}" ]) cfg.excludeSnapshots;
+
+      service = {
+        after = [
+          "sanoid.service"
+          "network-online.target"
+          "tailscaled.service"
+        ];
+        wants = [ "network-online.target" ];
+        onFailure = lib.optional (failureNotify != null) failureNotify;
+      };
 
       commands = lib.mapAttrs (_dataset: opts: {
         inherit (opts)

@@ -17,6 +17,7 @@
     "${self}/profiles/nixos/laptopServer.nix"
     "${self}/profiles/nixos/ssh.nix"
     "${self}/profiles/nixos/tailscale.nix" # STATE: sudo tailscale up; disable key expiry
+    "${self}/profiles/nixos/zfs/common.nix"
     "${self}/profiles/nixos/zramSwap.nix"
 
     "${self}/profiles/nixos/acme/dns-vaz-ovh.nix"
@@ -24,13 +25,26 @@
     "${self}/profiles/nixos/nginx/common.nix"
   ];
 
-  boot.initrd.availableKernelModules = [
-    "xhci_pci"
-    "nvme"
-    "usbhid"
-    "usb_storage"
-    "sd_mod"
-  ];
+  boot = {
+    initrd.availableKernelModules = [
+      "xhci_pci"
+      "nvme"
+      "usbhid"
+      "usb_storage"
+      "sd_mod"
+    ];
+    kernelParams = [ "zfs.zfs_arc_max=2147483648" ];
+  };
+
+  cjv.zfs.datasetProperties = {
+    "zroot/safe/persist" = {
+      atime = "off";
+    };
+    "zroot/local/nix" = {
+      atime = "off";
+      compression = "lz4";
+    };
+  };
 
   # zram is the only swap device; oomd kills the pressure source before the
   # kernel spins in reclaim. Frigate is the intended victim (recordings resume);

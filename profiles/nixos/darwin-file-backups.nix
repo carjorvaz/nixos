@@ -75,7 +75,7 @@ in
     };
 
     systemd.services.darwin-file-backups-dataset = {
-      description = "Create the ZFS dataset for plain-file Darwin backups";
+      description = "Create and tune the ZFS dataset for plain-file Darwin backups";
       wantedBy = [ "multi-user.target" ];
       after = [ "zfs.target" ];
       serviceConfig = {
@@ -83,11 +83,16 @@ in
         RemainAfterExit = true;
       };
       script = ''
-        if ! ${pkgs.zfs}/bin/zfs list -H -o name ${lib.escapeShellArg dataset} >/dev/null 2>&1; then
-          ${pkgs.zfs}/bin/zfs create -o mountpoint=${lib.escapeShellArg mountpoint} ${lib.escapeShellArg dataset}
+        set -euo pipefail
+        ZFS=/run/booted-system/sw/bin/zfs
+        [ -x "$ZFS" ] || ZFS=${pkgs.zfs}/bin/zfs
+
+        if ! "$ZFS" list -H -o name ${lib.escapeShellArg dataset} >/dev/null 2>&1; then
+          "$ZFS" create -o mountpoint=${lib.escapeShellArg mountpoint} ${lib.escapeShellArg dataset}
         fi
 
-        ${pkgs.zfs}/bin/zfs mount ${lib.escapeShellArg dataset} >/dev/null 2>&1 || true
+        "$ZFS" set atime=off primarycache=metadata ${lib.escapeShellArg dataset}
+        "$ZFS" mount ${lib.escapeShellArg dataset} >/dev/null 2>&1 || true
         ${lib.concatMapStringsSep "\n" (
           host: "${pkgs.coreutils}/bin/install -d -m 0750 ${lib.escapeShellArg "${mountpoint}/${host}"}"
         ) hosts}

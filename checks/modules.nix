@@ -73,10 +73,6 @@ let
                 };
                 network = mkAnyOption { };
                 systemd = {
-                  enable = lib.mkOption {
-                    type = lib.types.bool;
-                    default = true;
-                  };
                   package = lib.mkOption {
                     type = lib.types.anything;
                     default = pkgs.systemd;
@@ -123,23 +119,97 @@ let
           { lib, ... }:
           {
             options = {
-              users.users = mkAnyOption { };
-              users.groups = mkAnyOption { };
+              users = {
+                users = lib.mkOption {
+                  type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+                  default = { };
+                };
+                groups = mkAnyOption { };
+              };
               services = {
                 redis.servers = mkAnyOption { };
-                rabbitmq = mkAnyOption { };
+                epmd = mkAnyOption { };
+                rabbitmq = lib.mkOption {
+                  type = lib.types.submodule {
+                    freeformType = lib.types.attrsOf lib.types.anything;
+                    options.configItems = mkAnyOption { };
+                  };
+                  default = { };
+                };
                 postgresql = lib.mkOption {
                   type = lib.types.submodule {
                     freeformType = lib.types.attrsOf lib.types.anything;
-                    options.package = lib.mkOption {
-                      type = lib.types.anything;
-                      default = pkgs.postgresql;
+                    options = {
+                      package = lib.mkOption {
+                        type = lib.types.anything;
+                        default = pkgs.postgresql;
+                      };
+                      finalPackage = lib.mkOption {
+                        type = lib.types.anything;
+                        default = pkgs.postgresql;
+                      };
+                      settings = mkAnyOption { };
+                      authentication = lib.mkOption {
+                        type = lib.types.lines;
+                        default = "";
+                      };
                     };
                   };
                   default = { };
                 };
               };
-              systemd.services = mkAnyOption { };
+              networking = {
+                nftables = {
+                  enable = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                  };
+                  preCheckRuleset = lib.mkOption {
+                    type = lib.types.lines;
+                    default = "";
+                  };
+                  tables = mkAnyOption { };
+                };
+                firewall = {
+                  extraCommands = lib.mkOption {
+                    type = lib.types.lines;
+                    default = "";
+                  };
+                  extraStopCommands = lib.mkOption {
+                    type = lib.types.lines;
+                    default = "";
+                  };
+                };
+              };
+              systemd = {
+                slices = mkAnyOption { };
+                sockets = lib.mkOption {
+                  type = lib.types.attrsOf (
+                    lib.types.submodule {
+                      freeformType = lib.types.attrsOf lib.types.anything;
+                      options.listenStreams = lib.mkOption {
+                        type = lib.types.listOf lib.types.str;
+                        default = [ ];
+                      };
+                    }
+                  );
+                  default = { };
+                };
+                targets = mkAnyOption { };
+                services = lib.mkOption {
+                  type = lib.types.attrsOf (
+                    lib.types.submodule {
+                      freeformType = lib.types.attrsOf lib.types.anything;
+                      options = {
+                        environment = mkAnyOption { };
+                        serviceConfig = mkAnyOption { };
+                      };
+                    }
+                  );
+                  default = { };
+                };
+                timers = mkAnyOption { };
+              };
             };
             config.services.firecrawl = {
               enable = true;
@@ -243,10 +313,6 @@ let
                   default = pkgs.zfs;
                 };
                 initrd.systemd = {
-                  enable = lib.mkOption {
-                    type = lib.types.bool;
-                    default = false;
-                  };
                   services = mkAnyOption { };
                 };
               };
@@ -278,6 +344,10 @@ let
           { lib, ... }:
           {
             options = {
+              cjv.zfs.failureNotifyUnit = lib.mkOption {
+                type = lib.types.nullOr lib.types.nonEmptyStr;
+                default = null;
+              };
               environment = {
                 systemPackages = lib.mkOption {
                   type = lib.types.listOf lib.types.anything;
@@ -285,17 +355,30 @@ let
                 };
                 persistence = mkAnyOption { };
               };
-              services.sanoid = {
-                enable = lib.mkOption {
-                  type = lib.types.bool;
-                  default = false;
+              services = {
+                openssh.extraConfig = lib.mkOption {
+                  type = lib.types.lines;
+                  default = "";
                 };
-                templates = mkAnyOption { };
-                datasets = mkAnyOption { };
+                sanoid = {
+                  enable = lib.mkOption {
+                    type = lib.types.bool;
+                    default = false;
+                  };
+                  interval = lib.mkOption {
+                    type = lib.types.str;
+                    default = "hourly";
+                  };
+                  templates = mkAnyOption { };
+                  datasets = mkAnyOption { };
+                };
               };
               users.users = mkAnyOption { };
               users.groups = mkAnyOption { };
-              systemd.services = mkAnyOption { };
+              systemd = {
+                services = mkAnyOption { };
+                timers = mkAnyOption { };
+              };
             };
             config.services.zfsBackup.target = {
               enable = true;
@@ -309,6 +392,7 @@ let
   evalBackupSource =
     {
       networkManagerEnable ? false,
+      failureNotifyUnit ? null,
       sourceCfg ? { },
     }:
     lib.evalModules {
@@ -323,6 +407,10 @@ let
           { lib, ... }:
           {
             options = {
+              cjv.zfs.failureNotifyUnit = lib.mkOption {
+                type = lib.types.nullOr lib.types.nonEmptyStr;
+                default = failureNotifyUnit;
+              };
               networking.networkmanager.enable = lib.mkOption {
                 type = lib.types.bool;
                 default = networkManagerEnable;
@@ -343,14 +431,81 @@ let
                 syncoid = mkAnyOption { };
               };
               programs.ssh.knownHosts = mkAnyOption { };
-              systemd.services = mkAnyOption { };
+              systemd = {
+                services = mkAnyOption { };
+                timers = mkAnyOption { };
+              };
             };
             config.services.zfsBackup.source = {
               enable = true;
               sshKey = "/run/keys/syncoid";
-              datasets."zroot/safe".target = "syncoid@backup:zsafe/backups/host";
+              datasets."zroot/safe".target = "syncoid-host@backup:zsafe/backups/raw/host/safe";
             }
             // sourceCfg;
+          }
+        )
+      ];
+    };
+
+  evalZfsCommon =
+    extraConfig:
+    lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        ../profiles/nixos/zfs/common.nix
+        assertionStub
+        (
+          { lib, ... }:
+          {
+            options = {
+              boot.zfs = {
+                package = lib.mkOption {
+                  type = lib.types.anything;
+                  default = pkgs.zfs;
+                };
+                forceImportRoot = lib.mkOption {
+                  type = lib.types.bool;
+                  default = true;
+                };
+              };
+              services.zfs = {
+                trim.enable = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                };
+                autoScrub.enable = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                };
+              };
+              systemd.services = mkAnyOption { };
+            };
+          }
+        )
+        extraConfig
+      ];
+    };
+
+  evalImpermanenceCache =
+    cacheCfg:
+    lib.evalModules {
+      specialArgs = { inherit pkgs; };
+      modules = [
+        ../profiles/nixos/impermanence/cache.nix
+        assertionStub
+        (
+          { lib, ... }:
+          {
+            options = {
+              boot.zfs.package = lib.mkOption {
+                type = lib.types.anything;
+                default = pkgs.zfs;
+              };
+              environment.persistence = mkAnyOption { };
+              fileSystems = mkAnyOption { };
+              system.preSwitchChecks = mkAnyOption { };
+            };
+            config.cjv.impermanence.cache = cacheCfg;
           }
         )
       ];
@@ -414,6 +569,7 @@ let
               };
               systemd = {
                 services = mkAnyOption { };
+                timers = mkAnyOption { };
                 tmpfiles.rules = lib.mkOption {
                   type = lib.types.listOf lib.types.str;
                   default = [ ];
@@ -457,6 +613,7 @@ let
               fileSystems = mkAnyOption { };
               systemd = {
                 services = mkAnyOption { };
+                timers = mkAnyOption { };
                 tmpfiles.rules = lib.mkOption {
                   type = lib.types.listOf lib.types.str;
                   default = [ ];
@@ -646,11 +803,14 @@ let
   # firecrawl new-guard fixtures
   firecrawlValid = evalFirecrawl {
     logLevel = "warn";
-    postgresql.user = "firecrawl_app";
-    environment = {
-      ALLOW_LOCAL_WEBHOOKS = false;
-    };
+    allowLocalWebhooks = false;
   };
+  firecrawlValidPgUser = builtins.head firecrawlValid.config.services.postgresql.ensureUsers;
+  firecrawlCustomPgUser = evalFirecrawl {
+    user = "firecrawl_app";
+    postgresql.user = "firecrawl_app";
+  };
+  firecrawlDiffDbUser = builtins.head firecrawlCustomPgUser.config.services.postgresql.ensureUsers;
   firecrawlNullLogLevel = evalFirecrawl {
     logLevel = null;
   };
@@ -660,10 +820,18 @@ let
   firecrawlBadPgUser = evalFirecrawl {
     postgresql.user = "firecrawl; DROP TABLE nuq;";
   };
+  firecrawlPrivilegedUser = evalFirecrawl {
+    user = "root";
+  };
   firecrawlOwnedEnvOverride = evalFirecrawl {
     environment = {
       HOST = "0.0.0.0";
       NUQ_POD_NAME = "override";
+    };
+  };
+  firecrawlUnsafeTestEnvOverride = evalFirecrawl {
+    environment = {
+      TEST_SUITE_SELF_HOSTED = true;
     };
   };
   firecrawlBadPublicUrl = evalFirecrawl {
@@ -671,6 +839,79 @@ let
   };
   firecrawlBadRedisUrl = evalFirecrawl {
     redis.url = "http://127.0.0.1:6379";
+  };
+  firecrawlPeerAuthMismatch = evalFirecrawl {
+    postgresql.user = "firecrawl_app";
+  };
+  firecrawlTcpValidIpv4 = evalFirecrawl {
+    postgresql = {
+      socketDirectory = null;
+      bind = "127.0.0.1";
+    };
+  };
+  firecrawlTcpIpv4Auth = firecrawlTcpValidIpv4.config.services.postgresql.authentication;
+  firecrawlTcpValidIpv6 = evalFirecrawl {
+    postgresql = {
+      socketDirectory = null;
+      bind = "::1";
+    };
+  };
+  firecrawlTcpIpv6Auth = firecrawlTcpValidIpv6.config.services.postgresql.authentication;
+  firecrawlTcpInvalidLocalhost = evalFirecrawl {
+    postgresql = {
+      socketDirectory = null;
+      bind = "localhost";
+    };
+  };
+  firecrawlTcpInvalidWildcard = evalFirecrawl {
+    postgresql = {
+      socketDirectory = null;
+      bind = "0.0.0.0";
+    };
+  };
+  firecrawlCredentialsValid = evalFirecrawl {
+    postgresql = {
+      enable = false;
+      urlFile = "/run/credentials/firecrawl-pg-url";
+    };
+    redis = {
+      enable = false;
+      urlFile = "/run/credentials/firecrawl-redis-url";
+    };
+    rabbitmq = {
+      enable = false;
+      urlFile = "/run/credentials/firecrawl-amqp-url";
+    };
+    credentialEnvFiles.OPENAI_API_KEY = "/run/credentials/firecrawl-openai";
+  };
+  firecrawlCredSvc = firecrawlCredentialsValid.config.systemd.services.firecrawl-api;
+  firecrawlAllowLocalWebhooksTrue = evalFirecrawl {
+    allowLocalWebhooks = true;
+  };
+  firecrawlLocalWhEnv =
+    firecrawlAllowLocalWebhooksTrue.config.systemd.services.firecrawl-api.environment;
+  firecrawlPortCollision = evalFirecrawl {
+    workerPort = 3002;
+  };
+  firecrawlExtractDisabled = evalFirecrawl {
+    extractWorker.enable = false;
+    extractWorkerPort = 3002;
+  };
+  firecrawlXorRedisBoth = evalFirecrawl {
+    redis = {
+      enable = true;
+      url = "redis://127.0.0.1:6380";
+    };
+  };
+  firecrawlXorPgNone = evalFirecrawl {
+    postgresql.enable = false;
+  };
+  firecrawlXorRabbitBoth = evalFirecrawl {
+    rabbitmq = {
+      enable = false;
+      url = "amqp://127.0.0.1:5672";
+      urlFile = "/run/credentials/firecrawl-amqp-url";
+    };
   };
 
   # hindsight provider fixtures
@@ -832,22 +1073,76 @@ let
     ) "hosts.trajanus defaultTerminal must remain ghostty"
     # firecrawl
     ++ lib.optional (!(allAssertionsPass firecrawlValid)) "firecrawl valid config must pass assertions"
+    ++ lib.optional (
+      !(firecrawlValidPgUser.ensureDBOwnership or false)
+    ) "firecrawl must set ensureDBOwnership when postgresql.user == database"
+    ++ lib.optional (
+      !(allAssertionsPass firecrawlCustomPgUser) || firecrawlDiffDbUser ? ensureDBOwnership
+    ) "firecrawl must allow user != database without ensureDBOwnership"
     ++ lib.optional (!(allAssertionsPass firecrawlNullLogLevel)) "firecrawl must allow null logLevel"
     ++ lib.optional (
       !(evalFails firecrawlBadLogLevel.config.services.firecrawl.logLevel)
     ) "firecrawl must reject invalid logLevel enum values"
     ++ lib.optional (
-      !(hasFailedAssertion "postgresql.user" firecrawlBadPgUser)
+      !(evalFails firecrawlBadPgUser.config.services.firecrawl.postgresql.user)
     ) "firecrawl must reject unsafe SQL identifier in postgresql.user"
+    ++ lib.optional (
+      !(hasFailedAssertion "privileged" firecrawlPrivilegedUser)
+    ) "firecrawl must reject privileged system accounts"
     ++ lib.optional (
       !(hasFailedAssertion "module-owned environment keys" firecrawlOwnedEnvOverride)
     ) "firecrawl must reject overrides of module-owned environment keys"
+    ++ lib.optional (
+      !(hasFailedAssertion "TEST_SUITE_SELF_HOSTED" firecrawlUnsafeTestEnvOverride)
+    ) "firecrawl must reject TEST_SUITE_SELF_HOSTED override in environment"
     ++ lib.optional (
       !(evalFails firecrawlBadPublicUrl.config.services.firecrawl.publicUrl)
     ) "firecrawl must reject publicUrl containing scheme or invalid characters"
     ++ lib.optional (
       !(evalFails firecrawlBadRedisUrl.config.services.firecrawl.redis.url)
     ) "firecrawl must reject non-redis:// external Redis URL"
+    ++ lib.optional (
+      !(hasFailedAssertion "peer authentication" firecrawlPeerAuthMismatch)
+    ) "firecrawl must reject Unix-socket postgresql.user != user mismatch"
+    ++ lib.optional (
+      !(allAssertionsPass firecrawlTcpValidIpv4)
+      || !(lib.hasInfix "127.0.0.1/32 trust" firecrawlTcpIpv4Auth)
+    ) "firecrawl must accept IPv4 loopback TCP PostgreSQL with /32 trust"
+    ++ lib.optional (
+      !(allAssertionsPass firecrawlTcpValidIpv6) || !(lib.hasInfix "::1/128 trust" firecrawlTcpIpv6Auth)
+    ) "firecrawl must accept IPv6 loopback TCP PostgreSQL with /128 trust"
+    ++ lib.optional (
+      !(hasFailedAssertion "loopback IP literal" firecrawlTcpInvalidLocalhost)
+    ) "firecrawl must reject localhost in TCP PostgreSQL mode"
+    ++ lib.optional (
+      !(hasFailedAssertion "loopback IP literal" firecrawlTcpInvalidWildcard)
+    ) "firecrawl must reject 0.0.0.0 in TCP PostgreSQL mode"
+    ++ lib.optional (
+      !(allAssertionsPass firecrawlCredentialsValid)
+      || firecrawlCredSvc.serviceConfig ? EnvironmentFile
+      || builtins.length firecrawlCredSvc.serviceConfig.LoadCredential != 4
+      || firecrawlCredSvc.environment ? POSTGRES_HOST
+    ) "firecrawl must load credentialEnvFiles and *UrlFile via LoadCredential"
+    ++ lib.optional (
+      !(allAssertionsPass firecrawlAllowLocalWebhooksTrue)
+      || (firecrawlLocalWhEnv.ALLOW_LOCAL_WEBHOOKS or null) != "true"
+    ) "firecrawl must emit ALLOW_LOCAL_WEBHOOKS=true when allowLocalWebhooks is enabled"
+    ++ lib.optional (
+      !(hasFailedAssertion "pairwise disjoint" firecrawlPortCollision)
+    ) "firecrawl must reject colliding active local listener ports"
+    ++ lib.optional (
+      !(allAssertionsPass firecrawlExtractDisabled)
+      || firecrawlExtractDisabled.config.systemd.services ? firecrawl-extract-worker
+    ) "firecrawl must omit extract worker and exclude its port when disabled"
+    ++ lib.optional (
+      !(hasFailedAssertion "Exactly one of services.firecrawl.redis" firecrawlXorRedisBoth)
+    ) "firecrawl must reject redis.enable together with redis.url"
+    ++ lib.optional (
+      !(hasFailedAssertion "Exactly one of services.firecrawl.postgresql" firecrawlXorPgNone)
+    ) "firecrawl must reject disabled postgresql without url or urlFile"
+    ++ lib.optional (
+      !(hasFailedAssertion "Exactly one of services.firecrawl.rabbitmq" firecrawlXorRabbitBoth)
+    ) "firecrawl must reject rabbitmq.url together with rabbitmq.urlFile"
     # hindsight
     ++ lib.optional (
       !(allAssertionsPass hindsightValidDefault)
@@ -968,10 +1263,42 @@ let
     dataset = "zsafe/backups";
     mountpoint = "/mnt/backups";
   };
+  backupTargetValidScript =
+    backupTargetValid.config.systemd.services.syncoid-permissions.script or "";
+  backupTargetValidSshCfg = backupTargetValid.config.services.openssh.extraConfig or "";
+  sanoidHealthScript = backupTargetValid.config.systemd.services.sanoid-health.script or "";
+  backupTargetSourcesValid = evalBackupTarget {
+    dataset = "zsafe/backups";
+    mountpoint = "/mnt/backups";
+    sources = {
+      hadrianus = {
+        sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestA syncoid@hadrianus" ];
+        from = "100.103.78.39";
+      };
+      trajanus = {
+        sshPublicKeys = [ "restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestB syncoid@trajanus" ];
+        allowDestroy = true;
+      };
+    };
+  };
+  backupTargetSourcesScript =
+    backupTargetSourcesValid.config.systemd.services.syncoid-permissions.script or "";
+  backupTargetMixedValid = evalBackupTarget {
+    dataset = "zsafe/backups";
+    mountpoint = "/mnt/backups";
+    sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestLegacy syncoid@legacy" ];
+    sources.hadrianus = {
+      sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestA syncoid@hadrianus" ];
+    };
+  };
   backupTargetQuoted = evalBackupTarget {
     sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest syncoid@source" ];
-    dataset = "zsafe/my backups";
+    dataset = "zsafe/backups";
     mountpoint = "/mnt/my backups";
+  };
+  backupTargetSpacesDataset = evalBackupTarget {
+    sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest syncoid@source" ];
+    dataset = "zsafe/my backups";
   };
   backupTargetNoKeys = evalBackupTarget { };
   backupTargetEmptyDataset = evalBackupTarget {
@@ -982,13 +1309,75 @@ let
     sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest syncoid@source" ];
     mountpoint = "mnt/backups";
   };
+  backupTargetSourceEmptyKeys = evalBackupTarget {
+    sources.alpha.sshPublicKeys = [ ];
+  };
+  backupTargetSourceBadName = evalBackupTarget {
+    sources."BadName".sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest a@b" ];
+  };
+  backupTargetSourceOutsideRoot = evalBackupTarget {
+    sources.alpha = {
+      sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest a@b" ];
+      dataset = "other/alpha";
+    };
+  };
+  backupTargetSourceDuplicateDataset = evalBackupTarget {
+    sources = {
+      alpha = {
+        sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestA a@b" ];
+        dataset = "zsafe/backups/raw/shared";
+      };
+      beta = {
+        sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestB b@b" ];
+        dataset = "zsafe/backups/raw/shared";
+      };
+    };
+  };
+  backupTargetSourceNestedDataset = evalBackupTarget {
+    sources = {
+      alpha = {
+        sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestA a@b" ];
+        dataset = "zsafe/backups/raw/alpha";
+      };
+      beta = {
+        sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestB b@b" ];
+        dataset = "zsafe/backups/raw/alpha/sub";
+      };
+    };
+  };
+  backupTargetSourceBadFrom = evalBackupTarget {
+    sources.alpha = {
+      sshPublicKeys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest a@b" ];
+      from = ''10.0.0.1",command="sh'';
+    };
+  };
   backupTargetQuotedScript =
     backupTargetQuoted.config.systemd.services.syncoid-permissions.script or "";
   piusBackupTargetScript = hosts.pius.config.systemd.services.syncoid-permissions.script or "";
 
   # backupSource fixtures
   backupSourceNetworkd = evalBackupSource { networkManagerEnable = false; };
+  backupSourceNetworkdArgs = backupSourceNetworkd.config.services.syncoid.commonArgs or [ ];
   backupSourceNetworkManager = evalBackupSource { networkManagerEnable = true; };
+  backupSourceHardenedOpts = evalBackupSource {
+    failureNotifyUnit = "zfs-failure-notify@%n.service";
+    sourceCfg = {
+      compress = "zstd-fast";
+      noRollback = true;
+      useHold = true;
+      sshOptions = [
+        "BatchMode=yes"
+        "ConnectTimeout=5"
+      ];
+      datasets = lib.mkForce {
+        "zroot/single" = {
+          target = "syncoid-host@backup:zsafe/backups/raw/host/single";
+          recursive = false;
+        };
+      };
+    };
+  };
+  backupSourceHardenedArgs = backupSourceHardenedOpts.config.services.syncoid.commonArgs or [ ];
   backupSourceEmptyDatasets = evalBackupSource {
     sourceCfg.datasets = lib.mkForce { };
   };
@@ -1010,8 +1399,72 @@ let
   backupSourceBadSendOpts = evalBackupSource {
     sourceCfg.datasets."zroot/safe".sendOptions = "w; rm -rf /";
   };
+  backupSourceBadRecvOpts = evalBackupSource {
+    sourceCfg.datasets."zroot/safe".recvOptions = "o canmount=noauto; rm -rf /";
+  };
+  backupSourceBadCompress = evalBackupSource {
+    sourceCfg.compress = "bzip2";
+  };
   trajanusSyncoidUnit = hosts.trajanus.config.systemd.units."syncoid-zroot-safe.service".text or "";
   hadrianusSyncoidUnit = hosts.hadrianus.config.systemd.units."syncoid-zroot-safe.service".text or "";
+
+  # zfs/common fixtures
+  zfsCommonDefault = evalZfsCommon { };
+  zfsCommonValid = evalZfsCommon {
+    cjv.zfs.datasetProperties."zdata/models" = {
+      recordsize = "1M";
+      compression = "off";
+      atime = "off";
+      primarycache = "metadata";
+      "org.example:note" = "hello world";
+    };
+  };
+  zfsCommonTuningScript = zfsCommonValid.config.systemd.services.zfs-dataset-tuning.script or "";
+  zfsCommonPoolOnly = evalZfsCommon {
+    cjv.zfs.datasetProperties."zroot".atime = "off";
+  };
+  zfsCommonBadDataset = evalZfsCommon {
+    cjv.zfs.datasetProperties."zroot/safe; rm -rf /".atime = "off";
+  };
+  zfsCommonBadProp = evalZfsCommon {
+    cjv.zfs.datasetProperties."zroot/safe"."BadProp" = "off";
+  };
+  zfsCommonBadPropAssign = evalZfsCommon {
+    cjv.zfs.datasetProperties."zroot/safe"."atime=off" = "off";
+  };
+  zfsCommonEmptyPropVal = evalZfsCommon {
+    cjv.zfs.datasetProperties."zroot/safe".atime = "";
+  };
+
+  # impermanence/cache fixtures
+  cacheDisabled = evalImpermanenceCache {
+    directories = [ "/var/log/journal" ];
+    files = [ "/var/log/wtmp" ];
+  };
+  cacheEnabled = evalImpermanenceCache {
+    enable = true;
+    dataset = "zlocal/cache";
+    directories = [ "/var/log/journal" ];
+    files = [ "/var/log/wtmp" ];
+  };
+  cacheEnabledNoDataset = evalImpermanenceCache {
+    enable = true;
+  };
+  cachePersistMountpoint = evalImpermanenceCache {
+    enable = true;
+    dataset = "zlocal/cache";
+    mountpoint = "/persist";
+  };
+  cachePersistMountpointSlash = evalImpermanenceCache {
+    mountpoint = "/persist/";
+  };
+  cachePoolOnlyDataset = evalImpermanenceCache {
+    enable = true;
+    dataset = "zlocal";
+  };
+  cacheRelMountpoint = evalImpermanenceCache {
+    mountpoint = "cache";
+  };
 
   # home-assistant fixtures
   haValid = evalHomeAssistant { };
@@ -1120,18 +1573,137 @@ let
       !(allAssertionsPass backupTargetValid)
     ) "backupTarget valid config must pass assertions"
     ++ lib.optional (
-      !(lib.hasInfix "'zsafe/my backups'" backupTargetQuotedScript)
+      !(lib.hasPrefix "restrict ssh-ed25519 " (
+        builtins.head (backupTargetValid.config.users.users.syncoid.openssh.authorizedKeys.keys or [ "" ])
+      ))
+    ) "backupTarget must prefix legacy syncoid authorized_keys with restrict"
+    ++ lib.optional (
+      !(lib.hasInfix "PermitUserEnvironment no" backupTargetValidSshCfg)
+      || !(lib.hasInfix "Match User syncoid*" backupTargetValidSshCfg)
+      || !(lib.hasInfix "AllowTcpForwarding no" backupTargetValidSshCfg)
+      || !(lib.hasInfix "AllowAgentForwarding no" backupTargetValidSshCfg)
+      || !(lib.hasInfix "PermitTTY no" backupTargetValidSshCfg)
+      || !(lib.hasInfix "X11Forwarding no" backupTargetValidSshCfg)
+      || !(lib.hasInfix "AllowStreamLocalForwarding no" backupTargetValidSshCfg)
+      || !(lib.hasInfix "PermitTunnel no" backupTargetValidSshCfg)
+    ) "backupTarget must lock down SSH via PermitUserEnvironment no and Match User syncoid*"
+    ++
+      lib.optional
+        (
+          lib.hasInfix ",send" backupTargetValidScript
+          || lib.hasInfix " send" backupTargetValidScript
+          || (backupTargetValid.config.services.sanoid.interval or "") != "*-*-* *:30:00"
+          || !(backupTargetValid.config.services.sanoid.datasets."zsafe/backups".recursive or false)
+          || !(backupTargetValid.config.services.sanoid.datasets."zsafe/backups".process_children_only
+            or false
+          )
+          || (backupTargetValid.config.services.sanoid.templates.backup.frequently or null) != 0
+        )
+        "backupTarget legacy mode must omit send delegation, stagger sanoid interval, and monitor root dataset with recursive + process_children_only"
+    ++
+      lib.optional
+        (
+          !(lib.hasInfix "|| rc=$?" sanoidHealthScript)
+          || lib.hasInfix "if ! " sanoidHealthScript
+          || !(lib.hasInfix "--monitor-health" sanoidHealthScript)
+          || !(lib.hasInfix "--monitor-capacity" sanoidHealthScript)
+          || !(lib.hasInfix "--monitor-snapshots" sanoidHealthScript)
+        )
+        "sanoid-health.service must capture real non-zero exit codes via '|| rc=$?' (never 'if ! ') across all three monitor checks"
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass backupTargetSourcesValid)
+          || backupTargetSourcesValid.config.users.users ? syncoid
+          || !(backupTargetSourcesValid.config.users.users ? "syncoid-hadrianus")
+          || !(backupTargetSourcesValid.config.users.users ? "syncoid-trajanus")
+          || !(lib.hasPrefix ''restrict,from="100.103.78.39" ssh-ed25519 '' (
+            builtins.head (
+              backupTargetSourcesValid.config.users.users."syncoid-hadrianus".openssh.authorizedKeys.keys
+                or [ "" ]
+            )
+          ))
+          ||
+            (builtins.head (
+              backupTargetSourcesValid.config.users.users."syncoid-trajanus".openssh.authorizedKeys.keys or [ "" ]
+            )) != "restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestB syncoid@trajanus"
+          || !(builtins.elem "/var/lib/syncoid-hadrianus" (
+            backupTargetSourcesValid.config.environment.persistence."/persist".directories or [ ]
+          ))
+          || !(builtins.elem "/var/lib/syncoid-trajanus" (
+            backupTargetSourcesValid.config.environment.persistence."/persist".directories or [ ]
+          ))
+          || !(lib.hasInfix "syncoid-hadrianus canmount,change-key,compression,create,hold,mount,mountpoint,receive,release,rollback zsafe/backups/raw/hadrianus" backupTargetSourcesScript)
+          || !(lib.hasInfix "syncoid-trajanus canmount,change-key,compression,create,hold,mount,mountpoint,receive,release,rollback,destroy,snapshot zsafe/backups/raw/trajanus" backupTargetSourcesScript)
+          || lib.hasInfix ",send" backupTargetSourcesScript
+          || backupTargetSourcesValid.config.services.sanoid.datasets ? "zsafe/backups"
+          || backupTargetSourcesValid.config.services.sanoid.datasets ? "zsafe/backups/raw"
+          || !(backupTargetSourcesValid.config.services.sanoid.datasets."zsafe/backups/raw/hadrianus".recursive
+            or false
+          )
+          || !(backupTargetSourcesValid.config.services.sanoid.datasets."zsafe/backups/raw/hadrianus".process_children_only
+            or false
+          )
+          || !(backupTargetSourcesValid.config.services.sanoid.datasets."zsafe/backups/raw/trajanus".recursive
+            or false
+          )
+          || !(backupTargetSourcesValid.config.services.sanoid.datasets."zsafe/backups/raw/trajanus".process_children_only
+            or false
+          )
+        )
+        "backupTarget pure sources mode must create scoped syncoid-<name> users, restrict+from keys, least-privilege delegations without send, and monitor only each src.dataset with recursive + process_children_only (omitting root dataset)"
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass backupTargetMixedValid)
+          || !(backupTargetMixedValid.config.users.users ? syncoid)
+          || !(backupTargetMixedValid.config.users.users ? "syncoid-hadrianus")
+          || !(backupTargetMixedValid.config.services.sanoid.datasets."zsafe/backups".recursive or false)
+          || !(backupTargetMixedValid.config.services.sanoid.datasets."zsafe/backups".process_children_only
+            or false
+          )
+          || !(backupTargetMixedValid.config.services.sanoid.datasets."zsafe/backups/raw".process_children_only
+            or false
+          )
+          || !(backupTargetMixedValid.config.services.sanoid.datasets."zsafe/backups/raw/hadrianus".process_children_only
+            or false
+          )
+        )
+        "backupTarget mixed legacy+sources mode must monitor root dataset recursively while marking intermediate and source containers process_children_only"
+    ++ lib.optional (
+      !(lib.hasInfix "zsafe/backups" backupTargetQuotedScript)
       || !(lib.hasInfix "'/mnt/my backups'" backupTargetQuotedScript)
     ) "backupTarget syncoid-permissions script must shell-quote dataset and mountpoint"
     ++ lib.optional (
+      !(evalFails backupTargetSpacesDataset.config.services.zfsBackup.target.dataset)
+    ) "backupTarget must reject spaces in dataset"
+    ++ lib.optional (
       !(hasFailedAssertion "sshPublicKeys" backupTargetNoKeys)
-    ) "backupTarget must reject empty sshPublicKeys"
+    ) "backupTarget must reject empty sshPublicKeys and sources"
     ++ lib.optional (
       !(evalFails backupTargetEmptyDataset.config.services.zfsBackup.target.dataset)
     ) "backupTarget must reject empty dataset"
     ++ lib.optional (
       !(evalFails backupTargetRelativeMountpoint.config.services.zfsBackup.target.mountpoint)
     ) "backupTarget must reject relative mountpoint"
+    ++ lib.optional (
+      !(hasFailedAssertion "sshPublicKeys" backupTargetSourceEmptyKeys)
+    ) "backupTarget must reject per-source entry with empty sshPublicKeys"
+    ++ lib.optional (
+      !(hasFailedAssertion "source name" backupTargetSourceBadName)
+    ) "backupTarget must reject invalid per-source name"
+    ++ lib.optional (
+      !(hasFailedAssertion "must be under" backupTargetSourceOutsideRoot)
+    ) "backupTarget must reject per-source dataset outside target root"
+    ++ lib.optional (
+      !(hasFailedAssertion "distinct" backupTargetSourceDuplicateDataset)
+    ) "backupTarget must reject duplicate per-source datasets"
+    ++ lib.optional (
+      !(hasFailedAssertion "must not nest" backupTargetSourceNestedDataset)
+    ) "backupTarget must reject nested per-source datasets"
+    ++ lib.optional (
+      !(hasFailedAssertion "from" backupTargetSourceBadFrom)
+    ) "backupTarget must reject unsafe characters in per-source from pattern"
     ++ lib.optional (
       !(lib.hasInfix "zsafe/backups" piusBackupTargetScript)
       || !(lib.hasInfix "/mnt/backups" piusBackupTargetScript)
@@ -1140,6 +1712,33 @@ let
     ++ lib.optional (
       !(allAssertionsPass backupSourceNetworkd)
     ) "backupSource on networkd host must pass assertions"
+    ++
+      lib.optional
+        (
+          backupSourceNetworkd.config.services.zfsBackup.source.snapshotMode != "existing"
+          || backupSourceNetworkd.config.services.zfsBackup.source.interval != "*-*-* *:05:00"
+          || backupSourceNetworkd.config.services.zfsBackup.source.noResume != false
+          || backupSourceNetworkd.config.services.zfsBackup.source.noStream != false
+          || backupSourceNetworkd.config.services.zfsBackup.source.noRollback != false
+          || backupSourceNetworkd.config.services.zfsBackup.source.useHold != false
+          || backupSourceNetworkd.config.services.zfsBackup.source.compress != "none"
+          ||
+            backupSourceNetworkd.config.services.zfsBackup.source.datasets."zroot/safe".recvOptions
+            != "o canmount=noauto"
+          || !(builtins.elem "--compress=none" backupSourceNetworkdArgs)
+          || !(builtins.elem "--no-sync-snap" backupSourceNetworkdArgs)
+          || !(builtins.elem "--sshoption=BatchMode=yes" backupSourceNetworkdArgs)
+          || !(builtins.elem "--sshoption=ConnectTimeout=15" backupSourceNetworkdArgs)
+          || !(builtins.elem "--sshoption=ServerAliveInterval=30" backupSourceNetworkdArgs)
+          || !(builtins.elem "--sshoption=ServerAliveCountMax=3" backupSourceNetworkdArgs)
+          || builtins.elem "--no-stream" backupSourceNetworkdArgs
+          || builtins.elem "--no-resume" backupSourceNetworkdArgs
+          || builtins.elem "--no-rollback" backupSourceNetworkdArgs
+          || builtins.elem "--use-hold" backupSourceNetworkdArgs
+          || (backupSourceNetworkd.config.services.sanoid.datasets."zroot/safe".recursive or null) != "zfs"
+          || (backupSourceNetworkd.config.services.sanoid.templates.default.frequently or null) != 0
+        )
+        "backupSource defaults must enable existing/resumable/streaming/compress=none, dashless recvOptions, sshOptions, and atomic recursive = \"zfs\""
     ++ lib.optional (
       backupSourceNetworkd.config.systemd.services ? "syncoid-zroot-safe"
     ) "backupSource must not wire nmcli ExecCondition when networking.networkmanager.enable is false"
@@ -1154,6 +1753,30 @@ let
         )
       ))
     ) "backupSource must wire is-metered ExecCondition when networking.networkmanager.enable is true"
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass backupSourceHardenedOpts)
+          || !(builtins.elem "--compress=zstd-fast" backupSourceHardenedArgs)
+          || !(builtins.elem "--no-rollback" backupSourceHardenedArgs)
+          || !(builtins.elem "--use-hold" backupSourceHardenedArgs)
+          || !(builtins.elem "--sshoption=ConnectTimeout=5" backupSourceHardenedArgs)
+          ||
+            (backupSourceHardenedOpts.config.services.sanoid.datasets."zroot/single".recursive or null) != false
+          ||
+            (backupSourceHardenedOpts.config.services.syncoid.service.onFailure or [ ]) != [
+              "zfs-failure-notify@%n.service"
+            ]
+          ||
+            (backupSourceHardenedOpts.config.systemd.services.sanoid.onFailure or [ ]) != [
+              "zfs-failure-notify@%n.service"
+            ]
+          ||
+            (backupSourceHardenedOpts.config.systemd.services.sanoid-health.onFailure or [ ]) != [
+              "zfs-failure-notify@%n.service"
+            ]
+        )
+        "backupSource must wire compress/noRollback/useHold/sshOptions, non-recursive sanoid false, and onFailure hooks"
     ++ lib.optional (
       !(hasFailedAssertion "datasets" backupSourceEmptyDatasets)
     ) "backupSource must reject empty datasets"
@@ -1172,6 +1795,14 @@ let
       )
     ) "backupSource must reject shell metacharacters in sendOptions"
     ++ lib.optional (
+      !(evalFails
+        backupSourceBadRecvOpts.config.services.zfsBackup.source.datasets."zroot/safe".recvOptions
+      )
+    ) "backupSource must reject shell metacharacters in recvOptions"
+    ++ lib.optional (
+      !(evalFails backupSourceBadCompress.config.services.zfsBackup.source.compress)
+    ) "backupSource must reject unsupported compress enum values"
+    ++ lib.optional (
       hosts.trajanus.config.networking.networkmanager.enable != false
     ) "hosts.trajanus must keep networking.networkmanager.enable = false"
     ++ lib.optional (
@@ -1187,6 +1818,93 @@ let
           lib.hasInfix "networkmanager" hadrianusSyncoidUnit || lib.hasInfix "is-metered" hadrianusSyncoidUnit
         )
         "hosts.hadrianus syncoid-zroot-safe.service must not reference networkmanager when networkmanager is disabled"
+    # zfs/common
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass zfsCommonDefault)
+          || zfsCommonDefault.config.boot.zfs.forceImportRoot != false
+          || zfsCommonDefault.config.services.zfs.autoScrub.enable != true
+          || zfsCommonDefault.config.systemd.services ? zfs-dataset-tuning
+        )
+        "zfs/common default must set forceImportRoot = false, autoScrub = true, and omit zfs-dataset-tuning when datasetProperties is empty"
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass zfsCommonValid)
+          || !(zfsCommonValid.config.systemd.services ? zfs-dataset-tuning)
+          || !(lib.hasInfix "/run/booted-system/sw/bin/zfs" zfsCommonTuningScript)
+          || !(lib.hasInfix "zdata/models" zfsCommonTuningScript)
+          || !(lib.hasInfix "recordsize=1M" zfsCommonTuningScript)
+          || !(lib.hasInfix "compression=off" zfsCommonTuningScript)
+          || !(lib.hasInfix "atime=off" zfsCommonTuningScript)
+          || !(lib.hasInfix "org.example:note='hello world'" zfsCommonTuningScript)
+        )
+        "zfs/common datasetProperties must pass assertions and emit shell-quoted zfs-dataset-tuning script"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid dataset name" zfsCommonPoolOnly)
+    ) "zfs/common must reject pool-only dataset name in datasetProperties"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid dataset name" zfsCommonBadDataset)
+    ) "zfs/common must reject unsafe dataset name in datasetProperties"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid property name" zfsCommonBadProp)
+    ) "zfs/common must reject uppercase/invalid property name in datasetProperties"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid property name" zfsCommonBadPropAssign)
+    ) "zfs/common must reject '=' in property name in datasetProperties"
+    ++ lib.optional (
+      !(evalFails zfsCommonEmptyPropVal.config.cjv.zfs.datasetProperties."zroot/safe".atime)
+    ) "zfs/common must reject empty property value in datasetProperties"
+    # impermanence/cache
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass cacheDisabled)
+          ||
+            (cacheDisabled.config.environment.persistence."/persist".directories or [ ]) != [
+              "/var/log/journal"
+            ]
+          || (cacheDisabled.config.environment.persistence."/persist".files or [ ]) != [ "/var/log/wtmp" ]
+          || cacheDisabled.config.fileSystems ? "/cache"
+          || cacheDisabled.config.system.preSwitchChecks ? checkImpermanenceCacheDataset
+        )
+        "impermanence/cache enable = false must fall back to /persist without /cache mount or preSwitchCheck"
+    ++
+      lib.optional
+        (
+          !(allAssertionsPass cacheEnabled)
+          || (cacheEnabled.config.fileSystems."/cache".device or "") != "zlocal/cache"
+          || (cacheEnabled.config.fileSystems."/cache".fsType or "") != "zfs"
+          || !(cacheEnabled.config.fileSystems."/cache".neededForBoot or false)
+          || !(cacheEnabled.config.environment.persistence."/cache".hideMounts or false)
+          ||
+            (cacheEnabled.config.environment.persistence."/cache".directories or [ ]) != [
+              "/var/log/journal"
+            ]
+          || (cacheEnabled.config.environment.persistence."/cache".files or [ ]) != [ "/var/log/wtmp" ]
+          || cacheEnabled.config.environment.persistence ? "/persist"
+          || !(cacheEnabled.config.system.preSwitchChecks ? checkImpermanenceCacheDataset)
+          || !(lib.hasInfix "zfs create -o mountpoint=/cache -o atime=off -o compression=lz4 zlocal/cache" (
+            cacheEnabled.config.system.preSwitchChecks.checkImpermanenceCacheDataset or ""
+          ))
+        )
+        "impermanence/cache enable = true must declare neededForBoot /cache mount, separate persistence tier, and preSwitchCheck"
+    ++ lib.optional (
+      !(hasFailedAssertion "dataset must be set" cacheEnabledNoDataset)
+    ) "impermanence/cache must reject enable = true when dataset is null"
+    ++ lib.optional (
+      !(hasFailedAssertion "/persist" cachePersistMountpoint)
+    ) "impermanence/cache must reject mountpoint = \"/persist\""
+    ++ lib.optional (
+      !(hasFailedAssertion "/persist" cachePersistMountpointSlash)
+    ) "impermanence/cache must reject mountpoint = \"/persist/\""
+    ++ lib.optional (
+      !(evalFails cachePoolOnlyDataset.config.cjv.impermanence.cache.dataset)
+    ) "impermanence/cache must reject pool-only dataset"
+    ++ lib.optional (
+      !(evalFails cacheRelMountpoint.config.cjv.impermanence.cache.mountpoint)
+    ) "impermanence/cache must reject relative mountpoint"
     # home-assistant
     ++ lib.optional (!(allAssertionsPass haValid)) "home-assistant default config must pass assertions"
     ++ lib.optional (
@@ -1247,8 +1965,8 @@ let
       (sambaValid.config.services.samba.settings.global."hosts deny" or "") != "ALL"
     ) "samba must set hosts deny = ALL to cover IPv6"
     ++ lib.optional (
-      !(lib.hasInfix "quota=2T zsafe/timemachine" sambaQuotaScript)
-    ) "samba zfs-timemachine-quota script must set quota on timeMachineDataset"
+      !(lib.hasInfix "recordsize=1M compression=off atime=off primarycache=metadata quota=2T zsafe/timemachine" sambaQuotaScript)
+    ) "samba zfs-timemachine-quota script must set tuning properties and quota on timeMachineDataset"
     ++ lib.optional (
       !(evalFails sambaBadDataset.config.cjv.storage.pius.samba.privateDataset)
     ) "samba must reject pool-only ZFS dataset"

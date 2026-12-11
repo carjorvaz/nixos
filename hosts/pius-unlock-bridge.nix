@@ -1,4 +1,5 @@
 {
+  config,
   inputs,
   lib,
   modulesPath,
@@ -37,14 +38,43 @@ let
 in
 {
   imports = [
-    (modulesPath + "/installer/sd-card/sd-image-raspberrypi.nix")
+    # Inline the Pi 1 firmware/extlinux portion of sd-image-raspberrypi.nix
+    # because NixOS 26.11 removed linux_rpi1 while that upstream module still
+    # evaluates pkgs.linuxKernel.packages.linux_rpi1 unconditionally.
+    (modulesPath + "/profiles/base.nix")
+    (modulesPath + "/installer/sd-card/sd-image.nix")
     "${self}/profiles/nixos/serial.nix"
   ];
 
   nixpkgs.hostPlatform = lib.mkDefault lib.systems.examples.raspberryPi;
 
   image.baseName = "nixos-pius-unlock-bridge-rpi1";
-  sdImage.compressImage = true;
+  sdImage = {
+    compressImage = true;
+    populateFirmwareCommands =
+      let
+        configTxt = pkgs.writeText "config.txt" ''
+          enable_uart=1
+          avoid_warnings=1
+
+          [pi0]
+          kernel=u-boot-rpi0.bin
+
+          [pi1]
+          kernel=u-boot-rpi1.bin
+        '';
+      in
+      ''
+        (cd ${pkgs.raspberrypifw}/share/raspberrypi/boot && cp bootcode.bin fixup*.dat start*.elf *.dtb $NIX_BUILD_TOP/firmware/)
+        cp ${pkgs.ubootRaspberryPiZero}/u-boot.bin firmware/u-boot-rpi0.bin
+        cp ${pkgs.ubootRaspberryPi}/u-boot.bin firmware/u-boot-rpi1.bin
+        cp ${configTxt} firmware/config.txt
+      '';
+    populateRootCommands = ''
+      mkdir -p ./files/boot
+      ${config.boot.loader.generic-extlinux-compatible.populateCmd} -c ${config.system.build.toplevel} -d ./files/boot
+    '';
+  };
 
   hardware = {
     enableRedistributableFirmware = lib.mkForce false;
@@ -53,8 +83,12 @@ in
   };
 
   boot = {
-    # The nixpkgs Raspberry Pi SD-image module still defaults to
-    # pkgs.linuxKernel.packages.linux_rpi1, which emits a deprecation warning.
+    loader = {
+      grub.enable = false;
+      generic-extlinux-compatible.enable = true;
+    };
+    consoleLogLevel = lib.mkDefault 7;
+
     # Use nixos-hardware's maintained Raspberry Pi kernel expression directly;
     # nixos-hardware does not expose a Raspberry Pi 1 NixOS module.
     kernelPackages = lib.mkForce (
@@ -200,10 +234,10 @@ in
       useRoutingFeatures = "client";
     };
 
-    journald.extraConfig = ''
-      SystemMaxUse=50M
-      RuntimeMaxUse=10M
-    '';
+    journald.settings.Journal = {
+      SystemMaxUse = "50M";
+      RuntimeMaxUse = "10M";
+    };
   };
 
   systemd = {

@@ -16,7 +16,8 @@
       "*.trajanus.vaz.ovh"
     ];
     dnsProvider = "ovh";
-    dnsPropagationCheck = true;
+    dnsAuthoritativePropagationCheck = true;
+    dnsRecursivePropagationCheck = true;
     environmentFile = config.age.secrets.ovh.path;
   };
 

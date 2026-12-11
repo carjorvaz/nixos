@@ -1,6 +1,10 @@
 { config, ... }:
 
 {
+  imports = [
+    ./impermanence/cache.nix
+  ];
+
   # Imported only by the public edge (hadrianus). Servers that are not
   # reachable from the internet do not run fail2ban: their only clients are
   # LAN/tailnet, which are ignored anyway.
@@ -85,7 +89,7 @@
   };
 
   # Keep bans and the increment state across the ZFS root rollback.
-  environment.persistence."/persist".directories = [
+  cjv.impermanence.cache.directories = [
     "/var/lib/fail2ban"
     "/var/log/fail2ban"
   ];

@@ -1,6 +1,22 @@
-{ lib, ... }:
 {
-  environment.persistence."/persist".files = [
+  config,
+  lib,
+  ...
+}:
+
+let
+  cacheRoot =
+    if config.cjv.impermanence.cache.enable then
+      lib.removeSuffix "/" config.cjv.impermanence.cache.mountpoint
+    else
+      "/persist";
+in
+{
+  imports = [
+    ./cache.nix
+  ];
+
+  cjv.impermanence.cache.files = [
     "/var/log/wtmp"
     "/var/log/btmp"
   ];
@@ -13,7 +29,7 @@
       text = ''
         seed_login_record() {
           local file="$1"
-          local target="/persist$file"
+          local target=${lib.escapeShellArg cacheRoot}"$file"
 
           if [ -e "$file" ] && [ ! -e "$target" ]; then
             cp -a "$file" "$target"

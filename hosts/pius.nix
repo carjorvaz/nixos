@@ -134,13 +134,22 @@ in
       # ~61.6 GiB of this 62.6 GiB host. oomd's candidate list cannot see
       # ARC, so cap it and leave real headroom for services.
       "zfs.zfs_arc_max=34359738368"
+      # Cap dirty ZFS writeback at 1 GiB to smooth HDD mirror TXG flushes.
+      "zfs.zfs_dirty_data_max=1073741824"
     ];
 
     # As a Tailscale exit node, pius enables IPv6 forwarding. Linux only accepts
     # IPv6 router advertisements on forwarding interfaces when accept_ra=2.
     # Without this, pius sees the LAN router but never installs its global IPv6
     # address or default route.
-    kernel.sysctl."net.ipv6.conf.wlan0.accept_ra" = 2;
+    kernel.sysctl = {
+      "net.ipv6.conf.wlan0.accept_ra" = 2;
+
+      # services.redis (pulled in by Nextcloud and Firecrawl) sets this to 1,
+      # which lets the kernel overcommit blindly and conflicts with zram +
+      # systemd-oomd. Restore the heuristic default.
+      "vm.overcommit_memory" = lib.mkForce 0;
+    };
   };
 
   networking = {
@@ -182,8 +191,6 @@ in
     };
   };
 
-  environment.persistence."/persist".directories = [ "/var/lib/iwd" ];
-
   # Docker's data (images/overlays; the containers' own data is on /persist
   # already) goes to /persist directly rather than through a bind, so the
   # daemon always writes the persistent copy - a bind would go stale between
@@ -193,12 +200,64 @@ in
     data-root = "/persist/var/lib/docker";
   };
 
-  environment.shellAliases = {
-    wakeNerva = "${pkgs.wol}/bin/wol 38:2c:4a:e7:e0:8c";
-    wakeCommodus = "${pkgs.wol}/bin/wol 00:68:eb:cd:f5:31";
+  environment = {
+    persistence."/persist".directories = [ "/var/lib/iwd" ];
+
+    shellAliases = {
+      wakeNerva = "${pkgs.wol}/bin/wol 38:2c:4a:e7:e0:8c";
+      wakeCommodus = "${pkgs.wol}/bin/wol 00:68:eb:cd:f5:31";
+    };
+
+    etc.aliases = {
+      mode = "0644";
+      text = ''
+        root: zfs@carjorvaz.com
+        default: zfs@carjorvaz.com
+      '';
+    };
+  };
+
+  cjv.zfs.datasetProperties = {
+    "zsafe/persist" = {
+      atime = "off";
+    };
+    "zlocal/nix" = {
+      atime = "off";
+      compression = "lz4";
+    };
+    "zsafe/samba" = {
+      atime = "off";
+    };
   };
 
   services = {
+    # Shared cluster for nextcloud, hindsight, and firecrawl on this 62.6 GiB host;
+    # pin PG 17 (PG 14 reached EOL in Nov 2026) and raise defaults above NixOS's
+    # 100-connection / 128 MB baseline without starving ARC.
+    postgresql = {
+      package = pkgs.postgresql_17;
+      settings = {
+        max_connections = 200;
+        shared_buffers = "512MB";
+        effective_cache_size = "16GB";
+        work_mem = "16MB";
+        wal_init_zero = false;
+        wal_recycle = false;
+      };
+    };
+
+    postgresqlBackup = {
+      enable = true;
+      location = "/persist/var/backup/postgresql";
+      compression = "zstd";
+      startAt = "*-*-* 03:30:00";
+    };
+
+    # STATE: Enable zsafe/persist snapshots and cjv.impermanence.cache.enable = true
+    # after splitting zsafe/media, zsafe/docker, zsafe/reddit-mirror, and
+    # zsafe/postgresql onto dedicated datasets on live disk.
+    sanoid.datasets."zsafe/samba".use_template = [ "default" ];
+
     nginx = {
       tailscaleAuth = {
         enable = true;
@@ -220,15 +279,21 @@ in
     tailscale.useRoutingFeatures = "both";
 
     # ZFS backup target configuration
-    # STATE: After first deploy, create the backup dataset:
-    #   zfs create -o mountpoint=/mnt/backups zsafe/backups
     zfsBackup.target = {
       enable = true;
-      # Add SSH public keys from source machines' syncoid users here
-      sshPublicKeys = [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJrrIpOBpX03+punCUL8ODQiqNuQ//RBdUNxIaLt+x0w syncoid@hadrianus"
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIKG4viU84jy3jZj2yvk9Esyem8pgkHGQnAHmDgTxdtK syncoid@trajanus"
-      ];
+      sources = {
+        hadrianus = {
+          sshPublicKeys = [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJrrIpOBpX03+punCUL8ODQiqNuQ//RBdUNxIaLt+x0w syncoid@hadrianus"
+          ];
+          from = "100.103.78.39";
+        };
+        trajanus = {
+          sshPublicKeys = [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIKG4viU84jy3jZj2yvk9Esyem8pgkHGQnAHmDgTxdtK syncoid@trajanus"
+          ];
+        };
+      };
     };
   };
 

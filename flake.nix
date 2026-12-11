@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
     nixpkgs-unstable.url = "github:nixos/nixpkgs/nixos-unstable";
     nixpkgs-darwin.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -39,7 +39,7 @@
     disko.inputs.nixpkgs.follows = "nixpkgs";
 
     lanzaboote = {
-      url = "github:nix-community/lanzaboote/v1.1.0";
+      url = "github:nix-community/lanzaboote/v1.2.0";
       inputs.nixpkgs.follows = "nixpkgs";
       # Upstream lanzaboote does not bind pre-commit in flake outputs.
       inputs.pre-commit.follows = "";
@@ -71,7 +71,7 @@
     };
 
     simple-nixos-mailserver = {
-      url = "gitlab:simple-nixos-mailserver/nixos-mailserver/nixos-26.05";
+      url = "gitlab:simple-nixos-mailserver/nixos-mailserver/nixos-26.11";
       inputs = {
         nixpkgs.follows = "nixpkgs";
         blobs.follows = "";
@@ -115,7 +115,6 @@
       inputs = {
         nixpkgs.follows = "nixpkgs-unstable";
         bun2nix.follows = "";
-        treefmt-nix.follows = "";
       };
     };
 
@@ -193,11 +192,14 @@
         allowUnfreePredicate =
           pkg:
           builtins.elem (inputs.nixpkgs.lib.getName pkg) [
+            "cccl"
             "cloakbrowser"
             "cloakbrowser-chromium"
             "cuda_cccl"
+            "cuda_crt"
             "cuda_cudart"
             "cuda_nvcc"
+            "cuda_nvrtc"
             "cuda_nvtx"
             "discord"
             "libcublas"
@@ -212,13 +214,16 @@
       # x86_64-linux hosts can reuse one memoized nixpkgs fixpoint instead of
       # evaluating separate nixpkgs + nixpkgs-unstable instances per host.
       hostAllowedUnfree = [
+        "cccl"
         "claude-code"
         # CUDA toolkit/runtime pieces for Beellama, NInfer and the Turing vLLM port.
         # FlashInfer's JIT also includes cuRAND headers.
         # All unfree under the same NVIDIA EULA.
         "cuda_cccl"
+        "cuda_crt"
         "cuda_cudart"
         "cuda_nvcc"
+        "cuda_nvrtc"
         "cuda_nvtx"
         "discord"
         "discord-unwrapped"
@@ -310,7 +315,6 @@
       impermanenceBaseModule = ./profiles/nixos/impermanence/base.nix;
       impermanenceLoginRecordsModule = ./profiles/nixos/impermanence/login-records.nix;
       zfsBootRollbackModule = ./profiles/nixos/impermanence/rollback-zfs-boot.nix;
-      zfsShutdownRollbackModule = ./profiles/nixos/impermanence/rollback-zfs-shutdown.nix;
 
       mkPhoneputer =
         buildPlatform:
@@ -393,7 +397,8 @@
             ./disko/base.nix
             impermanenceBaseModule
             impermanenceLoginRecordsModule
-            zfsShutdownRollbackModule
+            zfsBootRollbackModule
+            { cjv.impermanence.zfsBootRollback.rootDataset = "zroot/local/root"; }
             { _module.args.disks = [ "/dev/nvme0n1" ]; }
           ];
         };
@@ -499,6 +504,7 @@
             // (import ./checks/firecrawl.nix {
               inherit pkgs;
               lib = inputs.nixpkgs.lib;
+              pius = self.nixosConfigurations.pius;
             })
             // (import ./checks/fleet-invariants.nix {
               inherit pkgs;

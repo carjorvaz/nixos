@@ -46,7 +46,7 @@ let
 
     sensor() {
       printf '%s\n' "$sdr" \
-        | ${pkgs.gnugrep}/bin/grep -m1 -- "$1" \
+        | ${pkgs.gnugrep}/bin/grep -m1 -E -- "^[[:space:]]*$1[[:space:]]*\\|" \
         | ${pkgs.gawk}/bin/awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }'
     }
 
@@ -89,9 +89,30 @@ let
     }
 
     restore_auto() {
+      local rc=0 ch rb ok
       for ch in 1 2 3; do
-        "$ipmi" raw 0x2e 0x05 0xfd 0x19 0x00 "$ch" 0xff >/dev/null 2>&1 || true
+        ok=0
+        rb=""
+        for _ in 1 2 3; do
+          if "$ipmi" raw 0x2e 0x05 0xfd 0x19 0x00 "$ch" 0xff >/dev/null 2>&1; then
+            rb=$("$ipmi" raw 0x2e 0x05 0xfd 0x19 0x00 "$ch" 0xfe 2>/dev/null | ${pkgs.gawk}/bin/awk '{ print $NF }' || true)
+            case "$rb" in
+              [0-9a-fA-F][0-9a-fA-F])
+                if [ $(( 0x$rb & 0x80 )) -eq 0 ]; then
+                  ok=1
+                  break
+                fi
+                ;;
+            esac
+          fi
+          ${pkgs.coreutils}/bin/sleep 1
+        done
+        if [ "$ok" -ne 1 ]; then
+          "$logger" -p daemon.crit -t tiberius-fan-quiet "CRITICAL: restore_auto readback failed on PWM $ch (got '$rb')"
+          rc=1
+        fi
       done
+      return "$rc"
     }
 
     # The in-band KCS read hiccups occasionally ("unexpected ID"): retry before
@@ -100,23 +121,25 @@ let
     cpu=""
     dimm=""
     mos=""
+    inlet=""
     tries=0
     while [ "$tries" -lt 3 ]; do
       sdr=$("$ipmi" sdr 2>/dev/null || true)
       cpu=$(sensor CPU_Temp)
       dimm=$(max_dimm_sensor)
       mos=$(sensor CPU_MOS)
-      if [ -n "$cpu" ] && [ -n "$dimm" ] && [ -n "$mos" ]; then
+      inlet=$(sensor MB_Air_Inlet)
+      if [ -n "$cpu" ] && [ -n "$dimm" ] && [ -n "$mos" ] && [ -n "$inlet" ]; then
         break
       fi
       tries=$((tries + 1))
       ${pkgs.coreutils}/bin/sleep 2
     done
-    if [ -z "$cpu" ] || [ -z "$dimm" ] || [ -z "$mos" ]; then
+    if [ -z "$cpu" ] || [ -z "$dimm" ] || [ -z "$mos" ] || [ -z "$inlet" ]; then
       # Fail safe to the BMC, but do not latch: a chassis that cannot be read
       # right now must not pin the loud curve for the rest of the session.
       "$logger" -t tiberius-fan-quiet "chassis sensor read failed; restoring automatic fan control"
-      restore_auto
+      restore_auto || exit 1
       exit 0
     fi
 
@@ -125,15 +148,15 @@ let
       # Fail safe to the BMC without latching if nvidia-smi errors or times out,
       # so a wedged driver cannot silently read 0 C and pin chassis fans to 30%.
       "$logger" -t tiberius-fan-quiet "GPU temperature read failed; restoring automatic fan control"
-      restore_auto
+      restore_auto || exit 1
       exit 0
     fi
 
-    # Below BMC/Optane critical limits (DIMM 85, Optane 80+, CPU 100, VRM 110),
-    # so the manual pin cannot hide a rising thermal trend.
-    if [ "$dimm" -ge 82 ] || [ "$optane" -ge 78 ] || [ "$cpu" -ge 90 ] || [ "$mos" -ge 90 ]; then
-      "$logger" -t tiberius-fan-quiet "hot (CPU=$cpu DIMM=$dimm MOS=$mos OPTANE=$optane GPU=$gpu); restoring automatic fan control"
-      restore_auto
+    # Below BMC/Optane critical limits (DIMM 85, Optane 80+, CPU 100, VRM 110,
+    # MB_Air_Inlet #0x3b UCR 50), so the manual pin cannot hide a rising trend.
+    if [ "$dimm" -ge 82 ] || [ "$optane" -ge 78 ] || [ "$cpu" -ge 90 ] || [ "$mos" -ge 90 ] || [ "$inlet" -ge 49 ]; then
+      "$logger" -t tiberius-fan-quiet "hot (CPU=$cpu DIMM=$dimm MOS=$mos INLET=$inlet OPTANE=$optane GPU=$gpu); restoring automatic fan control"
+      restore_auto || exit 1
       ${pkgs.coreutils}/bin/echo auto > "$state"
       exit 0
     fi
@@ -145,29 +168,29 @@ let
       cur=$(${pkgs.coreutils}/bin/cat "$state" 2>/dev/null || true)
     fi
     if [ "$cur" = auto ]; then
-      if [ "$dimm" -le 74 ] && [ "$optane" -le 70 ] && [ "$cpu" -le 70 ] && [ "$mos" -le 70 ]; then
-        if [ "$dimm" -le 62 ] && [ "$optane" -le 60 ] && [ "$cpu" -le 58 ] && [ "$mos" -le 58 ] && [ "$gpu" -le 62 ]; then
+      if [ "$dimm" -le 74 ] && [ "$optane" -le 70 ] && [ "$cpu" -le 70 ] && [ "$mos" -le 70 ] && [ "$inlet" -le 44 ]; then
+        if [ "$dimm" -le 62 ] && [ "$optane" -le 60 ] && [ "$cpu" -le 58 ] && [ "$mos" -le 58 ] && [ "$inlet" -le 39 ] && [ "$gpu" -le 62 ]; then
           cur=30
-        elif [ "$dimm" -ge 75 ] || [ "$optane" -ge 72 ] || [ "$cpu" -ge 75 ] || [ "$mos" -ge 78 ] || [ "$gpu" -ge 80 ]; then
+        elif [ "$dimm" -ge 75 ] || [ "$optane" -ge 72 ] || [ "$cpu" -ge 75 ] || [ "$mos" -ge 78 ] || [ "$inlet" -ge 46 ] || [ "$gpu" -ge 80 ]; then
           cur=70
         else
           cur=50
         fi
         ${pkgs.coreutils}/bin/echo "$cur" > "$state"
-        "$logger" -t tiberius-fan-quiet "cooled (CPU=$cpu DIMM=$dimm MOS=$mos OPTANE=$optane GPU=$gpu); re-arming at ''${cur}%"
+        "$logger" -t tiberius-fan-quiet "cooled (CPU=$cpu DIMM=$dimm MOS=$mos INLET=$inlet OPTANE=$optane GPU=$gpu); re-arming at ''${cur}%"
       else
         exit 0
       fi
     fi
 
     # Three-tier hysteresis ladder: 30% cold idle, 50% warm, 70% sustained load.
-    if [ "$dimm" -ge 75 ] || [ "$optane" -ge 72 ] || [ "$cpu" -ge 75 ] || [ "$mos" -ge 78 ] || [ "$gpu" -ge 80 ]; then
+    if [ "$dimm" -ge 75 ] || [ "$optane" -ge 72 ] || [ "$cpu" -ge 75 ] || [ "$mos" -ge 78 ] || [ "$inlet" -ge 46 ] || [ "$gpu" -ge 80 ]; then
       duty=0x46 want=c6 pct=70
-    elif [ "$cur" = 70 ] && ! { [ "$dimm" -le 70 ] && [ "$optane" -le 67 ] && [ "$cpu" -le 70 ] && [ "$mos" -le 72 ] && [ "$gpu" -le 74 ]; }; then
+    elif [ "$cur" = 70 ] && ! { [ "$dimm" -le 70 ] && [ "$optane" -le 67 ] && [ "$cpu" -le 70 ] && [ "$mos" -le 72 ] && [ "$inlet" -le 43 ] && [ "$gpu" -le 74 ]; }; then
       duty=0x46 want=c6 pct=70
-    elif [ "$dimm" -ge 68 ] || [ "$optane" -ge 64 ] || [ "$cpu" -ge 65 ] || [ "$mos" -ge 65 ] || [ "$gpu" -ge 70 ]; then
+    elif [ "$dimm" -ge 68 ] || [ "$optane" -ge 64 ] || [ "$cpu" -ge 65 ] || [ "$mos" -ge 65 ] || [ "$inlet" -ge 42 ] || [ "$gpu" -ge 70 ]; then
       duty=0x32 want=b2 pct=50
-    elif [ "$dimm" -le 62 ] && [ "$optane" -le 60 ] && [ "$cpu" -le 58 ] && [ "$mos" -le 58 ] && [ "$gpu" -le 62 ]; then
+    elif [ "$dimm" -le 62 ] && [ "$optane" -le 60 ] && [ "$cpu" -le 58 ] && [ "$mos" -le 58 ] && [ "$inlet" -le 39 ] && [ "$gpu" -le 62 ]; then
       duty=0x1e want=9e pct=30
     elif [ "$cur" = 50 ]; then
       duty=0x32 want=b2 pct=50
@@ -188,7 +211,7 @@ let
           exit 1
         }
       done
-      "$logger" -t tiberius-fan-quiet "chassis fans pinned at ''${pct}% (PWM 1/2/3; CPU=$cpu DIMM=$dimm OPTANE=$optane GPU=$gpu)"
+      "$logger" -t tiberius-fan-quiet "chassis fans pinned at ''${pct}% (PWM 1/2/3; CPU=$cpu DIMM=$dimm INLET=$inlet OPTANE=$optane GPU=$gpu)"
     fi
   '';
 
@@ -351,7 +374,7 @@ let
   inferTuned = config.cjv.tiberius.inferTuned;
 
   # Rebuild turing_unlock.ko against the custom infer-tuned kernel so its
-  # vermagic (non-preemptible 6.18.54) matches at stage-1 initrd load.
+  # vermagic (non-preemptible 6.18) matches at stage-1 initrd load.
   inferTuringUnlock = pkgs.callPackage ../pkgs/turing-unlock {
     pkgs = pkgs // {
       linuxPackages = config.boot.kernelPackages;
@@ -369,6 +392,7 @@ in
     "${self}/profiles/nixos/cpu/intel.nix"
     "${self}/profiles/nixos/ssh.nix"
     "${self}/profiles/nixos/serial.nix"
+    "${self}/profiles/nixos/zfs/common.nix"
     "${self}/profiles/nixos/zramSwap.nix"
     # STATE: sudo tailscale up (first auth is manual)
     "${self}/profiles/nixos/tailscale.nix"
@@ -422,6 +446,22 @@ in
           "kernel.sysrq" = 1;
           "vm.watermark_scale_factor" = lib.mkForce 75;
           "vm.swappiness" = lib.mkForce 10;
+        };
+      };
+
+      cjv.zfs.datasetProperties = {
+        "zdata/local/data" = {
+          recordsize = "1M";
+          compression = "off";
+          atime = "off";
+          primarycache = "metadata";
+        };
+        "zroot/local/nix" = {
+          atime = "off";
+          compression = "lz4";
+        };
+        "zroot/safe/persist" = {
+          atime = "off";
         };
       };
 
@@ -482,6 +522,7 @@ in
             description = "Raise the RTX 2080 Ti power limit to its 280 W maximum";
             wantedBy = [ "multi-user.target" ];
             after = [ "nvidia-persistenced.service" ];
+            before = [ "tiberius-infer.service" ];
             requires = [ "nvidia-persistenced.service" ];
             serviceConfig = {
               Type = "oneshot";
@@ -495,6 +536,8 @@ in
           # the journal with preemption retries. Stopping the engine releases the
           # channel it owns and keeps the exchange readable. Single Xid lines are
           # ignored; the threshold is deliberately far above transient noise.
+          # Track kernel log progress via a monotonic journalctl cursor rather than
+          # raw dmesg line counts, which saturate and wrap once the ring buffer fills.
           tiberius-gpu-xid-watch = {
             description = "Stop the inference engine on a GPU Xid storm";
             wantedBy = [ "multi-user.target" ];
@@ -505,32 +548,42 @@ in
               RestartSec = "30s";
               ExecStart = pkgs.writeShellScript "tiberius-xid-watch" ''
                 set -u
-                # Baseline the ring-buffer count before watching: after a restart of
-                # this unit, Xid lines left over in dmesg are history, not a storm.
-                prev=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
+                journalctl=${config.systemd.package}/bin/journalctl
+                grep=${pkgs.gnugrep}/bin/grep
+                logger=${pkgs.util-linux}/bin/logger
+                sleep=${pkgs.coreutils}/bin/sleep
+                cursor=/tmp/tiberius-xid-watch.cursor
+
+                # Seed the cursor at the current kernel journal head so historical
+                # Xid lines left over from before this unit started never trip it.
+                "$journalctl" -k -n 0 --cursor-file="$cursor" >/dev/null 2>&1 || true
+
+                count_new_xids() {
+                  local out cnt
+                  out=$("$journalctl" -k --cursor-file="$cursor" --no-pager -o cat 2>/dev/null || true)
+                  cnt=$(printf '%s\n' "$out" | "$grep" -c 'NVRM: Xid' || true)
+                  case "$cnt" in
+                    ""|*[!0-9]*) printf '0\n' ;;
+                    *) printf '%s\n' "$cnt" ;;
+                  esac
+                }
+
                 while true; do
-                  now=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
-                  if [ "$now" -lt "$prev" ]; then
-                    delta=0 # ring buffer wrapped; rebaseline
-                  else
-                    delta=$((now - prev))
-                  fi
-                  prev=$now
+                  "$sleep" 30
+                  delta=$(count_new_xids)
                   if [ "$delta" -gt 100 ]; then
-                    ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm: +$delta lines; stopping inference engines"
+                    "$logger" -t tiberius-xid-watch "Xid storm: +$delta NVRM: Xid lines in 30s; stopping inference engines"
                     ${config.systemd.package}/bin/systemctl stop tiberius-infer.service 2>/dev/null || true
-                    sleep 60
-                    after=$(${pkgs.util-linux}/bin/dmesg 2>/dev/null | ${pkgs.gnugrep}/bin/grep -c Xid || true)
-                    if [ "$after" -gt "$((now + 100))" ]; then
+                    "$sleep" 60
+                    after=$(count_new_xids)
+                    if [ "$after" -gt 100 ]; then
                       # The storm outlived the engine: the driver is wedged, and the
                       # normal shutdown path is known to hang here. Force a reboot.
-                      ${pkgs.util-linux}/bin/logger -t tiberius-xid-watch "Xid storm continues after engine stop; forcing reboot"
+                      "$logger" -t tiberius-xid-watch "Xid storm continues (+$after NVRM: Xid lines after engine stop); forcing reboot"
                       echo s > /proc/sysrq-trigger   # emergency sync: keep the journal record of the storm
                       echo b > /proc/sysrq-trigger
                     fi
-                    prev=$after
                   fi
-                  sleep 30
                 done
               '';
               NoNewPrivileges = true;
@@ -630,6 +683,7 @@ in
       zramSwap.memoryPercent = lib.mkForce 15;
 
       environment.systemPackages = [
+        pkgs.libndctl
         pkgs.strata-hy4
         pkgs.tiberius-infer
       ];
@@ -661,46 +715,44 @@ in
         noCheck = true;
       };
 
-      # Qwen3.8-Flash-Next (122B IQ3_S + lossless DFlash2 k=7) is the boot engine
-      # on this host: 4-slot 512K elastic int8 KV + hc-q8 served directly on
-      # 0.0.0.0:8080 (tailnet-only via tailscale0). With 4 real concurrent VMM
-      # slots and prefix-preserving LRU slot allocation, background Hindsight
-      # jobs on pius run concurrently without evicting interactive turns or
-      # needing the single-slot lease proxy.
+      # NemoChonk-Nano-95B-A7B-Preview (MXFP4 + --trunk-q8 + built-in MTP-3) is
+      # the default boot engine on this host: 4-slot 32K KV on Coop 11+1 threads
+      # served directly on 0.0.0.0:8080 (tailnet-only via tailscale0), with the
+      # 3.25 MiB rank-3 Heretic LoRA loaded live for zero-restart per-request
+      # Official (`nemochonk-nano-95b`) <-> Uncensored (`nemochonk-nano-uncensored`)
+      # toggling. Other models (`qfn`, `muse-glimmer-30b`, `dsv41`, `sq128`, etc.)
+      # swap in ~10-35s without reboot via `ti-switch <preset>`.
       services = {
         lvm.enable = true;
 
         # A driver Xid storm fills the journal until the unit's own logs are evicted.
         # Keep the journal on disk with a much larger burst so an incident leaves
         # evidence; the impermanent root means it does not accumulate across boots.
-        journald = {
-          storage = "persistent";
-          extraConfig = ''
-            RateLimitIntervalSec=10s
-            RateLimitBurst=200000
-            SystemMaxUse=2G
-          '';
+        journald.settings.Journal = {
+          Storage = "persistent";
+          RateLimitIntervalSec = "10s";
+          RateLimitBurst = 200000;
+          SystemMaxUse = lib.mkForce "2G";
         };
 
         tiberius-infer = {
           enable = true;
-          model = "qfn";
-          draftMode = "dflash2";
-          dflash2Path = "/optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack";
-          dflash2MaxK = 7;
-          threads = 12;
+          model = "nemochonk-nano";
+          draftMode = "mtp";
+          mtpDraftLen = 3;
+          trunkQ8 = true;
+          threads = 11;
           maxSlots = 4;
-          maxContext = 524288;
-          kvQuant = "int8";
-          kvGrow = true;
-          hcQ8 = true;
+          maxContext = 32768;
+          loraPath = "/optane/models/nemochonk-nano/NemoChonk-Nano-95B-A7B-Heretic-r3-LoRA.gguf";
+          loraAlias = "nemochonk-nano-uncensored";
           thinkWrapFrac = 0.80;
           host = "0.0.0.0";
           port = 8080;
         };
       };
 
-      # 1-click stock-kernel fallback boot entry (unpatched nixpkgs 6.18.54 kernel
+      # 1-click stock-kernel fallback boot entry (unpatched nixpkgs 6.18 kernel
       # substituted from cache.nixos.org with zero kernelPatches, so a deploy
       # never compiles a second custom kernel; stock-vermagic
       # hardware.turingUnlock, 8 GiB ZFS ARC, default mitigations and CPU

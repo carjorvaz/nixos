@@ -9,7 +9,13 @@ let
   domain = "lisp.vaz.one";
   corpusRoot = "/persist/lisp-corpus";
   archiveName = "lisp-corpus.zip";
-  archiveCacheDir = "/persist/var/cache/lisp-corpus-share";
+  # Keep the regenerated ZIP cache off snapshotted /persist once the cache tier is enabled.
+  cacheRoot =
+    if config.cjv.impermanence.cache.enable or false then
+      config.cjv.impermanence.cache.mountpoint
+    else
+      "/persist";
+  archiveCacheDir = "${cacheRoot}/var/cache/lisp-corpus-share";
   archivePath = "${archiveCacheDir}/${archiveName}";
   htpasswdFile = config.age.secrets.lispCorpusShareHtpasswd.path;
 
@@ -269,6 +275,10 @@ in
     };
   };
 
+  cjv.zfs.datasetProperties."zsafe/lisp-corpus" = {
+    atime = "off";
+  };
+
   services.sanoid = {
     templates.lispCorpus = {
       frequently = 0;
@@ -375,7 +385,7 @@ in
 
   systemd = {
     tmpfiles.rules = [
-      "d /persist/var/cache 0755 root root -"
+      "d ${cacheRoot}/var/cache 0755 root root -"
       "d ${archiveCacheDir} 0755 lisp-corpus-archive lisp-corpus-archive -"
       "Z ${archiveCacheDir} - lisp-corpus-archive lisp-corpus-archive -"
     ];

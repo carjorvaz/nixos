@@ -61,7 +61,7 @@ in
     rust-analyzer
     shellcheck
     texlab # latex +lsp
-    texlive.combined.scheme-full
+    texliveFull
     vscode-langservers-extracted # json/html/css +lsp
     python3Packages.pygments # minted syntax highlighting in latex
   ];

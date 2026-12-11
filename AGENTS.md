@@ -20,7 +20,7 @@ hosts -> profiles -> modules / packages -> nixpkgs inputs
 | `packages` | `pkgs/` | Auto-discovered local packages and narrow wrappers exposed via `packages.<system>`. |
 | `verification` | `checks/`, `scripts/` | Deterministic `evalModules`/`extendModules` assertions, cross-host `checks/fleet-invariants.nix`, offline `runNixOSTest` VM simulations (`checks/vm-{hadrianus-edge,tiberius-gpu-lanes,openwebui-searx,zfs-backup-e2e}.nix`), frontier tracking (`scripts/bench_repo.py`), rollout triage (`scripts/fleet_inbox.py`), and static harness enforcers. |
 
-- **Channel Policy**: Default stable pin is `nixpkgs` (`nixos-26.05`). Stable NixOS hosts access `pkgs.unstable.*` via the overlay in `profiles/nixos/base.nix`. `trajanus` follows `nixpkgs-unstable`; `air` uses `nixpkgs-darwin`.
+- **Channel Policy**: Default stable pin is `nixpkgs` (`nixos-26.11`). Stable NixOS hosts access `pkgs.unstable.*` via the overlay in `profiles/nixos/base.nix`. `trajanus` follows `nixpkgs-unstable`; `air` uses `nixpkgs-darwin`.
 - **Prefer Upstream Modules**: Before writing a custom systemd service, check whether `nixpkgs` already exposes `services.*`.
 - **Flake Source Snapshot**: Git-track (`git add`) any new file imported by Nix before trusting `nix eval`, `nix build`, or `./scripts/validate`.
 
@@ -29,10 +29,10 @@ hosts -> profiles -> modules / packages -> nixpkgs inputs
 | Host | Platform / Channel | Role & Build Constraints |
 | --- | --- | --- |
 | `trajanus` | `x86_64-linux` (`nixpkgs-unstable`) | Primary workstation & fast remote Linux builder (`kvm`, `nixos-test`, `big-parallel`). |
-| `pius` | `x86_64-linux` (`nixos-26.05`) | Core home server (`hindsight`, `firecrawl`, `open-webui`, `searx`, `homer`, Docker) & remote Linux builder. |
-| `tiberius` | `x86_64-linux` (`nixos-26.05`) | Local LLM host (RTX 2080 Ti 22 GiB, Xeon 6246, 156 GiB RAM, Optane FSDAX); cap local CUDA build jobs. |
-| `hadrianus` | `x86_64-linux` (`nixos-26.05`) | 2 GiB Netcup VPS (mail / bastion); remote ZFS initrd unlock. |
-| `julius` | `x86_64-linux` (`nixos-26.05`) | Secondary NixOS host with shutdown ZFS rollback. |
+| `pius` | `x86_64-linux` (`nixos-26.11`) | Core home server (`hindsight`, `firecrawl`, `open-webui`, `searx`, `homer`, Docker) & remote Linux builder. |
+| `tiberius` | `x86_64-linux` (`nixos-26.11`) | Local LLM host (RTX 2080 Ti 22 GiB, Xeon 6246, 156 GiB RAM, Optane FSDAX); cap local CUDA build jobs. |
+| `hadrianus` | `x86_64-linux` (`nixos-26.11`) | 2 GiB Netcup VPS (mail / bastion); remote ZFS initrd unlock. |
+| `julius` | `x86_64-linux` (`nixos-26.11`) | Secondary NixOS host with shutdown ZFS rollback. |
 | `pius-unlock-bridge` | `armv6l-linux` (cross on `x86_64-linux`) | Raspberry Pi 1 unlock bridge; cross-built on `trajanus`. |
 | `phoneputer` | `aarch64-linux` (`nixpkgs-mobile`) | OnePlus 6 (`mobile-nixos`); cross (`phoneputer`) or native (`phoneputer-native`). |
 | `air` | `aarch64-darwin` (`nixpkgs-darwin`) | Primary macOS laptop (~8 GiB free APFS). Eval & static checks only; dispatch Linux builds remotely. |

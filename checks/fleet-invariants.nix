@@ -76,9 +76,18 @@ let
 
   persistedDirsOf =
     cfg:
-    map (d: if builtins.isAttrs d then d.directory else d) (
-      cfg.environment.persistence."/persist".directories or [ ]
-    );
+    let
+      dirName = d: if builtins.isAttrs d then d.directory else d;
+      persistDirs = map dirName (cfg.environment.persistence."/persist".directories or [ ]);
+      cacheEnabled = cfg.cjv.impermanence.cache.enable or false;
+      cacheMount = cfg.cjv.impermanence.cache.mountpoint or "/cache";
+      cacheDirs =
+        if cacheEnabled then
+          map dirName (cfg.environment.persistence.${cacheMount}.directories or [ ])
+        else
+          [ ];
+    in
+    persistDirs ++ cacheDirs;
 
   hadrianus = hosts.hadrianus.config;
   pius = hosts.pius.config;
@@ -166,6 +175,38 @@ let
       port = pius.services.firecrawl.port;
     }
     {
+      name = "firecrawl-worker";
+      port = pius.services.firecrawl.workerPort;
+    }
+    {
+      name = "firecrawl-nuq-worker";
+      port = pius.services.firecrawl.nuqWorkerPort;
+    }
+    {
+      name = "firecrawl-nuq-prefetch-worker";
+      port = pius.services.firecrawl.nuqPrefetchWorkerPort;
+    }
+    {
+      name = "firecrawl-nuq-reconciler";
+      port = pius.services.firecrawl.nuqReconcilerWorkerPort;
+    }
+    {
+      name = "redis-firecrawl";
+      port = pius.services.redis.servers.firecrawl.port;
+    }
+    {
+      name = "rabbitmq";
+      port = pius.services.rabbitmq.port;
+    }
+    {
+      name = "rabbitmq-dist";
+      port = pius.services.rabbitmq.port + 20000;
+    }
+    {
+      name = "epmd";
+      port = 4369;
+    }
+    {
       name = "audiobookshelf";
       port = pius.services.audiobookshelf.port;
     }
@@ -186,6 +227,16 @@ let
       port = pius.cjv.homeAssistant.serverPort;
     }
   ];
+
+  piusFirecrawlUnitNames = [
+    "firecrawl-api"
+    "firecrawl-worker"
+    "firecrawl-nuq-worker"
+    "firecrawl-nuq-prefetch-worker"
+    "firecrawl-nuq-reconciler"
+  ]
+  ++ lib.optional (pius.systemd.services ? firecrawl-extract-worker) "firecrawl-extract-worker";
+  piusFirecrawlUnits = lib.attrVals piusFirecrawlUnitNames pius.systemd.services;
 
   vhostLoopbackFailures =
     lib.concatMap (
@@ -261,6 +312,23 @@ let
       pius.services.firecrawl.bindAddress != "127.0.0.1"
     ) "pius: services.firecrawl must bind 127.0.0.1"
     ++ lib.optional (
+      (pius.services.redis.servers.firecrawl.bind or "") != "127.0.0.1"
+    ) "pius: services.redis.servers.firecrawl must bind 127.0.0.1"
+    ++ lib.optional (
+      (pius.services.rabbitmq.listenAddress or "") != "127.0.0.1"
+    ) "pius: services.rabbitmq must listen on 127.0.0.1"
+    ++ lib.optional (
+      (pius.services.rabbitmq.configItems."distribution.listener.interface" or "") != "127.0.0.1"
+    ) "pius: services.rabbitmq distribution.listener.interface must bind 127.0.0.1"
+    ++ lib.optional (
+      (pius.services.epmd.listenStream or null) != "127.0.0.1:4369"
+      || (pius.systemd.sockets.epmd.socketConfig.ListenStream or null) != "127.0.0.1:4369"
+      || (pius.systemd.sockets.epmd.listenStreams or [ ]) != [ ]
+    ) "pius: epmd.socket must be pinned exclusively to 127.0.0.1:4369"
+    ++ lib.optional (
+      !(lib.all (u: (u.environment.ALLOW_LOCAL_WEBHOOKS or null) == "false") piusFirecrawlUnits)
+    ) "pius: Firecrawl units must pin ALLOW_LOCAL_WEBHOOKS = \"false\""
+    ++ lib.optional (
       pius.services.audiobookshelf.host != "127.0.0.1"
     ) "pius: services.audiobookshelf must bind 127.0.0.1"
     ++ lib.optional (
@@ -297,6 +365,10 @@ let
 
   # 3. Cross-Host Graph Consistency
   hadrianusVhosts = hadrianus.services.nginx.virtualHosts;
+  hadrianusCloudVhost = hadrianusVhosts."cloud.vaz.one";
+  hadrianusCloudLocation = hadrianusCloudVhost.locations."/".extraConfig or "";
+  piusNextcloud = pius.services.nextcloud;
+  piusPhpfpmNextcloud = pius.systemd.services.phpfpm-nextcloud.serviceConfig or { };
   piusVhosts = pius.services.nginx.virtualHosts;
   ottBastionLocations = hadrianusVhosts."ott.vaz.one".locations or { };
   piusMsmtp = pius.programs.msmtp.accounts.default;
@@ -304,14 +376,64 @@ let
   piusKnownKey = tiberius.programs.ssh.knownHosts.pius.publicKey;
   trajanusKnownKey = tiberius.programs.ssh.knownHosts.trajanus.publicKey;
 
+  piusBackupTarget = pius.services.zfsBackup.target;
+  piusBackupPermsScript = pius.systemd.services.syncoid-permissions.script or "";
+  piusBackupAllowLines = builtins.filter (l: lib.hasInfix "allow -u" l) (
+    lib.splitString "\n" piusBackupPermsScript
+  );
+  piusSshExtraConfig = pius.services.openssh.extraConfig or "";
+
   crossHostFailures =
     # hadrianus bastion <-> pius backends
     lib.optional (
-      (hadrianusVhosts."cloud.vaz.one".locations."/".proxyPass or "") != "http://${piusTailscaleIPv4}:80"
-      || !(pius.services.nextcloud.enable or false)
-      || pius.services.nextcloud.hostName != "cloud.vaz.one"
-      || !(builtins.elem hadrianusTailscaleIPv4 (pius.services.nextcloud.settings.trusted_proxies or [ ]))
+      (hadrianusCloudVhost.locations."/".proxyPass or "") != "http://${piusTailscaleIPv4}:80"
+      || !(piusNextcloud.enable or false)
+      || piusNextcloud.hostName != "cloud.vaz.one"
+      || !(builtins.elem hadrianusTailscaleIPv4 (piusNextcloud.settings.trusted_proxies or [ ]))
     ) "bastion<->pius mismatch for cloud.vaz.one / Nextcloud"
+    ++
+      lib.optional
+        (
+          !(lib.hasInfix "client_max_body_size ${piusNextcloud.maxUploadSize};" (
+            hadrianusCloudVhost.extraConfig or ""
+          ))
+          || !(lib.hasInfix "proxy_request_buffering off;" hadrianusCloudLocation)
+          || !(lib.hasInfix "proxy_buffering off;" hadrianusCloudLocation)
+          || !(lib.hasInfix "proxy_max_temp_file_size 0;" hadrianusCloudLocation)
+          || !(lib.hasInfix "proxy_read_timeout 600s;" hadrianusCloudLocation)
+          || !(lib.hasInfix "proxy_send_timeout 600s;" hadrianusCloudLocation)
+          || (piusNextcloud.fastcgiTimeout or 0) < 300
+        )
+        "bastion<->pius cloud.vaz.one proxy must match Nextcloud maxUploadSize, stream unbuffered, and exceed fastcgiTimeout"
+    ++
+      lib.optional
+        (
+          (piusNextcloud.appstoreEnable or null) != false
+          || !(lib.versionAtLeast (piusNextcloud.phpPackage.version or "0") "8.4.27")
+          || (piusNextcloud.phpOptions.memory_limit or "") == piusNextcloud.maxUploadSize
+          || (piusNextcloud.phpOptions.memory_limit or "") != "2G"
+          || lib.toInt (piusNextcloud.phpOptions."opcache.max_accelerated_files" or "0") < 30000
+          || lib.toInt (piusNextcloud.phpOptions."opcache.memory_consumption" or "0") < 256
+          || lib.toInt (piusNextcloud.phpOptions."opcache.interned_strings_buffer" or "0") < 32
+          || !(lib.versionAtLeast (pius.services.postgresql.package.version or "0") "17.0")
+          || !(lib.versionAtLeast (hadrianus.services.postgresql.package.version or "0") "17.0")
+        )
+        "pius/hadrianus Nextcloud & PostgreSQL must disable store-apps, keep PHP >= 8.4.27 and PG >= 17, bound memory_limit to 2G, and size OPcache for NC35"
+    ++
+      lib.optional
+        (
+          !(builtins.elem "OC\\Preview\\HEIC" (piusNextcloud.settings.enabledPreviewProviders or [ ]))
+          || !(builtins.elem "OC\\Preview\\Movie" (piusNextcloud.settings.enabledPreviewProviders or [ ]))
+          || (piusNextcloud.settings."memories.vod.disable" or true) != false
+          || (piusNextcloud.settings."memories.vod.vaapi" or false) != true
+          || (pius.services.phpfpm.pools.nextcloud.phpEnv.LIBVA_DRIVER_NAME or "") != "iHD"
+          || !(builtins.elem "render" (pius.users.users.nextcloud.extraGroups or [ ]))
+          || !(builtins.elem "video" (pius.users.users.nextcloud.extraGroups or [ ]))
+          || (piusPhpfpmNextcloud.PrivateDevices or true) != false
+          || (piusPhpfpmNextcloud.DevicePolicy or "") != "closed"
+          || !(builtins.elem "/dev/dri/renderD128 rw" (piusPhpfpmNextcloud.DeviceAllow or [ ]))
+        )
+        "pius Nextcloud must declare HEIC/Movie previews and isolated Intel VAAPI access for Memories go-vod"
     ++ lib.optional (
       (hadrianusVhosts."jellyfin.vaz.one".locations."/".proxyPass or "")
       != "http://${piusTailscaleIPv4}:8096"
@@ -345,41 +467,112 @@ let
     ++ lib.optional (
       piusMsmtp.host != hadrianus.mailserver.fqdn || !(hadrianus.mailserver.accounts ? ${piusMsmtp.user})
     ) "pius msmtp relay host/user must match hadrianus mailserver"
-    # pius hindsight <-> tiberius infer (direct 4-slot qfn on :8080)
-    ++ lib.optional (
-      pius.services.hindsight.llmModel != "qwen3.8-flash-next"
-      || tiberius.services.tiberius-infer.host != "0.0.0.0"
-      || tiberius.services.tiberius-infer.port != 8080
-      ||
-        pius.services.hindsight.llmBaseUrl
-        != "http://tiberius:${toString tiberius.services.tiberius-infer.port}/v1"
-    ) "pius hindsight llmModel/llmBaseUrl must match direct 4-slot tiberius-infer qfn on :8080"
+    # pius hindsight <-> tiberius infer (direct 4-slot nemochonk-nano on :8080)
+    ++
+      lib.optional
+        (
+          pius.services.hindsight.llmModel != "nemochonk-nano-95b"
+          || tiberius.services.tiberius-infer.host != "0.0.0.0"
+          || tiberius.services.tiberius-infer.port != 8080
+          ||
+            pius.services.hindsight.llmBaseUrl
+            != "http://tiberius:${toString tiberius.services.tiberius-infer.port}/v1"
+        )
+        "pius hindsight llmModel/llmBaseUrl must match direct 4-slot tiberius-infer nemochonk-nano on :8080"
     # ZFS backup sources (hadrianus, trajanus) <-> pius target
+    ++ lib.optional (!(piusBackupTarget.enable or false)) "pius must enable services.zfsBackup.target"
+    ++
+      lib.optional
+        (
+          (piusBackupTarget.sshPublicKeys or [ ]) != [ ]
+          || !(piusBackupTarget.sources ? hadrianus)
+          || !(piusBackupTarget.sources ? trajanus)
+          || (piusBackupTarget.sources.hadrianus.from or null) != hadrianusTailscaleIPv4
+        )
+        "pius must use per-source isolated zfsBackup.target.sources (hadrianus with from=${hadrianusTailscaleIPv4}, trajanus) without shared sshPublicKeys"
+    ++
+      lib.optional
+        (
+          !(lib.hasInfix "Match User syncoid*" piusSshExtraConfig)
+          || !(lib.hasInfix "AllowTcpForwarding no" piusSshExtraConfig)
+          || !(lib.hasInfix "PermitUserEnvironment no" piusSshExtraConfig)
+        )
+        "pius: services.openssh.extraConfig must lock down Match User syncoid* (AllowTcpForwarding no, PermitUserEnvironment no)"
     ++ lib.optional (
-      !(pius.services.zfsBackup.target.enable or false)
-    ) "pius must enable services.zfsBackup.target"
+      piusBackupAllowLines == [ ]
+      || builtins.any (
+        l: lib.hasInfix "send" l || lib.hasInfix "destroy" l || lib.hasInfix "snapshot" l
+      ) piusBackupAllowLines
+    ) "pius: zfsBackup raw target delegations must never grant send, destroy, or snapshot"
+    ++ lib.optional (
+      (hadrianus.services.zfsBackup.source.interval or "")
+      == (trajanus.services.zfsBackup.source.interval or "")
+      || (hadrianus.services.zfsBackup.source.interval or "") == (pius.services.sanoid.interval or "")
+      || (trajanus.services.zfsBackup.source.interval or "") == (pius.services.sanoid.interval or "")
+    ) "hadrianus, trajanus, and pius backup/sanoid intervals must be staggered"
+    ++
+      lib.optional
+        (
+          (trajanus.services.zfsBackup.source.createBookmark or true) != false
+          || (trajanus.services.sanoid.interval or "") != "*:0/15"
+          || (trajanus.services.sanoid.templates.default.frequently or null) != 4
+          || !(builtins.elem "^autosnap_.*_frequently$" (
+            trajanus.services.zfsBackup.source.excludeSnapshots or [ ]
+          ))
+        )
+        "trajanus: must disable createBookmark, take 15-min frequently=4 sanoid snapshots, and exclude _frequently from replication"
+    ++ lib.optional (
+      (hadrianus.services.sanoid.templates.default.frequently or null) != 0
+      || (pius.services.sanoid.templates.default.frequently or null) != 0
+      || (pius.services.sanoid.templates.backup.frequently or null) != 0
+    ) "hadrianus and pius: must keep frequently = 0 on default/backup sanoid templates"
+    ++
+      lib.optional
+        (
+          !(pius.services.postgresqlBackup.enable or false)
+          || !(pius.environment.etc ? aliases)
+          || !(pius.services.sanoid.datasets ? "zsafe/samba")
+          || pius.services.sanoid.datasets ? "zsafe/backups"
+          || !(pius.services.sanoid.datasets."zsafe/backups/raw/hadrianus".recursive or false)
+          || !(pius.services.sanoid.datasets."zsafe/backups/raw/hadrianus".process_children_only or false)
+          || !(pius.services.sanoid.datasets."zsafe/backups/raw/trajanus".recursive or false)
+          || !(pius.services.sanoid.datasets."zsafe/backups/raw/trajanus".process_children_only or false)
+        )
+        "pius: must enable services.postgresqlBackup, define /etc/aliases, snapshot zsafe/samba, and scope backup sanoid monitoring to raw/<host> containers (not legacy zsafe/backups)"
     ++
       lib.concatMap
         (
           srcName:
           let
             src = hosts.${srcName}.config;
-            expectedTarget = "syncoid@pius:${pius.services.zfsBackup.target.dataset}/${srcName}";
+            srcCfg = src.services.zfsBackup.source;
+            dsCfg = srcCfg.datasets."zroot/safe" or { };
+            expectedTarget = "syncoid-${srcName}@pius:${piusBackupTarget.dataset}/raw/${srcName}/safe";
+            targetSource = piusBackupTarget.sources.${srcName} or { };
           in
-          lib.optional (
-            !(src.services.zfsBackup.source.enable or false)
-          ) "${srcName}: must enable services.zfsBackup.source"
+          lib.optional (!(srcCfg.enable or false)) "${srcName}: must enable services.zfsBackup.source"
+          ++
+            lib.optional
+              (
+                (srcCfg.snapshotMode or "") != "existing"
+                || (srcCfg.noStream or true) != false
+                || (srcCfg.noResume or true) != false
+                || (srcCfg.compress or "") != "none"
+                || (dsCfg.sendOptions or "") != "w"
+              )
+              "${srcName}: zfsBackup source must use snapshotMode=existing, noStream=false, noResume=false, compress=none, sendOptions=w"
           ++ lib.optional (
-            (src.services.zfsBackup.source.datasets."zroot/safe".target or "") != expectedTarget
+            (dsCfg.target or "") != expectedTarget
           ) "${srcName}: zfsBackup source target must match ${expectedTarget}"
           ++ lib.optional (
-            (src.services.zfsBackup.source.targetHosts.pius or "") != piusKnownKey
+            (srcCfg.targetHosts.pius or "") != piusKnownKey
           ) "${srcName}: zfsBackup targetHosts.pius key must match pius host key"
           ++ lib.optional (
-            !(builtins.any (k: lib.hasInfix "syncoid@${srcName}" k) (
-              pius.services.zfsBackup.target.sshPublicKeys or [ ]
-            ))
-          ) "pius: zfsBackup.target.sshPublicKeys must authorize syncoid@${srcName}"
+            (targetSource.allowDestroy or true) != false
+          ) "pius: zfsBackup.target.sources.${srcName}.allowDestroy must be false"
+          ++ lib.optional (
+            !(builtins.any (k: lib.hasInfix "syncoid@${srcName}" k) (targetSource.sshPublicKeys or [ ]))
+          ) "pius: zfsBackup.target.sources.${srcName}.sshPublicKeys must authorize syncoid@${srcName}"
         )
         [
           "hadrianus"
@@ -531,9 +724,20 @@ let
         || tiberius.systemd.services ? tiberius-qwen38
       )
       "tiberius: native multi-slot tiberius-infer must be the sole GPU engine on :8080 without retired strata/qwen38/lease units"
+    ++
+      lib.optional
+        (
+          !(lib.hasInfix "tiberius-infer.service" xidWatchText)
+          || !(lib.hasInfix "journalctl" xidWatchText)
+          || !(lib.hasInfix "NVRM: Xid" xidWatchText)
+          || lib.hasInfix "/bin/dmesg" xidWatchText
+        )
+        "tiberius: tiberius-gpu-xid-watch must stop tiberius-infer.service via cursor-tracked journalctl NVRM: Xid (not raw dmesg)"
     ++ lib.optional (
-      !(lib.hasInfix "tiberius-infer.service" xidWatchText)
-    ) "tiberius: tiberius-gpu-xid-watch must stop tiberius-infer.service on Xid storm"
+      !(builtins.elem "tiberius-infer.service" (
+        tiberius.systemd.services.tiberius-gpu-power-limit.before or [ ]
+      ))
+    ) "tiberius: tiberius-gpu-power-limit.service must order before tiberius-infer.service"
     ++ lib.optional (
       tiberius.hardware.nvidia.open != false || tiberius.hardware.nvidia.gsp.enable != false
     ) "tiberius: hardware.nvidia.open and hardware.nvidia.gsp.enable must stay false"
@@ -551,18 +755,34 @@ let
           || !(lib.hasInfix "return 1" fanQuietText)
           || !(lib.hasInfix "if ! gpu=$(gpu_temp)" fanQuietText)
           || !(lib.hasInfix "GPU temperature read failed; restoring automatic fan control" fanQuietText)
+          || !(lib.hasInfix "sensor MB_Air_Inlet" fanQuietText)
+          || !(lib.hasInfix ''[ "$inlet" -ge 49 ]'' fanQuietText)
+          || !(lib.hasInfix "0xfe" fanQuietText)
+          || !(lib.hasInfix "0x80" fanQuietText)
+          || !(lib.hasInfix "restore_auto || exit 1" fanQuietText)
         )
-        "tiberius: tiberius-fan-quiet must bound nvidia-smi with timeout and fail safe to BMC auto on read error"
+        "tiberius: tiberius-fan-quiet must bound nvidia-smi with timeout, monitor MB_Air_Inlet (<49 C trip), verify restore_auto BMC 0xfe readback, and fail safe to BMC auto on read error"
     ++ lib.optional (
       !(tiberius.fileSystems ? "/optane") || (tiberius.fileSystems."/optane".device or "") != "/dev/pmem0"
     ) "tiberius: fileSystems.\"/optane\" must remain mounted unconditionally on /dev/pmem0"
-    ++ lib.optional (
-      (tiberius.services.tiberius-infer.kvQuant or "") != "int8"
-      || (tiberius.services.tiberius-infer.hcQ8 or false) != true
-      || !(lib.hasInfix "--hc-q8" (
-        tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
-      ))
-    ) "tiberius: services.tiberius-infer must enable int8 KV and hcQ8 (--hc-q8)"
+    ++
+      lib.optional
+        (
+          (tiberius.services.tiberius-infer.model or "") != "nemochonk-nano"
+          || (tiberius.services.tiberius-infer.trunkQ8 or false) != true
+          || (tiberius.services.tiberius-infer.maxSlots or 0) != 4
+          || (tiberius.services.tiberius-infer.loraAlias or "") != "nemochonk-nano-uncensored"
+          || !(lib.hasInfix "--trunk-q8" (
+            tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
+          ))
+          || !(lib.hasInfix "--layer-major-prefill" (
+            tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
+          ))
+          || !(lib.hasInfix "--lora-alias nemochonk-nano-uncensored" (
+            tiberius.systemd.services.tiberius-infer.serviceConfig.ExecStart or ""
+          ))
+        )
+        "tiberius: services.tiberius-infer must boot nemochonk-nano (4 slots, --trunk-q8, --layer-major-prefill, --lora-alias nemochonk-nano-uncensored)"
     # Default infer-tuned promotion & 1-click stock-fallback boot entry
     ++
       lib.optional
@@ -676,6 +896,10 @@ let
       dir = "/var/lib/firecrawl";
     }
     {
+      cond = c.services.rabbitmq.enable or false;
+      dir = "/var/lib/rabbitmq";
+    }
+    {
       cond = c.services.open-webui.enable or false;
       dir = "/var/lib/open-webui";
     }
@@ -774,29 +998,27 @@ let
         !(c.environment.persistence."/persist".hideMounts or false)
       ) "${name}: environment.persistence.\"/persist\".hideMounts must be true"
       ++ lib.optional (
-        bootRbActive == shutdownRbActive
-      ) "${name}: impermanent host must have exactly one active ZFS rollback mode"
+        !bootRbActive || shutdownRbActive
+      ) "${name}: impermanent host must use zfsBootRollback (and not zfsShutdownRollback)"
       ++ lib.concatMap (
         chk:
         lib.optional (
           chk.cond && !(builtins.elem chk.dir persisted)
-        ) "${name}: stateful directory ${chk.dir} must be persisted under /persist"
+        ) "${name}: stateful directory ${chk.dir} must be persisted under /persist or /cache"
       ) (statefulPersistenceChecks c)
       ++ lib.optional (
         (c.virtualisation.docker.enable or false)
         && !(lib.hasPrefix "/persist/" (c.virtualisation.docker.daemon.settings.data-root or ""))
       ) "${name}: docker data-root must reside under /persist"
-      ++ lib.optionals (c.boot.initrd.systemd.enable or false) (
-        lib.concatLists (
-          lib.mapAttrsToList (
-            scriptName: scriptVal:
-            let
-              text = if builtins.isAttrs scriptVal then scriptVal.text or "" else toString scriptVal;
-            in
-            lib.optional (lib.hasInfix "systemd-run" text && !(lib.hasInfix "IN_NIXOS_SYSTEMD_STAGE1" text))
-              "${name}: activationScripts.${scriptName} invokes systemd-run without guarding against IN_NIXOS_SYSTEMD_STAGE1 (resets kernel.modprobe in initrd)"
-          ) (c.system.activationScripts or { })
-        )
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          scriptName: scriptVal:
+          let
+            text = if builtins.isAttrs scriptVal then scriptVal.text or "" else toString scriptVal;
+          in
+          lib.optional (lib.hasInfix "systemd-run" text && !(lib.hasInfix "IN_NIXOS_SYSTEMD_STAGE1" text))
+            "${name}: activationScripts.${scriptName} invokes systemd-run without guarding against IN_NIXOS_SYSTEMD_STAGE1 (resets kernel.modprobe in initrd)"
+        ) (c.system.activationScripts or { })
       )
       ++ lib.optionals oomdSystemSlice (
         lib.concatMap
@@ -833,6 +1055,9 @@ let
     ++ lib.optional (
       !(trajanus.systemd.oomd.enable or false) || !(trajanus.systemd.oomd.enableRootSlice or false)
     ) "trajanus: systemd.oomd must stay enabled on root slice"
+    ++ lib.optional (
+      (pius.boot.kernel.sysctl."vm.overcommit_memory" or null) != 0
+    ) "pius: vm.overcommit_memory must stay 0 (overrides Redis overcommit=1 under oomd)"
     # Darwin (air) guardrails
     ++ lib.optional (
       air.nix.enable != false
@@ -903,6 +1128,34 @@ let
       lib.optional ((bridge.nix.registry or { }) != { } || (bridge.nix.nixPath or [ ]) != [ ])
         "pius-unlock-bridge: nix.registry and nix.nixPath must stay empty to keep nixpkgs source out of closure";
 
+  # 8. Fleet ZFS Invariants
+  zfsFleetFailures = lib.concatMap (
+    name:
+    let
+      c = hosts.${name}.config;
+      zpools = c.disko.devices.zpool or { };
+      params = c.boot.kernelParams or [ ];
+    in
+    lib.optional (zpools == { }) "${name}: disko.devices.zpool must not be empty"
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        poolName: pool:
+        lib.optional (
+          (pool.options.ashift or null) != "12"
+        ) "${name}: disko zpool ${poolName} must set options.ashift = \"12\""
+      ) zpools
+    )
+    ++ lib.optional (
+      !(c.services.zfs.autoScrub.enable or false)
+    ) "${name}: services.zfs.autoScrub.enable must be true"
+    ++ lib.optional (
+      (c.boot.zfs.forceImportRoot or true) != false
+    ) "${name}: boot.zfs.forceImportRoot must be false"
+    ++ lib.optional (
+      (c.systemd.oomd.enable or false) && !(builtins.any (lib.hasPrefix "zfs.zfs_arc_max=") params)
+    ) "${name}: ZFS host with systemd.oomd enabled must set zfs.zfs_arc_max= in boot.kernelParams"
+  ) baseHosts;
+
   failures =
     securityAuthFailures
     ++ vhostLoopbackFailures
@@ -910,7 +1163,8 @@ let
     ++ secretHygieneFailures
     ++ gpuLaneFailures
     ++ impermanenceOomDarwinFailures
-    ++ closureDietFailures;
+    ++ closureDietFailures
+    ++ zfsFleetFailures;
 in
 {
   fleet-invariants-eval =

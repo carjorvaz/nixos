@@ -71,8 +71,6 @@ in
         }
       ];
 
-      boot.initrd.systemd.enable = true;
-
       boot.initrd.systemd.services.zfs-rollback-root = {
         description = "Roll back ZFS root dataset before mounting /sysroot";
         requiredBy = [ "sysroot.mount" ];

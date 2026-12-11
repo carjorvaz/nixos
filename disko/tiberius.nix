@@ -90,6 +90,10 @@
           "local/nix" = {
             type = "zfs_fs";
             mountpoint = "/nix";
+            options = {
+              atime = "off";
+              compression = "lz4";
+            };
           };
           "local/reserved" = {
             type = "zfs_fs";
@@ -101,6 +105,7 @@
           "safe/persist" = {
             type = "zfs_fs";
             mountpoint = "/persist";
+            options.atime = "off";
           };
         };
       };
@@ -128,6 +133,12 @@
           "local/data" = {
             type = "zfs_fs";
             mountpoint = "/data";
+            options = {
+              recordsize = "1M";
+              compression = "off";
+              atime = "off";
+              primarycache = "metadata";
+            };
           };
           "local/reserved" = {
             type = "zfs_fs";
