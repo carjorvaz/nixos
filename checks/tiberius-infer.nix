@@ -306,6 +306,7 @@ let
 
       pkg = pkgs.tiberius-infer;
       pkgBinaries = pkg.passthru.binaries or [ ];
+      ptxAuditSrc = builtins.readFile "${inferRoot}/scripts/ptx_audit.py";
       expectedBinaries = [
         "ti-server"
         "ti-hy4-parity"
@@ -717,18 +718,37 @@ let
               !(lib.hasInfix "export TI_SIM_STRESS=1" (pkg.checkPhase or ""))
               || !(lib.hasInfix "export TI_SIM_SEEDS=128" (pkg.checkPhase or ""))
               || !(lib.hasInfix "cargo test --release -p ti-sim --offline --locked" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "ptx_audit.py" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "--audit-vbmi" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "ptx_audit.py --audit-vbmi" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "target/release/ti-server" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-qwen4-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-ergo-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-inkling2-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-glm53-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-roofline" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-sim" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "--audit-ptx" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "ptx_audit.py --audit-ptx" (pkg.checkPhase or ""))
               || !(lib.hasInfix "ptx_out/*.ptx" (pkg.checkPhase or ""))
+              || !(builtins.all (op: lib.hasInfix op ptxAuditSrc) [
+                "\"vpermb\""
+                "\"vpermi2b\""
+                "\"vpermt2b\""
+                "\"vpmultishiftqb\""
+                "\"vpcompressb\""
+                "\"vpexpandb\""
+                "\"vpcompressw\""
+                "\"vpexpandw\""
+                "\"vpshld\""
+                "\"vpshrd\""
+                "m16n8k16"
+                "m16n8k32"
+                "cp\\.async"
+                "\\.bf16"
+                "\\.tf32"
+                "wgmma\\."
+                "SMEM_CAP_BYTES = 17_920"
+              ])
             )
-            "pkgs.tiberius-infer checkPhase must run 128-seed TI_SIM_STRESS=1 ti-sim tests, ptx_audit.py --audit-vbmi across all workspace binaries (incl. ti-qwen4-parity, ti-ergo-parity, ti-inkling2-parity, ti-glm53-parity, ti-roofline, ti-sim), and ptx_audit.py --audit-ptx over ptx_out/*.ptx"
+            "pkgs.tiberius-infer checkPhase must run the 128-seed TI_SIM_STRESS ti-sim suite, the scripts/ptx_audit.py VBMI audit over all release binaries (incl. ti-server, ti-qwen4-parity, ti-ergo-parity, ti-inkling2-parity, ti-glm53-parity, ti-roofline, ti-sim), and the scripts/ptx_audit.py sm_75 PTX/SMEM audit over every ptx_out/*.ptx, with ptx_audit.py banning all 10 VBMI opcodes, sm_80+ PTX, and >17920 B SMEM"
         ++
           lib.optional (!(builtins.all (b: builtins.elem b pkgBinaries) expectedBinaries))
             "pkgs.tiberius-infer passthru.binaries must include all 17 workspace binaries including ti-qwen4-parity and ti-sim";
