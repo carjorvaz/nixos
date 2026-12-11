@@ -714,20 +714,21 @@ let
         ++
           lib.optional
             (
-              !(lib.hasInfix "cargo test --release --workspace --offline --locked" (pkg.checkPhase or ""))
+              !(lib.hasInfix "export TI_SIM_STRESS=1" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "export TI_SIM_SEEDS=128" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "cargo test --release -p ti-sim --offline --locked" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "ptx_audit.py" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "--audit-vbmi" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-qwen4-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-ergo-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-inkling2-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-glm53-parity" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-roofline" (pkg.checkPhase or ""))
               || !(lib.hasInfix "target/release/ti-sim" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb" (
-                pkg.checkPhase or ""
-              ))
-              || !(lib.hasInfix "ptx_out/qwen4_sm75.ptx" (pkg.checkPhase or ""))
-              || !(lib.hasInfix "m16n8k16|m16n8k32|cp\\.async|\\.bf16|\\.tf32|wgmma\\." (pkg.checkPhase or ""))
+              || !(lib.hasInfix "--audit-ptx" (pkg.checkPhase or ""))
+              || !(lib.hasInfix "ptx_out/*.ptx" (pkg.checkPhase or ""))
             )
-            "pkgs.tiberius-infer checkPhase must run workspace tests, full VBMI objdump audit (incl. ti-qwen4-parity, ti-ergo-parity, ti-inkling2-parity, ti-glm53-parity, ti-roofline, ti-sim, vpcompressb|vpexpandb), and sm_75 PTX audit incl. qwen4_sm75.ptx"
+            "pkgs.tiberius-infer checkPhase must run 128-seed TI_SIM_STRESS=1 ti-sim tests, ptx_audit.py --audit-vbmi across all workspace binaries (incl. ti-qwen4-parity, ti-ergo-parity, ti-inkling2-parity, ti-glm53-parity, ti-roofline, ti-sim), and ptx_audit.py --audit-ptx over ptx_out/*.ptx"
         ++
           lib.optional (!(builtins.all (b: builtins.elem b pkgBinaries) expectedBinaries))
             "pkgs.tiberius-infer passthru.binaries must include all 17 workspace binaries including ti-qwen4-parity and ti-sim";
