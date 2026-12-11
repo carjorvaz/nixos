@@ -655,11 +655,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797025101,
-        "narHash": "sha256-0xPVzu31yJXYdy/kGvM7uJUTkP6P/UC/rsGMLnLb3oM=",
+        "lastModified": 1797031035,
+        "narHash": "sha256-KsRZ4l0NzFR0JvTP4u/1S83KafHErghy37dWDT0LCv8=",
         "owner": "carjorvaz",
         "repo": "tiberius-infer",
-        "rev": "8456eb2db44d1de7f8f6d8c41daab207a5360f22",
+        "rev": "dfe82edfd0ebf34ab7886937685124e6cadc46f1",
         "type": "github"
       },
       "original": {
