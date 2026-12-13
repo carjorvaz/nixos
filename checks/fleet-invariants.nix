@@ -572,6 +572,7 @@ let
           || (tiberius.hardware.turingUnlock.enable or true) != false
           || !(builtins.elem "turing_unlock" (tiberius.boot.initrd.kernelModules or [ ]))
           || !(builtins.elem "fsdax-longterm-pin" tiberiusKernelPatches)
+          || !(builtins.elem "fsdax_longterm_pin=1" (tiberius.boot.kernelParams or [ ]))
           || !(builtins.elem "numa-emu-explicit-sizes" tiberiusKernelPatches)
           || !(builtins.elem "x86-cascadelake-march" tiberiusKernelPatches)
           || !(builtins.elem "infer-tuned-kconfig" tiberiusKernelPatches)
@@ -607,7 +608,11 @@ let
             (tiberiusStockFallback.cjv.tiberius.inferTuned or true) != false
             || (tiberiusStockFallback.hardware.turingUnlock.enable or false) != true
             || (tiberiusStockFallback.powerManagement.cpuFreqGovernor or "") != "powersave"
-            || tiberiusFallbackKernelPatches != [ "fsdax-longterm-pin" ]
+            || tiberiusFallbackKernelPatches != [ ]
+            ||
+              (tiberiusStockFallback.boot.kernelPackages.kernel.outPath or "")
+              != hosts.tiberius.pkgs.linuxPackages.kernel.outPath
+            || builtins.elem "fsdax_longterm_pin=1" tiberiusFallbackParams
             || !(builtins.elem "zfs.zfs_arc_max=8589934592" tiberiusFallbackParams)
             || !(builtins.elem "turing_unlock.targets=0000:17:00.0" tiberiusFallbackParams)
             || !(builtins.elem "transparent_hugepage=madvise" tiberiusFallbackParams)
@@ -625,7 +630,7 @@ let
             || (tiberiusStockFallback.systemd.services.irqbalance.environment ? IRQBALANCE_BANNED_CPULIST)
             || !(builtins.elem "stock-fallback" (tiberiusStockFallback.system.nixos.tags or [ ]))
           )
-          "tiberius: specialisation.stock-fallback must stay on stock 6.18.54 + fsdax kernel, stock hardware.turingUnlock, powersave, 8 GiB ARC, and zero infer-tuned overrides"
+          "tiberius: specialisation.stock-fallback must stay on the unpatched cache.nixos.org nixpkgs 6.18.54 kernel (zero kernelPatches, no fsdax_longterm_pin), stock hardware.turingUnlock, powersave, 8 GiB ARC, and zero infer-tuned overrides"
     );
 
   # 6. Impermanence, OOM & Darwin (air) Guardrails

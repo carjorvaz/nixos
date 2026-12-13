@@ -48,6 +48,31 @@ fleet-inbox *args:
 verify-infer:
     nix build --no-link ".#checks.$(nix eval --raw --impure --expr 'builtins.currentSystem').tiberius-infer-swarm-harness"
 
+# Build a pushed revision's tiberius closure on trajanus, pinned as a persistent GC root so nix-gc never evicts the infer-tuned kernel (non-mutating for tiberius)
+tiberius-build rev="master":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rev="$(git rev-parse --verify '{{rev}}^{commit}')"
+    git merge-base --is-ancestor "$rev" origin/master || { echo "error: $rev is not on origin/master; push it first" >&2; exit 1; }
+    ssh -o BatchMode=yes root@trajanus "set -euo pipefail
+      roots=/nix/var/nix/gcroots/per-user/root
+      flake='github:carjorvaz/nixos/$rev#nixosConfigurations.tiberius'
+      mkdir -p \"\$roots\"
+      time nix build --print-build-logs -o \"\$roots/tiberius-system\" \"\$flake.config.system.build.toplevel\"
+      dev=\$(nix eval --raw \"\$flake.config.boot.kernelPackages.kernel.dev.outPath\")
+      if nix-store --check-validity \"\$dev\" 2>/dev/null; then nix-store --add-root \"\$roots/tiberius-kernel-dev\" --realise \"\$dev\" >/dev/null; fi
+      readlink -f \"\$roots/tiberius-system\""
+
+# Human-gated: pull the GC-rooted trajanus tiberius closure onto tiberius (signature-checked) and switch to it
+tiberius-switch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    path="$(ssh -o BatchMode=yes root@trajanus readlink -f /nix/var/nix/gcroots/per-user/root/tiberius-system)"
+    ssh -o BatchMode=yes root@tiberius "set -euo pipefail
+      nix copy --from 'ssh-ng://nix-ssh@trajanus?ssh-key=/persist/etc/ssh/builder@tiberius' '$path'
+      nix-env -p /nix/var/nix/profiles/system --set '$path'
+      '$path/bin/switch-to-configuration' switch"
+
 # Show flake outputs without writing the lock file
 show:
     nix flake show --allow-import-from-derivation --no-write-lock-file

@@ -403,14 +403,14 @@ in
         zfs.extraPools = [ "zdata" ];
         # DMA-from-pmem: allow FSDAX long-term pins (device DMA straight out of the
         # Optane pmem, no bounce copy). Off unless fsdax_longterm_pin=1 is set.
-        kernelPatches = [
-          {
-            name = "fsdax-longterm-pin";
-            patch = ../pkgs/kernel-patches/fsdax-longterm-pin.patch;
-          }
-        ];
-        kernelParams = [
-          "fsdax_longterm_pin=1"
+        # Infer-tuned only (kept in this position so the infer-tuned kernel drv
+        # and cmdline stay bit-identical): stock-fallback boots the unpatched
+        # cache.nixos.org kernel instead of compiling a second custom kernel.
+        kernelPatches = lib.optional inferTuned {
+          name = "fsdax-longterm-pin";
+          patch = ../pkgs/kernel-patches/fsdax-longterm-pin.patch;
+        };
+        kernelParams = lib.optional inferTuned "fsdax_longterm_pin=1" ++ [
           "console=tty0"
           "console=ttyS0,115200n8"
           "console=ttyS1,115200n8"
@@ -700,9 +700,11 @@ in
         };
       };
 
-      # 1-click stock-kernel fallback boot entry (stock 6.18.54 + fsdax kernel,
-      # stock-vermagic hardware.turingUnlock, 8 GiB ZFS ARC, default mitigations
-      # and CPU scheduler without isolcpus/numa=fake/tiberius-infer-tune).
+      # 1-click stock-kernel fallback boot entry (unpatched nixpkgs 6.18.54 kernel
+      # substituted from cache.nixos.org with zero kernelPatches, so a deploy
+      # never compiles a second custom kernel; stock-vermagic
+      # hardware.turingUnlock, 8 GiB ZFS ARC, default mitigations and CPU
+      # scheduler without isolcpus/numa=fake/fsdax_longterm_pin/tiberius-infer-tune).
       specialisation.stock-fallback.configuration = {
         system.nixos.tags = [ "stock-fallback" ];
         cjv.tiberius.inferTuned = lib.mkForce false;
