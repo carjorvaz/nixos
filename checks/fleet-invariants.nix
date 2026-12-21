@@ -749,6 +749,11 @@ let
   airCmuxSettings = builtins.fromJSON (
     air.home-manager.users.cjv.home.file.".config/cmux/settings.json".text or "{}"
   );
+  airEmacsPkg = lib.findFirst (
+    p: (p.name or "") == "emacs-liquid-glass"
+  ) null air.environment.systemPackages;
+  airEmacsGuiEnv = if airEmacsPkg != null then airEmacsPkg.passthru.guiEnvironment or { } else { };
+  airEmacsGuiPath = lib.splitString ":" (airEmacsGuiEnv.PATH or "");
 
   impermanenceOomDarwinFailures =
     lib.concatMap (
@@ -859,7 +864,20 @@ let
       (airCmuxSettings.app.sendAnonymousTelemetry or true) != false
       || (airCmuxSettings.browser.openTerminalLinksInCmuxBrowser or true) != false
       || (airCmuxSettings.browser.interceptTerminalOpenCommandInCmuxBrowser or true) != false
-    ) "air: cmux/settings.json must keep telemetry and link hijacking disabled";
+    ) "air: cmux/settings.json must keep telemetry and link hijacking disabled"
+    ++
+      lib.optional
+        (
+          airEmacsPkg == null
+          || !(builtins.elem "/run/current-system/sw/bin" airEmacsGuiPath)
+          || !(builtins.elem "/etc/profiles/per-user/cjv/bin" airEmacsGuiPath)
+          || !(builtins.elem "/opt/homebrew/bin" airEmacsGuiPath)
+          || !(builtins.elem "/Users/cjv/.local/bin" airEmacsGuiPath)
+          || lib.any (v: lib.hasInfix "$HOME" v || lib.hasInfix "$USER" v) (
+            builtins.attrValues airEmacsGuiEnv
+          )
+        )
+        "air: Emacs.app wrapper must inject expanded Nix, Homebrew, and user-local PATH entries for GUI launches";
 
   # 7. Closure Diet & Firmware Isolation Guardrails
   closureDietFailures =
