@@ -48,6 +48,7 @@ let
       c.cuda_cudart
       (lib.getDev c.cuda_cudart)
       (lib.getLib c.cuda_cudart)
+      c.cuda_crt
       c.cccl
       c.libcublas
       (lib.getDev c.libcublas)
@@ -93,6 +94,7 @@ stdenv.mkDerivation {
 
   buildInputs = [
     c.cuda_cudart
+    c.cuda_crt
     c.libcublas
     c.cccl
     zstd
