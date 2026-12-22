@@ -146,20 +146,32 @@ let
     inherit version;
     src = unlockSrc;
 
+    __structuredAttrs = true;
     nativeBuildInputs = kernel.moduleBuildDependencies;
     dontConfigure = true;
+
+    # NixOS 26.11 aggregates external module certificates (`*.ko.cer`) during
+    # `linux-modules` postBuild; install via kbuild `modules_install` with
+    # `kernelModuleMakeFlags` so `cmd_sign` (`kmodigest`) emits `turing_unlock.ko.cer`.
+    makeFlags = (pkgs.linuxPackages.kernelModuleMakeFlags or [ ]) ++ [
+      "KERNELRELEASE=${kernel.modDirVersion}"
+    ];
 
     buildPhase = ''
       runHook preBuild
       make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build \
-        M=$PWD/kernel/turing_unlock modules
+        M=$PWD/kernel/turing_unlock "''${makeFlags[@]}" modules
       runHook postBuild
     '';
 
     installPhase = ''
       runHook preInstall
-      install -Dm644 kernel/turing_unlock/turing_unlock.ko \
-        $out/lib/modules/${kernel.modDirVersion}/extra/turing_unlock.ko
+      make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build \
+        M=$PWD/kernel/turing_unlock \
+        INSTALL_MOD_PATH="$out" \
+        INSTALL_MOD_DIR=extra \
+        "''${makeFlags[@]}" \
+        modules_install
       runHook postInstall
     '';
 
