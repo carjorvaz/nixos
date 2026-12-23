@@ -230,6 +230,7 @@ in
       knownHosts = {
         pius.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKAJul712iSthWHXLAgBh38x4lpjXgsTd2KzlP5Jnf55";
         trajanus.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPGoGQXDEcTd0T72g+YRzoQO30E09BvbfD9eBtcl3NRf";
+        julius-initrd.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE6vvXMw1fh8686F/TwsQOSmSM+SQqcurnRJi728f4mZ";
       };
     };
   };

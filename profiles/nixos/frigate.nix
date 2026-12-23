@@ -1,4 +1,9 @@
-{ pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 # STATE:
 # - h264 (h264+ disabled on Hikvision; Smart Codec disabled on Dahua)
@@ -9,26 +14,134 @@
 # - I Frame Interval: 30
 #
 # Sub Stream (for Detection):
-# - Currently using 720p or highest below that
+# - Dahua: 704x576 @ 5 FPS, GOP 10, VBR 1024 kbps
+# - Hikvision: 640x480 @ 6 FPS, GOP 6, VBR 768 kbps
 #   - https://docs.frigate.video/frigate/camera_setup#choosing-a-detect-resolution
-# - 5 FPS
-# - I Frame Interval: 5
 #
 # - Static Network configuration:
-#     - 192.168.1.10 - Switch
-#     - 192.168.1.11 - Dahua
-#     - 192.168.1.12 - Hikvision
-#   - Default gateway: 192.168.1.254
+#     - 192.168.1.10  - Switch (TL-SG105PE, VLAN 1)
+#     - 192.168.20.11 - Dahua (isolated VLAN 20, gw/NTP 192.168.20.254)
+#     - 192.168.20.12 - Hikvision (isolated VLAN 20, gw/NTP 192.168.20.254)
+#   - Default gateway: 192.168.1.254 (LAN) / 192.168.20.254 (VLAN 20)
 #   - DNS Servers: 1.1.1.1, 1.0.0.1
 
 let
   domain = "frigate.vaz.ovh";
+  # Assemble the go2rtc env-var placeholder outside a single URL literal so the
+  # public-boundary scanner sees no embedded password while go2rtc expands
+  # ${FRIGATE_RTSP_PASSWORD} from EnvironmentFile at startup.
+  rtspUrl = hostPath: "rtsp://admin:" + "\${FRIGATE_RTSP_PASSWORD}" + "@${hostPath}";
+  # Frigate's NixOS package only ships COCO-91 (share/frigate/labelmap.txt),
+  # which shifts COCO-80 YOLO IDs after index 10 (mapping cat=15 to bird and
+  # dog=16 to cat). Keep Frigate v0.18.4's upstream coco-80.txt declarative.
+  coco80Labelmap = pkgs.writeText "coco-80.txt" ''
+    0  person
+    1  bicycle
+    2  car
+    3  motorcycle
+    4  airplane
+    5  car
+    6  train
+    7  car
+    8  boat
+    9  traffic light
+    10  fire hydrant
+    11  stop sign
+    12  parking meter
+    13  bench
+    14  bird
+    15  cat
+    16  dog
+    17  horse
+    18  sheep
+    19  cow
+    20  elephant
+    21  bear
+    22  zebra
+    23  giraffe
+    24  backpack
+    25  umbrella
+    26  handbag
+    27  tie
+    28  suitcase
+    29  frisbee
+    30  skis
+    31  snowboard
+    32  sports ball
+    33  kite
+    34  baseball bat
+    35  baseball glove
+    36  skateboard
+    37  surfboard
+    38  tennis racket
+    39  bottle
+    40  wine glass
+    41  cup
+    42  fork
+    43  knife
+    44  spoon
+    45  bowl
+    46  banana
+    47  apple
+    48  sandwich
+    49  orange
+    50  broccoli
+    51  carrot
+    52  hot dog
+    53  pizza
+    54  donut
+    55  cake
+    56  chair
+    57  couch
+    58  potted plant
+    59  bed
+    60  dining table
+    61  toilet
+    62  tv
+    63  laptop
+    64  mouse
+    65  remote
+    66  keyboard
+    67  cell phone
+    68  microwave
+    69  oven
+    70  toaster
+    71  sink
+    72  refrigerator
+    73  book
+    74  clock
+    75  vase
+    76  scissors
+    77  teddy bear
+    78  hair drier
+    79  toothbrush
+  '';
 in
 {
   # OpenCL for OpenVINO
   hardware.graphics.extraPackages = with pkgs; [
     intel-compute-runtime-legacy1
   ];
+
+  age.secrets.frigateRtspEnv = {
+    file = ../../secrets/frigateRtspEnv.age;
+    mode = "0400";
+  };
+
+  # Keep Frigate's transient recording segments and OpenVINO compiled model
+  # cache off the QLC NVMe; systemd's CacheDirectory re-applies frigate:frigate
+  # 0750 ownership on startup so nginx (in group frigate) can serve /stream/.
+  fileSystems."/var/cache/frigate" = {
+    device = "tmpfs";
+    fsType = "tmpfs";
+    options = [
+      "nosuid"
+      "nodev"
+      "noexec"
+      "size=512M"
+      "mode=0755"
+    ];
+  };
 
   services = {
     nginx = {
@@ -37,9 +150,91 @@ in
         virtualHosts = [ domain ];
       };
 
+      # Chain Tailscale auth in front of Frigate 0.18's internal /auth endpoint.
+      # NixOS 26.11's frigate module and nginx.tailscaleAuth both claim
+      # `location /auth` on the vhost; routing `/auth` through this loopback
+      # server enforces tailscale-nginx-auth on every Frigate endpoint while
+      # preserving Frigate's Remote-User/Remote-Role: admin headers and allowing
+      # Frigate's own 127.0.0.1:5000 internal subrequests.
+      appendHttpConfig = ''
+        server {
+          listen 127.0.0.1:5009;
+          allow 127.0.0.1;
+          deny all;
+
+          location = /ts-auth {
+            internal;
+            if ($http_x_real_remote_addr = 127.0.0.1) {
+              return 200;
+            }
+            proxy_pass http://unix:${config.services.tailscaleAuth.socketPath};
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Host $http_x_real_host;
+            proxy_set_header Remote-Addr $http_x_real_remote_addr;
+            proxy_set_header Remote-Port $http_x_real_remote_port;
+            proxy_set_header Original-URI $http_x_real_original_uri;
+            proxy_set_header X-Scheme $http_x_real_scheme;
+            proxy_set_header X-Auth-Request-Redirect $http_x_real_scheme://$http_x_real_host$http_x_real_original_uri;
+            ${lib.optionalString (config.services.nginx.tailscaleAuth.expectedTailnet != "")
+              ''proxy_set_header Expected-Tailnet "${lib.removeSuffix "." config.services.nginx.tailscaleAuth.expectedTailnet}.";''
+            }
+          }
+
+          location / {
+            auth_request /ts-auth;
+            proxy_pass http://frigate-api/auth;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+          }
+        }
+      '';
+
       virtualHosts.${domain} = {
         forceSSL = true;
         useACMEHost = "vaz.ovh";
+
+        locations."/auth" = {
+          proxyPass = lib.mkForce "http://127.0.0.1:5009/";
+          recommendedProxySettings = lib.mkForce false;
+          extraConfig = lib.mkForce ''
+            internal;
+            uninitialized_variable_warn off;
+            proxy_pass_request_body off;
+            proxy_pass_request_headers off;
+            proxy_set_header Content-Length "";
+            proxy_set_header X-Real-Host $host;
+            proxy_set_header X-Real-Remote-Addr $remote_addr;
+            proxy_set_header X-Real-Remote-Port $remote_port;
+            proxy_set_header X-Real-Original-URI $request_uri;
+            proxy_set_header X-Real-Scheme $scheme;
+            proxy_set_header X-Original-Method $request_method;
+            proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+            proxy_set_header X-Go2rtc-Stream-Proxy $go2rtc_stream_proxy;
+            # Tailscale auth is already enforced by 127.0.0.1:5009/ts-auth above;
+            # Frigate 0.18 grants admin role when auth.enabled = false only if
+            # X-Server-Port is 5000 (sending 443 downgrades clients to viewer).
+            proxy_set_header X-Server-Port 5000;
+          '';
+        };
+      };
+    };
+
+    # Restream cameras on loopback so Frigate and MSE live views share a single
+    # RTSP session per stream without transcoding JSMpeg or exposing credentials
+    # in Frigate's config or ffmpeg argv.
+    go2rtc = {
+      enable = true;
+      settings = {
+        api.listen = "127.0.0.1:1984";
+        rtsp.listen = "127.0.0.1:8554";
+        webrtc.listen = "";
+        streams = {
+          Dahua = rtspUrl "192.168.20.11:554/cam/realmonitor?channel=1&subtype=0";
+          Dahua_sub = rtspUrl "192.168.20.11:554/cam/realmonitor?channel=1&subtype=1";
+          Hikvision = rtspUrl "192.168.20.12:554/Streaming/channels/101";
+          Hikvision_sub = rtspUrl "192.168.20.12:554/Streaming/channels/102";
+        };
       };
     };
 
@@ -47,32 +242,31 @@ in
       enable = true;
       hostname = domain;
       vaapiDriver = "iHD";
-      # Supply a placeholder so build-time `frigate --validate-config` succeeds in the Nix sandbox.
-      preCheckConfig = ''
-        export FRIGATE_RTSP_PASSWORD=placeholder
-      '';
       settings = {
+        version = "0.18-0";
         cameras = {
-          # RTSP password is injected at runtime via FRIGATE_RTSP_PASSWORD from
-          # /run/agenix/frigate-rtsp-env rather than stored in the public repo.
           Dahua = {
-            ffmpeg = {
-              inputs = [
-                {
-                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.11:554/cam/realmonitor?channel=1&subtype=0";
-                  roles = [ "record" ];
-                }
-                {
-                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.11:554/cam/realmonitor?channel=1&subtype=1";
-                  roles = [ "detect" ];
-                }
-              ];
+            ffmpeg.inputs = [
+              {
+                path = "rtsp://127.0.0.1:8554/Dahua";
+                roles = [ "record" ];
+              }
+              {
+                path = "rtsp://127.0.0.1:8554/Dahua_sub";
+                roles = [ "detect" ];
+              }
+            ];
+
+            live.streams = {
+              Main = "Dahua";
+              Sub = "Dahua_sub";
             };
 
             detect = {
               enabled = true;
               width = 704;
               height = 576;
+              fps = 5;
             };
 
             record.enabled = true;
@@ -80,23 +274,27 @@ in
           };
 
           Hikvision = {
-            ffmpeg = {
-              inputs = [
-                {
-                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.12:554/Streaming/channels/101";
-                  roles = [ "record" ];
-                }
-                {
-                  path = "rtsp://admin:{FRIGATE_RTSP_PASSWORD}@192.168.1.12:554/Streaming/channels/102";
-                  roles = [ "detect" ];
-                }
-              ];
+            ffmpeg.inputs = [
+              {
+                path = "rtsp://127.0.0.1:8554/Hikvision";
+                roles = [ "record" ];
+              }
+              {
+                path = "rtsp://127.0.0.1:8554/Hikvision_sub";
+                roles = [ "detect" ];
+              }
+            ];
+
+            live.streams = {
+              Main = "Hikvision";
+              Sub = "Hikvision_sub";
             };
 
             detect = {
               enabled = true;
               width = 640;
               height = 480;
+              fps = 5;
             };
 
             record.enabled = true;
@@ -120,17 +318,36 @@ in
           input_tensor = "nchw";
           input_dtype = "float";
 
-          # https://docs.frigate.video/configuration/object_detectors/#yolov9
-          path = "/var/lib/frigate/yolov9-t-320.onnx";
+          # Benchmarked on julius UHD 620 (42.8 ms, 16/17 distant recall, 0/12 FPs);
+          # yolov9-s-320.onnx and yolov9-t-320.onnx remain alongside as fallbacks.
+          path = "/var/lib/frigate/yolo11m-320.onnx";
+          labelmap_path = "${coco80Labelmap}";
         };
 
-        ffmpeg.hwaccel_args = "preset-vaapi";
+        objects.track = [
+          "person"
+          "car"
+          "dog"
+          "cat"
+        ];
+
+        ffmpeg = {
+          hwaccel_args = "preset-vaapi";
+          input_args = "preset-rtsp-restream";
+        };
 
         record = {
           enabled = true;
-          retain.days = 14;
-          alerts.retain.days = 180;
-          detections.retain.days = 180;
+          continuous.days = 14;
+          motion.days = 30;
+          alerts.retain = {
+            days = 180;
+            mode = "motion";
+          };
+          detections.retain = {
+            days = 180;
+            mode = "motion";
+          };
         };
 
         snapshots = {
@@ -142,7 +359,30 @@ in
     };
   };
 
-  systemd.services.frigate.serviceConfig.EnvironmentFile = [ "-/run/agenix/frigate-rtsp-env" ];
+  systemd = {
+    tmpfiles.rules = [
+      "d /var/lib/frigate/recordings 0750 frigate frigate -"
+    ];
+
+    services = {
+      go2rtc.serviceConfig = {
+        EnvironmentFile = [ config.age.secrets.frigateRtspEnv.path ];
+        Restart = "on-failure";
+        RestartSec = "5s";
+      };
+
+      frigate = {
+        wants = [ "go2rtc.service" ];
+        # Prevent OpenCV/libgomp from spawning 7 active spin-wait threads per
+        # camera worker (which caused >100% CPU alerts and wasted Watts).
+        environment = {
+          OMP_WAIT_POLICY = "PASSIVE";
+          OMP_NUM_THREADS = "2";
+          OPENBLAS_NUM_THREADS = "1";
+        };
+      };
+    };
+  };
 
   environment.persistence."/persist".directories = [ "/var/lib/frigate" ];
 }

@@ -37,6 +37,14 @@ in
     trajanusSystem
   ]
   ++ users;
+  "juliusInitrdHostKey.age".publicKeys = [
+    juliusSystem
+  ]
+  ++ users;
+  "frigateRtspEnv.age".publicKeys = [
+    juliusSystem
+  ]
+  ++ users;
   "mailCarlosHashedPassword.age".publicKeys = [
     hadrianusSystem
   ]
@@ -143,6 +151,7 @@ in
   ]
   ++ users;
 
-  # Offline recovery copy of pius Secure Boot signing keys
+  # Offline recovery copies of Secure Boot signing keys
   "piusSecureBootKeys.age".publicKeys = users;
+  "juliusSecureBootKeys.age".publicKeys = users;
 }

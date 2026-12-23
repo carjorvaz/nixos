@@ -154,6 +154,16 @@ in
             enable = true;
             inherit (cfg) port authorizedKeys;
             hostKeys = lib.optional (cfg.hostKeyFile != null) "${cfg.hostKeyFile}";
+            extraConfig = ''
+              PermitRootLogin prohibit-password
+              AllowTcpForwarding no
+              AllowAgentForwarding no
+              PermitTunnel no
+              X11Forwarding no
+              PermitUserEnvironment no
+              MaxAuthTries 3
+              ForceCommand /bin/initrd-zfs-remote-unlock
+            '';
           };
         };
 

@@ -395,6 +395,7 @@
           modules = sharedStableBaseModules ++ [
             ./hosts/julius.nix
             ./disko/base.nix
+            ./disko/encryption.nix
             impermanenceBaseModule
             impermanenceLoginRecordsModule
             zfsBootRollbackModule

@@ -17,7 +17,9 @@
     ];
     dnsProvider = "ovh";
     dnsAuthoritativePropagationCheck = true;
-    dnsRecursivePropagationCheck = true;
+    # Authoritative checks verify OVH directly; recursive checks through local
+    # blocky/Quad9 stall on negative-cached TXT lookups for CNAME wildcards.
+    dnsRecursivePropagationCheck = false;
     environmentFile = config.age.secrets.ovh.path;
   };
 

@@ -90,6 +90,7 @@ let
     persistDirs ++ cacheDirs;
 
   hadrianus = hosts.hadrianus.config;
+  julius = hosts.julius.config;
   pius = hosts.pius.config;
   bridge = hosts."pius-unlock-bridge".config;
   tiberius = hosts.tiberius.config;
@@ -358,6 +359,14 @@ let
     ++ lib.optional (builtins.any (l: (l.address or "") == "0.0.0.0") (
       trajanus.services.mosquitto.listeners or [ ]
     )) "trajanus: mosquitto listeners must not bind 0.0.0.0 (tailscale0 exposure)"
+    ++
+      lib.optional
+        (
+          (julius.services.go2rtc.settings.api.listen or "") != "127.0.0.1:1984"
+          || (julius.services.go2rtc.settings.rtsp.listen or "") != "127.0.0.1:8554"
+          || (julius.services.go2rtc.settings.webrtc.listen or null) != ""
+        )
+        "julius: services.go2rtc must stay loopback-only (api 127.0.0.1:1984, rtsp 127.0.0.1:8554, webrtc disabled)"
     ++ lib.optional (
       builtins.length (lib.unique (map (p: p.port) piusLoopbackPorts))
       != builtins.length piusLoopbackPorts
