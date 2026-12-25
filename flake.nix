@@ -386,6 +386,32 @@
           ];
         };
 
+        baracal-tv-x556 = inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          specialArgs = sharedStableSpecialArgs;
+          modules = [
+            {
+              nixpkgs.pkgs = sharedStableX86Pkgs;
+              programs.command-not-found.enable = false;
+              system.configurationRevision = self.rev or self.dirtyRev or null;
+            }
+            ./hosts/baracal-tv-x556.nix
+          ];
+        };
+
+        baracal-tv-x541 = inputs.nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          specialArgs = sharedStableSpecialArgs;
+          modules = [
+            {
+              nixpkgs.pkgs = sharedStableX86Pkgs;
+              programs.command-not-found.enable = false;
+              system.configurationRevision = self.rev or self.dirtyRev or null;
+            }
+            ./hosts/baracal-tv-x541.nix
+          ];
+        };
+
         phoneputer = mkPhoneputer "x86_64-linux";
         phoneputer-native = mkPhoneputer "aarch64-linux";
 

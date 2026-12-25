@@ -16,6 +16,8 @@ let
     "tiberius"
     "trajanus"
     "pius-unlock-bridge"
+    "baracal-tv-x556"
+    "baracal-tv-x541"
     "phoneputer"
     "phoneputer-native"
   ];
@@ -1135,7 +1137,30 @@ let
         "pius-unlock-bridge: must disable redistributable firmware bundle while keeping wirelessRegulatoryDatabase enabled"
     ++
       lib.optional ((bridge.nix.registry or { }) != { } || (bridge.nix.nixPath or [ ]) != [ ])
-        "pius-unlock-bridge: nix.registry and nix.nixPath must stay empty to keep nixpkgs source out of closure";
+        "pius-unlock-bridge: nix.registry and nix.nixPath must stay empty to keep nixpkgs source out of closure"
+    ++
+      lib.concatMap
+        (
+          name:
+          let
+            k = hosts.${name}.config;
+          in
+          lib.optional
+            (k.hardware.enableRedistributableFirmware != false || k.hardware.wirelessRegulatoryDatabase != true)
+            "${name}: must disable redistributable firmware bundle while keeping wirelessRegulatoryDatabase enabled"
+          ++
+            lib.optional
+              (
+                (k.nix.registry or { }) != { }
+                || (k.nix.nixPath or [ ]) != [ ]
+                || (k.environment.etc."channels/nixpkgs".enable or true) != false
+              )
+              "${name}: nix.registry, nix.nixPath, and /etc/channels/nixpkgs must stay disabled to keep nixpkgs sources out of closure"
+        )
+        [
+          "baracal-tv-x556"
+          "baracal-tv-x541"
+        ];
 
   # 8. Fleet ZFS Invariants
   zfsFleetFailures = lib.concatMap (
