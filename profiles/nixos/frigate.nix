@@ -27,6 +27,11 @@
 
 let
   domain = "frigate.vaz.ovh";
+  expectedTailnetFqdn =
+    let
+      raw = config.services.nginx.tailscaleAuth.expectedTailnet;
+    in
+    lib.optionalString (raw != "") "${lib.removeSuffix "." raw}.";
   # Assemble the go2rtc env-var placeholder outside a single URL literal so the
   # public-boundary scanner sees no embedded password while go2rtc expands
   # ${FRIGATE_RTSP_PASSWORD} from EnvironmentFile at startup.
@@ -154,8 +159,10 @@ in
       # NixOS 26.11's frigate module and nginx.tailscaleAuth both claim
       # `location /auth` on the vhost; routing `/auth` through this loopback
       # server enforces tailscale-nginx-auth on every Frigate endpoint while
-      # preserving Frigate's Remote-User/Remote-Role: admin headers and allowing
-      # Frigate's own 127.0.0.1:5000 internal subrequests.
+      # allowing Frigate's own 127.0.0.1:5000 internal subrequests and
+      # Tailscale-shared external peers (which have an empty Tailscale-Tailnet).
+      # Only the owner tailnet and loopback receive X-Server-Port 5000 (admin);
+      # shared peers fall through to 443 (read-only viewer).
       appendHttpConfig = ''
         server {
           listen 127.0.0.1:5009;
@@ -176,17 +183,30 @@ in
             proxy_set_header Original-URI $http_x_real_original_uri;
             proxy_set_header X-Scheme $http_x_real_scheme;
             proxy_set_header X-Auth-Request-Redirect $http_x_real_scheme://$http_x_real_host$http_x_real_original_uri;
-            ${lib.optionalString (config.services.nginx.tailscaleAuth.expectedTailnet != "")
-              ''proxy_set_header Expected-Tailnet "${lib.removeSuffix "." config.services.nginx.tailscaleAuth.expectedTailnet}.";''
-            }
           }
 
           location / {
             auth_request /ts-auth;
+            auth_request_set $ts_tailnet $upstream_http_tailscale_tailnet;
             proxy_pass http://frigate-api/auth;
             proxy_pass_request_body off;
             proxy_set_header Content-Length "";
+            proxy_set_header X-Server-Port $frigate_auth_server_port;
           }
+        }
+
+        map $http_x_real_remote_addr $frigate_loopback_admin {
+          default 0;
+          127.0.0.1 1;
+        }
+
+        map "$frigate_loopback_admin|$ts_tailnet" $frigate_auth_server_port {
+          volatile;
+          default 443;
+          "1|" 5000;
+          ${lib.optionalString (expectedTailnetFqdn != "") ''
+            "0|${expectedTailnetFqdn}" 5000;
+          ''}
         }
       '';
 
@@ -211,10 +231,6 @@ in
             proxy_set_header X-Original-Method $request_method;
             proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
             proxy_set_header X-Go2rtc-Stream-Proxy $go2rtc_stream_proxy;
-            # Tailscale auth is already enforced by 127.0.0.1:5009/ts-auth above;
-            # Frigate 0.18 grants admin role when auth.enabled = false only if
-            # X-Server-Port is 5000 (sending 443 downgrades clients to viewer).
-            proxy_set_header X-Server-Port 5000;
           '';
         };
       };

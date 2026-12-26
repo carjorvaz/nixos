@@ -301,6 +301,22 @@ let
           "pius: ${vhName} backend vhost must enforce bastion-only allow ${hadrianusTailscaleIPv4}; deny all;"
       ) pius.services.nginx.virtualHosts
     )
+    ++
+      lib.optional
+        (
+          let
+            juliusHttpCfg = julius.services.nginx.appendHttpConfig or "";
+            juliusAuthExtra =
+              julius.services.nginx.virtualHosts."frigate.vaz.ovh".locations."/auth".extraConfig or "";
+          in
+          !(lib.hasInfix "auth_request /ts-auth;" juliusHttpCfg)
+          || lib.hasInfix "Expected-Tailnet" juliusHttpCfg
+          || !(lib.hasInfix "proxy_set_header X-Server-Port $frigate_auth_server_port;" juliusHttpCfg)
+          || !(lib.hasInfix "default 443;" juliusHttpCfg)
+          || !(lib.hasInfix ''"0|${expectedTailnet}." 5000;'' juliusHttpCfg)
+          || lib.hasInfix "X-Server-Port 5000" juliusAuthExtra
+        )
+        "julius: frigate auth chain must omit Expected-Tailnet for shared peers while mapping only ${expectedTailnet}. and 127.0.0.1 to admin port 5000 (default viewer 443)"
     # Loopback-only bindings
     ++ lib.optional (
       pius.services.open-webui.host != "127.0.0.1"
