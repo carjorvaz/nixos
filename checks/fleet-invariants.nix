@@ -1219,12 +1219,20 @@ let
     ++
       lib.optional
         (
-          (julius.services.frigate.settings.cameras.Dahua.ffmpeg.hwaccel_args or null) != [ ]
-          ||
-            (julius.services.frigate.settings.ffmpeg.output_args.record or null)
-            != "preset-record-generic-audio-copy"
+          let
+            frigateCfg = julius.services.frigate.settings;
+            frigateGo2rtcStreams = frigateCfg.go2rtc.streams or { };
+            liveStreamNames = lib.concatLists (
+              lib.mapAttrsToList (_: cam: builtins.attrValues (cam.live.streams or { })) (
+                frigateCfg.cameras or { }
+              )
+            );
+          in
+          (frigateCfg.cameras.Dahua.ffmpeg.hwaccel_args or null) != [ ]
+          || (frigateCfg.ffmpeg.output_args.record or null) != "preset-record-generic-audio-copy"
+          || !(lib.all (s: builtins.hasAttr s frigateGo2rtcStreams) liveStreamNames)
         )
-        "julius: Frigate must disable VAAPI on Dahua detect substream and use audio-copy recording preset";
+        "julius: Frigate must disable VAAPI on Dahua detect substream, use audio-copy recording preset, and declare all live.streams in go2rtc.streams for MSE live view";
 
   failures =
     securityAuthFailures

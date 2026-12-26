@@ -324,6 +324,16 @@ in
 
         auth.enabled = false;
 
+        # Mirror standalone services.go2rtc stream names (without camera
+        # credentials) so Frigate's web UI enables H.264+AAC MSE live view
+        # instead of silently falling back to JSMpeg.
+        go2rtc.streams = {
+          Dahua = "rtsp://127.0.0.1:8554/Dahua";
+          Dahua_sub = "rtsp://127.0.0.1:8554/Dahua_sub";
+          Hikvision = "rtsp://127.0.0.1:8554/Hikvision";
+          Hikvision_sub = "rtsp://127.0.0.1:8554/Hikvision_sub";
+        };
+
         detectors.ov = {
           type = "openvino";
           device = "GPU";
