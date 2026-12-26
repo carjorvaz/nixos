@@ -73,25 +73,36 @@ in
 
     kernelParams = [
       "zfs.zfs_arc_max=2147483648"
+      # Batch 3x more NVR segments and SQLite WAL commits per TXG to cut QLC
+      # metadata write amplification (safe with the laptop battery as UPS).
+      "zfs.zfs_txg_timeout=15"
       "consoleblank=60"
       "console=ttyS0,115200n8"
       "console=tty0"
     ];
   };
 
-  # Store Frigate's already-compressed H.264 recordings on a dedicated dataset
-  # mounted directly over the impermanence bind mount (legacy ZFS mountpoint so
-  # systemd orders it after /var/lib/frigate instead of zfs-mount.service
-  # racing before impermanence).
-  disko.devices.zpool.zroot.datasets."safe/frigate" = {
-    type = "zfs_fs";
-    mountpoint = "/var/lib/frigate/recordings";
-    options = {
-      mountpoint = "legacy";
-      atime = "off";
-      compression = "off";
-      primarycache = "metadata";
-      recordsize = "1M";
+  # Avoid continuous per-TXG discards on the 2 TB Intel 660p QLC NVMe; weekly
+  # zpool-trim.timer from profiles/nixos/zfs/common.nix trims in one batch.
+  disko.devices.zpool.zroot = {
+    options.autotrim = lib.mkForce "off";
+
+    # Store Frigate's already-compressed H.264 recordings on a dedicated dataset
+    # mounted directly over the impermanence bind mount (legacy ZFS mountpoint so
+    # systemd orders it after /var/lib/frigate instead of zfs-mount.service
+    # racing before impermanence). Quota caps NVR growth so the pool stays below
+    # ~80% fill (QLC SLC-cache cliff) with ~850 GiB left for offsite backups.
+    datasets."safe/frigate" = {
+      type = "zfs_fs";
+      mountpoint = "/var/lib/frigate/recordings";
+      options = {
+        mountpoint = "legacy";
+        atime = "off";
+        compression = "off";
+        primarycache = "metadata";
+        quota = "600G";
+        recordsize = "1M";
+      };
     };
   };
 
@@ -121,19 +132,24 @@ in
       };
     };
 
-    zfs.datasetProperties = {
-      "zroot/safe/persist" = {
-        atime = "off";
-      };
-      "zroot/safe/frigate" = {
-        atime = "off";
-        compression = "off";
-        primarycache = "metadata";
-        recordsize = "1M";
-      };
-      "zroot/local/nix" = {
-        atime = "off";
-        compression = "lz4";
+    zfs = {
+      poolProperties.zroot.autotrim = "off";
+
+      datasetProperties = {
+        "zroot/safe/persist" = {
+          atime = "off";
+        };
+        "zroot/safe/frigate" = {
+          atime = "off";
+          compression = "off";
+          primarycache = "metadata";
+          quota = "600G";
+          recordsize = "1M";
+        };
+        "zroot/local/nix" = {
+          atime = "off";
+          compression = "lz4";
+        };
       };
     };
   };
@@ -142,6 +158,10 @@ in
   # kernel spins in reclaim. Frigate is the intended victim (recordings resume);
   # the gateway/DNS/mesh units must survive.
   systemd = {
+    tmpfiles.rules = [
+      "w /sys/module/zfs/parameters/zfs_txg_timeout - - - - 15"
+    ];
+
     oomd = {
       enable = lib.mkForce true;
       enableSystemSlice = true;

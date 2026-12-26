@@ -1435,6 +1435,24 @@ let
   zfsCommonEmptyPropVal = evalZfsCommon {
     cjv.zfs.datasetProperties."zroot/safe".atime = "";
   };
+  zfsCommonPoolValid = evalZfsCommon {
+    cjv.zfs.poolProperties.zroot = {
+      autotrim = "off";
+    };
+  };
+  zfsCommonPoolTuningScript = zfsCommonPoolValid.config.systemd.services.zfs-pool-tuning.script or "";
+  zfsCommonPoolWithSlash = evalZfsCommon {
+    cjv.zfs.poolProperties."zroot/safe".autotrim = "off";
+  };
+  zfsCommonBadPool = evalZfsCommon {
+    cjv.zfs.poolProperties."zroot; rm -rf /".autotrim = "off";
+  };
+  zfsCommonBadPoolProp = evalZfsCommon {
+    cjv.zfs.poolProperties.zroot."AutoTrim" = "off";
+  };
+  zfsCommonEmptyPoolPropVal = evalZfsCommon {
+    cjv.zfs.poolProperties.zroot.autotrim = "";
+  };
 
   # impermanence/cache fixtures
   cacheDisabled = evalImpermanenceCache {
@@ -1826,8 +1844,29 @@ let
           || zfsCommonDefault.config.boot.zfs.forceImportRoot != false
           || zfsCommonDefault.config.services.zfs.autoScrub.enable != true
           || zfsCommonDefault.config.systemd.services ? zfs-dataset-tuning
+          || zfsCommonDefault.config.systemd.services ? zfs-pool-tuning
         )
-        "zfs/common default must set forceImportRoot = false, autoScrub = true, and omit zfs-dataset-tuning when datasetProperties is empty"
+        "zfs/common default must set forceImportRoot = false, autoScrub = true, and omit tuning units when poolProperties and datasetProperties are empty"
+    ++ lib.optional (
+      !(allAssertionsPass zfsCommonPoolValid)
+      || !(zfsCommonPoolValid.config.systemd.services ? zfs-pool-tuning)
+      || zfsCommonPoolValid.config.systemd.services ? zfs-dataset-tuning
+      || !(lib.hasInfix "/run/booted-system/sw/bin/zpool" zfsCommonPoolTuningScript)
+      || !(lib.hasInfix "autotrim=off" zfsCommonPoolTuningScript)
+      || !(lib.hasInfix "zroot" zfsCommonPoolTuningScript)
+    ) "zfs/common poolProperties must pass assertions and emit shell-quoted zfs-pool-tuning script"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid pool name" zfsCommonPoolWithSlash)
+    ) "zfs/common must reject dataset path in poolProperties"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid pool name" zfsCommonBadPool)
+    ) "zfs/common must reject unsafe pool name in poolProperties"
+    ++ lib.optional (
+      !(hasFailedAssertion "invalid property name" zfsCommonBadPoolProp)
+    ) "zfs/common must reject uppercase/invalid property name in poolProperties"
+    ++ lib.optional (
+      !(evalFails zfsCommonEmptyPoolPropVal.config.cjv.zfs.poolProperties.zroot.autotrim)
+    ) "zfs/common must reject empty property value in poolProperties"
     ++
       lib.optional
         (

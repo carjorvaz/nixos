@@ -1179,32 +1179,52 @@ let
         ];
 
   # 8. Fleet ZFS Invariants
-  zfsFleetFailures = lib.concatMap (
-    name:
-    let
-      c = hosts.${name}.config;
-      zpools = c.disko.devices.zpool or { };
-      params = c.boot.kernelParams or [ ];
-    in
-    lib.optional (zpools == { }) "${name}: disko.devices.zpool must not be empty"
-    ++ lib.concatLists (
-      lib.mapAttrsToList (
-        poolName: pool:
-        lib.optional (
-          (pool.options.ashift or null) != "12"
-        ) "${name}: disko zpool ${poolName} must set options.ashift = \"12\""
-      ) zpools
-    )
-    ++ lib.optional (
-      !(c.services.zfs.autoScrub.enable or false)
-    ) "${name}: services.zfs.autoScrub.enable must be true"
-    ++ lib.optional (
-      (c.boot.zfs.forceImportRoot or true) != false
-    ) "${name}: boot.zfs.forceImportRoot must be false"
-    ++ lib.optional (
-      (c.systemd.oomd.enable or false) && !(builtins.any (lib.hasPrefix "zfs.zfs_arc_max=") params)
-    ) "${name}: ZFS host with systemd.oomd enabled must set zfs.zfs_arc_max= in boot.kernelParams"
-  ) baseHosts;
+  zfsFleetFailures =
+    lib.concatMap (
+      name:
+      let
+        c = hosts.${name}.config;
+        zpools = c.disko.devices.zpool or { };
+        params = c.boot.kernelParams or [ ];
+      in
+      lib.optional (zpools == { }) "${name}: disko.devices.zpool must not be empty"
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          poolName: pool:
+          lib.optional (
+            (pool.options.ashift or null) != "12"
+          ) "${name}: disko zpool ${poolName} must set options.ashift = \"12\""
+        ) zpools
+      )
+      ++ lib.optional (
+        !(c.services.zfs.autoScrub.enable or false)
+      ) "${name}: services.zfs.autoScrub.enable must be true"
+      ++ lib.optional (
+        (c.boot.zfs.forceImportRoot or true) != false
+      ) "${name}: boot.zfs.forceImportRoot must be false"
+      ++ lib.optional (
+        (c.systemd.oomd.enable or false) && !(builtins.any (lib.hasPrefix "zfs.zfs_arc_max=") params)
+      ) "${name}: ZFS host with systemd.oomd enabled must set zfs.zfs_arc_max= in boot.kernelParams"
+    ) baseHosts
+    ++
+      lib.optional
+        (
+          (julius.disko.devices.zpool.zroot.options.autotrim or null) != "off"
+          || (julius.cjv.zfs.poolProperties.zroot.autotrim or null) != "off"
+          || (julius.disko.devices.zpool.zroot.datasets."safe/frigate".options.quota or null) != "600G"
+          || (julius.cjv.zfs.datasetProperties."zroot/safe/frigate".quota or null) != "600G"
+          || !(builtins.elem "zfs.zfs_txg_timeout=15" (julius.boot.kernelParams or [ ]))
+        )
+        "julius: QLC NVMe ZFS tuning must keep autotrim=off, zroot/safe/frigate quota=600G, and zfs.zfs_txg_timeout=15"
+    ++
+      lib.optional
+        (
+          (julius.services.frigate.settings.cameras.Dahua.ffmpeg.hwaccel_args or null) != [ ]
+          ||
+            (julius.services.frigate.settings.ffmpeg.output_args.record or null)
+            != "preset-record-generic-audio-copy"
+        )
+        "julius: Frigate must disable VAAPI on Dahua detect substream and use audio-copy recording preset";
 
   failures =
     securityAuthFailures

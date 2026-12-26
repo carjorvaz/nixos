@@ -9,9 +9,8 @@
 # - h264 (h264+ disabled on Hikvision; Smart Codec disabled on Dahua)
 #
 # Main Stream (for Recording):
-# - Highest Resolution (1080p)
-# - 15 FPS
-# - I Frame Interval: 30
+# - Dahua (IPC-HDW2230T-AS-S2): 1080p @ 15 FPS, GOP 30, VBR 2560 kbps Q4, AAC 16 kHz
+# - Hikvision (DS-2CD2025FWD-I): 1080p @ 15 FPS, GOP 30, VBR 2560 kbps Q80
 #
 # Sub Stream (for Detection):
 # - Dahua: 704x576 @ 5 FPS, GOP 10, VBR 1024 kbps
@@ -262,16 +261,21 @@ in
         version = "0.18-0";
         cameras = {
           Dahua = {
-            ffmpeg.inputs = [
-              {
-                path = "rtsp://127.0.0.1:8554/Dahua";
-                roles = [ "record" ];
-              }
-              {
-                path = "rtsp://127.0.0.1:8554/Dahua_sub";
-                roles = [ "detect" ];
-              }
-            ];
+            ffmpeg = {
+              # Gen9.5 iHD VAAPI hits intermittent surface-sync crashes (~15/day)
+              # on Dahua's 704x576 substream; CPU decode at 5 FPS is ~0.4% CPU.
+              hwaccel_args = [ ];
+              inputs = [
+                {
+                  path = "rtsp://127.0.0.1:8554/Dahua";
+                  roles = [ "record" ];
+                }
+                {
+                  path = "rtsp://127.0.0.1:8554/Dahua_sub";
+                  roles = [ "detect" ];
+                }
+              ];
+            };
 
             live.streams = {
               Main = "Dahua";
@@ -350,11 +354,14 @@ in
         ffmpeg = {
           hwaccel_args = "preset-vaapi";
           input_args = "preset-rtsp-restream";
+          # Dahua emits native 16 kHz AAC and Hikvision is video-only; copy
+          # audio directly instead of re-encoding every 10s segment.
+          output_args.record = "preset-record-generic-audio-copy";
         };
 
         record = {
           enabled = true;
-          continuous.days = 14;
+          continuous.days = 7;
           motion.days = 30;
           alerts.retain = {
             days = 180;
