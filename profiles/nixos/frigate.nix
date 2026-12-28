@@ -261,21 +261,16 @@ in
         version = "0.18-0";
         cameras = {
           Dahua = {
-            ffmpeg = {
-              # Gen9.5 iHD VAAPI hits intermittent surface-sync crashes (~15/day)
-              # on Dahua's 704x576 substream; CPU decode at 5 FPS is ~0.4% CPU.
-              hwaccel_args = [ ];
-              inputs = [
-                {
-                  path = "rtsp://127.0.0.1:8554/Dahua";
-                  roles = [ "record" ];
-                }
-                {
-                  path = "rtsp://127.0.0.1:8554/Dahua_sub";
-                  roles = [ "detect" ];
-                }
-              ];
-            };
+            ffmpeg.inputs = [
+              {
+                path = "rtsp://127.0.0.1:8554/Dahua";
+                roles = [ "record" ];
+              }
+              {
+                path = "rtsp://127.0.0.1:8554/Dahua_sub";
+                roles = [ "detect" ];
+              }
+            ];
 
             live.streams = {
               Main = "Dahua";
@@ -288,6 +283,21 @@ in
               height = 576;
               fps = 5;
             };
+
+            # Mask the swaying foreground tree canopy (leaving the distant road
+            # above y=0.10..0.22 and the right concrete yard walkway unmasked)
+            # and disable histogram stretch so wind/shadows do not peg iGPU
+            # inference or exhaust the 30-day motion quota.
+            motion = {
+              threshold = 35;
+              contour_area = 15;
+              improve_contrast = false;
+              mask.tree_canopy.coordinates = "0.41,0.10,0.54,0.10,0.61,0.22,0.64,0.42,0.62,0.60,0.52,0.70,0.46,0.83,0.21,0.83,0.17,0.50,0.24,0.30,0.34,0.23,0.40,0.21";
+            };
+
+            # Reject oversized afternoon balcony/mixer shadow false positives
+            # (45k-76k px) while keeping wide headroom above yard people (<=20k px).
+            objects.filters.person.max_area = 35000;
 
             record.enabled = true;
             snapshots.enabled = true;
@@ -362,7 +372,10 @@ in
         ];
 
         ffmpeg = {
-          hwaccel_args = "preset-vaapi";
+          # Gen9.5 iHD VAAPI hits intermittent surface-sync crashes on both
+          # Dahua and Hikvision detect substreams; software decode at 5 FPS
+          # uses ~3% total CPU while OpenVINO keeps GPU inference.
+          hwaccel_args = [ ];
           input_args = "preset-rtsp-restream";
           # Dahua emits native 16 kHz AAC and Hikvision is video-only; copy
           # audio directly instead of re-encoding every 10s segment.

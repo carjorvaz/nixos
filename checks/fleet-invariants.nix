@@ -1213,26 +1213,47 @@ let
           || (julius.cjv.zfs.poolProperties.zroot.autotrim or null) != "off"
           || (julius.disko.devices.zpool.zroot.datasets."safe/frigate".options.quota or null) != "600G"
           || (julius.cjv.zfs.datasetProperties."zroot/safe/frigate".quota or null) != "600G"
+          || (julius.disko.devices.zpool.zroot.datasets."safe/frigate".options.compression or null) != "lz4"
+          || (julius.cjv.zfs.datasetProperties."zroot/safe/frigate".compression or null) != "lz4"
           || !(builtins.elem "zfs.zfs_txg_timeout=15" (julius.boot.kernelParams or [ ]))
         )
-        "julius: QLC NVMe ZFS tuning must keep autotrim=off, zroot/safe/frigate quota=600G, and zfs.zfs_txg_timeout=15"
+        "julius: QLC NVMe ZFS tuning must keep autotrim=off, zroot/safe/frigate quota=600G + compression=lz4, and zfs.zfs_txg_timeout=15"
     ++
       lib.optional
         (
           let
             frigateCfg = julius.services.frigate.settings;
             frigateGo2rtcStreams = frigateCfg.go2rtc.streams or { };
+            cameras = frigateCfg.cameras or { };
             liveStreamNames = lib.concatLists (
-              lib.mapAttrsToList (_: cam: builtins.attrValues (cam.live.streams or { })) (
-                frigateCfg.cameras or { }
-              )
+              lib.mapAttrsToList (_: cam: builtins.attrValues (cam.live.streams or { })) cameras
+            );
+            dahuaMotion = cameras.Dahua.motion or { };
+            dahuaMasks = dahuaMotion.mask or { };
+            validMaskCoords =
+              mask:
+              let
+                pts = lib.splitString "," (mask.coordinates or "");
+              in
+              builtins.length pts >= 6
+              && lib.mod (builtins.length pts) 2 == 0
+              # Frigate 0.18.4 checks `x > "1.0"` lexicographically ("1.00" crashes).
+              && lib.all (p: builtins.match "^0\\.[0-9]+$|^1\\.0$|^0$" p != null) pts;
+            anyCameraEnablesHwaccel = lib.any (cam: (cam.ffmpeg.hwaccel_args or [ ]) != [ ]) (
+              builtins.attrValues cameras
             );
           in
-          (frigateCfg.cameras.Dahua.ffmpeg.hwaccel_args or null) != [ ]
+          (frigateCfg.ffmpeg.hwaccel_args or null) != [ ]
+          || anyCameraEnablesHwaccel
           || (frigateCfg.ffmpeg.output_args.record or null) != "preset-record-generic-audio-copy"
           || !(lib.all (s: builtins.hasAttr s frigateGo2rtcStreams) liveStreamNames)
+          || !(builtins.isAttrs dahuaMasks)
+          || dahuaMasks == { }
+          || !(lib.all validMaskCoords (builtins.attrValues dahuaMasks))
+          || (dahuaMotion.improve_contrast or true) != false
+          || (cameras.Dahua.objects.filters.person.max_area or 999999) > 40000
         )
-        "julius: Frigate must disable VAAPI on Dahua detect substream, use audio-copy recording preset, and declare all live.streams in go2rtc.streams for MSE live view";
+        "julius: Frigate must disable VAAPI decode globally, use audio-copy recording, declare all live.streams in go2rtc.streams, mask Dahua's tree with valid 0.18 relative coords, and cap Dahua person max_area";
 
   failures =
     securityAuthFailures

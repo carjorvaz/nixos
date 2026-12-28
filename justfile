@@ -44,6 +44,10 @@ frontier-curve *args:
 fleet-inbox *args:
     ./scripts/fleet_inbox.py {{args}}
 
+# Run read-only Frigate schema oracle, live audit, or Real-Room MP4 replay on julius
+frigate-eval *args:
+    ./scripts/frigate_eval.py {{args}}
+
 # Verify the pinned standalone tiberius-infer flake input (swarm harness)
 verify-infer:
     nix build --no-link ".#checks.$(nix eval --raw --impure --expr 'builtins.currentSystem').tiberius-infer-swarm-harness"

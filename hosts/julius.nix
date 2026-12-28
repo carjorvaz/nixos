@@ -87,18 +87,20 @@ in
   disko.devices.zpool.zroot = {
     options.autotrim = lib.mkForce "off";
 
-    # Store Frigate's already-compressed H.264 recordings on a dedicated dataset
-    # mounted directly over the impermanence bind mount (legacy ZFS mountpoint so
-    # systemd orders it after /var/lib/frigate instead of zfs-mount.service
-    # racing before impermanence). Quota caps NVR growth so the pool stays below
-    # ~80% fill (QLC SLC-cache cliff) with ~850 GiB left for offsite backups.
+    # Store Frigate's H.264 recordings on a dedicated dataset mounted directly
+    # over the impermanence bind mount (legacy ZFS mountpoint so systemd orders
+    # it after /var/lib/frigate instead of zfs-mount.service racing before
+    # impermanence). LZ4 early-aborts interior H.264 blocks while stripping
+    # trailing zeros from the final partial 1M block of each 10s MP4 (~12% less
+    # quota use and QLC NAND writes). Quota keeps the pool below the ~80% QLC
+    # SLC-cache cliff with ~850 GiB left for offsite backups.
     datasets."safe/frigate" = {
       type = "zfs_fs";
       mountpoint = "/var/lib/frigate/recordings";
       options = {
         mountpoint = "legacy";
         atime = "off";
-        compression = "off";
+        compression = "lz4";
         primarycache = "metadata";
         quota = "600G";
         recordsize = "1M";
@@ -141,7 +143,7 @@ in
         };
         "zroot/safe/frigate" = {
           atime = "off";
-          compression = "off";
+          compression = "lz4";
           primarycache = "metadata";
           quota = "600G";
           recordsize = "1M";
